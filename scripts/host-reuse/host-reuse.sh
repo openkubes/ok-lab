@@ -457,23 +457,16 @@ close_reprovision_grants() {
 	judge state set "$PSTATE" secretAccess= watchPid= watchGroup= watchId= watchHost=
 }
 secrets_denied() {   # read-only
-	local h s names audited=$HOSTS
+	local audited=${HOSTS// /,} live sealed
 	if [ -n "${DAY0_SCOPE:-}${DAY0_RESET_SCOPE:-}" ]; then
 		kjson "$TMPD/audit-hosts.json" -n "$LAB" get "byohosts.$INFRA"
-		audited=$(judge host-names "$TMPD/audit-hosts.json" "$LAB") || return 1
+		live=$(judge host-names "$TMPD/audit-hosts.json" "$LAB") || return 1
+		sealed=$(judge day0-audit-hosts "${DAY0_SCOPE:-$DAY0_RESET_SCOPE}") || return 1
+		audited+=",$sealed,${live// /,}"
 	fi
-	# names only: no Secret content is fetched
-	k -n "$LAB" get secrets -o name > "$TMPD/secret-names" 2> "$TMPD/kerr" || { echo "STOP: the Secrets of $LAB could not be listed: $(tail -1 "$TMPD/kerr")" >&2; return 1; }
-	names=$(sed 's|^secret/||' "$TMPD/secret-names" | tr '\n' ' ')
-	for h in $audited; do
-		for s in $names; do
-			# the identity the agent has: its user AND the groups of its client certificate (as lib/byoh_grants.py verify)
-			if [ "$(k auth can-i get "secret/$s" -n "$LAB" --as "byoh:host:$LAB:$h" --as-group byoh:hosts --as-group system:authenticated 2> /dev/null || true)" != no ]; then
-				echo "STOP: $h may still read Secret $s (or the check failed)" >&2; return 1
-			fi
-		done
-	done
-	[ "${1:-}" = quiet ] || echo "PASS no host identity (user and groups byoh:hosts, system:authenticated) can read a Secret of namespace $LAB ($(echo "$names" | wc -w | tr -d ' ') Secrets x $(echo "$audited" | wc -w | tr -d ' ') hosts denied)"
+	"$PYTHON_CMD" -I "$GRANTS" verify-secret-denials --kubeconfig "$KC" --context "$KCTX" \
+		--namespace "$LAB" --cluster "$LAB" --hosts "$audited" --print-secret-names > "$TMPD/secret-names" || return 1
+	[ "${1:-}" = quiet ] || echo "PASS effective Secret get/list/watch denied in $LAB"
 }
 
 # ---- guard ----------------------------------------------------------------------------------------------------------

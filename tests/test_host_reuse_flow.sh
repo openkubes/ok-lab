@@ -65,7 +65,7 @@ hr() { bash "$HRS" ha1 "$@" > "$T/o" 2>&1; }
 st() { python3 "$FAKE" get "$1"; }
 calls() { grep -c -E "$1" "$FAKE_DIR/calls.log" 2> /dev/null || true; }
 changed() { calls '^KUBECTL (.* )?(label|annotate|patch|apply|create|scale|delete) '; }   # every write, dry runs included
-writes() { grep -E '^KUBECTL (.* )?(label|annotate|patch|apply|create|scale|delete) ' "$FAKE_DIR/calls.log" 2> /dev/null | grep -v -c -E -- '--dry-run=(server|client)' || true; }
+writes() { grep -E '^KUBECTL (.* )?(label|annotate|patch|apply|create|scale|delete) ' "$FAKE_DIR/calls.log" 2> /dev/null | grep -v -c -E -- '--dry-run=(server|client)|^KUBECTL create --raw /apis/authorization\.k8s\.io/v1/subjectaccessreviews -f -$' || true; }
 rphase() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json" phase; }
 pphase() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OK_LAB_HOME/workload-ha1/host-reuse/reprovision-state.json" phase; }
 do_reset() { printf 'RESET ha1\nDELETE CLUSTER ha1\n' | hr reset; }
@@ -729,7 +729,7 @@ hr reset < /dev/null; rc=$?
 
 # ---- H4: the agent's whole identity, bounded calls, a watcher that cannot hang the revocation ------------------------------------
 rep_ready; python3 "$FAKE" set knobs.group_grant true; rp; rc=$?
-[ $rc != 0 ] && grep -q "may still read Secret" "$T/o" && [ "$(calls 'auth can-i get secret/.* --as byoh:host:ha1:\S+ --as-group byoh:hosts --as-group system:authenticated')" -ge 1 ] && ! grep -q "REPROVISION DONE" "$T/o" &&
+[ $rc != 0 ] && grep -q "may get secret/" "$T/o" && [ "$(calls '^SECRET_REVIEW byoh:host:ha1:\S+ byoh:hosts system:authenticated get [^*]')" -ge 1 ] && ! grep -q "REPROVISION DONE" "$T/o" &&
   ok "Secret check: a right bound to the group byoh:hosts is found (the check uses the agent's user and groups)" || { ko "group-based secret access"; cat "$T/o"; }
 [ "$(grep -c 'get secrets' "$REP_HOME/calls.log")" -ge 1 ] && ! grep 'get secrets' "$REP_HOME/calls.log" | grep -v -q -- '-o name' && ok "Secret check: the Secrets are listed by name only (no content is fetched)" || ko "secret contents fetched"
 ! grep '"\$KUBECTL" ' "$HRS" | grep -v -q -- '--request-timeout=30s' && grep -q '"--request-timeout=30s"\]' "$R/lib/byoh_grants.py" &&
@@ -967,12 +967,53 @@ else
   "$ENVT/etcd" --data-dir "$A/etcd" --listen-client-urls "http://127.0.0.1:$EP" --advertise-client-urls "http://127.0.0.1:$EP" --listen-peer-urls "http://127.0.0.1:$((EP + 1))" > "$A/etcd.log" 2>&1 &
   API_PIDS+=($!)
   "$ENVT/kube-apiserver" "--etcd-servers=http://127.0.0.1:$EP" "--cert-dir=$A/certs" "--secure-port=$AP" --bind-address=127.0.0.1 --service-account-issuer=https://t \
-    "--service-account-key-file=$A/sa.key" "--service-account-signing-key-file=$A/sa.key" "--token-auth-file=$A/tokens.csv" --authorization-mode=AlwaysAllow \
+    "--service-account-key-file=$A/sa.key" "--service-account-signing-key-file=$A/sa.key" "--token-auth-file=$A/tokens.csv" --authorization-mode=RBAC \
     --service-cluster-ip-range=10.0.0.0/24 --disable-admission-plugins=ServiceAccount > "$A/api.log" 2>&1 &
   API_PIDS+=($!)
   K=(kubectl --request-timeout=10s "--server=https://127.0.0.1:$AP" --insecure-skip-tls-verify --token=tok)
   n=0; until "${K[@]}" get namespace default > /dev/null 2>&1 || [ $n -gt 60 ]; do sleep 1; n=$((n + 1)); done
   if ! "${K[@]}" create namespace okx-inplace-system > /dev/null 2>&1; then echo "SKIP | field ownership on a real API server: the local API server did not start"; else
+    secret_denial_fixture() {
+      local ns=okx-secret-denial-test kc="$A/secret-audit.kubeconfig" host=original-host verb
+      local -a audit=(python3 -I "$R/lib/byoh_grants.py" verify-secret-denials --kubeconfig "$kc"
+                     --context local-fixture --namespace "$ns" --cluster "$ns" --hosts "$host")
+      cat > "$kc" <<EOF
+apiVersion: v1
+kind: Config
+clusters:
+- name: local-fixture
+  cluster:
+    server: https://127.0.0.1:$AP
+    insecure-skip-tls-verify: true
+contexts:
+- name: local-fixture
+  context: {cluster: local-fixture, user: synthetic}
+users:
+- name: synthetic
+  user: {token: tok}
+EOF
+      chmod 600 "$kc"
+      "${K[@]}" create namespace "$ns" >/dev/null || return 1
+      OK_LAB_KUBECTL=$(command -v kubectl) "${audit[@]}" > "$A/audit.log" 2>&1 || return 1
+      for verb in get list watch; do
+        "${K[@]}" -n "$ns" create role leak --verb "$verb" --resource secrets >/dev/null || return 1
+        "${K[@]}" -n "$ns" create rolebinding leak --role leak --group byoh:hosts >/dev/null || return 1
+        if OK_LAB_KUBECTL=$(command -v kubectl) "${audit[@]}" > "$A/audit.log" 2>&1 ||
+           ! grep -Fq "may $verb secrets -n $ns" "$A/audit.log"; then return 1; fi
+        "${K[@]}" -n "$ns" delete rolebinding leak >/dev/null || return 1
+        "${K[@]}" -n "$ns" delete role leak >/dev/null || return 1
+      done
+      "${K[@]}" -n "$ns" create secret generic metadata-only --from-literal=value=synthetic >/dev/null || return 1
+      "${K[@]}" -n "$ns" create role leak --verb get --resource secrets --resource-name metadata-only >/dev/null || return 1
+      "${K[@]}" -n "$ns" create rolebinding leak --role leak --user "byoh:host:$ns:$host" >/dev/null || return 1
+      if OK_LAB_KUBECTL=$(command -v kubectl) "${audit[@]}" > "$A/audit.log" 2>&1 ||
+         ! grep -Fq "may get secret/metadata-only" "$A/audit.log"; then return 1; fi
+      "${K[@]}" -n "$ns" delete rolebinding leak >/dev/null || return 1
+      OK_LAB_KUBECTL=$(command -v kubectl) "${audit[@]}" --print-secret-names > "$A/audit.log" 2>&1 &&
+        test "$(cat "$A/audit.log")" = secret/metadata-only
+    }
+    secret_denial_fixture && ok "Secret denial audit refuses group and named permissions on the disposable API server" ||
+      { ko "real API server Secret denial audit"; cat "$A/audit.log"; }
     real_label_preconditions() {
       local resource=$1 name=$2 patch=$3 key=$4 expected=$5 stale wrong live
       "${K[@]}" patch "$resource" "$name" --type=json -p "$patch" > "$A/label.out" 2>&1 || return 1

@@ -417,10 +417,20 @@ def kubectl(argv):
     # ---- reads
     if args[:2] == ["get", "--raw"]:
         return print('{"gitVersion": "fake"}')
+    if args == ["create", "--raw", "/apis/authorization.k8s.io/v1/subjectaccessreviews", "-f", "-"]:  # read-only SubjectAccessReview
+        review = json.load(sys.stdin)
+        if review["kind"] != "SubjectAccessReview":
+            fail("unexpected create request")
+        spec = review["spec"]
+        host = spec["user"].split(":")[-1]
+        name = spec["resourceAttributes"].get("name")
+        log("SECRET_REVIEW", [spec["user"], *spec["groups"], spec["resourceAttributes"]["verb"], name or "*"])
+        yes = name in read_grants().get(host, []) or (name and s["knobs"].get("group_grant") and "byoh:hosts" in spec["groups"])
+        review["status"] = {"allowed": bool(yes)}
+        return emit(review)
     if a.startswith("auth can-i get secret/"):
         host, secret = args[args.index("--as") + 1].split(":")[-1], args[3].split("/", 1)[1]
         groups = [args[i + 1] for i, x in enumerate(args) if x == "--as-group"]
-        # a right bound to the group of the agents' certificates is visible only to a check that names that group
         yes = secret in read_grants().get(host, []) or (s["knobs"].get("group_grant") and "byoh:hosts" in groups)
         print("yes" if yes else "no")
         sys.exit(0 if yes else 1)
@@ -740,6 +750,9 @@ def grants(argv):
     log("GRANTS", [action])
     if injected("GRANTS", [action]):
         fail("STOP: injected grants failure")
+    if action == "verify-secret-denials":
+        script = os.path.join(os.path.dirname(__file__), "../lib/byoh_grants.py")
+        os.execv(sys.executable, [sys.executable, "-I", script, *argv])
     if action == "revoke-secrets":
         knobs = load()["knobs"]
         if not knobs.get("revoke_noop"):

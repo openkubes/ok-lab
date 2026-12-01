@@ -753,6 +753,16 @@ def day0_identities(scope, pins, config_file, namespaces_file, objects_file, eli
             raise ValueError("Day-0 ByoHost identity changed")
 
 
+def cmd_day0_audit_hosts(contract_file):
+    scope, _ = day0_contract(contract_file)
+    names = scope["auditHosts"]
+    if (not isinstance(names, list) or not names
+            or any(not isinstance(name, str) or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name)
+                   for name in names) or len(set(names)) != len(names)):
+        raise ValueError("invalid sealed enrollment scope for the Secret denial audit")
+    print(",".join(names))
+
+
 def cmd_host_names(snapshot, namespace):
     names = set()
     for item in load(snapshot)["items"]:
@@ -1548,7 +1558,7 @@ def main(a):
              "topology-scale-admission": (cmd_topology_scale_admission, 3),
              "topology-scale-resume": (cmd_topology_scale_resume, 4),
              "topology-provision-resume": (cmd_topology_provision_resume, 5), "topology-target": (cmd_topology_target, 4),
-             "host-names": (cmd_host_names, 2), "day0-lifecycle-objects": (cmd_day0_lifecycle_objects, 3), "handoff-objects": (cmd_handoff_objects, 3),
+             "host-names": (cmd_host_names, 2), "day0-audit-hosts": (cmd_day0_audit_hosts, 1), "day0-lifecycle-objects": (cmd_day0_lifecycle_objects, 3), "handoff-objects": (cmd_handoff_objects, 3),
              "day0-scope": (cmd_day0_scope, 5), "day0-reset-scope": (cmd_day0_reset_scope, 7),
              "topology-management": (cmd_topology_management, 3), "topology-hosts": (cmd_topology_hosts, 3), "topology-placement-patch": (cmd_topology_placement_patch, 4),
              "topology-artifacts": (cmd_topology_artifacts, 2), "topology-intent": (cmd_topology_intent, 2),

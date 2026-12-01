@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(R, "lib"))
@@ -515,6 +516,39 @@ if a[0] == "delete":
     run2("verify")
     check("NO-CONTEXT" not in rd(slog) and "auth can-i" in rd(slog) and "apply" in rd(slog),
           "every kubectl call (get, apply, delete, auth can-i, marker) carries --context mgmt", rd(slog))
+    # Exercise the actual deny-audit path with pinned certificate groups and review responses.
+    for secret_listing, denied_query, result, description in (
+        ("", ("watch", NS, None), {"allowed": True}, "empty namespace broad watch"),
+        ("secret/sample\n", ("list", NS, "sample"), {"allowed": True}, "named list"),
+        ("secret/sample\n", ("get", NS, "sample"), {"allowed": True}, "named get"),
+        ("", ("list", None, None), {"allowed": True}, "cluster-wide list"),
+        ("", ("get", NS, None), {"allowed": False, "evaluationError": "incomplete"}, "failed evaluation"),
+        ("", ("get", NS, None), {"allowed": True, "denied": True}, "contradictory status"),
+        ("", ("get", NS, None), {"allowed": "false"}, "malformed decision"),
+        ("", ("get", NS, None), None, "failed authorization request"),
+    ):
+        def response(args, input=None, **_):
+            if args[6:7] != ["create"]:
+                return subprocess.CompletedProcess(args, 0, secret_listing, "")
+            request = json.loads(input)
+            spec = request["spec"]
+            assert spec["user"] == f"byoh:host:{NS}:original-host"
+            assert spec["groups"] == ["byoh:hosts", "system:authenticated"]
+            attributes = spec["resourceAttributes"]
+            query = (attributes["verb"], attributes.get("namespace"), attributes.get("name"))
+            status = result if query == denied_query else {"allowed": False}
+            if status is None:
+                return subprocess.CompletedProcess(args, 2, "", "request failed")
+            return subprocess.CompletedProcess(args, 0, json.dumps({**request, "status": status}), "")
+
+        with patch.object(g, "CONTEXT", "fixture"), patch.object(g.subprocess, "run", side_effect=response):
+            try:
+                g.secret_denials("fixture", NS, ["original-host"])
+            except g.Stop:
+                ok("Secret denial audit refuses " + description)
+            else:
+                ko("Secret denial audit accepted " + description)
+
     print(f"RESULT: {PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

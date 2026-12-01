@@ -239,10 +239,17 @@ if 'config' in args:
     from pathlib import Path
     print(Path(args[args.index('--kubeconfig')+1]).read_text())
     sys.exit(0)
+if 'create' in args and '/apis/authorization.k8s.io/v1/subjectaccessreviews' in args:
+    review = json.load(sys.stdin)
+    review['status'] = {{'allowed': False}}
+    print(json.dumps(review))
+    sys.exit(0)
 i = args.index('get')
 target = args[i+1]
 if target == '--raw=/readyz':
     print('ok')
+elif target == 'secrets' and args[-2:] == ['-o', 'name']:
+    pass
 else:
     result = {{
         'namespace/kube-system': {{'metadata': {{'uid': 'mgmt-uid'}}}},
@@ -1537,6 +1544,35 @@ day0_scope -
                 ("provision", "scale", "handoff-check", "protect", "lifecycle-status", "native-reset",
                  "hard-reset", "verify-clean")] + [("upgrade.sh", op) for op in
                 ("check", "automatic-run", "monitor", "close-recover")])
+
+    def test_retirement_audits_original_enrollment_and_live_identities(self):
+        flow = object.__new__(d.Deployment)
+        flow.lab, flow.pool = "lab", "pool"
+        flow.work, flow.known = self.path, str(self.path / "known")
+        Path(flow.known).write_text("fixture ledger")
+        cohort = {"selected": {"address": "192.0.2.1", "role": "worker", "machineID": "machine-id"}}
+        flow.hosts = cohort
+        flow.checked_scope = Mock(return_value={
+            "namespaceUID": "ns", "managementUID": "mgmt", "api": "https://example.test:6443",
+            "caSHA256": "a" * 64, "hosts": {**cohort, "sealed-only": {}}})
+        flow.lifecycle_hosts = Mock(return_value=(cohort, {"selected": "original"}, "cluster"))
+        flow.enrolled_host_uids = Mock(return_value={"selected": "original"})
+        flow.get = Mock(return_value={"items": [
+            {"kind": "ByoHost", "metadata": {"name": name, "namespace": "lab", "uid": uid}, "spec": {}}
+            for name, uid in (("selected", "original"), ("live-only", "other"))]})
+        flow.retirement_recovery = Mock(return_value=("backup", "upgrade"))
+        flow.retirement_artifact_pins = Mock(return_value=("agent", "unit"))
+        flow.grant = Mock()
+        directory = flow.work / "host-reuse"
+        directory.mkdir(mode=0o700)
+        d.save_record(directory / "topology-state.json", {"phase": "done", "clusterUID": "cluster"})
+        d.save_record(directory / "reset-state.json", {
+            "phase": "released", "cleaned": "verified", "clusterUID": "cluster",
+            "native": {"namespaceUID": "ns"},
+            "hosts": {"selected": {**cohort["selected"], "uid": "original", "pool": "pool"}}})
+        flow.retirement_plan("lab", "")
+        flow.grant.assert_any_call("verify-secret-denials", capture=True,
+                                   hosts={"selected", "sealed-only", "live-only"})
 
     def test_retirement_requires_original_released_scope_and_recovery_bytes(self):
         config = ROOT / "docs/examples/day0-existing.yaml"

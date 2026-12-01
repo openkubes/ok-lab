@@ -503,10 +503,10 @@ class Deployment:
                     raise Stop(f"{resource} differs from the pinned running image")
         return controllers
 
-    def grant(self, action, *, scoped=True, capture=False):
+    def grant(self, action, *, scoped=True, capture=False, hosts=None):
         run(sys.executable, "-I", ROOT / "lib/byoh_grants.py", action,
             "--kubeconfig", self.kubeconfig, "--context", self.context, "--namespace", self.lab,
-            "--cluster", self.lab, "--hosts", ",".join(sorted(self.hosts)), *(("--only-hosts",) if scoped else ()),
+            "--cluster", self.lab, "--hosts", ",".join(sorted(self.hosts if hosts is None else hosts)), *(("--only-hosts",) if scoped else ()),
             capture=capture)
 
     def scope(self, ns=None, *, allow_protected=False):
@@ -917,6 +917,8 @@ class Deployment:
                      else self.enrolled_host_uids(self.known, hosts))
         if recorded is not None and host_uids != recorded:
             raise Stop("retirement host UID differs from the provisioning checkpoint")
+        audit_hosts = set(scope.get("hosts", self.hosts)) | set(reset["hosts"]) | {
+            obj["metadata"]["name"] for obj in targets}
         if recorded is not None:
             targets = scoped_byohosts({"items": targets}, recorded, self.lab)["items"]
         if len(targets) != len(hosts) or {obj["metadata"]["name"] for obj in targets} != hosts.keys():
@@ -932,10 +934,11 @@ class Deployment:
             run(sys.executable, "-I", ROOT / "scripts/host-reuse/host_reuse_judge.py", "released", "/dev/stdin",
                 self.work / "host-reuse/reset-state.json", name, input=json.dumps(obj), capture=True)
         actual, evidence_seal = self.retirement_recovery(reset, scope)
-        self.grant("verify", capture=True)
+        self.grant("verify", capture=True, hosts=hosts)
+        self.grant("verify-secret-denials", capture=True, hosts=audit_hosts)
         agent, unit = self.retirement_artifact_pins()
         plan = {"fleet": [{"name": name, **hosts[name]} for name in sorted(hosts)],
-                "byoHosts": host_uids, "managementApi": scope["api"], "managementCADecodedSHA256": scope["caSHA256"],
+                "byoHosts": host_uids, "auditHosts": sorted(audit_hosts), "managementApi": scope["api"], "managementCADecodedSHA256": scope["caSHA256"],
                 "runId": reset["clusterUID"], "lab": lab, "managementUID": scope["managementUID"],
                 "namespaceUID": scope["namespaceUID"], "agentSHA256": agent, "unitSHA256": unit,
                 "knownHosts": self.known, "trustSHA256": digest(Path(self.known).read_bytes()),
@@ -1064,6 +1067,7 @@ class Deployment:
             "namespace": self.lab, "cluster": self.lab, "managementMode": self.mode,
             "managementUID": scope["managementUID"],
             "namespaceUID": scope["namespaceUID"], "hostUIDs": host_uids, "pins": pins,
+            "auditHosts": sorted(scope.get("hosts", self.hosts)),
         }
         if operation in ("provision", "scale", "handoff-check"):
             data["operation"] = operation
