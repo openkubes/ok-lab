@@ -94,6 +94,8 @@ class Handler(BaseHTTPRequestHandler):
             lock_id = locks.get(entry["lock_address"], {}).get("ID")
             if not lock_id or parse_qs(target.query).get("ID") != [lock_id]:
                 return self.send(409)
+            if control.get("write_status"):
+                return self.send(control["write_status"])
             states[address] = data
             return self.send(200)
         return self.send(403)

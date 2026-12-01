@@ -2,6 +2,8 @@
 backend.json
 .state-deployment.json
 change.lock/
+.state-recovery-pending/
+.state-recovery-archive/
 .terraform/
 *.tfstate
 *.tfstate.*

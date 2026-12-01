@@ -10,6 +10,13 @@ locks each state and OKLab uses `$OK_LAB_HOME/change.lock` across both stacks.
 
 ## Shared HTTP state
 
+**Native redirect limitation.** OpenTofu 1.13.9 can follow redirects on state
+and native lock requests, including HTTPS-to-HTTP redirects. A redirect can
+forward credentials and request bodies beyond the configured endpoint.
+The OKLab authorization and coordination client rejects redirects. Use local
+state for production until native requests have a verified no-redirect policy.
+
+
 Before running either init, save an operator-owned, mode-600
 `$OK_LAB_HOME/backend.json`. Use a trusted HTTPS service that supports the
 OpenTofu HTTP state protocol, atomic locks, and the authorization contract
@@ -99,3 +106,39 @@ operator workspace for the verified destination and invalidate all old plans
 and approvals. Never point a fresh initialization at an empty destination for
 resources you already manage. Existing initialized local workspaces can be
 adopted in place only when all existing bindings match the local paths.
+
+### Failed remote applies
+
+Before starting an HTTP apply, OKLab creates a private
+`$OK_LAB_HOME/.state-recovery-pending` directory and records the backend
+binding and deployment lease. The actual apply runs from a module inside
+that directory. A failed or interrupted apply keeps the directory and
+lease, including `errored.tfstate` or any related files OpenTofu wrote.
+If OpenTofu uses its console fallback, OKLab saves it privately as
+`emergency-state-output` and suppresses the failed command output in the
+terminal and approval evidence. A failed apply can leave a pending record
+without a recovery file. Treat that state as unresolved too.
+
+1. Pause every writer. Verify the failed OpenTofu process and its providers
+   have stopped, including any process that survived interruption. Keep the
+   deployment lease held. Use the pending record's `binding.json` to identify
+   the exact state and `lease.json` to identify the coordinator lock.
+2. With the backend administrator, securely compare recovery files, the
+   current remote state, versioned backups and actual infrastructure. Check
+   lineage, serial and resource identities. Reconcile only the recorded state
+   using the backend's supported recovery path. A controlled OpenTofu
+   `state push` with that verified binding is another option when the backend
+   supports it. Keep native state locking enabled. Resolve any stale native
+   state lock with the administrator while the deployment lease is still held.
+   If no complete recovery file exists, reconcile from the backend and actual
+   resources before resuming.
+3. Verify the reconciled state independently. Have the administrator release
+   only the recorded deployment lease using its original lock ID and move
+   the pending directory into a private, mode-700 archive outside evidence
+   or source. Generate and approve a fresh plan afterwards.
+
+The pending directory blocks changes from this workspace after restart.
+Other operator workspaces are blocked by the same deployment lease. The
+coordinator must retain it across restarts without expiry or administrative
+override until recovery is complete. Keep recovery files and fallback output
+out of logs, approval evidence, and shared artifacts.

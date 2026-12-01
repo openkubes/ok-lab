@@ -139,6 +139,12 @@ lab() {
 }
 reset_log() { : > "$FAKE_LOG"; : > "$T/http.log"; }
 held_lock() { "$CURL" -q -fsS -X "$1" -u coordinator:fixture-backend-password-coordinator -d '{"ID":"other-operator"}' "$HTTP_BASE/locks/deployment" >/dev/null; }
+reconcile_fixture() {
+  local pending=$OK_LAB_HOME/.state-recovery-pending
+  "$CURL" -q -fsS -X UNLOCK -u coordinator:fixture-backend-password-coordinator \
+    --data-binary @"$pending/lease.json" "$HTTP_BASE/locks/deployment" >/dev/null &&
+    mv "$pending" "$(mktemp -d "$T/reconciled.XXXXXX")/pending"
+}
 P=33333333-3333-4333-8333-333333333333
 write_inputs() {   # write_inputs mgmt | write_inputs workload LAB
   if [ "$1" = mgmt ]; then mkdir -p "$OK_LAB_HOME/mgmt"; printf 'project_id = "%s"\nzone = "fr-par-2"\n' "$P" > "$OK_LAB_HOME/mgmt/mgmt.tfvars"
@@ -437,12 +443,16 @@ grep -q "ok-lab-workload-ha1 destroyed; state is empty and no resource tagged wi
 
 # ==== M8: partial apply, interruption, force-unlock ======================================================================
 FAKE_SHOW=$F/wl-create.json lab workload ha1 plan > /dev/null 2>&1; PDP=$(last_plan "$OK_LAB_HOME/workload-ha1" apply)
-echo "APPLY ok-lab-workload-ha1" | FAKE_APPLY_RC=1 FAKE_STATE_LIST=$'scaleway_ipam_ip.vm["ha1-cp-1"]\nscaleway_instance_server.vm["ha1-cp-1"]' FAKE_SHOW=$F/wl-create.json \
+echo "APPLY ok-lab-workload-ha1" | FAKE_APPLY_RC=17 FAKE_SHOW=$F/wl-create.json \
   lab workload ha1 apply --plan "$PDP" --approve "$(sha "$PDP/MANIFEST.txt")" > "$T/o" 2>&1
-grep -q "PARTIAL APPLY: 2 resource(s)" "$T/o" && grep -q "APPLY_EXIT=1" "$PDP/APPLY-RESULT.txt" && grep -q 'STATE_LIST_AFTER=scaleway_ipam_ip' "$PDP/APPLY-RESULT.txt" &&
-  ok "M8 a provider failure is reported as partial apply with the resulting state recorded" || { ko "partial"; cat "$T/o"; }
+rc=$?
+[ "$rc" = 17 ] && grep -qx "APPLY_EXIT=17" "$PDP/APPLY-RESULT.txt" && [ -f "$OK_LAB_HOME/.state-recovery-pending/lease.json" ] &&
+  ok "M8 remote apply preserves the failure exit status and leaves a pending recovery journal" || { ko "partial"; cat "$T/o"; }
+lab mgmt apply > "$T/o" 2>&1
+grep -q "unresolved remote state recovery" "$T/o" && ok "M8 the other stack cannot apply after a remote failure" || ko "partial gate"
+reconcile_fixture || exit 1
 echo "APPLY ok-lab-workload-ha1" | FAKE_SHOW=$F/wl-create.json lab workload ha1 apply --plan "$PDP" --approve "$(sha "$PDP/MANIFEST.txt")" > "$T/o" 2>&1
-grep -q "already used" "$T/o" && ok "M8 a partially applied plan is consumed (re-plan from the current state)" || ko "partial reuse"
+grep -q "already used" "$T/o" && ok "M8 a partially applied plan stays consumed after explicit reconciliation" || ko "partial reuse"
 FAKE_SHOW=$F/wl-create.json lab workload ha1 plan > /dev/null 2>&1; PDK=$(last_plan "$OK_LAB_HOME/workload-ha1" apply)
 printf 'APPLY ok-lab-workload-ha1\n' > "$T/confirm"
 FAKE_APPLY_BARRIER=$T/apply-ready FAKE_SHOW=$F/wl-create.json \
@@ -455,7 +465,10 @@ wait "$apply_pid"
 grep -q "APPLY_INTERRUPTED=1" "$PDK/APPLY-STARTED.txt" && [ ! -e "$PDK/APPLY-RESULT.txt" ] &&
   ok "M8 a hard interruption during apply leaves the start marker (plan consumed, attempt recorded)" || { ko "interrupt"; cat "$T/o"; ls "$PDK"; }
 echo "APPLY ok-lab-workload-ha1" | FAKE_SHOW=$F/wl-create.json lab workload ha1 apply --plan "$PDK" --approve "$(sha "$PDK/MANIFEST.txt")" > "$T/o" 2>&1
-grep -q "already used" "$T/o" && ok "M8 an interrupted plan is never re-applied" || ko "interrupted reuse"
+grep -q "unresolved remote state recovery" "$T/o" && ok "M8 an interrupted run leaves recovery blocked after restart" || ko "interrupted reuse"
+reconcile_fixture || exit 1
+echo "APPLY ok-lab-workload-ha1" | FAKE_SHOW=$F/wl-create.json lab workload ha1 apply --plan "$PDK" --approve "$(sha "$PDK/MANIFEST.txt")" > "$T/o" 2>&1
+grep -q "already used" "$T/o" && ok "M8 the interrupted plan stays consumed after explicit reconciliation" || ko "interrupted reused after reconciliation"
 LID=12345678-1234-4234-8234-123456789abc
 echo "nope" | lab workload ha1 force-unlock "$LID" > "$T/o" 2>&1; grep -q "not confirmed" "$T/o" || ko "force-unlock without confirmation"
 reset_log; echo "UNLOCK ok-lab-workload-ha1 $LID" | lab workload ha1 force-unlock "$LID" > "$T/o" 2>&1

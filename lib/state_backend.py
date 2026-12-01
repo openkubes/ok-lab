@@ -247,8 +247,43 @@ def secrets(path):
     return [line for line in Path(path).read_bytes().splitlines() if line]
 
 
-def run_clean(pattern_file, *argv):
+def recovery_start(directory, lease, expected):
+    directory = Path(directory)
+    directory.mkdir(mode=0o700)
+    for name, source in (("lease.json", lease), ("binding.json", expected)):
+        destination = directory / name
+        with os.fdopen(os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as file:
+            file.write(Path(source).read_bytes())
+            file.flush()
+            os.fsync(file.fileno())
+
+
+def recovery_complete(directory):
+    directory = Path(directory)
+    if any(directory.rglob("*.tfstate*")) or (directory / "emergency-state-output").exists():
+        raise Invalid("remote apply left recovery state; deployment lease retained")
+    shutil.rmtree(directory)
+
+
+def run_clean(pattern_file, *argv, recovery=None):
     result = subprocess.run(argv, capture_output=True, check=False)
+    status = 128 - result.returncode if result.returncode < 0 else result.returncode
+    if recovery is not None and status:
+        # OpenTofu can print a raw state dump if writing errored.tfstate fails.
+        # Release no failed remote apply output to the terminal or approval evidence.
+        fallback = b"raw state data is printed above"
+        if fallback in result.stdout or fallback in result.stderr:
+            try:
+                path = Path(recovery) / "emergency-state-output"
+                with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as file:
+                    file.write(result.stdout)
+                    file.write(result.stderr)
+                    file.flush()
+                    os.fsync(file.fileno())
+            except OSError:
+                print("STOP: could not retain the emergency state output privately", file=sys.stderr)
+        print("Remote apply failed; consult the private recovery workspace.", file=sys.stderr)
+        return status
     needles = secrets(pattern_file)
     hit = False
     for data, stream in ((result.stdout, sys.stdout.buffer), (result.stderr, sys.stderr.buffer)):
@@ -260,7 +295,7 @@ def run_clean(pattern_file, *argv):
     if hit:
         print("FAIL a credential in use appeared in subprocess output", file=sys.stderr)
         return 1
-    return result.returncode
+    return status
 
 
 def check_plan_secrets(pattern_file, plan):
@@ -294,8 +329,15 @@ def main(action, *args):
     elif action in ("lock", "unlock"):
         data, body = load(args[0]), Path(args[1]).read_bytes()
         request(data["coordination"][action + "_address"], data[action + "_method"], body)
+    elif action == "recovery-start":
+        recovery_start(*args)
+    elif action == "recovery-complete":
+        recovery_complete(*args)
     elif action == "run":
         return run_clean(*args)
+    elif action == "run-remote-apply":
+        patterns, recovery, *argv = args
+        return run_clean(patterns, *argv, recovery=recovery)
     elif action == "plan-secrets":
         check_plan_secrets(*args)
     elif action == "pattern":

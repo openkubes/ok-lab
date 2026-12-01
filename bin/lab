@@ -24,7 +24,7 @@ SCW_API=https://api.scaleway.com
 if [ "${OK_LAB_TEST_LOOPBACK_HTTP:-}" = 1 ]; then SCW_API=${OK_LAB_SCW_API:-$SCW_API}; fi
 SCW_KEYCHAIN=${OK_LAB_SCW_KEYCHAIN_SERVICE:-openkubes-scaleway-secret}
 TMPD="" LOCK_BODY="" PLANDIR_ACTIVE="" CRED_STACK="" STATE_ROLE=""
-STATE_PROFILE="" SECRET_PATTERNS=""
+STATE_PROFILE="" SECRET_PATTERNS="" RECOVERY_ARMED=0
 unset STATE_HTTP_USER STATE_HTTP_PASSWORD HTTP_USER HTTP_PASSWORD
 # Do not export operator credentials to arbitrary child processes.
 # shellcheck disable=SC2163
@@ -38,7 +38,7 @@ usage() { sed -n '2,10p' "$0" >&2; exit 2; }
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 cleanup() {
   local rc=0
-  if [ -n "$LOCK_BODY" ]; then lock_release || rc=1; fi
+  if [ -n "$LOCK_BODY" ] && [ "$RECOVERY_ARMED" = 0 ]; then lock_release || rc=1; fi
   if [ -n "$TMPD" ]; then rm -rf -- "$TMPD"; fi
   return "$rc"
 }
@@ -83,6 +83,7 @@ load_state_profile() {
   state_tool profile "$OK_LAB_HOME/backend.json" > "$STATE_PROFILE" || exit 1
   BACKEND=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["mode"])' "$STATE_PROFILE")
   LOCAL_LOCK=$OK_LAB_HOME/change.lock
+  RECOVERY_DIR=$OK_LAB_HOME/.state-recovery-pending
 }
 set_identity() {
   STACK=$1; LAB=${2:-}
@@ -173,15 +174,24 @@ tofu_run() (
       init|output|plan|apply|state|force-unlock)
         export TF_HTTP_USERNAME=$HTTP_USER TF_HTTP_PASSWORD=$HTTP_PASSWORD ;;
     esac
-    module=$TMPD/module-$STACK/stacks/$STACK
-    if [ ! -d "$module" ]; then state_tool stage "$ROOT" "$TMPD/module-$STACK" "$STACK" || return 1; fi
+    local stage_dir=$TMPD/module-$STACK
+    if [ "$1" = apply ]; then
+      [ "$RECOVERY_ARMED" = 1 ] || stop "remote apply requires a private recovery workspace"
+      stage_dir=$RECOVERY_DIR/module
+    fi
+    module=$stage_dir/stacks/$STACK
+    if [ ! -d "$module" ]; then state_tool stage "$ROOT" "$stage_dir" "$STACK" || return 1; fi
   fi
   if [ "$need_scw" = 1 ]; then
     acc=$(scw_access) || return 1; sec=$(scw_secret) || return 1
     export SCW_ACCESS_KEY=$acc SCW_SECRET_KEY=$sec SCW_API_URL=$SCW_API
   fi
   export TF_DATA_DIR="$DATA_DIR" TF_IN_AUTOMATION=1
-  state_tool run "$SECRET_PATTERNS" tofu -chdir="$module" "$@"
+  if [ "$BACKEND" = http ] && [ "$1" = apply ]; then
+    state_tool run-remote-apply "$SECRET_PATTERNS" "$RECOVERY_DIR" tofu -chdir="$module" "$@"
+  else
+    state_tool run "$SECRET_PATTERNS" tofu -chdir="$module" "$@"
+  fi
 )
 
 # ---- preflight -----------------------------------------------------------------------------------------------------
@@ -276,8 +286,14 @@ secret_free() {
 
 # One lease across both stacks and all workload identities, in addition to
 # the OpenTofu lock for the selected state.
+check_recovery() {
+  if [ -e "$RECOVERY_DIR" ] || [ -L "$RECOVERY_DIR" ]; then
+    stop "deployment has unresolved remote state recovery; see docs/state-backends.md"
+  fi
+}
 lock_acquire() {
   local operation=$1
+  check_recovery
   if [ "$BACKEND" = local ]; then
     mkdir "$LOCAL_LOCK" 2>/dev/null || stop "deployment change lock is held; inspect its owner before recovery"
     LOCK_BODY=local
@@ -289,6 +305,7 @@ lock_acquire() {
       stop "remote change lock unavailable; inspect the coordinator before retrying"
     LOCK_BODY=$TMPD/lease.json
   fi
+  check_recovery
   echo "== deployment change lock held ($operation $ID)"
 }
 lock_release() {
@@ -522,6 +539,7 @@ cmd_plan() {   # cmd_plan apply|destroy [allow-replace|unprotect]
 }
 
 cmd_apply() {
+  check_recovery
   local plandir="" approve="" mode opt word ans rc
   while [ $# -gt 0 ]; do
     case "$1" in --plan) plandir=${2:?}; shift ;; --approve) approve=${2:?}; shift ;; *) stop "unknown argument $1" ;; esac; shift
@@ -619,11 +637,28 @@ EOF
     snap=$STATE_DIR/backups/$(date -u +%Y%m%dT%H%M%SZ)-before-$mode-$$.tfstate
     install -m 600 "$STATE_PATH" "$snap" || stop "could not back up $STATE_PATH; nothing was changed"
   fi
+  if [ "$BACKEND" = http ]; then
+    # Arm before invoking OpenTofu. Even a killed wrapper leaves the workspace
+    # and shared lease in place, including partially written recovery state.
+    state_tool recovery-start "$RECOVERY_DIR" "$LOCK_BODY" "$BACKEND_CONFIG" || exit 1
+    RECOVERY_ARMED=1
+  fi
   # Marker before the apply (M8): even a hard interruption leaves the plan consumed and the attempt recorded.
   { echo "MANIFEST_SHA256=$approve"; echo "UTC=$(date -u +%Y%m%dT%H%M%SZ)"; echo "STATE_BACKUP=$snap"; } > "$plandir/APPLY-STARTED.txt"
   PLANDIR_ACTIVE=$plandir
   rc=0; tofu_run --scw apply -input=false -lock-timeout=60s -no-color "$plan" > "$plandir/apply.txt" 2>&1 || rc=$?
   PLANDIR_ACTIVE=""
+  if [ "$BACKEND" = http ]; then
+    if [ "$rc" = 0 ]; then
+      state_tool recovery-complete "$RECOVERY_DIR" || rc=1
+      if [ "$rc" = 0 ]; then RECOVERY_ARMED=0; fi
+    fi
+    if [ "$rc" != 0 ]; then
+      printf 'APPLY_EXIT=%s\n' "$rc" > "$plandir/APPLY-RESULT.txt"
+      echo "STOP: remote apply exit $rc; deployment lease retained for state reconciliation; see docs/state-backends.md" >&2
+      exit "$rc"
+    fi
+  fi
   tail -n 15 "$plandir/apply.txt" | sed 's/^/  /'
   local left; left=$(tofu_run state list 2>/dev/null || echo "state-list-failed")
   { echo "APPLY_EXIT=$rc"; echo "STATE_LIST_AFTER=$(printf '%s' "$left" | tr '\n' ' ')"; echo "UTC=$(date -u +%Y%m%dT%H%M%SZ)"; } > "$plandir/APPLY-RESULT.txt"

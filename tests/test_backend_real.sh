@@ -155,11 +155,12 @@ lab workload ha1 init > "$T/held-wl.log" 2>&1; wl_rc=$?
 [ "$mgmt_rc" != 0 ] && [ "$wl_rc" != 0 ] && grep -q 'HTTP 423' "$T/held-mgmt.log" && grep -q 'HTTP 423' "$T/held-wl.log" &&
   ok "both stacks fail closed while another operator holds the shared lock" || ko "shared lease exclusion"
 curl -q -fsS -X UNLOCK -u coordinator:fixture-backend-password-coordinator -d '{"ID":"other-operator"}' "$HTTP_BASE/locks/deployment" >/dev/null
+cp "$T/http-control.json" "$T/http-control.normal.json"
 printf '{"authorization_status": 503}
 ' > "$T/http-control.json"
 ! lab mgmt init > "$T/denied.log" 2>&1 && grep -q 'authorization failed' "$T/denied.log" &&
   ok "unavailable authorization does not permit state operations" || ko "authorization failure"
-rm "$T/http-control.json"
+cp "$T/http-control.normal.json" "$T/http-control.json"
 # Exercise actual HTTP state writes with a built-in OpenTofu resource. No provider can deploy here.
 mkdir -m 700 "$T/raw"
 cat > "$T/raw/main.tf" <<'HCL'
@@ -176,7 +177,68 @@ raw() {
 raw init -no-color -input=false -backend-config="address=$HTTP_BASE/state/ha1" \
   -backend-config="lock_address=$HTTP_BASE/locks/ha1" -backend-config="unlock_address=$HTTP_BASE/locks/ha1" \
   -backend-config=lock_method=LOCK -backend-config=unlock_method=UNLOCK -backend-config=skip_cert_verification=false > "$T/raw.log" 2>&1 &&
-  raw plan -no-color -input=false -out="$T/raw.tfplan" >> "$T/raw.log" 2>&1 &&
+  raw plan -no-color -input=false -out="$T/raw.tfplan" >> "$T/raw.log" 2>&1 || { ko "prepare real built-in resource plan"; cat "$T/raw.log"; exit 1; }
+
+# Keep the real wrapper's plan checks and deployment lease. Substitute only
+# the approved final apply payload with a built-in OpenTofu resource so this
+# failure test cannot invoke a Scaleway apply.
+mkdir -m 700 "$T/failure-bin"
+cat > "$T/failure-bin/tofu" <<'SH'
+#!/usr/bin/env bash
+if [ "${2:-}" = apply ]; then
+  export TF_DATA_DIR=$REAL_TEST_DATA_DIR
+  # The synthetic plan has no provider dependencies. The saved plan supplies
+  # its own built-in resource configuration; retain the production CWD.
+  rm -f "${1#-chdir=}/.terraform.lock.hcl" || exit 1
+  exec "$REAL_TEST_TOFU" "$1" apply -input=false -no-color "$REAL_TEST_PLAN"
+fi
+exec "$REAL_TEST_TOFU" "$@"
+SH
+chmod 700 "$T/failure-bin/tofu"
+python3 - "$T/http-control.json" <<'PYFAIL'
+import json, sys
+from pathlib import Path
+control = Path(sys.argv[1])
+data = json.loads(control.read_text())
+data["write_status"] = 403
+control.write_text(json.dumps(data))
+PYFAIL
+real_tofu=$(command -v tofu)
+printf 'APPLY ok-lab-workload-ha1\n' |
+  REAL_TEST_TOFU=$real_tofu REAL_TEST_PLAN=$T/raw.tfplan REAL_TEST_DATA_DIR=$T/raw-data PATH="$T/failure-bin:$PATH" \
+  lab workload ha1 apply --plan "$PB" --approve "$(shasum -a 256 "$PB/MANIFEST.txt" | cut -d' ' -f1)" > "$T/failed-write.log" 2>&1
+rc=$?
+pending=$OK_LAB_HOME/.state-recovery-pending
+recovery=$pending/module/stacks/workload/errored.tfstate
+[ "$rc" = 1 ] && grep -qx 'APPLY_EXIT=1' "$PB/APPLY-RESULT.txt" && [ -s "$recovery" ] &&
+  grep -q '^POST /state/ha1?ID=.*user=workload-ha1' "$T/http.log" &&
+  python3 - "$pending" "$recovery" <<'PYREC' &&
+import json, stat, sys
+from pathlib import Path
+pending, state = map(Path, sys.argv[1:])
+assert stat.S_IMODE(pending.stat().st_mode) == 0o700
+assert stat.S_IMODE(state.stat().st_mode) == 0o600
+assert any(r["type"] == "terraform_data" for r in json.loads(state.read_text())["resources"])
+PYREC
+  ok "real rejected state write preserves private errored.tfstate and the apply exit status" ||
+  { ko "real rejected write recovery"; cat "$T/failed-write.log"; exit 1; }
+! grep -rqF 'loopback-only' "$PB" "$T/failed-write.log" &&
+  ok "recovery state contents were excluded from terminal and approval evidence" || ko "recovery data in evidence"
+! lab mgmt apply --plan "$PA" --approve "$(shasum -a 256 "$PA/MANIFEST.txt" | cut -d' ' -f1)" > "$T/blocked-apply.log" 2>&1 &&
+  grep -q 'unresolved remote state recovery' "$T/blocked-apply.log" &&
+  ok "a fresh CLI process blocks an approved apply to the other stack" || ko "restart recovery gate"
+mkdir -m 700 "$T/other-operator"
+install -m 600 "$OK_LAB_HOME/backend.json" "$T/other-operator/backend.json"
+! OK_LAB_HOME=$T/other-operator lab mgmt init > "$T/other-operator.log" 2>&1 &&
+  grep -q 'HTTP 423' "$T/other-operator.log" &&
+  ok "the retained lease also blocks a separate operator workspace" || ko "cross-workspace recovery gate"
+
+# Test-only reconciliation: the synthetic resource has no infrastructure;
+# the fixture rejected every write. Release its exact recorded lease.
+cp "$T/http-control.normal.json" "$T/http-control.json"
+curl -q -fsS -X UNLOCK -u coordinator:fixture-backend-password-coordinator \
+  --data-binary @"$pending/lease.json" "$HTTP_BASE/locks/deployment" >/dev/null || exit 1
+mv "$pending" "$OK_LAB_HOME/.state-recovery-archive"
   TF_HTTP_ADDRESS=$HTTP_BASE/state/mgmt raw apply -no-color -input=false "$T/raw.tfplan" >> "$T/raw.log" 2>&1 &&
   raw state list >> "$T/raw.log" 2>&1 &&
   grep -q '^POST /state/ha1?ID=.*user=workload-ha1' "$T/http.log" && ! grep -q '^POST /state/mgmt?ID=' "$T/http.log" &&

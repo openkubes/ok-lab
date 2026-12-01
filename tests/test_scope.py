@@ -485,6 +485,30 @@ class BackendProfile(unittest.TestCase):
             state_backend.deployment(data, self.home, "init")
 
 
+class RemoteApplyRecovery(unittest.TestCase):
+    def test_emergency_dump_is_restricted_and_exit_status_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            patterns = directory / "patterns"
+            patterns.touch()
+            helper = Path(ROOT) / "lib/state_backend.py"
+            result = subprocess.run(
+                [sys.executable, "-I", str(helper), "run-remote-apply", str(patterns),
+                 str(directory), sys.executable, "-c",
+                 "import sys; print('synthetic-state-value'); "
+                 "print('raw state data is printed above', file=sys.stderr); sys.exit(17)"],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, 17)
+            self.assertNotIn("synthetic-state-value", result.stdout + result.stderr)
+            emergency = directory / "emergency-state-output"
+            self.assertIn("synthetic-state-value", emergency.read_text())
+            self.assertEqual(emergency.stat().st_mode & 0o777, 0o600)
+            with self.assertRaisesRegex(state_backend.Invalid, "left recovery state"):
+                state_backend.recovery_complete(directory)
+            self.assertTrue(emergency.exists())
+
+
 class H5Replan(unittest.TestCase):
     """Codex H5: the fresh plan under the lock must equal the approved one in every planned value."""
 
