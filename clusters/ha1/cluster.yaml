@@ -1,0 +1,39 @@
+# Workload cluster ha1 on the BYOH hosts of Stack B (Gate B10.6): Kubernetes v1.36.6, 3 control planes and 2 workers
+# behind the gateway HAProxy 172.16.0.10:6443 (Stack A contract workload_api_endpoint), Cilium via ClusterResourceSet.
+# Cluster and namespace are both ha1 (the per-host Secret grants of lib/byoh_grants.py are scoped to them).
+# Pods and Services use ranges outside the Private Network 172.16.0.0/22, WireGuard 192.168.99.0/24, the gateway's
+# Docker pool 10.201.0.0/16 and kind's defaults 10.244.0.0/16 and 10.96.0.0/16 (tests/test_workload_ha1.py).
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: Cluster
+metadata:
+  name: ha1
+  namespace: ha1
+  labels:
+    ok-lab.kubernauts.io/cni: cilium
+spec:
+  clusterNetwork:
+    pods:
+      cidrBlocks:
+        - 10.42.0.0/16
+    services:
+      cidrBlocks:
+        - 10.43.0.0/16
+    serviceDomain: cluster.local
+  controlPlaneRef:
+    apiGroup: controlplane.cluster.x-k8s.io
+    kind: KubeadmControlPlane
+    name: ha1-control-plane
+  infrastructureRef:
+    apiGroup: infrastructure.cluster.x-k8s.io
+    kind: ByoCluster
+    name: ha1
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: ByoCluster
+metadata:
+  name: ha1
+  namespace: ha1
+spec:
+  controlPlaneEndpoint:
+    host: 172.16.0.10
+    port: 6443

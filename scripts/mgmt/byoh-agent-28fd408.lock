@@ -1,0 +1,27 @@
+# BYOH host agent lock for the committed source openkubes/ok-baremetal-byoh@28fd408 (main after #28, #29, #30: the
+# in-place upgrade executor; data only, never evaluated). Built and verified on the Mac by lib/byoh_agent.py; installed
+# per host only by 'remote.sh byoh-enroll … update-agent' (identity-preserving, MR !1), never while an in-place unit
+# runs. tools.env still pins byoh-agent-15b668d.lock: switching it is the approved B2 rollout step. Gate B10.24.
+#
+#   meta   KEY VALUE
+#   base   NAME REF DIGEST        the golang image (index digest) of both builds
+#   binary NAME SHA256            the linux/amd64 agent ('host-agent-binary' recipe of the commit's Makefile)
+#   file   PATH SHA256            the commit's systemd unit, installed byte for byte
+#
+# build_provenance REPRODUCED: two clean-room builds from 'git archive <source_commit>' (separate exports and module
+# caches; modules via proxy.golang.org and direct from the origins, go.sum-verified) are bit-identical. There is no
+# CI-published agent to compare with, and the binary carries no signature.
+meta source_repo openkubes/ok-baremetal-byoh
+meta source_commit 28fd408738b6b563080930fbe0d5bb3765456e42
+meta source_tree d1fb0988cc0c80762ec0feb5fcabe23c80afd830
+meta build_provenance REPRODUCED
+meta package ./agent
+meta platform linux/amd64
+meta git_version v0.0.0-28fd408738b6b5
+meta build_date 2026-11-24T00:06:22Z
+
+base golang docker.io/library/golang:1.26.10 sha256:cfa27959837144bf4649802ba38e59daffd0dd2a7994aa83daaf113285b0f551
+
+binary byoh-hostagent-linux-amd64 26ad58108f2dd139aea5f8db6c23c97ed93777a035e09e05d037f53edc6d239b
+
+file packaging/byoh-hostagent/byoh-hostagent.service 8a810f92bfd90cbb146d19425a95ea6a388fbf696644ed0aa598361264041e24

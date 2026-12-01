@@ -1,0 +1,5 @@
+{
+  "gateway_public_ip": "198.51.100.10",
+  "wireguard_gateway_ip": "192.0.2.10",
+  "kind_api_endpoint": "192.0.2.10:6444"
+}

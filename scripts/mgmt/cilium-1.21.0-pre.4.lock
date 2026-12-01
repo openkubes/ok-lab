@@ -1,0 +1,30 @@
+# EXPERIMENTAL Cilium 1.21.0-pre.4 (pre-release: no RC, no GA on 2026-11-23) for the in-place upgrade of ha1
+# (Gate B10.24; data only, never evaluated). Used only with a written operator approval that accepts pre-release
+# software; hack/inplace/preflight.sh (ok-baremetal-byoh) additionally needs OKX_CILIUM_PRERELEASE=1.21.0-pre.4.
+# clusters/ha1/cni/cilium-1.21.0-pre.4/cilium.yaml is 'helm template' of this chart with the unchanged 1.20.5 values
+# plus upgrade-values.yaml (upgradeCompatibility 1.20, BPF masquerading off, legacy host routing, one agent at a time);
+# preflight.yaml pre-pulls the images. Both are applied by the operator (server-side apply, field manager
+# ok-lab-cilium), never by the ClusterResourceSet ha1-cilium, which stays on the 1.20.5 bootstrap render
+# (docs/cilium-upgrade.md, ownership boundary).
+# Kubernetes: compatibility.rst @ v1.21.0-pre.4 lists 1.34-1.37. The render does not depend on --kube-version
+# (v1.36.6 and v1.37.2 render byte-identical). Chart: helm.cilium.io index digest = sha256 of the downloaded .tgz
+# (checked 2026-11-23). Images pinned by the chart's own digests (resolved on quay.io, HTTP 200); not
+# signature-verified (lab-notes §5.4). Rollback: scripts/mgmt/cilium-1.20.5.lock render (one minor back).
+#
+#   meta   KEY VALUE
+#   chart  URL SHA256
+#   image  REF@DIGEST
+#   file   PATH SHA256
+meta cilium_version 1.21.0-pre.4
+meta prerelease true
+meta upgrade_from 1.20.5
+meta helm_render helm template cilium <chart> --namespace kube-system --kube-version v1.36.6 -f clusters/ha1/cni/cilium-values.yaml -f clusters/ha1/cni/cilium-1.21.0-pre.4/upgrade-values.yaml
+meta helm_render_preflight helm template cilium <chart> --namespace kube-system --kube-version v1.36.6 -f clusters/ha1/cni/cilium-values.yaml -f clusters/ha1/cni/cilium-1.21.0-pre.4/upgrade-values.yaml -f clusters/ha1/cni/cilium-1.21.0-pre.4/preflight-values.yaml
+chart https://helm.cilium.io/cilium-1.21.0-pre.4.tgz c913f29730b65d916433a19eed24c557db2c6fa75d4039e03895f0aa09f51bb2
+image quay.io/cilium/cilium:v1.21.0-pre.4@sha256:15ae104d770b0687baa0f3753ed92185744abe77ea4012e2b2f285c97595be86
+image quay.io/cilium/operator-generic:v1.21.0-pre.4@sha256:87d1b064b6cedb31a34a734648eb484d6443a1790c04b60079248893463a1e2f
+file clusters/ha1/cni/cilium-values.yaml 490d006c5eb0313beefaba087304333c24edadcd225f28de3cab013e5df0ba1b
+file clusters/ha1/cni/cilium-1.21.0-pre.4/upgrade-values.yaml 79933cdbb6331fba6675b9713c4f1608e4b413819869903056f1ad02faeabc65
+file clusters/ha1/cni/cilium-1.21.0-pre.4/preflight-values.yaml ed73158bd85c3d1b33e90349d096789b9620138a2dd2e6afbb53667453e54616
+file clusters/ha1/cni/cilium-1.21.0-pre.4/cilium.yaml 1551620dd50ead3c68cc9a744abc563b8295d62571739c1acf4d9c3f1043f3c5
+file clusters/ha1/cni/cilium-1.21.0-pre.4/preflight.yaml ecc1191cc2a14cec4d1d5ff4cd5fe6e6c5defdccea1c614d33f80152970ca492

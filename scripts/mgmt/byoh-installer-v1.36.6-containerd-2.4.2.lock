@@ -1,0 +1,41 @@
+# Expected result of the BYOH default installer (openkubes/ok-baremetal-byoh@0e77c56, K8sInstallerConfig; containerd
+# 2.4.2 is its default since that commit, PR #47; controller image of that commit:
+# ghcr.io/openkubes/byoh-controller:git-0e77c566d6c6, index sha256:2124e20c...c8ea63, as published, not reproduced
+# here) for Kubernetes v1.36.6 on Ubuntu 24.04 amd64 (data only, never evaluated). The installer downloads on the host; nothing here is distributed.
+# scripts/node/byoh-install-check.sh compares an installed host against these values (remote.sh byoh-install-verify
+# LAB HOST, read-only). Successor of byoh-installer-v1.36.6.lock (containerd 2.3.7), which stays for the hosts that
+# were installed with it: with containerd up to 2.3.7 a shim of a static pod can outlive its sandbox after an
+# in-place upgrade of a control plane, and the host reset then stops at the uninstall script (containerd#12560).
+#
+# DEV-only supply-chain exception (docs/lab-notes.md §5.4): the install script checks containerd/runc only against the
+# .sha256sum files of the same GitHub release and fetches the pkgs.k8s.io signing key over TLS without a pinned
+# fingerprint. The containerd values below were obtained and cross-checked on 2026-11-25 (tarball = published
+# checksum file = digest of the GitHub release API; file hashes from the unpacked tarball); the runc, unit and deb
+# values are those of byoh-installer-v1.36.6.lock (2026-11-23), unchanged: containerd 2.4.2 is released with runc
+# 1.5.2, and its unit equals the one of v2.3.7. A mismatch after installation fails the check, it does not prevent
+# the download.
+#
+#   meta     KEY VALUE
+#   artifact NAME SHA256       release download (as published)
+#   file     PATH SHA256       installed file
+#   deb      PACKAGE VERSION SHA256   pkgs.k8s.io v1.36 Packages (amd64)
+meta kubernetes_version v1.36.6
+meta kubernetes_repository https://pkgs.k8s.io/core:/stable:/v1.36/deb/
+meta repository_key_fingerprint DE15B14486CD377B9E876E1A234654DA9A296436
+meta containerd_version 2.4.2
+meta runc_version 1.5.2
+meta runc_signer_fingerprint C2428CD75720FACDCF76B6EA17DE5ECB75A1100E
+
+artifact containerd-2.4.2-linux-amd64.tar.gz 35880c1dd4627e8ce56526bfabb39c144e83458ffdb197ce6f05d17d94d7d91e
+artifact runc.amd64 599f6f94ff8c5057241eff0d54c3c74f95c34935b6457b33fe545defc61e9488
+
+file /usr/local/bin/containerd 15e9743c133cb991b1e4ef69a84af20fc6efad3ed77ed60139197f5a2d278820
+file /usr/local/bin/containerd-shim-runc-v2 06c45ed86a8121c9e9359e7304bbb80f6178c11a1ab11808d754de6cc4ddace9
+file /usr/local/bin/containerd-stress bb93d34ac6f4172ac35b7082c30ed4020f170f190dc594e3ed030ba92a0e81d9
+file /usr/local/bin/ctr 1bceb8684d47a277b1905531822430fbe3e53a4a327366b8b9dabd46dfc5d9f4
+file /usr/local/sbin/runc 599f6f94ff8c5057241eff0d54c3c74f95c34935b6457b33fe545defc61e9488
+file /usr/local/lib/systemd/system/containerd.service 1941362cbaa89dd591b99c32b050d82c583d3cd2e5fa63085d7017457ec5fca8
+
+deb kubelet 1.36.6-1.1 bd58b235d36be657d318ea2e87c655a17c0fc4fd7cc828d5859c5f18af0c62ee
+deb kubeadm 1.36.6-1.1 fc0e20caeb13b9ae5fd77d695797641ec310da0160f95e4d7cb18993c5aeaafc
+deb kubectl 1.36.6-1.1 0588c400146c5287c40deaa007bdff8aecdf8a93d5ae0e374a99c61b76b8d83a

@@ -1,0 +1,16 @@
+# Cilium 1.20.5 for the workload cluster ha1 (Gate B10.6). Rendered offline from the locked chart
+# (scripts/mgmt/cilium-1.20.5.lock) into cilium.yaml, which a ClusterResourceSet applies once the first control plane
+# answers: the CNI is part of the bootstrap, before any other node joins. Images stay pinned by the chart's digests.
+# kube-proxy stays (kubeadm default); pod addresses come from the node podCIDRs of clusterNetwork.pods.
+kubeProxyReplacement: false
+ipam:
+  mode: kubernetes
+routingMode: tunnel
+tunnelProtocol: vxlan
+operator:
+  replicas: 1
+# No Hubble: its TLS material would be generated at render time (non-reproducible) and it is not needed in the lab.
+hubble:
+  enabled: false
+envoy:
+  enabled: false

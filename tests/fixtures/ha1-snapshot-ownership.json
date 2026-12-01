@@ -1,0 +1,55 @@
+{
+  "cluster": {
+    "apiVersion": "cluster.x-k8s.io/v1beta2",
+    "kind": "Cluster",
+    "metadata": {"namespace": "ha1", "name": "ha1", "uid": "c1c1c1c1-0000-4000-8000-000000000001"},
+    "spec": {
+      "controlPlaneRef": {
+        "apiGroup": "controlplane.cluster.x-k8s.io",
+        "kind": "KubeadmControlPlane",
+        "name": "ha1-control-plane"
+      }
+    }
+  },
+  "controlPlane": {
+    "apiVersion": "controlplane.cluster.x-k8s.io/v1beta2",
+    "kind": "KubeadmControlPlane",
+    "metadata": {
+      "namespace": "ha1",
+      "name": "ha1-control-plane",
+      "uid": "cccccccc-0000-4000-8000-000000000002",
+      "labels": {"cluster.x-k8s.io/cluster-name": "ha1"},
+      "ownerReferences": [
+        {
+          "apiVersion": "cluster.x-k8s.io/v1beta2",
+          "kind": "Cluster",
+          "name": "ha1",
+          "uid": "c1c1c1c1-0000-4000-8000-000000000001",
+          "controller": false
+        }
+      ]
+    }
+  },
+  "secret": {
+    "apiVersion": "v1",
+    "kind": "Secret",
+    "type": "cluster.x-k8s.io/secret",
+    "metadata": {
+      "namespace": "ha1",
+      "name": "ha1-kubeconfig",
+      "uid": "eeeeeeee-0000-4000-8000-000000000003",
+      "resourceVersion": "1234",
+      "labels": {"cluster.x-k8s.io/cluster-name": "ha1"},
+      "ownerReferences": [
+        {
+          "apiVersion": "controlplane.cluster.x-k8s.io/v1beta2",
+          "kind": "KubeadmControlPlane",
+          "name": "ha1-control-plane",
+          "uid": "cccccccc-0000-4000-8000-000000000002",
+          "controller": true,
+          "blockOwnerDeletion": true
+        }
+      ]
+    }
+  }
+}

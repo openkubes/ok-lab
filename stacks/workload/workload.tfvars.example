@@ -1,0 +1,19 @@
+# Stack B inputs for ONE lab instance. Copy to $OK_LAB_HOME/workload-<lab_name>/workload.tfvars (outside Git).
+# 'management' is NOT set here: 'bin/lab workload <lab_name> sync' generates it from Stack A's outputs.
+project_id = "00000000-0000-0000-0000-000000000000" # same project as Stack A (placeholder is rejected)
+zone       = "fr-par-2"                             # example only. Match Stack A's region.
+lab_name   = "example-lab"                                  # must equal the <lab_name> given to bin/lab
+profile    = "ha-vm"                                # ha-vm | cli-baremetal
+
+# cli-baremetal only: SSH key IDs registered in the project (Elastic Metal needs them explicitly).
+# ssh_key_ids = ["00000000-0000-0000-0000-000000000000"]
+
+# Optional overrides (null/absent = profile default):
+#                        ha-vm      cli-baremetal
+# control_plane_count  = 3          1              # 1, 3 or 5 (max = Stack A's workload_cp_hostnums)
+# control_plane_type   = "DEV1-M"   "DEV1-M"
+# worker_count         = 2          0
+# worker_type          = "DEV1-S"   "DEV1-S"
+# baremetal_worker_count = 0        1
+# baremetal_offer      = "EM-A116X-SSD"                  # hourly only
+# dns_servers          = []                              # e.g. ["1.1.1.1", "9.9.9.9"] if the PN resolver is not enough

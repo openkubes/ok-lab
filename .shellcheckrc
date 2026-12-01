@@ -1,0 +1,2 @@
+# SC2029: remote commands are built from tofu outputs on purpose and expanded on the client.
+disable=SC2029

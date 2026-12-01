@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""In-place bundle: the No-Replacement guard and the in-place extension of BYOH (runs on the operator's Mac; the
+gateway only re-checks hashes and the running images).
+
+  inplace_bundle.py build GUARD_LOCK EXTENSION_LOCK LAB REGISTRY_JSON OUT [K8S_VERSION]
+                                    verify both published images, rebuild both binaries independently, render the
+                                    commit's lab overlay (or the scoped ha1 template) with pinned images and the
+                                    reviewed registry; write OUT (must not exist), split into the rollout steps
+  inplace_bundle.py verify GUARD_LOCK EXTENSION_LOCK DIR
+                                    offline: DIR is a bundle of exactly these locks, built as REPRODUCED
+  inplace_bundle.py inspect COMPONENT COMMIT
+                                    lock authoring: print the image and binary records of guard|extension at COMMIT
+
+Source: only 'git archive <source_commit>' of the BYOH repository ($OK_LAB_BYOH_REPO); both locks name the same commit,
+which must have the locked tree and be on origin/main. The working tree is never read or changed.
+Images: ghcr.io/openkubes/no-replacement-guard and ghcr.io/openkubes/inplace-extension, tag git-<commit[:12]> only;
+index -> exactly one linux/amd64 manifest -> config, all digests as locked; the BuildKit provenance must name
+linux/amd64, the source commit and the locked base images (lib/byoh_bundle.py check_image). The images are not signed,
+so trust comes from the rebuild: each binary is extracted from the verified layers (never run) and rebuilt from the
+archive in the locked golang image with the build line of its Dockerfile (modules checked against go.sum, then an
+offline build for linux/amd64). Equal sha256 -> REPRODUCED. Any difference stops and writes no bundle.
+Manifest: 'kustomize build' of the commit's lab overlay, or its ha1 overlay retargeted to the lab only in RBAC,
+with both images pinned by their linux/amd64 digest and
+REGISTRY_JSON as the No-Replacement registry. REGISTRY_JSON holds the live Cluster UID, so the manifest is not locked
+in advance: it is checked (exactly the two pinned images, the registry as given, six guard webhooks with
+failurePolicy Fail, only known objects) and its sha256 is recorded in the bundle. The objects are split into the
+steps of the rollout plan (Phase B5/B6); an object that belongs to no step stops the build.
+Tests: OK_LAB_BUNDLE_TEST_ENDPOINT (registry), OK_LAB_DOCKER (docker binary), OK_LAB_KUSTOMIZE.
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from byoh_bundle import check_image, export_source, rmtree, source_checkout  # noqa: E402
+from capi_bundle import HEX, INDEX_TYPES, MANIFEST_TYPES, Stop, amd64_of, extract_member, fetch, read, sha, split_ref  # noqa: E402
+
+COMPONENTS = {
+    "guard": {"repo": "ghcr.io/openkubes/no-replacement-guard", "binary": "/no-replacement-guard", "pkg": "./cmd/no-replacement-guard"},
+    "extension": {"repo": "ghcr.io/openkubes/inplace-extension", "binary": "/inplace-extension", "pkg": "./cmd/inplace-extension"},
+}
+SYSTEM_NS = "okx-inplace-system"
+EXTRA = {"PROVENANCE.txt", "SHA256SUMS"}
+WEBHOOKS = 6
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+NAME = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+# The steps of the rollout plan, in their order, and the objects of each: (kind, name); a name ending in '-*' is a
+# ConfigMap that kustomize names with a content hash. Every rendered object must be listed exactly once.
+STEPS = [
+    ("10-namespace", [("Namespace", SYSTEM_NS)]),
+    ("20-identities", [("ConfigMap", "okx-inplace-authorized-identities")]),
+    ("30-policies", [(k, n) for n in ("okx-inplace-byohost-writes", "okx-inplace-grant-identities", "okx-inplace-protected-config")
+                     for k in ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")]),
+    ("40-guard", [("ServiceAccount", "no-replacement-guard"), ("ClusterRole", "okx-no-replacement-guard"),
+                  ("ClusterRoleBinding", "okx-no-replacement-guard"), ("Issuer", "okx-inplace-selfsigned"),
+                  ("Certificate", "no-replacement-guard-serving-cert"), ("Service", "no-replacement-guard-webhook-service"),
+                  ("ConfigMap", "okx-no-replacement-registry-*"), ("Deployment", "no-replacement-guard"),
+                  ("ServiceAccount", "okx-upgrade-approver"), ("ServiceAccount", "okx-upgrade-initiator"),
+                  ("Role", "okx-upgrade-approver"), ("Role", "okx-upgrade-initiator"),
+                  ("RoleBinding", "okx-upgrade-approver"), ("RoleBinding", "okx-upgrade-initiator")]),
+    ("50-webhooks", [("ValidatingWebhookConfiguration", "okx-no-replacement-guard")]),
+    ("60-extension", [("ServiceAccount", "inplace-extension"), ("Role", "okx-inplace-extension"),
+                      ("RoleBinding", "okx-inplace-extension"), ("Role", "okx-inplace-extension-kubeconfig"),
+                      ("RoleBinding", "okx-inplace-extension-kubeconfig"),
+                      ("Certificate", "inplace-extension-serving-cert"), ("Service", "inplace-extension-webhook-service"),
+                      ("ConfigMap", "okx-inplace-packages-*"), ("Deployment", "inplace-extension")]),
+    ("70-extensionconfig", [("ExtensionConfig", "okx-inplace-extension")]),
+]
+FILES = {f"manifest/{step}.yaml" for step, _ in STEPS}
+
+
+def parse_lock(path, component):
+    """a guard or extension lock: meta, base, image and binary records; data only, never evaluated"""
+    c = COMPONENTS[component]
+    lock = {"meta": {}, "base": {}, "image": None, "binary": None, "component": component}
+    for n, line in enumerate(read(path, "r").splitlines(), 1):
+        f = line.split()
+        if not f or f[0].startswith("#"):
+            continue
+        if {"meta": 3, "base": 4, "image": 6, "binary": 3}.get(f[0]) != len(f):
+            raise Stop(f"{path}:{n}: malformed '{f[0]}' record")
+        if f[0] == "meta":
+            lock["meta"][f[1]] = f[2]
+        elif f[0] == "base":
+            lock["base"][f[1]] = {"ref": f[2], "digest": f[3]}
+        elif f[0] == "image":
+            lock["image"] = dict(zip(("ref", "index", "amd64", "config", "policy"), f[1:]))
+        else:
+            lock["binary"] = {"path": f[1], "sha256": "sha256:" + f[2]}
+    m, img = lock["meta"], lock["image"]
+    for k in ("source_commit", "source_tree", "build_provenance"):
+        if k not in m:
+            raise Stop(f"{path}: lock lacks meta {k}")
+    if m["build_provenance"] != "REPRODUCED":
+        raise Stop(f"{path}: build_provenance {m['build_provenance']}: only REPRODUCED is installable (CI-PUBLISHED/UNSIGNED needs review)")
+    if not re.fullmatch(r"[0-9a-f]{40}", m["source_commit"]) or not re.fullmatch(r"[0-9a-f]{40}", m["source_tree"]):
+        raise Stop(f"{path}: source_commit and source_tree must be full 40-hex git ids")
+    if not img or not lock["binary"] or set(lock["base"]) != {"golang", "distroless"}:
+        raise Stop(f"{path}: lock needs image, binary and the golang/distroless base records")
+    if img["ref"] != f"{c['repo']}:git-{m['source_commit'][:12]}" or img["policy"] != "reproduced":
+        raise Stop(f"{path}: image must be {c['repo']}:git-{m['source_commit'][:12]} with policy reproduced (not a {component} lock, or an unexpected image source)")
+    if lock["binary"]["path"] != c["binary"]:
+        raise Stop(f"{path}: binary must be {c['binary']}")
+    digests = [img["index"], img["amd64"], img["config"], lock["binary"]["sha256"]] + [b["digest"] for b in lock["base"].values()]
+    if not all(HEX.match(x) for x in digests):
+        raise Stop(f"{path}: every digest must be sha256:<64 hex>")
+    return lock
+
+
+def parse_locks(guard_path, extension_path):
+    guard, extension = parse_lock(guard_path, "guard"), parse_lock(extension_path, "extension")
+    for k in ("source_commit", "source_tree"):
+        if guard["meta"][k] != extension["meta"][k]:
+            raise Stop(f"the guard and the extension lock name different {k}: one bundle is one reviewed commit")
+    return guard, extension
+
+
+def pinned(lock):
+    return f"{COMPONENTS[lock['component']]['repo']}@{lock['image']['amd64']}"
+
+
+def rebuild(src, work, golang, component):
+    """the Dockerfile's builder stage: modules natively (go.sum-verified), then an offline build for linux/amd64"""
+    c = COMPONENTS[component]
+    docker = [os.environ.get("OK_LAB_DOCKER", "docker"), "--context", os.environ.get("OK_LAB_DOCKER_CONTEXT", "colima")]
+    ws, mod, out = (os.path.join(work, x) for x in ("ws", "gomod", "out"))
+    shutil.copytree(src, ws)   # the Dockerfile copies the whole context; -trimpath keeps its path out of the binary
+    for d in (mod, out):
+        os.makedirs(d)
+        os.chmod(d, 0o777)
+    for root, dirs, files in os.walk(work):
+        for x in dirs + files:
+            p = os.path.join(root, x)
+            os.chmod(p, os.stat(p).st_mode | 0o055 if os.path.isdir(p) else os.stat(p).st_mode | 0o044)
+    os.chmod(work, 0o755)
+    name = c["binary"].lstrip("/")
+    base = ["run", "--rm", "-v", f"{ws}:/src:ro", "-v", f"{mod}:/go/pkg/mod", "-w", "/src", "--entrypoint", "/bin/sh"]
+    steps = [([], "go mod download && go mod verify"),
+             (["-v", f"{out}:/out", "-e", "CGO_ENABLED=0", "-e", "GOOS=linux", "-e", "GOARCH=amd64", "-e", "GOPROXY=off",
+               "-e", "GOFLAGS=-mod=readonly"],
+              f"go env GOHOSTARCH && go build -trimpath -buildvcs=false -ldflags='-s -w' -o /out/{name} {c['pkg']}")]
+    host = "?"
+    for extra, cmd in steps:
+        r = subprocess.run(docker + base[:2] + extra + base[2:] + [golang, "-c", cmd], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise Stop(f"{component}: rebuild step '{cmd}' failed: {(r.stderr.strip().splitlines() or ['?'])[-1][:200]}")
+        host = (r.stdout.strip().splitlines() or [host])[-1]
+    if not os.path.isfile(os.path.join(out, name)):
+        raise Stop(f"{component}: rebuild step wrote no {name}")
+    return read(os.path.join(out, name)), host
+
+
+def reproduce(lock, src, work, results):
+    """published image and binary as locked, and the binary bit-identical to an independent rebuild"""
+    c, m = COMPONENTS[lock["component"]], lock["meta"]
+    host, repo, man = check_image(lock, results)
+    published = extract_member(host, repo, man, c["binary"])
+    if published[:4] != b"\x7fELF" or int.from_bytes(published[18:20], "little") != 0x3E:
+        raise Stop(f"published {c['binary']} is not an x86-64 ELF binary (wrong architecture)")
+    if sha(published) != lock["binary"]["sha256"]:
+        raise Stop(f"published {c['binary']} has sha256 {sha(published)}, lock says {lock['binary']['sha256']}")
+    golang = "{}@{}".format(lock["base"]["golang"]["ref"].rsplit(":", 1)[0], lock["base"]["golang"]["digest"])
+    rebuilt, build_host = rebuild(src, os.path.join(work, "rebuild-" + lock["component"]), golang, lock["component"])
+    if sha(rebuilt) != sha(published):
+        raise Stop(f"BUILD_PROVENANCE=CI-PUBLISHED/UNSIGNED: the rebuilt {c['binary']} ({sha(rebuilt)}) differs from the published "
+                   f"one ({sha(published)}) at {m['source_commit']}; stop for review, no bundle written")
+    results.append(f"BINARY {c['binary']} published={sha(published)} rebuilt={sha(rebuilt)} IDENTICAL "
+                   f"(golang {golang}, build host {build_host} vs CI amd64, go.sum-verified modules, offline go build)")
+
+
+def check_registry(body, lab, *, bootstrap=False):
+    """the reviewed registry: exactly one registration, of the lab's namespace and cluster, with a Cluster UID"""
+    try:
+        reg = json.loads(body)
+    except ValueError as e:
+        raise Stop(f"registry is not JSON: {e}")
+    if bootstrap:
+        if reg != {"registrations": []}:
+            raise Stop("bootstrap guard requires an empty registry")
+        return "bootstrap-empty"
+    regs = reg.get("registrations") if isinstance(reg, dict) else None
+    if set(reg) != {"registrations"} or not isinstance(regs, list) or len(regs) != 1 or not isinstance(regs[0], dict):
+        raise Stop("registry must hold exactly one registration")
+    r = regs[0]
+    if set(r) != {"namespace", "clusterName", "clusterUID"} or r["namespace"] != lab or r["clusterName"] != lab:
+        raise Stop(f"registry must register namespace and cluster {lab} with its clusterUID, nothing else")
+    if not isinstance(r["clusterUID"], str) or not UUID.match(r["clusterUID"]):
+        raise Stop("registry clusterUID is not a UID (render it from the live Cluster: hack/inplace/render-registry.sh)")
+    return r["clusterUID"]
+
+
+def overlay_path(src, lab):
+    if not NAME.fullmatch(lab):
+        raise Stop(f"LAB {lab!r} is not a namespace name")
+    root = os.path.join(src, "config/inplace/overlays")
+    overlay = os.path.join(root, lab)
+    if not os.path.lexists(overlay):
+        overlay = os.path.join(root, "ha1")
+    if not os.path.isfile(os.path.join(overlay, "kustomization.yaml")):
+        raise Stop(f"the locked overlay {os.path.basename(overlay)} has no kustomization.yaml")
+    return overlay
+
+
+def render(src, lab, registry, locks, kustomize, package_target=None):
+    overlay = overlay_path(src, lab)
+    if os.path.basename(overlay) != lab:
+        # Retarget only the eight namespaced Roles/RoleBindings and the one allowed Secret name.
+        # This is the disposable git archive, never the live checkout.
+        path = os.path.join(overlay, "rbac.yaml")
+        rbac = read(path, "r")
+        rbac, namespaces = re.subn(r"(?m)^  namespace: ha1$", f"  namespace: {lab}", rbac)
+        rbac, secrets = re.subn(r'(?m)^    resourceNames: \["ha1-inplace-drainer"\]$',
+                                f'    resourceNames: ["{lab}-inplace-drainer"]', rbac)
+        if (namespaces, secrets) != (8, 1):
+            raise Stop("the locked ha1 template has an unexpected RBAC scope")
+        with open(path, "w") as fh:
+            fh.write(rbac)
+    kfile = os.path.join(overlay, "kustomization.yaml")
+    text = read(kfile, "r")
+    for lock in locks:
+        repo = COMPONENTS[lock["component"]]["repo"]
+        old = f"  - name: {repo}\n    newTag: UNPINNED\n"
+        if text.count(old) != 1:
+            raise Stop(f"overlay kustomization does not hold the UNPINNED image entry of {repo} exactly once")
+        text = text.replace(old, f"  - name: {repo}\n    digest: {lock['image']['amd64']}\n")
+    with open(kfile, "w") as fh:
+        fh.write(text)
+    with open(os.path.join(overlay, "registry.json"), "wb") as fh:
+        fh.write(registry)
+    if package_target:
+        base = os.path.join(src, "config/inplace/base")
+        if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", package_target):
+            raise Stop("K8S_VERSION must be vX.Y.Z")
+        name = f"packages-{package_target}.json"
+        if not os.path.isfile(os.path.join(base, name)):
+            raise Stop(f"{name} is absent from the locked source")
+        kfile = os.path.join(base, "kustomization.yaml")
+        text, count = re.subn(r"(?m)^(\s*- packages\.json=)packages-v[0-9]+\.[0-9]+\.[0-9]+\.json$",
+                              lambda m: m[1] + name, read(kfile, "r"))
+        if count != 1:
+            raise Stop("the locked source must contain exactly one packages.json generator")
+        with open(kfile, "w") as fh:
+            fh.write(text)
+    r = subprocess.run([kustomize, "build", overlay], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Stop(f"kustomize build failed: {r.stderr.strip()[-200:]}")
+    return r.stdout
+
+
+def documents(text):
+    """the objects of a kustomize rendering: [(kind, name, namespace, text)]; only the object's own metadata is read"""
+    out = []
+    for doc in re.split(r"(?m)^---\s*$", text):
+        if not doc.strip():
+            continue
+        kind = re.findall(r"(?m)^kind: (\S+)\s*$", doc)
+        meta = re.search(r"(?ms)^metadata:\n(.*?)(?=^\S|\Z)", doc)
+        name = re.findall(r"(?m)^  name: (\S+)\s*$", meta.group(1)) if meta else []
+        namespace = re.findall(r"(?m)^  namespace: (\S+)\s*$", meta.group(1)) if meta else []
+        if len(kind) != 1 or len(name) != 1 or len(namespace) > 1:
+            raise Stop("manifest holds an object without exactly one kind and name")
+        out.append((kind[0], name[0], namespace[0] if namespace else "", doc.strip("\n") + "\n"))
+    return out
+
+
+def split(text):
+    """every object into its step; an unknown, missing or repeated object stops"""
+    steps = {step: [] for step, _ in STEPS}
+    for kind, name, namespace, doc in documents(text):
+        hits = [step for step, objs in STEPS for k, n in objs
+                if k == kind and (name == n or (n.endswith("-*") and name.startswith(n[:-1]) and NAME.match(name)))]
+        if len(hits) != 1:
+            raise Stop(f"manifest object {kind} {namespace}/{name} belongs to {len(hits)} rollout steps (unknown object: review the rollout plan)")
+        steps[hits[0]].append((kind, name, namespace, doc))
+    for step, objs in STEPS:
+        found = {(k, n if not any(w.endswith("-*") and n.startswith(w[:-1]) for _, w in objs) else
+                  next(w for _, w in objs if w.endswith("-*") and n.startswith(w[:-1]))) for k, n, _, _ in steps[step]}
+        if found != set(objs):
+            raise Stop(f"rollout step {step}: missing {sorted(set(objs) - found)}")
+    return {f"manifest/{step}.yaml": "---\n".join(doc for _, _, _, doc in objs).encode() for step, objs in steps.items()}
+
+
+def check_manifests(files, locks, lab, registry=None, *, bootstrap=False):
+    """independent of the renderer: the two pinned images only, Fail webhooks, the known namespaces, the registry"""
+    text = "---\n".join(files[f].decode() for f in sorted(files))
+    images = sorted(re.findall(r"(?m)^\s*(?:- )?image:\s*(\S+)\s*$", text))
+    if images != sorted(pinned(lock) for lock in locks):
+        raise Stop(f"manifest images {images}, expected exactly {sorted(pinned(lock) for lock in locks)}")
+    if "UNPINNED" in text or "${" in text:
+        raise Stop("manifest has unresolved image tags or substitutions")
+    hooks = files["manifest/50-webhooks.yaml"].decode()
+    policies = re.findall(r"(?m)^\s*failurePolicy: (\S+)\s*$", hooks)
+    if policies != ["Fail"] * WEBHOOKS:
+        raise Stop(f"guard webhooks have the failure policies {policies}, expected {WEBHOOKS} times Fail")
+    policy = files["manifest/30-policies.yaml"].decode()
+    if (re.findall(r"(?m)^  failurePolicy: (\S+)\s*$", policy) != ["Fail"] * 3 or
+            re.findall(r"(?ms)^  validationActions:\n((?:  - \S+\n)+)", policy) != ["  - Deny\n"] * 3 or
+            policy.count("parameterNotFoundAction: Deny") != 3):
+        raise Stop("the admission policies do not all fail closed (failurePolicy Fail, validationActions Deny, parameterNotFoundAction Deny)")
+    spaces = {ns for _, _, ns, _ in documents(text) if ns}
+    if not spaces <= {SYSTEM_NS, lab} or SYSTEM_NS not in spaces:
+        raise Stop(f"manifest objects in the namespaces {sorted(spaces)}, expected only {SYSTEM_NS} and {lab}")
+    guard = files["manifest/40-guard.yaml"].decode()
+    found = re.findall(r"(?m)^  registry\.json: (.*)$", guard)
+    if len(found) != 1:
+        raise Stop("guard step does not hold exactly one registry.json")
+    value = found[0].strip()
+    if value in ("|", "|-", "|+"):
+        block = re.search(r"(?m)^  registry\.json: \|[-+]?\n((?:    .*\n?)+)", guard)
+        value = "\n".join(line[4:] for line in block.group(1).splitlines()) if block else ""
+    elif value[:1] in ("'", '"'):
+        value = json.loads(value) if value[0] == '"' else value[1:-1].replace("''", "'")
+    uid = check_registry(value, lab, bootstrap=bootstrap)
+    if registry is not None and json.loads(value) != json.loads(registry):
+        raise Stop("the registry in the manifest is not the reviewed registry")
+    return uid
+
+
+def sums(files):
+    return "".join(f"{sha(files[f])[7:]}  {f}\n" for f in sorted(files)).encode()
+
+
+def build(guard_path, extension_path, lab, registry_path, out, package_target=None, *, bootstrap=False):
+    locks = parse_locks(guard_path, extension_path)
+    if not NAME.match(lab):
+        raise Stop(f"LAB {lab!r} is not a namespace name")
+    if os.path.lexists(out):
+        raise Stop(f"{out} exists: build into a new directory")
+    registry = read(registry_path)
+    uid = check_registry(registry, lab, bootstrap=bootstrap)
+    repo = source_checkout()
+    kustomize = os.environ.get("OK_LAB_KUSTOMIZE", os.path.join(repo, "bin/kustomize-v5.7.0"))
+    parent = os.path.dirname(os.path.abspath(out))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=".inplace-bundle.", dir=parent)   # under $HOME: Docker (Colima) can mount it
+    work = tempfile.mkdtemp(prefix=".inplace-work.", dir=parent)
+    try:
+        meta, results = locks[0]["meta"], []
+        src = os.path.join(work, "src")
+        export_source(repo, meta, src)
+        results.append(f"SOURCE {meta['source_commit']} tree={meta['source_tree']} (git archive; on origin/main)")
+        for lock in locks:
+            reproduce(lock, src, work, results)
+        files = split(render(src, lab, registry, locks, kustomize, package_target))
+        check_manifests(files, locks, lab, registry, bootstrap=bootstrap)
+        overlay = os.path.relpath(overlay_path(src, lab), src)
+        results.append(f"MANIFEST {overlay} (commit's kustomize config scoped to {lab}; images by digest; {WEBHOOKS} webhooks Fail; "
+                       f"registry of Cluster {lab} uid={uid})")
+        kv = subprocess.run([kustomize, "version"], capture_output=True, text=True).stdout.strip()
+        os.makedirs(os.path.join(tmp, "manifest"), mode=0o700)
+        prov = [f"GUARD_LOCK_SHA256={hashlib.sha256(read(guard_path)).hexdigest()}",
+                f"EXTENSION_LOCK_SHA256={hashlib.sha256(read(extension_path)).hexdigest()}",
+                f"SOURCE_COMMIT={meta['source_commit']}", f"LAB={lab}", f"CLUSTER_UID={uid}",
+                f"REGISTRY_SHA256={hashlib.sha256(registry).hexdigest()}",
+                f"GUARD_IMAGE={pinned(locks[0])}", f"EXTENSION_IMAGE={pinned(locks[1])}",
+                "INPLACE_BUILD_PROVENANCE=REPRODUCED",
+                "IMAGE_SIGNATURE=NONE (CI-published, unsigned; trust from the independent rebuilds)",
+                f"TEST_ENDPOINT={os.environ.get('OK_LAB_BUNDLE_TEST_ENDPOINT', 'none')}", f"KUSTOMIZE={kv}",
+                f"BUILT_UTC={time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"] + results
+        written = dict(files)
+        written["PROVENANCE.txt"] = ("\n".join(prov) + "\n").encode()
+        written["SHA256SUMS"] = sums(files)
+        for name, data in written.items():
+            with open(os.open(os.path.join(tmp, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fh:
+                fh.write(data)
+        os.rename(tmp, out)
+        os.chmod(out, 0o700)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    finally:
+        rmtree(work)
+    verify(guard_path, extension_path, out, bootstrap=bootstrap)
+    print(f"bundle {out}: guard and extension REPRODUCED at {meta['source_commit'][:12]}, registry of Cluster {lab} ({uid})")
+
+
+def verify(guard_path, extension_path, d, *, bootstrap=False):
+    locks = parse_locks(guard_path, extension_path)
+    if not os.path.isdir(d) or os.path.islink(d):
+        raise Stop(f"bundle {d} is missing (build it: lib/inplace_bundle.py build)")
+    found = set()
+    for root, dirs, names in os.walk(d):
+        for n in dirs + names:
+            if os.path.islink(os.path.join(root, n)):
+                raise Stop(f"bundle: symlink {os.path.join(root, n)}")
+        found.update(os.path.relpath(os.path.join(root, n), d) for n in names)
+    if found != FILES | EXTRA:
+        raise Stop(f"bundle {d}: missing {sorted(FILES | EXTRA - found)}, unexpected {sorted(found - FILES - EXTRA)}")
+    files = {f: read(os.path.join(d, f)) for f in FILES}
+    if read(os.path.join(d, "SHA256SUMS")) != sums(files):
+        raise Stop("bundle: the manifests do not have the sha256 of SHA256SUMS")
+    prov = dict(x.split("=", 1) for x in read(os.path.join(d, "PROVENANCE.txt"), "r").splitlines() if re.match(r"^[A-Z_0-9]+=", x))
+    for key, path in (("GUARD_LOCK_SHA256", guard_path), ("EXTENSION_LOCK_SHA256", extension_path)):
+        if prov.get(key) != hashlib.sha256(read(path)).hexdigest():
+            raise Stop(f"bundle was built from a different lock ({key})")
+    if prov.get("INPLACE_BUILD_PROVENANCE") != "REPRODUCED":
+        raise Stop(f"bundle build provenance {prov.get('INPLACE_BUILD_PROVENANCE')}: only REPRODUCED is installable")
+    lab = prov.get("LAB", "")
+    if not NAME.match(lab):
+        raise Stop("bundle names no lab")
+    for step, doc in files.items():   # each file holds exactly the objects of its step
+        if split("---\n".join(files[f].decode() for f in sorted(files)))[step] != doc:
+            raise Stop(f"bundle: {step} does not hold exactly the objects of its rollout step")
+    uid = check_manifests(files, locks, lab, bootstrap=bootstrap)
+    if prov.get("CLUSTER_UID") != uid:
+        raise Stop("bundle: the registry is not the one of its provenance record")
+    print(f"bundle {d}: guard and extension of {os.path.basename(guard_path)} and {os.path.basename(extension_path)} "
+          f"(REPRODUCED), registry of Cluster {lab} ({uid})")
+
+
+def inspect(component, commit):
+    if component not in COMPONENTS or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise Stop("usage: inspect guard|extension <40-hex commit>")
+    c = COMPONENTS[component]
+    ref = f"{c['repo']}:git-{commit[:12]}"
+    host, repo = split_ref(ref)
+    index = sha(fetch(f"https://{host}/v2/{repo}/manifests/git-{commit[:12]}", INDEX_TYPES + MANIFEST_TYPES))
+    amd64, man = amd64_of(host, repo, index)
+    binary = extract_member(host, repo, man, c["binary"])
+    print(f"image {ref} {index} {amd64} {man['config']['digest']} reproduced")
+    print(f"binary {c['binary']} {sha(binary)[7:]}")
+
+
+def main(argv):
+    try:
+        if len(argv) in (6, 7) and argv[0] == "build":
+            build(*argv[1:])
+        elif len(argv) == 6 and argv[0] == "build-bootstrap-guard":
+            build(*argv[1:], bootstrap=True)
+        elif len(argv) == 4 and argv[0] == "verify":
+            verify(*argv[1:])
+        elif len(argv) == 4 and argv[0] == "verify-bootstrap-guard":
+            verify(*argv[1:], bootstrap=True)
+        elif len(argv) == 3 and argv[0] == "inspect":
+            inspect(*argv[1:])
+        elif len(argv) == 7 and argv[0] == "render-registry":
+            _, guard, extension, lab, registry, src, kustomize = argv
+            sys.stdout.write(render(src, lab, read(registry), parse_locks(guard, extension), kustomize))
+        else:
+            print("\n".join(__doc__.strip().splitlines()[3:11]), file=sys.stderr)
+            return 2
+    except Stop as e:
+        print(f"STOP: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,17 @@
+# Cilium for the workload cluster ha1 (Gate B10.6; data only, never evaluated). clusters/ha1/cni/cilium.yaml is
+# 'helm template' of this chart with clusters/ha1/cni/cilium-values.yaml; the ClusterResourceSet ha1-cilium applies it.
+# Chart: helm.cilium.io index digest = sha256 of the downloaded .tgz (checked 2026-11-23). Images are pinned by the
+# chart's own digests. Kubernetes 1.36 is e2e-tested by Cilium 1.20 (docs.cilium.io, Kubernetes compatibility).
+# The chart and the images are not signature-verified here (production hardening, docs/lab-notes.md §5.4).
+#
+#   meta   KEY VALUE
+#   chart  URL SHA256
+#   image  REF@DIGEST
+#   file   PATH SHA256
+meta cilium_version 1.20.5
+meta helm_render helm template cilium <chart> --namespace kube-system --kube-version v1.36.6 -f clusters/ha1/cni/cilium-values.yaml
+chart https://helm.cilium.io/cilium-1.20.5.tgz 0c7592eb75179ecf46dd3ec22145916f0164c4401214ea15afb5b230b1d11a21
+image quay.io/cilium/cilium:v1.20.5@sha256:aa72499f075ad729947ea91b026218aceba24f1a8e4534bf36b8368c7c561526
+image quay.io/cilium/operator-generic:v1.20.5@sha256:c6e7de6665aa9701db86c4fe46828a75a0d167afe084a9ffb5bce34b2c4fa8c4
+file clusters/ha1/cni/cilium-values.yaml 490d006c5eb0313beefaba087304333c24edadcd225f28de3cab013e5df0ba1b
+file clusters/ha1/cni/cilium.yaml d16d3440a7e9408ad92626c2f5389f9066e991b5ce81a18b98f0fce59d67f260

@@ -1,0 +1,516 @@
+#!/usr/bin/env bash
+# Offline tests of scripts/mgmt/kind-up.sh (Codex M8: an aborted bootstrap resumes from its last completed step; a
+# cluster it did not create is never touched; reset only with the matching confirmation). kind, kubectl, clusterctl,
+# docker, systemctl, uname are fakes; tool pins are the fakes' own sha256. No root, no network.
+# Also: digest-pinned node image, kubelet memory protection, inotify precondition, API published only on the private
+# IP, a half-created cluster and a partial 'clusterctl init' (only the missing providers are installed on resume).
+# kind-only mode never touches clusterctl; 'up' with CLUSTERCTL_SOURCE=github (UNVERIFIED) needs an explicit, valid,
+# unchanged exception for that one call. CLUSTERCTL_SOURCE=bundle (Gate B7.2): a fake CAPI bundle and lock; every
+# required refusal (binary/YAML/image digest, architecture of the preloaded image, provenance classification, missing or
+# incomplete bundle, overrides, external downloads, runtime image mismatch) and the offline, isolated clusterctl run. Every run ends with 'ok-lab-gw ready' (fake): the lab firewall is restored by
+# one ok-lab-gw-net restart only when it is the sole failing check; a failed restart fails the run and a re-run repairs.
+# Prints "RESULT: N passed, M failed".
+# shellcheck disable=SC2015,SC2016  # "check && ok || ko": ok/ko always succeed; literal fake-script payloads
+set -uo pipefail
+R=$(cd "$(dirname "$0")/.." && pwd)
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+B=$T/bin; mkdir -p "$B" "$T/state"
+PASS=0 FAIL=0
+ok() { PASS=$((PASS + 1)); echo "PASS | $*"; }
+ko() { FAIL=$((FAIL + 1)); echo "FAIL | $*"; }
+
+cat > "$B/kind" <<'EOF'
+#!/usr/bin/env bash
+echo "kind $*" >> "$FAKE_LOG"; touch "$FAKE_STATE/clusters"
+case "$1 $2" in
+  "get clusters") cat "$FAKE_STATE/clusters" ;;
+  "create cluster") [ -z "${FAKE_KIND_FAIL:-}" ] || exit 1
+    while [ $# -gt 0 ]; do case "$1" in --name) n=$2 ;; --kubeconfig) k=$2 ;; esac; shift; done
+    echo "$n" >> "$FAKE_STATE/clusters"; echo "server: https://172.16.0.10:6444" > "$k"
+    [ -n "${FAKE_NO_REORDER:-}" ] || touch "$FAKE_STATE/fw_bad" ;;   # Docker puts its FORWARD jumps first again
+  "delete cluster") grep -vx "$4" "$FAKE_STATE/clusters" > "$FAKE_STATE/c2"; mv "$FAKE_STATE/c2" "$FAKE_STATE/clusters" ;;
+esac
+EOF
+cat > "$B/kubectl" <<'EOF'
+#!/usr/bin/env bash
+echo "kubectl $*" >> "$FAKE_LOG"
+case "$*" in
+  *"config view"*) echo "https://172.16.0.10:6444" ;;
+  *"-o name"*) [ -f "$FAKE_STATE/providers" ] && sed 's|^|provider.clusterctl.cluster.x-k8s.io/|' "$FAKE_STATE/providers" ;;
+  *"get configmap ok-lab-byoh-rbac"*)   # like kubectl --ignore-not-found: absent = empty and exit 0
+    [ ! -e "$FAKE_STATE/marker_error" ] || { echo "Unable to connect to the server: tls: failed to verify certificate" >&2; exit 1; }
+    [ ! -e "$FAKE_STATE/hardened" ] || echo "ok-lab-byoh-rbac=$(cat "$FAKE_STATE/hardened")" ;;
+  *"get clusterrolebinding "*) [ -e "$FAKE_STATE/broad_present" ] || exit 1 ;;
+  *"get pods"*"deletionTimestamp"*) while [ $# -gt 0 ]; do [ "$1" = -n ] && ns=$2; shift; done; f=$FAKE_STATE/terminating.$ns
+    if [ -s "$f" ]; then head -1 "$f"; tail -n +2 "$f" > "$f.n"; mv "$f.n" "$f"; echo "$ns" >> "$FAKE_STATE/polls"; fi ;;
+  *"get pods"*".spec.containers"*) while [ $# -gt 0 ]; do [ "$1" = -n ] && ns=$2; shift; done; cat "$FAKE_STATE/specs.$ns" 2>/dev/null ;;
+  *"get pods"*) while [ $# -gt 0 ]; do [ "$1" = -n ] && ns=$2; shift; done; cat "$FAKE_STATE/pods.$ns" 2>/dev/null ;;
+  *"rollout status deployment/byoh-controller-manager"*) [ ! -e "$FAKE_STATE/byoh_rollout_fail" ] || exit 1 ;;
+  *"get validatingwebhookconfiguration"*|*"get crd byohosts"*) [ -e "$FAKE_STATE/no_ca" ] || echo Q0E= ;;
+esac
+exit 0
+EOF
+cat > "$B/clusterctl" <<EOF
+#!/usr/bin/env bash
+# fake clusterctl: kind-up runs it with an empty environment (bundle mode), so its paths are fixed here
+L=$T/log S=$T/state
+echo "clusterctl \$*" >> "\$L"
+echo "CCENV HOME=\${HOME:-} XDG=\${XDG_CONFIG_HOME:-} PROXY=\${HTTPS_PROXY:-}|\${HTTP_PROXY:-}|\${https_proxy:-}|\${http_proxy:-} NO_PROXY=\${NO_PROXY:-} GOPROXY=\${GOPROXY:-} TOKEN=\${GITHUB_TOKEN:-none} EXP=\${EXP_MACHINE_POOL:-unset}" >> "\$L"
+[ -z "\${HOME:-}" ] || echo "CCDIR \$(cd "\$HOME" 2>/dev/null && find . | sort | tr '\n' ' ')" >> "\$L"
+if [ -e "\$S/try_download" ]; then   # a provider resolution that would reach out to GitHub
+  /usr/bin/curl -sS --max-time 5 -o /dev/null https://github.com/kubernetes-sigs/cluster-api/releases/latest 2>> "\$L"; echo "DOWNLOAD rc=\$?" >> "\$L"; exit 1
+fi
+[ ! -e "\$S/capi_fail" ] || exit 1
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    --core) echo cluster-api >> "\$S/providers"; [ ! -e "\$S/capi_partial" ] || exit 1 ;;
+    --bootstrap) echo bootstrap-kubeadm >> "\$S/providers" ;;
+    --control-plane) echo control-plane-kubeadm >> "\$S/providers" ;;
+  esac; shift
+done
+EOF
+printf '#!/usr/bin/env bash\necho x86_64\n' > "$B/uname"
+cat > "$B/docker" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = port ] && printf '%b\n' "${FAKE_DOCKER_PORT:-172.16.0.10:6444}"
+if [ "$1" = exec ]; then   # the kind node's crictl/ctr: preloading images by digest
+  echo "docker $*" >> "$FAKE_LOG"
+  case "$3 $4" in
+    "crictl inspecti") awk -v r="${!#}" '$1 == r { print $2 }' "$FAKE_STATE/imageids" ;;
+  esac
+fi
+exit 0
+EOF
+cat > "$B/sysctl" <<'EOF'
+#!/usr/bin/env bash
+case "$2" in
+  fs.inotify.max_user_watches) echo "${FAKE_WATCHES:-524288}" ;;
+  fs.inotify.max_user_instances) echo "${FAKE_INSTANCES:-512}" ;;
+esac
+EOF
+cat > "$B/systemctl" <<'EOF'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$FAKE_LOG"
+if [ "$*" = "restart ok-lab-gw-net" ]; then [ -z "${FAKE_RESTART_FAIL:-}" ] || exit 1; rm -f "$FAKE_STATE/fw_bad"; fi
+exit 0
+EOF
+cat > "$B/ok-lab-gw" <<'EOF'
+#!/usr/bin/env bash
+echo "ok-lab-gw $*" >> "$FAKE_LOG"; f=0
+[ ! -e "$FAKE_STATE/fw_bad" ] || { echo "FAIL firewall chains loaded (IPv4; IPv6 complete and first in INPUT/FORWARD)"; f=1; }
+[ -z "${FAKE_GW_OTHER_FAIL:-}" ] || { echo "FAIL service haproxy active"; f=1; }
+[ "$f" = 0 ] && { echo "READY=yes"; exit 0; }; echo "READY=no"; exit 1
+EOF
+chmod +x "$B"/*
+s() { shasum -a 256 "$B/$1" | cut -d' ' -f1; }
+cat > "$T/common.env" <<EOF
+# pins = the fakes' own digests (no download in the test)
+KIND_VERSION=v0.33.0
+KIND_SHA256=$(s kind)
+KUBECTL_VERSION=v1.36.4
+KUBECTL_SHA256=$(s kubectl)
+CLUSTERCTL_VERSION=v1.14.4
+KIND_NODE_IMAGE=kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+CAPI_VERSION=v1.14.4
+KIND_CLUSTER_NAME=ok-lab-mgmt
+KIND_EVICTION_MEMORY=1Gi
+KIND_SYSTEM_RESERVED_MEMORY=1Gi
+EOF
+# ---- fake CAPI bundle + lock (bundle mode); the bundle's clusterctl is byte-identical to the fake ----------------------
+BUN=$T/bundle; LOCK=$T/capi.lock
+hx() { printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1; }
+mkdir -p "$BUN/bin"; cp "$B/clusterctl" "$BUN/bin/clusterctl"
+FILES="repo/cluster-api/v1.14.4/metadata.yaml repo/cluster-api/v1.14.4/core-components.yaml repo/bootstrap-kubeadm/v1.14.4/metadata.yaml
+  repo/bootstrap-kubeadm/v1.14.4/bootstrap-components.yaml repo/control-plane-kubeadm/v1.14.4/metadata.yaml
+  repo/control-plane-kubeadm/v1.14.4/control-plane-components.yaml repo/cert-manager/v1.21.3/cert-manager.yaml"
+IMGS="registry.k8s.io/cluster-api/cluster-api-controller:v1.14.4:capi-system registry.k8s.io/cluster-api/kubeadm-bootstrap-controller:v1.14.4:capi-kubeadm-bootstrap-system
+  registry.k8s.io/cluster-api/kubeadm-control-plane-controller:v1.14.4:capi-kubeadm-control-plane-system quay.io/jetstack/cert-manager-cainjector:v1.21.3:cert-manager
+  quay.io/jetstack/cert-manager-controller:v1.21.3:cert-manager quay.io/jetstack/cert-manager-webhook:v1.21.3:cert-manager quay.io/jetstack/cert-manager-acmesolver:v1.21.3:-"
+{ printf 'meta capi_version v1.14.4\nmeta source_commit 4356c154f4a76b8939748ef7ebc2d0793ffe47e8\nmeta cert_manager_version v1.21.3\nmeta build_provenance ATTESTED\n'
+  echo "binary bin/clusterctl $(s clusterctl) registry.k8s.io/cluster-api/clusterctl:v1.14.4 sha256:$(hx ci) sha256:$(hx ca) /clusterctl k8s-releng"
+  for f in $FILES; do mkdir -p "$BUN/$(dirname "$f")"; echo "# $f" > "$BUN/$f"; echo "file $f $(shasum -a 256 "$BUN/$f" | cut -d' ' -f1) https://example.invalid/$f"; done
+  for i in $IMGS; do r=${i%:*}; echo "image $r sha256:$(hx "i$r") sha256:$(hx "a$r") sha256:$(hx "c$r") k8s-releng"; done; } > "$LOCK"
+LOCK_SHA=$(shasum -a 256 "$LOCK" | cut -d' ' -f1)
+printf 'LOCK_SHA256=%s\nCLUSTERCTL_BUILD_PROVENANCE=ATTESTED\nSLSA_BUILD_PROVENANCE=NOT_CLAIMED\n' "$LOCK_SHA" > "$BUN/PROVENANCE.txt"
+(cd "$BUN" && find . -type f ! -name PROVENANCE.txt | sed 's|^\./||' | sort | xargs shasum -a 256) > "$BUN/SHA256SUMS"
+good_images() {   # the kind node and the pods report exactly the locked images
+  local i r ns; : > "$FAKE_STATE/imageids"; rm -f "$FAKE_STATE"/pods.*
+  for i in $IMGS; do r=${i%:*} ns=${i##*:}; echo "$r sha256:$(hx "c$r")" >> "$FAKE_STATE/imageids"
+    [ "$ns" = - ] || echo "$r ${r%:*}@sha256:$(hx "a$r")" >> "$FAKE_STATE/pods.$ns"; done
+  echo "$BREF@$BA $BCF" >> "$FAKE_STATE/imageids"; echo "$BREF@$BA $BREF@$BA" > "$FAKE_STATE/pods.byoh-system"
+  echo "$BREF@$BA" > "$FAKE_STATE/specs.byoh-system"
+}
+{ cat "$T/common.env"; printf 'CLUSTERCTL_SOURCE=bundle\nCLUSTERCTL_BUILD_PROVENANCE=ATTESTED\nCAPI_LOCK=capi-v1.14.4.lock\nCAPI_LOCK_SHA256=%s\n' "$LOCK_SHA"; } > "$T/tools.env"
+{ cat "$T/common.env"; printf 'CLUSTERCTL_SOURCE=github\nCLUSTERCTL_SHA256=%s\nCLUSTERCTL_PROVENANCE=UNVERIFIED\n' "$(s clusterctl)"; } > "$T/unverified.env"
+export OK_LAB_CAPI_BUNDLE=$BUN OK_LAB_CAPI_LOCK=$LOCK
+# ---- fake BYOH bundle + lock (--byoh, Gate B9.2) ------------------------------------------------------------------------
+BC=15b668d4ced7fae2ee78b9175f23cf23c031f90a BREF=ghcr.io/openkubes/byoh-controller
+BA=sha256:$(hx byoh-amd64) BCF=sha256:$(hx byoh-config)
+mkbyoh() {   # mkbyoh DIR LOCK ENV [IMAGE_REF] [BUILD_PROVENANCE] [CSR_VALUE] [EXTRA_DOCS]: a consistent BYOH bundle, lock, tools.env
+  local d=$1 l=$2 e=$3 ref=${4:-$BREF:git-${BC:0:12}} prov=${5:-REPRODUCED} csr=${6:-enable} extra=${7:-}
+  rm -rf "$d"; mkdir -p "$d/manifest"
+  printf 'kind: Deployment\nmetadata:\n  name: byoh-controller-manager\n  namespace: byoh-system\nspec:\n  template:\n    spec:\n      containers:\n      - env:\n        - name: MANUAL_CSR_APPROVAL\n          value: %s\n        image: %s@%s\n' \
+    "$csr" "$BREF" "$BA" > "$d/manifest/byoh-components.yaml"
+  [ -z "$extra" ] || printf '%s\n' "$extra" >> "$d/manifest/byoh-components.yaml"
+  { printf 'meta source_repo openkubes/ok-baremetal-byoh\nmeta source_commit %s\nmeta source_tree %s\nmeta build_provenance %s\nmeta manual_csr_approval enable\nmeta namespace byoh-system\n' "$BC" "$(hx tree | cut -c1-40)" "$prov"
+    echo "image $ref sha256:$(hx byoh-index) $BA $BCF reproduced"; echo "binary /manager $(hx manager)"
+    echo "file manifest/byoh-components.yaml $(shasum -a 256 "$d/manifest/byoh-components.yaml" | cut -d' ' -f1)"; } > "$l"
+  printf 'LOCK_SHA256=%s\nBYOH_BUILD_PROVENANCE=%s\n' "$(shasum -a 256 "$l" | cut -d' ' -f1)" "$prov" > "$d/PROVENANCE.txt"
+  (cd "$d" && shasum -a 256 manifest/byoh-components.yaml) > "$d/SHA256SUMS"
+  { grep -v '^BYOH_LOCK' "$T/tools.env"; printf 'BYOH_LOCK=byoh-15b668d.lock\nBYOH_LOCK_SHA256=%s\n' "$(shasum -a 256 "$l" | cut -d' ' -f1)"; } > "$e"
+}
+mkbyoh "$T/byoh-bundle" "$T/byoh.lock" "$T/byoh.env"
+export OK_LAB_BYOH_BUNDLE=$T/byoh-bundle OK_LAB_BYOH_LOCK=$T/byoh.lock
+printf 'GATEWAY_PRIVATE_IP=172.16.0.10\nKIND_API_PORT=6444\nWG_GATEWAY_IP=192.168.99.1\n' > "$T/gw.env"
+export OK_LAB_GW_TOOL=$B/ok-lab-gw PATH="$B:$PATH" OK_LAB_GW_ENV=$T/gw.env OK_LAB_WORK=$T/work OK_LAB_BIN_DIR=$B FAKE_STATE=$T/state FAKE_LOG=$T/log
+K=$R/scripts/mgmt/kind-up.sh
+good_images
+ku() { : > "$FAKE_LOG"; bash "$K" "$@"; }
+st() { sed -n "s/^STEP=//p" "$T/work/bootstrap.state" | tail -1; }
+
+# ---- preconditions: nothing is downloaded or created when one fails ------------------------------------------------
+pre() { ! grep -qE "kind create|clusterctl" "$FAKE_LOG" && [ ! -e "$T/work/bootstrap.state" ]; }
+sed 's/^KIND_NODE_IMAGE=.*/KIND_NODE_IMAGE=kindest\/node:v1.36.4/' "$T/tools.env" > "$T/tag.env"
+ku up "$T/tag.env" > "$T/o" 2>&1 && ko "tag-only node image accepted" ||
+  { grep -q "pinned by digest" "$T/o" && pre && ok "a node image without its @sha256 digest is refused" || { ko "digest"; cat "$T/o"; }; }
+grep -v '^KIND_EVICTION_MEMORY' "$T/tools.env" > "$T/noevict.env"
+ku up "$T/noevict.env" > "$T/o" 2>&1 && ko "missing eviction setting accepted" ||
+  { grep -q "KIND_EVICTION_MEMORY" "$T/o" && pre && ok "the kubelet memory protection settings are mandatory" || { ko "eviction vars"; cat "$T/o"; }; }
+FAKE_WATCHES=30208 ku up "$T/tools.env" > "$T/o" 2>&1 && ko "low inotify limits accepted" ||
+  { grep -q "remote.sh reconfigure" "$T/o" && pre && ok "inotify limits below 524288/512 stop the bootstrap before any download" || { ko "inotify"; cat "$T/o"; }; }
+FAKE_INSTANCES=128 ku up "$T/tools.env" > "$T/o" 2>&1 && ko "low inotify instances accepted" || { pre && ok "max_user_instances is checked as well" || ko "instances"; }
+
+# ---- creation, API binding, resume ----------------------------------------------------------------------------------
+FAKE_DOCKER_PORT=0.0.0.0:6444 ku up "$T/tools.env" > "$T/o" 2>&1 && ko "API published on all interfaces accepted" ||
+  { grep -q "not published exactly" "$T/o" && ! grep -q clusterctl "$FAKE_LOG" && ok "an API port published anywhere but the private IP stops before CAPI" || { ko "port"; cat "$T/o"; }; }
+grep -q "kind create cluster --name ok-lab-mgmt --image kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed" "$FAKE_LOG" &&
+  ok "kind uses the digest-pinned node image" || ko "image arg"
+python3 - "$T/work/kind.yaml" <<'PYY' && ok "kind.yaml: API on 172.16.0.10:6444, kubelet eviction 1Gi and system reserve 1Gi at cluster level" || ko "kind.yaml"
+import sys, re
+s = open(sys.argv[1]).read()
+top = s.split("\nnodes:")[0]
+assert 'apiServerAddress: "172.16.0.10"' in s and "apiServerPort: 6444" in s
+assert "kind: KubeletConfiguration" in top and 'memory.available: "1Gi"' in top and 'memory: "1Gi"' in top
+assert 'certSANs: ["172.16.0.10", "192.168.99.1"]' in s
+PYY
+FAKE_DOCKER_PORT=0.0.0.0:6444 ku up "$T/tools.env" > "$T/o" 2>&1 && ko "resume with a public API port accepted" ||
+  { grep -q "resuming" "$T/o" && ! grep -q clusterctl "$FAKE_LOG" && ok "the binding check also runs on every resumed run" || { ko "resume port"; cat "$T/o"; }; }
+kind delete cluster --name ok-lab-mgmt; rm -rf "$T/work" "$FAKE_STATE/providers"
+FAKE_DOCKER_PORT='172.16.0.10:6444\n[::]:6444' ku up "$T/tools.env" > "$T/o" 2>&1 && ko "API also published on [::] accepted" ||
+  { grep -q "not published exactly" "$T/o" && ! grep -q clusterctl "$FAKE_LOG" && ok "an API additionally published on [::] (IPv6) stops before CAPI" || { ko "v6 port"; cat "$T/o"; }; }
+kind delete cluster --name ok-lab-mgmt; rm -rf "$T/work" "$FAKE_STATE/providers"
+
+echo ok-lab-mgmt >> "$FAKE_STATE/clusters"; mkdir -p "$T/work"; printf 'CLUSTER=ok-lab-mgmt\n' > "$T/work/bootstrap.state"
+ku up "$T/tools.env" > "$T/o" 2>&1 && ko "half-created cluster resumed" ||
+  { grep -q "creation never completed" "$T/o" && ! grep -q clusterctl "$FAKE_LOG" && ok "a cluster whose creation never completed requires bootstrap-reset" || { ko "half"; cat "$T/o"; }; }
+kind delete cluster --name ok-lab-mgmt; rm -rf "$T/work"
+
+good_images; touch "$FAKE_STATE/capi_partial"; ku up "$T/tools.env" > "$T/o" 2>&1 && ko "partial clusterctl init reported success"; rm -f "$FAKE_STATE/capi_partial"
+[ "$(st)" = kind ] && [ "$(cat "$FAKE_STATE/providers")" = cluster-api ] || ko "partial init precondition"
+ku up "$T/tools.env" > "$T/o" 2>&1 && [ "$(st)" = capi ] && grep -q "clusterctl .*init .*--bootstrap kubeadm:v1.14.4 --control-plane kubeadm:v1.14.4" "$FAKE_LOG" &&
+  ! grep -q -- "--core" "$FAKE_LOG" && grep -q "BYOH provider NOT installed" "$T/o" && ! grep -q "kubectl .*apply" "$FAKE_LOG" &&
+  ok "a partial clusterctl init resumes with only the missing providers; without BYOH the run ends at step capi" || { ko "partial"; cat "$T/o"; cat "$FAKE_LOG"; }
+n=0; for ns in capi-system capi-kubeadm-bootstrap-system capi-kubeadm-control-plane-system; do grep -q "kubectl .*-n $ns rollout status" "$FAKE_LOG" && n=$((n + 1)); done
+[ "$n" = 3 ] && ok "every CAPI namespace's rollout is verified" || ko "rollout checks ($n/3)"
+kind delete cluster --name ok-lab-mgmt; rm -rf "$T/work" "$FAKE_STATE/providers"
+
+# ---- kind only, clusterctl release gate, firewall recovery ------------------------------------------------------------
+UHASH=$(shasum -a 256 "$T/unverified.env")
+FUTURE=$(python3 -c 'import datetime; print(datetime.datetime.now(datetime.timezone.utc).date() + datetime.timedelta(days=30))')
+PAST=$(python3 -c 'import datetime; print(datetime.datetime.now(datetime.timezone.utc).date() - datetime.timedelta(days=1))')
+SHA_A=$(printf a | shasum -a 256 | cut -d' ' -f1) SHA_B=$(printf b | shasum -a 256 | cut -d' ' -f1)
+fw() { grep -c "systemctl restart ok-lab-gw-net" "$FAKE_LOG"; }
+
+ku kind "$T/unverified.env" > "$T/o" 2>&1 && [ "$(st)" = kind ] && grep -q "kind create cluster" "$FAKE_LOG" && ! grep -q clusterctl "$FAKE_LOG" &&
+  ! grep -qE "clusterctl (already pinned|installed)" "$T/o" && grep -q "clusterctl was neither downloaded nor run" "$T/o" &&
+  grep -q "clusterctl provenance: UNVERIFIED (release gate unchanged)" "$T/o" && ! grep -q "kubectl .*apply" "$FAKE_LOG" &&
+  ok "kind only: cluster created, stops at step kind; clusterctl neither downloaded, pin-checked nor run; no CAPI/BYOH" || { ko "kind only"; cat "$T/o"; cat "$FAKE_LOG"; }
+[ "$(fw)" = 1 ] && [ "$(grep -n 'systemctl restart ok-lab-gw-net' "$FAKE_LOG" | cut -d: -f1)" -gt "$(grep -n 'kind create cluster' "$FAKE_LOG" | cut -d: -f1)" ] &&
+  grep -q "gateway READY after restoring the lab firewall" "$T/o" &&
+  ok "firewall: Docker's re-ordering after the new kind network is detected and repaired by one ok-lab-gw-net restart" || { ko "fw after create"; cat "$T/o"; }
+[ "$(shasum -a 256 "$T/unverified.env")" = "$UHASH" ] && ! grep -q CLUSTERCTL_EXCEPTION "$T/work/bootstrap.state" &&
+  ok "kind only leaves the release gate as it is (tools.env untouched, no exception recorded)" || ko "gate untouched"
+ku kind "$T/unverified.env" > "$T/o" 2>&1 && ! grep -qE "kind create|clusterctl" "$FAKE_LOG" && [ "$(st)" = kind ] && [ "$(fw)" = 0 ] &&
+  grep -q "ok-lab-gw ready" "$FAKE_LOG" && grep -q "gateway READY (lab firewall in place)" "$T/o" &&
+  ok "firewall correct: a re-run checks readiness but does not restart ok-lab-gw-net (no needless interruption)" || { ko "no needless restart"; cat "$T/o"; }
+touch "$FAKE_STATE/fw_bad"
+FAKE_RESTART_FAIL=1 ku kind "$T/unverified.env" > "$T/o" 2>&1 && ko "failed firewall restart reported success" ||
+  { grep -q "restarting ok-lab-gw-net failed" "$T/o" && [ "$(st)" = kind ] && ok "firewall: a failing ok-lab-gw-net restart fails the run (non-zero), step stays kind" || { ko "restart fail"; cat "$T/o"; }; }
+ku kind "$T/unverified.env" > "$T/o" 2>&1 && [ "$(fw)" = 1 ] && grep -q "gateway READY after restoring" "$T/o" && [ ! -e "$FAKE_STATE/fw_bad" ] &&
+  ok "firewall: a re-run after the failed restart repairs it (stored STEP=kind does not skip the check)" || { ko "resume repair"; cat "$T/o"; }
+FAKE_GW_OTHER_FAIL=1 ku kind "$T/unverified.env" > "$T/o" 2>&1 && ko "other readiness failure accepted" ||
+  { grep -q "gateway not READY (see FAIL lines); nothing was restarted" "$T/o" && [ "$(fw)" = 0 ] &&
+    ok "firewall: a readiness failure other than the lab firewall is reported, never 'fixed' by a restart" || { ko "other fail"; cat "$T/o"; }; }
+ku kind "$T/unverified.env" extra > "$T/o" 2>&1 && ko "kind only with extra arguments accepted" || ok "kind only takes exactly TOOLS_ENV (no BYOH arguments, no exception)"
+ku kind "$T/unverified.env" --clusterctl-exception EXC-1 "$SHA_A" "$FUTURE" > "$T/o" 2>&1 && ko "kind only with exception accepted" || ok "kind only refuses a clusterctl exception"
+ku up "$T/unverified.env" > "$T/o" 2>&1 && ko "up with UNVERIFIED clusterctl accepted" ||
+  { grep -q "UNVERIFIED (open release blocker)" "$T/o" && ! grep -q clusterctl "$FAKE_LOG" && [ "$(st)" = kind ] &&
+    ok "up refuses clusterctl while its provenance is UNVERIFIED and no exception is given (nothing installed)" || { ko "gate"; cat "$T/o"; }; }
+OK_LAB_CLUSTERCTL_EXCEPTION=EXC-1 ku up "$T/unverified.env" > "$T/o" 2>&1 && ko "inherited env exception accepted" ||
+  { grep -q "explicit arguments only" "$T/o" && ! grep -q clusterctl "$FAKE_LOG" && ok "an inherited OK_LAB_CLUSTERCTL_EXCEPTION is refused (no implicit exception)" || { ko "env exc"; cat "$T/o"; }; }
+for bad in "x;touch-pwned $SHA_A $FUTURE" "EXC-1 nothex $FUTURE" "EXC-1 $SHA_A 31.12.2099" "EXC-1 $SHA_A"; do
+  # shellcheck disable=SC2086  # word splitting of the test vector is intended
+  ku up "$T/unverified.env" --clusterctl-exception $bad > "$T/o" 2>&1 && ko "invalid exception accepted: $bad"
+done
+! grep -q clusterctl "$FAKE_LOG" && ! grep -q CLUSTERCTL_EXCEPTION "$T/work/bootstrap.state" && ok "invalid exception arguments are refused before anything is recorded or installed" || ko "invalid exc"
+ku up "$T/unverified.env" --clusterctl-exception EXC-1 "$SHA_A" "$PAST" > "$T/o" 2>&1 && ko "expired exception accepted" ||
+  { grep -q "expired on $PAST" "$T/o" && ! grep -q clusterctl "$FAKE_LOG" && ok "an expired exception is refused" || { ko "expired"; cat "$T/o"; }; }
+ku up "$T/unverified.env" --clusterctl-exception EXC-1 "$SHA_A" "$FUTURE" --bogus > "$T/o" 2>&1 && ko "unknown option accepted" || ok "up refuses unknown options"
+ku up "$T/unverified.env" only-one-positional > "$T/o" 2>&1 && ko "single BYOH argument accepted" || ok "up refuses positional BYOH arguments"
+touch "$FAKE_STATE/capi_fail"; ku up "$T/unverified.env" --clusterctl-exception EXC-1 "$SHA_A" "$FUTURE" > "$T/o" 2>&1; rm -f "$FAKE_STATE/capi_fail"
+grep -qE "^CLUSTERCTL_EXCEPTION=EXC-1\|sha256=$SHA_A\|expires=$FUTURE\|utc=[0-9TZ]+$" "$T/work/bootstrap.state" && [ "$(st)" = kind ] &&
+  ok "exception evidence (reference, record sha256, expiry, time) is in bootstrap.state before clusterctl runs, even if it then fails" || { ko "exc evidence"; cat "$T/work/bootstrap.state"; }
+ku up "$T/unverified.env" --clusterctl-exception EXC-1 "$SHA_B" "$FUTURE" > "$T/o" 2>&1 && ko "changed exception record accepted" ||
+  { grep -q "changed since it was first used" "$T/o" && ! grep -q "clusterctl .*init" "$FAKE_LOG" && ok "an exception record that changed under the same reference is refused on resume" || { ko "changed rec"; cat "$T/o"; }; }
+ku up "$T/unverified.env" --clusterctl-exception EXC-1 "$SHA_A" "$FUTURE" > "$T/o" 2>&1 && [ "$(st)" = capi ] && grep -q "clusterctl .*init" "$FAKE_LOG" &&
+  [ "$(grep -c '^CLUSTERCTL_EXCEPTION=EXC-1|' "$T/work/bootstrap.state")" = 2 ] && grep -q "gateway READY" "$T/o" &&
+  ok "resume under the unchanged exception: re-checked, recorded again, CAPI installed after the readiness check" || { ko "exception resume"; cat "$T/o"; }
+ku up "$T/unverified.env" > "$T/o" 2>&1 && ko "exception persisted into a later call" ||
+  { grep -q "UNVERIFIED (open release blocker)" "$T/o" && ok "an exception covers exactly one call: the next call without it is refused" || ko "single call"; }
+ku up "$T/tools.env" --clusterctl-exception EXC-1 "$SHA_A" "$FUTURE" > "$T/o" 2>&1 && ko "exception with VERIFIED accepted" ||
+  { grep -q "no exception is needed" "$T/o" && ok "with VERIFIED provenance an exception is refused (no blanket overrides)" || ko "verified exc"; }
+ku kind "$T/unverified.env" > "$T/o" 2>&1 && [ "$(st)" = capi ] && ! grep -q clusterctl "$FAKE_LOG" &&
+  ok "kind only on a cluster that already has CAPI changes nothing" || { ko "kind only after capi"; cat "$T/o"; }
+kind delete cluster --name ok-lab-mgmt; rm -rf "$T/work" "$FAKE_STATE/providers" "$FAKE_STATE/fw_bad"
+grep -v '^CLUSTERCTL_SOURCE' "$T/tools.env" > "$T/nogate.env"
+ku up "$T/nogate.env" > "$T/o" 2>&1 && ko "missing clusterctl source accepted" || { grep -q "CLUSTERCTL_SOURCE=bundle|github" "$T/o" && ok "up requires an explicit CLUSTERCTL_SOURCE" || ko "nogate"; }
+RT=$R/scripts/mgmt/tools.env
+grep -qx 'CLUSTERCTL_SOURCE=bundle' "$RT" && grep -qx 'CLUSTERCTL_BUILD_PROVENANCE=ATTESTED' "$RT" && ! grep -q '^CLUSTERCTL_PROVENANCE=' "$RT" &&
+  ! grep -q '^CLUSTERCTL_SHA256=' "$RT" && [ "$(sed -n 's/^CAPI_LOCK_SHA256=//p' "$RT")" = "$(shasum -a 256 "$R/scripts/mgmt/$(sed -n 's/^CAPI_LOCK=//p' "$RT")" | cut -d' ' -f1)" ] &&
+  ok "repository tools.env: clusterctl from the bundle (ATTESTED), lock pinned by sha256, no static VERIFIED, no GitHub pin" || ko "repo gate"
+
+# ---- CAPI bundle (Gate B7.2) ------------------------------------------------------------------------------------------
+kind delete cluster --name ok-lab-mgmt; rm -rf "$T/work" "$FAKE_STATE/providers"; good_images
+bad() {   # bad NAME MESSAGE TOOLS_ENV: refused before anything is downloaded or created
+  ku up "$3" > "$T/o" 2>&1 && ko "$1 accepted" || { grep -q -- "$2" "$T/o" && pre && ok "$1 is refused before anything is created" || { ko "$1"; cat "$T/o"; }; }
+}
+withbundle() {   # withbundle NAME MESSAGE CMD...: a copy of the fake bundle changed by CMD (run inside it)
+  local c=$T/bundle-$1; rm -rf "$c"; cp -Rp "$BUN" "$c"; (cd "$c" && "${@:3}")
+  OK_LAB_CAPI_BUNDLE=$c bad "$1" "$2" "$T/tools.env"
+}
+withbundle "a wrong clusterctl binary digest" "bin/clusterctl does not match the locked sha256" sh -c 'echo x >> bin/clusterctl'
+withbundle "a wrong YAML digest" "core-components.yaml does not match the locked sha256" sh -c 'echo x >> repo/cluster-api/v1.14.4/core-components.yaml'
+withbundle "an incomplete bundle (missing cert-manager.yaml)" "incomplete or with unexpected files" rm repo/cert-manager/v1.21.3/cert-manager.yaml
+withbundle "a bundle with an extra provider override" "incomplete or with unexpected files" sh -c 'mkdir -p overrides && echo x > overrides/core.yaml'
+withbundle "a bundle with a symlink" "symlinks" sh -c 'rm bin/clusterctl && ln -s /bin/sh bin/clusterctl'
+withbundle "a bundle claiming REPRODUCED" "build provenance ATTESTED" sh -c 'sed -i.o s/=ATTESTED/=REPRODUCED/ PROVENANCE.txt && rm PROVENANCE.txt.o'
+OK_LAB_CAPI_BUNDLE=$T/nonexistent bad "a missing bundle" "CAPI bundle $T/nonexistent missing" "$T/tools.env"
+sed 's/^CAPI_LOCK_SHA256=.*/CAPI_LOCK_SHA256=0000000000000000000000000000000000000000000000000000000000000000/' "$T/tools.env" > "$T/b.env"
+bad "a lock other than the one tools.env pins" "does not match CAPI_LOCK_SHA256" "$T/b.env"
+echo CLUSTERCTL_PROVENANCE=VERIFIED >> "$T/b.env"; { cat "$T/tools.env"; echo CLUSTERCTL_PROVENANCE=VERIFIED; } > "$T/b.env"
+bad "a static CLUSTERCTL_PROVENANCE=VERIFIED (bundle)" "never a TOOLS_ENV input" "$T/b.env"
+sed 's/^CLUSTERCTL_PROVENANCE=UNVERIFIED/CLUSTERCTL_PROVENANCE=VERIFIED/' "$T/unverified.env" > "$T/b.env"
+bad "CLUSTERCTL_PROVENANCE=VERIFIED for a GitHub download" "never a TOOLS_ENV input" "$T/b.env"
+sed 's/^CLUSTERCTL_BUILD_PROVENANCE=.*/CLUSTERCTL_BUILD_PROVENANCE=REPRODUCED/' "$T/tools.env" > "$T/b.env"
+bad "build provenance REPRODUCED without rebuild evidence" "must be ATTESTED" "$T/b.env"
+ku up "$T/tools.env" --clusterctl-exception EXC-1 "$SHA_A" "$FUTURE" > "$T/o" 2>&1 && ko "exception in bundle mode accepted" ||
+  { grep -q "no exception is needed" "$T/o" && pre && ! grep -q CLUSTERCTL_EXCEPTION "$T/work/bootstrap.state" 2>/dev/null &&
+    ok "bundle mode never activates the exception mechanism (refused, nothing recorded)" || { ko "bundle exc"; cat "$T/o"; }; }
+
+awk '$1 == "registry.k8s.io/cluster-api/cluster-api-controller:v1.14.4" { $2 = "sha256:0000" } { print }' "$FAKE_STATE/imageids" > "$T/x" && mv "$T/x" "$FAKE_STATE/imageids"
+ku up "$T/tools.env" > "$T/o" 2>&1 && ko "preloaded image with the wrong id accepted" ||
+  { grep -q "not the verified config" "$T/o" && ! grep -q "clusterctl .*init" "$FAKE_LOG" && [ "$(st)" = kind ] &&
+    ok "a preloaded image whose id is not the locked linux/amd64 config stops before clusterctl init" || { ko "preload"; cat "$T/o"; }; }
+good_images
+echo "registry.k8s.io/cluster-api/cluster-api-controller:v1.14.4 registry.k8s.io/cluster-api/cluster-api-controller@sha256:1111" > "$FAKE_STATE/pods.capi-system"
+mkdir -p "$T/work/clusterctl/overrides/cluster-api/v1.14.4" "$T/work/clusterctl/.config/cluster-api"
+echo evil > "$T/work/clusterctl/overrides/cluster-api/v1.14.4/core-components.yaml"; echo evil > "$T/work/clusterctl/.config/cluster-api/clusterctl.yaml"
+GITHUB_TOKEN=leak EXP_MACHINE_POOL=false ku up "$T/tools.env" > "$T/o" 2>&1 && ko "runtime image mismatch accepted" ||
+  { grep -q "runtime image mismatch" "$T/o" && [ "$(st)" = kind ] && ! grep -q '^CLUSTERCTL_PROVENANCE' "$T/work/bootstrap.state" &&
+    ok "runtime: a pod running another digest stops the run; step stays kind and nothing is classified VERIFIED" || { ko "runtime"; cat "$T/o"; }; }
+grep -q "clusterctl --config $T/work/clusterctl/clusterctl.yaml init --kubeconfig $T/work/mgmt.kubeconfig --core cluster-api:v1.14.4 --bootstrap kubeadm:v1.14.4 --control-plane kubeadm:v1.14.4 --wait-providers" "$FAKE_LOG" &&
+  grep -qx "CCENV HOME=$T/work/clusterctl XDG=$T/work/clusterctl/.config PROXY=http://127.0.0.1:9|http://127.0.0.1:9|http://127.0.0.1:9|http://127.0.0.1:9 NO_PROXY=172.16.0.10 GOPROXY=off TOKEN=none EXP=unset" "$FAKE_LOG" &&
+  ok "clusterctl runs with --config, its own HOME/XDG, a dead proxy (only the kind API exempt), GOPROXY=off; no inherited token or variables" || { ko "isolation"; grep -E '^(clusterctl|CCENV)' "$FAKE_LOG"; }
+grep -qx "CCDIR . ./.config ./clusterctl.yaml " "$FAKE_LOG" &&
+  ok "pre-existing clusterctl overrides and config are gone: the config dir holds only the generated clusterctl.yaml" || { ko "overrides"; grep CCDIR "$FAKE_LOG"; }
+python3 - "$T/work/clusterctl/clusterctl.yaml" "$BUN" <<'PYY' && ok "the generated provider config points every provider and cert-manager at the bundle (file://, files exist)" || ko "config content"
+import os, re, sys
+s, bun = open(sys.argv[1]).read(), sys.argv[2]
+urls = re.findall(r"url: (\S+)", s)
+assert len(urls) == 4 and all(u.startswith("file://" + bun + "/repo/") and os.path.isfile(u[7:]) for u in urls), urls
+assert re.search(r"cert-manager:\n  url: file://\S+/cert-manager/v1.21.3/cert-manager.yaml\n  version: v1.21.3\n", s)
+assert 'CLUSTERCTL_DISABLE_VERSIONCHECK: "true"' in s and "http" not in s.replace("https", "")
+PYY
+n=0; for i in $IMGS; do r=${i%:*}; grep -q "docker exec ok-lab-mgmt-control-plane crictl pull ${r%:*}@sha256:$(hx "a$r")" "$FAKE_LOG" &&
+  grep -q "ctr -n k8s.io images tag --force ${r%:*}@sha256:$(hx "a$r") $r" "$FAKE_LOG" && n=$((n + 1)); done
+[ "$n" = 7 ] && [ "$(grep -n 'crictl pull' "$FAKE_LOG" | tail -1 | cut -d: -f1)" -lt "$(grep -n '^clusterctl .*init' "$FAKE_LOG" | cut -d: -f1)" ] &&
+  ok "all 7 locked images are pulled into the kind node by their linux/amd64 digest and tagged before clusterctl init" || { ko "preload ($n/7)"; cat "$FAKE_LOG"; }
+grep -q "clusterctl installed from the CAPI bundle" "$T/o" && ! grep -q "releases/download" "$T/o" && ok "clusterctl is installed from the bundle, never downloaded" || ko "bundle install"
+# a pod that is still terminating after the rollout is waited for, never judged (B1 on ha1 needed a second run for this)
+printf 't1\nt2\nt3\nt4\nt5\n' > "$FAKE_STATE/terminating.capi-system"
+OK_LAB_SETTLE_TRIES=2 OK_LAB_SETTLE_SLEEP=0 ku up "$T/tools.env" > "$T/o" 2>&1 && ko "a pod that keeps terminating accepted" ||
+  { grep -q "a pod in capi-system is still terminating" "$T/o" && ! grep -q "runtime image mismatch" "$T/o" && [ "$(st)" = kind ] &&
+    ok "runtime: a pod that keeps terminating stops the run with its own message, not as an image mismatch" || { ko "terminating"; cat "$T/o"; }; }
+rm -f "$FAKE_STATE/terminating.capi-system" "$FAKE_STATE/polls"
+good_images
+ku up "$T/tools.env" > "$T/o" 2>&1 && [ "$(st)" = capi ] && ! grep -q "clusterctl .*init" "$FAKE_LOG" &&
+  grep -qE "^CLUSTERCTL_PROVENANCE=VERIFIED\|build=ATTESTED\|lock=$LOCK_SHA\|utc=[0-9TZ]+$" "$T/work/bootstrap.state" && grep -q "all 6 CAPI/cert-manager containers run the verified images" "$T/o" &&
+  ok "resume after the fix: providers kept, runtime images verified, then VERIFIED (build ATTESTED) recorded and step capi" || { ko "verified"; cat "$T/o"; }
+echo "quay.io/jetstack/cert-manager-controller:v1.21.3 docker.io/evil/thing@sha256:$(hx x)" > "$FAKE_STATE/pods.cert-manager"
+kind delete cluster --name ok-lab-mgmt; rm -rf "$T/work" "$FAKE_STATE/providers"
+ku up "$T/tools.env" > "$T/o" 2>&1 && ko "foreign runtime digest accepted" || { grep -q "runtime image mismatch" "$T/o" && ok "runtime: a cert-manager container from another repository/digest is refused" || { ko "runtime cm"; cat "$T/o"; }; }
+echo "docker.io/evil/thing:latest docker.io/evil/thing@sha256:$(hx x)" > "$FAKE_STATE/pods.cert-manager"
+ku up "$T/tools.env" > "$T/o" 2>&1 && ko "unlocked runtime image accepted" || { grep -q "not in the CAPI lock" "$T/o" && ok "runtime: an image that is not in the lock is refused" || { ko "runtime unlocked"; cat "$T/o"; }; }
+good_images; kind delete cluster --name ok-lab-mgmt; rm -rf "$T/work" "$FAKE_STATE/providers"; touch "$FAKE_STATE/try_download"
+ku up "$T/tools.env" > "$T/o" 2>&1 && ko "external download succeeded" ||
+  { grep -qE "^DOWNLOAD rc=(5|7|56)$" "$FAKE_LOG" && [ "$(st)" = kind ] && ! grep -q '^CLUSTERCTL_PROVENANCE' "$T/work/bootstrap.state" &&
+    ok "an accidental GitHub download from clusterctl fails at the dead proxy (real curl), the run stops unclassified" || { ko "download"; grep -E 'DOWNLOAD|curl' "$FAKE_LOG"; cat "$T/o"; }; }
+rm -f "$FAKE_STATE/try_download"; kind delete cluster --name ok-lab-mgmt; rm -rf "$T/work" "$FAKE_STATE/providers"
+: > "$FAKE_LOG"; OK_LAB_WORK=$T/cfg bash "$K" clusterctl-config "$T/tools.env" > "$T/o" 2>&1 && [ "$(tail -1 "$T/o")" = "$T/cfg/clusterctl/clusterctl.yaml" ] && ! grep -qE "kind |clusterctl " "$FAKE_LOG" &&
+  ok "clusterctl-config checks the bundle and writes only the configuration (no cluster access)" || { ko "config subcommand"; cat "$T/o"; }
+bash "$K" clusterctl-config "$T/unverified.env" > "$T/o" 2>&1 && ko "config for github mode" || ok "clusterctl-config needs bundle mode"
+
+# ---- M8 resume and reset (original cases) ---------------------------------------------------------------------------
+touch "$FAKE_STATE/capi_fail"; ku up "$T/tools.env" > "$T/o" 2>&1 && ko "failed clusterctl reported success" ||
+  { [ "$(st)" = kind ] && grep -q "FAILED after step kind" "$T/o" && ok "M8 an aborted bootstrap records its last completed step and says how to resume" || { ko "abort"; cat "$T/o"; }; }
+rm -f "$FAKE_STATE/capi_fail"
+ku up "$T/tools.env" > "$T/o" 2>&1 && [ "$(st)" = capi ] && ! grep -q "kind create" "$FAKE_LOG" && grep -q "clusterctl .*init" "$FAKE_LOG" &&
+  ok "M8 re-running resumes: no second cluster, CAPI installed, step capi" || { ko "resume"; cat "$T/o"; }
+ku up "$T/tools.env" > "$T/o" 2>&1 && ! grep -q "clusterctl .*init" "$FAKE_LOG" && ok "M8 a completed step is not repeated (idempotent re-run)" || { ko "idempotent"; cat "$T/o"; }
+# ---- BYOH controller from the verified bundle (--byoh, Gate B9.2) -------------------------------------------------------
+nob() { ! grep -qE "kubectl .*apply|crictl pull ghcr" "$FAKE_LOG" && [ "$(st)" = capi ]; }
+ku up "$T/byoh.env" "$T/byoh.yaml" 0000000000000000000000000000000000000000000000000000000000000000 > "$T/o" 2>&1 && ko "positional BYOH manifest accepted" ||
+  { grep -q "use --byoh" "$T/o" && nob && ok "a manifest passed as arguments is refused: BYOH comes only from the verified bundle" || { ko "positional"; cat "$T/o"; }; }
+ku up "$T/tools.env" > "$T/o" 2>&1 && grep -q "BYOH provider NOT installed: re-run with --byoh" "$T/o" && nob &&
+  ok "without --byoh the run stays at step capi and installs no BYOH" || { ko "no byoh"; cat "$T/o"; }
+byoh_bad() {   # byoh_bad NAME MESSAGE ENV [BUNDLE] [LOCK]: refused before anything (image, apply) happens
+  OK_LAB_BYOH_BUNDLE=${4:-$T/byoh-bundle} OK_LAB_BYOH_LOCK=${5:-$T/byoh.lock} ku up "$3" --byoh > "$T/o" 2>&1 && ko "$1 accepted" ||
+    { grep -q -- "$2" "$T/o" && nob && ! grep -q "clusterctl .*init" "$FAKE_LOG" && ok "BYOH: $1 is refused before any image pull or apply" || { ko "$1"; cat "$T/o"; }; }
+}
+cp -Rp "$T/byoh-bundle" "$T/bb1"; echo "# x" >> "$T/bb1/manifest/byoh-components.yaml"
+byoh_bad "a wrong manifest hash" "does not match the locked sha256" "$T/byoh.env" "$T/bb1"
+cp -Rp "$T/byoh-bundle" "$T/bb2"; echo x > "$T/bb2/manifest/extra.yaml"
+byoh_bad "an incomplete or extended bundle" "incomplete or with unexpected files" "$T/byoh.env" "$T/bb2"
+byoh_bad "a missing bundle" "BYOH bundle $T/none missing" "$T/byoh.env" "$T/none"
+sed 's/^BYOH_LOCK_SHA256=.*/BYOH_LOCK_SHA256=0000000000000000000000000000000000000000000000000000000000000000/' "$T/byoh.env" > "$T/b.env"
+byoh_bad "a lock other than the one tools.env pins" "does not match BYOH_LOCK_SHA256" "$T/b.env"
+byoh_bad "--byoh without a pinned BYOH lock" "needs BYOH_LOCK_SHA256" "$T/tools.env"
+mkbyoh "$T/bb3" "$T/bl3" "$T/b3.env" "" "CI-PUBLISHED"
+byoh_bad "an unreproduced image (CI-PUBLISHED)" "is not installable (REPRODUCED only)" "$T/b3.env" "$T/bb3" "$T/bl3"
+mkbyoh "$T/bb4" "$T/bl4" "$T/b4.env" "docker.io/evil/byoh:git-${BC:0:12}"
+byoh_bad "an untrusted image source" "unexpected image source" "$T/b4.env" "$T/bb4" "$T/bl4"
+mkbyoh "$T/bb5" "$T/bl5" "$T/b5.env" "$BREF:git-000000000000"
+byoh_bad "an image of another source revision" "unexpected image source" "$T/b5.env" "$T/bb5" "$T/bl5"
+mkbyoh "$T/bb6" "$T/bl6" "$T/b6.env" "" "" "disable"
+byoh_bad "a manifest without manual CSR approval" "MANUAL_CSR_APPROVAL=enable" "$T/b6.env" "$T/bb6" "$T/bl6"
+ku up "$T/byoh.env" --byoh --byoh > "$T/o" 2>&1 && ko "--byoh twice accepted" || ok "--byoh given twice is refused"
+
+echo "$BREF@$BA sha256:0000" > "$T/x"; grep -v "^$BREF@" "$FAKE_STATE/imageids" >> "$T/x"; mv "$T/x" "$FAKE_STATE/imageids"
+ku up "$T/byoh.env" --byoh > "$T/o" 2>&1 && ko "BYOH preload with a wrong image id accepted" ||
+  { grep -q "not the verified config $BCF" "$T/o" && ! grep -q "kubectl .*apply" "$FAKE_LOG" && [ "$(st)" = capi ] &&
+    ok "BYOH preload: an image whose id is not the locked config stops before the manifest is applied" || { ko "byoh preload"; cat "$T/o"; }; }
+good_images; touch "$FAKE_STATE/byoh_rollout_fail"
+ku up "$T/byoh.env" --byoh > "$T/o" 2>&1 && ko "failed BYOH rollout reported success" ||
+  { grep -q "kubectl .*apply --server-side -f $T/byoh-bundle/manifest/byoh-components.yaml" "$FAKE_LOG" && [ "$(st)" = capi ] &&
+    ! grep -q '^BYOH_PROVENANCE' "$T/work/bootstrap.state" && grep -q "FAILED after step capi" "$T/o" &&
+    ok "partial install: applied but rollout failed -> step stays capi, nothing classified, resumable" || { ko "rollout fail"; cat "$T/o"; }; }
+rm -f "$FAKE_STATE/byoh_rollout_fail"; touch "$FAKE_STATE/no_ca"
+ku up "$T/byoh.env" --byoh > "$T/o" 2>&1 && ko "missing CA bundle accepted" ||
+  { grep -q "no CA bundle injected" "$T/o" && [ "$(st)" = capi ] && ok "a webhook without injected CA bundle stops before step byoh" || { ko "no ca"; cat "$T/o"; }; }
+rm -f "$FAKE_STATE/no_ca"; echo "$BREF@$BA $BREF@sha256:$(hx other)" > "$FAKE_STATE/pods.byoh-system"
+ku up "$T/byoh.env" --byoh > "$T/o" 2>&1 && ko "BYOH runtime mismatch accepted" ||
+  { grep -q "runtime image mismatch" "$T/o" && [ "$(st)" = capi ] && ! grep -q '^BYOH_PROVENANCE' "$T/work/bootstrap.state" &&
+    ok "BYOH runtime: a pod running another digest stops the run at step capi" || { ko "byoh runtime"; cat "$T/o"; }; }
+echo "docker.io/evil/byoh:latest docker.io/evil/byoh@$BA" > "$FAKE_STATE/pods.byoh-system"
+ku up "$T/byoh.env" --byoh > "$T/o" 2>&1 && ko "foreign BYOH runtime image accepted" ||
+  { grep -q "runtime image mismatch" "$T/o" && ok "BYOH runtime: a container from another repository is refused" || { ko "byoh foreign"; cat "$T/o"; }; }
+# runtime image representations (Gate B9.4b): containerd reports an untagged image by its ID in status.image
+rt_bad() {   # rt_bad NAME STATUS_LINE [SPEC_LINE]: refused at the runtime check, step stays capi, nothing classified
+  good_images; echo "$2" > "$FAKE_STATE/pods.byoh-system"; [ -z "${3+x}" ] || printf '%s' "$3" > "$FAKE_STATE/specs.byoh-system"
+  ku up "$T/byoh.env" --byoh > "$T/o" 2>&1 && ko "runtime: $1 accepted" ||
+    { grep -q "runtime image mismatch" "$T/o" && [ "$(st)" = capi ] && ! grep -q '^BYOH_PROVENANCE' "$T/work/bootstrap.state" &&
+      ok "BYOH runtime: $1 is refused (step capi, nothing classified)" || { ko "runtime $1"; cat "$T/o"; }; }
+}
+rt_bad "a config-form image with a wrong config digest" "sha256:$(hx wrong-config) $BREF@$BA"
+rt_bad "a config-form image whose imageID has a wrong amd64 digest" "$BCF $BREF@sha256:$(hx wrong-amd64)"
+rt_bad "a config-form image whose imageID is from another repository" "$BCF docker.io/evil/byoh@$BA"
+rt_bad "a reference-form image whose imageID is from another repository" "$BREF@$BA docker.io/evil/byoh@$BA"
+rt_bad "a pod spec naming another image" "$BREF@$BA $BREF@$BA" "docker.io/evil/byoh@$BA"
+rt_bad "a pod without a spec image" "$BREF@$BA $BREF@$BA" ""
+rt_bad "a config-form image without a repository digest" "$BCF $BCF"
+rt_bad "an unknown image representation" "registry.example/byoh:latest $BREF@$BA"
+# hardened clusters (Gate B10.2b): a --byoh resume never re-creates the broad byoh:hosts bindings
+CRBS=$(printf -- '---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: %s\nsubjects:\n- kind: Group\n  name: byoh:hosts\n' \
+  byoh-secret-reader-clusterrole-binding byoh-byohost-editor-clusterrole-binding; printf -- '---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: byoh-manager-rolebinding\n')
+mkbyoh "$T/bb8" "$T/bl8" "$T/b8.env" "" "" "" "$CRBS"
+good_images; echo hardened > "$FAKE_STATE/hardened"
+OK_LAB_BYOH_BUNDLE=$T/bb8 OK_LAB_BYOH_LOCK=$T/bl8 ku up "$T/b8.env" --byoh > "$T/o" 2>&1
+grep -q "kubectl .*apply --server-side -f $T/work/byoh-apply.yaml" "$FAKE_LOG" && ! grep -qE "name: byoh-(secret-reader|byohost-editor)-clusterrole-binding$" "$T/work/byoh-apply.yaml" &&
+  grep -q "name: byoh-manager-rolebinding" "$T/work/byoh-apply.yaml" && grep -q "name: byoh-controller-manager" "$T/work/byoh-apply.yaml" &&
+  grep -q "hardened cluster: applying the BYOH manifest without the broad byoh:hosts bindings" "$T/o" && [ "$(st)" = byoh ] &&
+  ok "hardened cluster: --byoh applies the verified manifest minus exactly the two broad host bindings (everything else kept)" || { ko "hardened apply"; cat "$T/o"; }
+sed -i.o -e '/^STEP=byoh$/d' -e '/^BYOH_PROVENANCE=/d' "$T/work/bootstrap.state"; rm -f "$T/work/bootstrap.state.o"; good_images; touch "$FAKE_STATE/broad_present"
+OK_LAB_BYOH_BUNDLE=$T/bb8 OK_LAB_BYOH_LOCK=$T/bl8 ku up "$T/b8.env" --byoh > "$T/o" 2>&1 && ko "broad binding on a hardened cluster accepted" ||
+  { grep -q "hardened cluster: broad binding byoh-secret-reader-clusterrole-binding is present" "$T/o" && [ "$(st)" = capi ] &&
+    ok "hardened cluster: a broad binding still present after the apply stops the run at step capi" || { ko "hardened broad present"; cat "$T/o"; }; }
+rm -f "$FAKE_STATE/broad_present"; good_images
+ku up "$T/byoh.env" --byoh > "$T/o" 2>&1 && ko "hardened cluster with an unexpected manifest accepted" ||
+  { grep -q "does not hold exactly the two broad host bindings" "$T/o" && ! grep -q "kubectl .*apply --server-side" "$FAKE_LOG" &&
+    ok "hardened cluster: a manifest without exactly the two broad bindings is refused before any apply" || { ko "hardened filter count"; cat "$T/o"; }; }
+# fail-closed marker read (Gate B10.2c): read errors and unexpected states stop before any manifest apply
+mk_fail() {   # mk_fail NAME MESSAGE: refused before the apply, nothing advanced
+  OK_LAB_BYOH_BUNDLE=$T/bb8 OK_LAB_BYOH_LOCK=$T/bl8 ku up "$T/b8.env" --byoh > "$T/o" 2>&1 && ko "$1 accepted" ||
+    { grep -q -- "$2" "$T/o" && ! grep -q "kubectl .*apply --server-side" "$FAKE_LOG" && [ "$(st)" = capi ] &&
+      ! grep -q '^BYOH_PROVENANCE' "$T/work/bootstrap.state" &&
+      ok "marker: $1 stops before any manifest apply (broad bindings never applied, step stays capi)" || { ko "marker $1"; cat "$T/o"; }; }
+}
+good_images; rm -f "$FAKE_STATE/hardened"; touch "$FAKE_STATE/marker_error"
+mk_fail "an API/TLS/authorization error reading the marker" "cannot read the BYOH RBAC hardening marker"
+rm -f "$FAKE_STATE/marker_error"; echo relaxed > "$FAKE_STATE/hardened"
+mk_fail "an unexpected marker state" "unexpected state 'relaxed'"
+: > "$FAKE_STATE/hardened"
+mk_fail "a marker without a state" "unexpected state ''"
+rm -f "$FAKE_STATE/hardened"; good_images
+rm -f "$FAKE_STATE/hardened"; good_images
+good_images; CAPI_STATE=$(grep -c '^CLUSTERCTL_PROVENANCE=VERIFIED' "$T/work/bootstrap.state")
+ku up "$T/byoh.env" --byoh > "$T/o" 2>&1 && [ "$(st)" = byoh ] &&
+  grep -qE "^BYOH_PROVENANCE=VERIFIED\|build=REPRODUCED\|lock=$(shasum -a 256 "$T/byoh.lock" | cut -d' ' -f1)\|source=$BC\|utc=[0-9TZ]+$" "$T/work/bootstrap.state" &&
+  grep -q "docker exec ok-lab-mgmt-control-plane crictl pull $BREF@$BA" "$FAKE_LOG" && grep -q "rollout status deployment/byoh-controller-manager" "$FAKE_LOG" &&
+  grep -q "wait --for=condition=Ready certificate/byoh-serving-cert" "$FAKE_LOG" && grep -q "all 1 BYOH containers run the verified image" "$T/o" &&
+  ok "resume after the fixes: preload by digest, apply, rollout, certificate, CA bundles, runtime image; then VERIFIED (REPRODUCED) and step byoh" || { ko "byoh verified"; cat "$T/o"; }
+grep -q "CAPI bundle matches lock" "$T/o" && ! grep -q "clusterctl .*init" "$FAKE_LOG" && [ "$(grep -c '^CLUSTERCTL_PROVENANCE=VERIFIED' "$T/work/bootstrap.state")" = "$CAPI_STATE" ] &&
+  [ "$(sort -u "$FAKE_STATE/providers" | wc -l | tr -d ' ')" = 3 ] &&
+  ok "existing CAPI state preserved: bundle re-checked, no clusterctl init, providers and CAPI provenance record unchanged" || { ko "capi preserved"; cat "$T/o"; }
+ku up "$T/byoh.env" --byoh > "$T/o" 2>&1 && grep -q "already installed (step byoh)" "$T/o" && ! grep -q "kubectl .*apply" "$FAKE_LOG" &&
+  ok "a re-run at step byoh changes nothing" || { ko "byoh idempotent"; cat "$T/o"; }
+ku kind "$T/byoh.env" --byoh > "$T/o" 2>&1 && ko "kind only with --byoh accepted" || ok "kind only refuses --byoh"
+sed -i.o -e '/^STEP=byoh$/d' -e '/^BYOH_PROVENANCE=/d' "$T/work/bootstrap.state"; rm -f "$T/work/bootstrap.state.o"   # back to step capi
+good_images; echo "$BCF $BREF@$BA" > "$FAKE_STATE/pods.byoh-system"
+ku up "$T/byoh.env" --byoh > "$T/o" 2>&1 && [ "$(st)" = byoh ] && grep -q '^BYOH_PROVENANCE=VERIFIED|build=REPRODUCED' "$T/work/bootstrap.state" &&
+  grep -q "all 1 BYOH containers run the verified image" "$T/o" &&
+  ok "BYOH runtime: containerd's untagged form (status.image = locked config, imageID = pinned digest) is accepted -> VERIFIED, step byoh" || { ko "config form"; cat "$T/o"; }
+# another controller lock at step byoh (rollout step B1: a newer controller; recovery: the previous one)
+mkbyoh "$T/bbu" "$T/blu" "$T/bu.env"; echo "# another revision" >> "$T/blu"; US=$(shasum -a 256 "$T/blu" | cut -d' ' -f1)
+printf 'LOCK_SHA256=%s\nBYOH_BUILD_PROVENANCE=REPRODUCED\n' "$US" > "$T/bbu/PROVENANCE.txt"
+sed "s/^BYOH_LOCK_SHA256=.*/BYOH_LOCK_SHA256=$US/" "$T/bu.env" > "$T/bu2.env"
+OLD=$(sed -n 's/^BYOH_LOCK_SHA256=//p' "$T/byoh.env"); good_images; touch "$FAKE_STATE/byoh_rollout_fail"
+OK_LAB_BYOH_BUNDLE=$T/bbu OK_LAB_BYOH_LOCK=$T/blu ku up "$T/bu2.env" --byoh > "$T/o" 2>&1 && ko "failed controller update reported success" ||
+  { grep -q "installing the pinned one" "$T/o" && [ "$(st)" = byoh ] && [ "$(grep '^BYOH_PROVENANCE=' "$T/work/bootstrap.state" | tail -1 | sed 's/.*|lock=\([0-9a-f]*\)|.*/\1/')" = "$OLD" ] &&
+    ok "controller update: a failed rollout keeps the record of the installed lock (the same command resumes)" || { ko "update fail"; cat "$T/o"; }; }
+rm -f "$FAKE_STATE/byoh_rollout_fail"
+OK_LAB_BYOH_BUNDLE=$T/bbu OK_LAB_BYOH_LOCK=$T/blu ku up "$T/bu2.env" --byoh > "$T/o" 2>&1 && grep -q "installed from lock $OLD, TOOLS_ENV pins $US" "$T/o" &&
+  grep -q "crictl pull $BREF@$BA" "$FAKE_LOG" && grep -q "kubectl .*apply --server-side -f $T/bbu/manifest/byoh-components.yaml" "$FAKE_LOG" &&
+  [ "$(grep '^BYOH_PROVENANCE=' "$T/work/bootstrap.state" | tail -1 | sed 's/.*|lock=\([0-9a-f]*\)|.*/\1/')" = "$US" ] && [ "$(st)" = byoh ] &&
+  ok "controller update: another pinned lock at step byoh runs the verified install again (preload, apply, rollout, runtime image) and records it" || { ko "update"; cat "$T/o" "$FAKE_LOG"; }
+OK_LAB_BYOH_BUNDLE=$T/bbu OK_LAB_BYOH_LOCK=$T/blu ku up "$T/bu2.env" --byoh > "$T/o" 2>&1 && grep -q "already installed (step byoh)" "$T/o" && ! grep -q "kubectl .*apply" "$FAKE_LOG" &&
+  ok "controller update: a re-run with the installed lock changes nothing" || { ko "update idempotent"; cat "$T/o"; }
+ku up "$T/byoh.env" --byoh > "$T/o" 2>&1 && grep -q "installed from lock $US, TOOLS_ENV pins $OLD" "$T/o" &&
+  [ "$(grep '^BYOH_PROVENANCE=' "$T/work/bootstrap.state" | tail -1 | sed 's/.*|lock=\([0-9a-f]*\)|.*/\1/')" = "$OLD" ] &&
+  ok "controller recovery: pinning the previous lock installs the previous controller the same way" || { ko "recovery"; cat "$T/o"; }
+good_images
+
+
+ku reset > "$T/o" 2>&1 && ko "reset without confirmation" || ok "M8 reset needs a confirmation"
+ku reset --confirm other > "$T/o" 2>&1 && ko "reset with a wrong name" || ok "M8 reset refuses a name other than the cluster it created"
+ku reset --confirm ok-lab-mgmt > "$T/o" 2>&1 && grep -q "kind delete cluster --name ok-lab-mgmt" "$FAKE_LOG" && [ ! -e "$T/work/bootstrap.state" ] &&
+  ls "$T/work"/mgmt.kubeconfig.reset-* > /dev/null 2>&1 && ok "M8 reset deletes only its own cluster and keeps the old kubeconfig aside" || { ko "reset"; cat "$T/o"; }
+
+echo ok-lab-mgmt >> "$FAKE_STATE/clusters"
+ku up "$T/tools.env" > "$T/o" 2>&1 && ko "foreign cluster adopted" ||
+  { grep -q "was not created by this bootstrap" "$T/o" && ! grep -qE "kind (create|delete)|clusterctl" "$FAKE_LOG" && ok "M8 a cluster this bootstrap did not create is never touched" || { ko "foreign"; cat "$T/o"; }; }
+ku reset --confirm ok-lab-mgmt > "$T/o" 2>&1 && ko "reset of a foreign cluster" || { ! grep -q "kind delete" "$FAKE_LOG" && ok "M8 reset refuses a cluster without bootstrap state" || ko "foreign reset"; }
+: > "$FAKE_STATE/clusters"; mkdir -p "$T/work"; printf 'CLUSTER=ok-lab-mgmt\nSTEP=capi\n' > "$T/work/bootstrap.state"
+ku up "$T/tools.env" > "$T/o" 2>&1 && ko "vanished cluster ignored" || { grep -q "bootstrap-reset" "$T/o" && ok "M8 a recorded but vanished cluster requires an explicit reset" || { ko "vanished"; cat "$T/o"; }; }
+
+echo "RESULT: $PASS passed, $FAIL failed"
+[ "$FAIL" = 0 ]

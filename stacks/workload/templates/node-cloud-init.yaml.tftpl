@@ -1,0 +1,12 @@
+#cloud-config
+# Private workload VM, first boot. No secrets. Installs nothing: Kubernetes comes later from the BYOH installer.
+write_files:
+  - path: /etc/ok-lab/node.env
+    permissions: "0644"
+    content: ${jsonencode(node_env)}
+  - path: /usr/local/sbin/ok-lab-node-net
+    permissions: "0755"
+    encoding: b64
+    content: ${base64encode(node_script)}
+runcmd:
+  - [/usr/local/sbin/ok-lab-node-net, install]

@@ -1,0 +1,27 @@
+# BYOH controller lock for the committed source openkubes/ok-baremetal-byoh@28fd408 (main after #28, #29, #30: ByoHost
+# in-place upgrade API and webhook; data only, never evaluated). Built and verified on the Mac by lib/byoh_bundle.py;
+# the gateway (kind-up.sh --byoh) re-checks the bundle, the image in the kind node and the running pod. tools.env still
+# pins byoh-15b668d.lock: switching it is the approved B1 rollout step. Gate B10.24.
+#
+#   meta   KEY VALUE
+#   base   NAME REF DIGEST                                        BuildKit build inputs (index digests)
+#   image  REF INDEX_DIGEST AMD64_DIGEST CONFIG_DIGEST POLICY     the CI-published controller image (GHCR, unsigned)
+#   binary PATH SHA256                                            /manager in the linux/amd64 image
+#   file   PATH SHA256                                            the rendered components manifest in the bundle
+#
+# build_provenance REPRODUCED: the manager rebuilt independently from 'git archive <source_commit>' in the locked golang
+# image (native arm64 build host, cross-compiled for linux/amd64; CI built on amd64) is bit-identical to the published
+# one. The image itself carries no signature; its BuildKit provenance is unsigned and only checked for consistency.
+meta source_repo openkubes/ok-baremetal-byoh
+meta source_commit 28fd408738b6b563080930fbe0d5bb3765456e42
+meta source_tree d1fb0988cc0c80762ec0feb5fcabe23c80afd830
+meta build_provenance REPRODUCED
+meta manual_csr_approval enable
+meta namespace byoh-system
+
+base golang docker.io/library/golang:1.26.10 sha256:cfa27959837144bf4649802ba38e59daffd0dd2a7994aa83daaf113285b0f551
+base distroless gcr.io/distroless/static:nonroot sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+
+image ghcr.io/openkubes/byoh-controller:git-28fd408738b6 sha256:60dfa2fa136a548379b020b852cba735561d1567db91ceabbbdeca20cc0d76cf sha256:a8ab6bea5a7358c7c74ad0ec70c57aeed7ce0c33137a9e35d794458d4b4f22ef sha256:91ad9f4add702dd0fdbb838013b1daa71684ab22428e0184a03eacc40ef34007 reproduced
+binary /manager ac22a0f1d26361cdf441eb47086469646a9acb4f87ccd84ef51775a4b3bfb88b
+file manifest/byoh-components.yaml 0beee7bfed87dc116a234c0e46d8512829cb078ee56423d141a89e96eeea11a8

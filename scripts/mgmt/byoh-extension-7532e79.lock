@@ -1,0 +1,23 @@
+# BYOH in-place extension (CAPI Runtime Extension: CanUpdateMachine, CanUpdateMachineSet, UpdateMachine; B6) lock for the
+# committed source openkubes/ok-baremetal-byoh@7532e79 (data only, never evaluated). This revision holds the fix of PR #36:
+# CanUpdateMachineSet gets the infrastructure template kind (ByoMachineTemplate), and the 14f549d extension declined every
+# MachineSet of ByoMachines, so Cluster API fell back to deleting a worker Machine on ha1 (denied by the guard). It
+# supersedes byoh-extension-14f549d.lock.
+#
+#   meta   KEY VALUE
+#   base   NAME REF DIGEST                                        BuildKit build inputs (index digests, from provenance)
+#   image  REF INDEX_DIGEST AMD64_DIGEST CONFIG_DIGEST POLICY     the CI-published image (GHCR, unsigned)
+#   binary PATH SHA256                                            /inplace-extension in the linux/amd64 image
+#
+# build_provenance REPRODUCED is the claim that lib/inplace_bundle.py build proves on every build (see
+# byoh-guard-4fa332e.lock for the procedure). No signature.
+meta source_repo openkubes/ok-baremetal-byoh
+meta source_commit 7532e79886e15c06fe867d8d6b8b1a958e4e8f13
+meta source_tree 6b364c4696ddb7eb4130c0f74f7e2d7e86267e77
+meta build_provenance REPRODUCED
+
+base golang docker.io/library/golang:1.26.10 sha256:cfa27959837144bf4649802ba38e59daffd0dd2a7994aa83daaf113285b0f551
+base distroless gcr.io/distroless/static:nonroot sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+
+image ghcr.io/openkubes/inplace-extension:git-7532e79886e1 sha256:588c6401d7dbe0531c6c915db35829e1cabd9ccbe66a2b8bc55fb952b39286c9 sha256:5f2cc8e9507e168360e5ef86311ce134db115fe03da01136409e5e954aa978d6 sha256:7c5b7f3fc325317e72ac74b50b5ec3d043322c86f704a2b144eb69d320529d8c reproduced
+binary /inplace-extension e817f836bb93ca5d4b700c26970504687fac2dbe400d13e3567d8b36770cd175

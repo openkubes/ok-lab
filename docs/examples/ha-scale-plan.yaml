@@ -1,0 +1,8 @@
+# Apply each phase after verifying the previous phase is healthy.
+phases:
+  - controlPlaneReplicas: 1
+    workerReplicas: 0
+  - controlPlaneReplicas: 3
+    workerReplicas: 0
+  - controlPlaneReplicas: 3
+    workerReplicas: 2

@@ -1,0 +1,15 @@
+# EXPERIMENTAL: Cilium 1.21.0-pre.4 (pre-release) for the in-place upgrade of ha1 (Gate B10.24; data only, never
+# evaluated). Applied on top of clusters/ha1/cni/cilium-values.yaml (unchanged, verified with 1.20.5); see
+# scripts/mgmt/cilium-1.21.0-pre.4.lock and docs/cilium-upgrade.md. These pins keep the running 1.20.5 datapath:
+# `helm template` cannot see the installed release, so without them it would apply the 1.21 defaults for new
+# deployments (BPF masquerading, BPF host routing).
+# upgradeCompatibility keeps the 1.20 defaults for every value not named here.
+upgradeCompatibility: "1.20"
+bpf:
+  # live: "Masquerading: IPTables", "Host: Legacy" (cilium-dbg status, B10.24-prep)
+  masquerade: false
+  hostLegacyRouting: true
+# One agent at a time on the five nodes (chart default 2 = 40 % of ha1).
+updateStrategy:
+  rollingUpdate:
+    maxUnavailable: 1

@@ -1,0 +1,23 @@
+# BYOH in-place extension (CAPI Runtime Extension: CanUpdateMachine, CanUpdateMachineSet, UpdateMachine; B6) lock for the
+# committed source openkubes/ok-baremetal-byoh@7cac257 (data only, never evaluated). The extension did not change since
+# 7532e79: /inplace-extension has the same sha256 as in byoh-extension-7532e79.lock. It is locked at the revision of the
+# guard, because lib/inplace_bundle.py renders config/inplace for both from one reviewed commit. On ha1 the extension
+# keeps running the 7532e79 image; only the step 'guard' is applied from this revision.
+#
+#   meta   KEY VALUE
+#   base   NAME REF DIGEST                                        BuildKit build inputs (index digests, from provenance)
+#   image  REF INDEX_DIGEST AMD64_DIGEST CONFIG_DIGEST POLICY     the CI-published image (GHCR, unsigned)
+#   binary PATH SHA256                                            /inplace-extension in the linux/amd64 image
+#
+# build_provenance REPRODUCED is the claim that lib/inplace_bundle.py build proves on every build (see
+# byoh-guard-4fa332e.lock for the procedure). No signature.
+meta source_repo openkubes/ok-baremetal-byoh
+meta source_commit 7cac257ab5ec382d7f6a1d2cce8d5763794e7f95
+meta source_tree d2e379fd67fe22e15f2c9842cdb14254262e6b93
+meta build_provenance REPRODUCED
+
+base golang docker.io/library/golang:1.26.10 sha256:cfa27959837144bf4649802ba38e59daffd0dd2a7994aa83daaf113285b0f551
+base distroless gcr.io/distroless/static:nonroot sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+
+image ghcr.io/openkubes/inplace-extension:git-7cac257ab5ec sha256:46ff0c72c90d21275331a48bfa5f5edda2341c7803e8d9bd5cf48f5b95724115 sha256:316305d17da200cb98cddd22ecdd6add2c68dc98cd31b489b6443036fbf8e04f sha256:f7e0fa34496b5ae695d5240d093f20aaf23762409398b9d0487d1549fd6cd2c3 reproduced
+binary /inplace-extension e817f836bb93ca5d4b700c26970504687fac2dbe400d13e3567d8b36770cd175

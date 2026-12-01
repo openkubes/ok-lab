@@ -1,0 +1,16 @@
+# Cilium as part of the bootstrap: the ClusterResourceSet applies the ConfigMap ha1-cilium (generated from
+# clusters/ha1/cni/cilium.yaml, scripts/mgmt/cilium-1.20.5.lock) once to every Cluster labelled
+# ok-lab.kubernauts.io/cni=cilium, as soon as its first control plane answers: no node joins before the CNI exists.
+apiVersion: addons.cluster.x-k8s.io/v1beta2
+kind: ClusterResourceSet
+metadata:
+  name: ha1-cilium
+  namespace: ha1
+spec:
+  strategy: ApplyOnce
+  clusterSelector:
+    matchLabels:
+      ok-lab.kubernauts.io/cni: cilium
+  resources:
+    - kind: ConfigMap
+      name: ha1-cilium

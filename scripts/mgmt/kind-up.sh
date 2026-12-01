@@ -1,0 +1,571 @@
+#!/usr/bin/env bash
+# Management kind cluster with Cluster API (runs ON the gateway VM as root; pushed by scripts/mgmt/remote.sh bootstrap).
+#
+#   kind-up.sh up TOOLS_ENV [--clusterctl-exception REF RECORD_SHA256 EXPIRES] [--byoh]
+#   kind-up.sh kind TOOLS_ENV                     kind only: kind + kubectl, the cluster, stops at step 'kind'; never
+#                                                 downloads or runs clusterctl ('up' later continues with CAPI)
+#   kind-up.sh clusterctl-config TOOLS_ENV        check the CAPI bundle and write the isolated clusterctl configuration
+#                                                 only (no cluster access; used by the offline tests)
+#   kind-up.sh status
+#   kind-up.sh reset --confirm ok-lab-mgmt        delete the cluster THIS script created (bootstrap.state), to start over
+#
+# 'up' runs these steps and records each completed one in $WORK/bootstrap.state, so an interrupted run resumes from
+# the last completed step instead of failing on the existing cluster (M8):
+#   tools  kind, kubectl from pinned versions with verified sha256 (TOOLS_ENV); clusterctl from the CAPI bundle
+#   kind   cluster '$KIND_CLUSTER_NAME' from the digest-pinned node image, API published only on the gateway's private
+#          IP (Private Network + WireGuard), kubelet memory eviction and reserve from TOOLS_ENV
+#   capi   CAPI core + kubeadm bootstrap/control-plane providers (a resumed run installs only the missing ones)
+#   byoh   (--byoh, Gate B9.2) the BYOH controller from the verified BYOH bundle that remote.sh pushed
+#          ($WORK/byoh-bundle, lock $WORK/byoh.lock = BYOH_LOCK_SHA256): build provenance REPRODUCED, the manifest with
+#          its locked sha256, the image pinned by its linux/amd64 digest and MANUAL_CSR_APPROVAL=enable. The image is
+#          pulled into the kind node by that digest (id = locked config), the manifest applied server-side; then the
+#          rollout, the serving certificate, the webhook/conversion CA bundles and the running image are verified. Only
+#          then BYOH_PROVENANCE=VERIFIED|build=REPRODUCED and STEP=byoh. A failed check leaves STEP=capi; the same
+#          command resumes (server-side apply is idempotent). Nothing else, no hosts, no BYOH RBAC changes.
+#          At step byoh a lock other than the one of the last BYOH_PROVENANCE record (TOOLS_ENV pins a newer or, for
+#          recovery, the previous controller) runs the same verified install again and records it; the same lock
+#          changes nothing. A failed check leaves the old record: the same command resumes.
+# Preconditions checked before anything is downloaded: amd64, Docker running, inotify limits of 'ok-lab-gw setup'.
+# clusterctl release gate (TOOLS_ENV CLUSTERCTL_SOURCE):
+#   bundle  (H1 resolved, Gate B7.2) the offline bundle that remote.sh pushed ($WORK/capi-bundle) must hold exactly the
+#           artifacts of the pushed lock ($WORK/capi.lock, sha256 = CAPI_LOCK_SHA256) before anything is created.
+#           clusterctl comes from the bundle; 'init' runs with an empty environment, its own HOME/XDG config (no
+#           overrides), a file:// provider repository and a dead proxy, so it cannot download anything. Every locked
+#           image is pulled into the kind node by its linux/amd64 digest and tagged (pods use IfNotPresent). After the
+#           rollout every CAPI/cert-manager container must run a locked image with its verified digest; only then is
+#           CLUSTERCTL_PROVENANCE=VERIFIED recorded in bootstrap.state (with build provenance ATTESTED). VERIFIED is a
+#           result, never a TOOLS_ENV input; an exception is refused.
+#   github  the old GitHub download, CLUSTERCTL_PROVENANCE=UNVERIFIED: only for one invocation with
+#           --clusterctl-exception (reference, sha256 and expiry of the exception record that remote.sh validated on
+#           the operator's Mac), recorded in bootstrap.state before clusterctl is touched; a record that changed under
+#           the same reference is refused. Nothing is inherited from the environment.
+# 'kind' needs neither and leaves the gate as it is.
+# Every run (new cluster or resume, any recorded step) ends with 'ok-lab-gw ready': if only the lab firewall is out of
+# place (Docker re-orders FORWARD when it creates the kind network), ok-lab-gw-net is restarted once; success only on
+# READY=yes. The restart rebuilds the same rules fail-open; established WireGuard/SSH sessions keep running.
+# A cluster that this script did not create is never touched. No pivot, no 'clusterctl move', no workload objects.
+set -Eeuo pipefail
+umask 022
+GW_ENV=${OK_LAB_GW_ENV:-/etc/ok-lab/gw.env}
+WORK=${OK_LAB_WORK:-/root/ok-lab}
+BIN_DIR=${OK_LAB_BIN_DIR:-/usr/local/bin}
+STATE=$WORK/bootstrap.state
+KUBECONFIG_FILE=$WORK/mgmt.kubeconfig
+GW_TOOL=${OK_LAB_GW_TOOL:-/usr/local/sbin/ok-lab-gw}
+CAPI_BUNDLE=${OK_LAB_CAPI_BUNDLE:-$WORK/capi-bundle}
+CAPI_LOCK_FILE=${OK_LAB_CAPI_LOCK:-$WORK/capi.lock}
+CC_HOME=$WORK/clusterctl
+BYOH_BUNDLE=${OK_LAB_BYOH_BUNDLE:-$WORK/byoh-bundle}
+BYOH_LOCK_FILE=${OK_LAB_BYOH_LOCK:-$WORK/byoh.lock}
+BYOH_MANIFEST=manifest/byoh-components.yaml
+CAPI_NAMESPACES="capi-system capi-kubeadm-bootstrap-system capi-kubeadm-control-plane-system cert-manager"
+stop() { echo "STOP: $*" >&2; exit 1; }
+log() { echo "kind-up: $*"; }
+
+load_env() {   # KEY=VALUE data only, nothing evaluated (M7)
+  local line k v
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|'#'*) continue ;; esac
+    [[ "$line" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || stop "$1: malformed line"
+    k=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}
+    if [[ "$v" =~ ^\"(.*)\"$ ]]; then v=${BASH_REMATCH[1]}; fi
+    [[ "$v" =~ ^[A-Za-z0-9.:/|=+_@\ -]*$ ]] || stop "$1: $k contains unexpected characters"
+    printf -v "$k" '%s' "$v"
+  done < "$1"
+}
+state_get() { [ -f "$STATE" ] || return 0; sed -n "s/^$1=//p" "$STATE" | tail -1; }
+state_set() { install -d -m 700 "$WORK"; echo "$1=$2" >> "$STATE"; chmod 600 "$STATE"; }
+cluster_exists() { kind get clusters 2>/dev/null | grep -Fxq "$KIND_CLUSTER_NAME"; }
+CAPI_PROVIDERS="cluster-api bootstrap-kubeadm control-plane-kubeadm"
+installed_providers() { kubectl --kubeconfig "$KUBECONFIG_FILE" get providers.clusterctl.cluster.x-k8s.io -A -o name 2>/dev/null | sed 's|.*/||'; }
+api_published_privately() {   # the node's API port must be published on exactly <private IP>:<kind port>, nowhere else
+  [ "$(docker port "$KIND_CLUSTER_NAME-control-plane" 6443/tcp 2>/dev/null)" = "$GATEWAY_PRIVATE_IP:$KIND_API_PORT" ]
+}
+
+gw_ready_ok() { "$GW_TOOL" ready > "$WORK/gw-ready.txt" 2>&1 && grep -qx 'READY=yes' "$WORK/gw-ready.txt"; }
+ensure_gateway_ready() {   # READY=yes, or restart ok-lab-gw-net once when the lab firewall is the only failing check
+  [ -x "$GW_TOOL" ] || stop "$GW_TOOL not found: run remote.sh reconfigure first"
+  if gw_ready_ok; then log "gateway READY (lab firewall in place)"; return; fi
+  grep '^FAIL' "$WORK/gw-ready.txt" | sed 's/^/  /' >&2 || true
+  if ! { [ "$(grep -c '^FAIL' "$WORK/gw-ready.txt")" = 1 ] && grep -q '^FAIL firewall chains' "$WORK/gw-ready.txt"; }; then
+    stop "gateway not READY (see FAIL lines); nothing was restarted"
+  fi
+  log "lab firewall not in the expected state (e.g. Docker re-ordered FORWARD): restarting ok-lab-gw-net"
+  systemctl restart ok-lab-gw-net || stop "restarting ok-lab-gw-net failed; fix it and re-run the same bootstrap command"
+  gw_ready_ok || { grep '^FAIL' "$WORK/gw-ready.txt" | sed 's/^/  /' >&2 || true; stop "gateway still not READY after restarting ok-lab-gw-net"; }
+  log "gateway READY after restoring the lab firewall"
+}
+
+install_tool() {   # install_tool NAME URL SHA256
+  local name=$1 url=$2 want=$3 tmp
+  [[ "$want" =~ ^[0-9a-f]{64}$ ]] || stop "no sha256 pin for $name"
+  if [ -x "$BIN_DIR/$name" ] && [ "$(sha256sum "$BIN_DIR/$name" | cut -d' ' -f1)" = "$want" ]; then log "$name already pinned"; return; fi
+  tmp=$(mktemp)
+  curl -fsSL --retry 3 -o "$tmp" "$url"
+  [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$want" ] || { rm -f "$tmp"; stop "$name sha256 mismatch ($url)"; }
+  install -m 0755 "$tmp" "$BIN_DIR/$name"; rm -f "$tmp"; log "$name installed ($url)"
+}
+
+# ---- CAPI bundle (CLUSTERCTL_SOURCE=bundle) ---------------------------------------------------------------------------
+records() { awk -v k="$2" '$1 == k { $1 = ""; sub(/^ /, ""); print }' "$1"; }   # records FILE KIND
+lock_records() { records "$CAPI_LOCK_FILE" "$1"; }
+lock_meta() { lock_records meta | awk -v k="$1" '$1 == k { print $2 }'; }
+bundle_gate() {   # TOOLS_ENV classification: the bundle is ATTESTED; VERIFIED is only ever a recorded result
+  [ -z "${CLUSTERCTL_PROVENANCE:-}" ] ||
+    stop "CLUSTERCTL_SOURCE=bundle: remove CLUSTERCTL_PROVENANCE from TOOLS_ENV (VERIFIED is recorded by kind-up after the bundle and runtime image checks)"
+  [ "${CLUSTERCTL_BUILD_PROVENANCE:-}" = ATTESTED ] ||
+    stop "CLUSTERCTL_BUILD_PROVENANCE must be ATTESTED (REPRODUCED needs independent rebuild evidence and is not supported)"
+  [[ "${CAPI_LOCK_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || stop "TOOLS_ENV must pin CAPI_LOCK_SHA256"
+}
+bundle_check() {   # the pushed lock is the one TOOLS_ENV pins; the bundle holds exactly its artifacts with their sha256
+  local path sum found
+  [ -f "$CAPI_LOCK_FILE" ] && [ ! -L "$CAPI_LOCK_FILE" ] || stop "CAPI lock $CAPI_LOCK_FILE missing: push it with remote.sh bootstrap"
+  [ "$(sha256sum "$CAPI_LOCK_FILE" | cut -d' ' -f1)" = "$CAPI_LOCK_SHA256" ] || stop "CAPI lock does not match CAPI_LOCK_SHA256 of TOOLS_ENV"
+  [ "$(lock_meta build_provenance)" = ATTESTED ] || stop "CAPI lock: build_provenance must be ATTESTED"
+  [ "$(lock_meta capi_version)" = "$CAPI_VERSION" ] && [ "$CLUSTERCTL_VERSION" = "$CAPI_VERSION" ] ||
+    stop "CAPI lock, CAPI_VERSION and CLUSTERCTL_VERSION disagree"
+  [ -d "$CAPI_BUNDLE" ] && [ ! -L "$CAPI_BUNDLE" ] || stop "CAPI bundle $CAPI_BUNDLE missing: build it (lib/capi_bundle.py) and push it with remote.sh bootstrap"
+  [ -z "$(find "$CAPI_BUNDLE" -type l)" ] || stop "CAPI bundle contains symlinks"
+  found=$(cd "$CAPI_BUNDLE" && find . -type f | sed 's|^\./||' | sort)
+  [ "$found" = "$( { lock_records binary; lock_records file; } | awk '{ print $1 } END { print "PROVENANCE.txt"; print "SHA256SUMS" }' | sort)" ] ||
+    stop "CAPI bundle incomplete or with unexpected files (rebuild it from the lock)"
+  while read -r path sum _; do
+    [[ "$path" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] && [[ "$path" != *..* ]] || stop "CAPI lock: unsafe path $path"
+    [ "$(sha256sum "$CAPI_BUNDLE/$path" | cut -d' ' -f1)" = "$sum" ] || stop "CAPI bundle: $path does not match the locked sha256"
+  done < <(lock_records binary; lock_records file)
+  { grep -qx "LOCK_SHA256=$CAPI_LOCK_SHA256" "$CAPI_BUNDLE/PROVENANCE.txt" && grep -qx 'CLUSTERCTL_BUILD_PROVENANCE=ATTESTED' "$CAPI_BUNDLE/PROVENANCE.txt"; } ||
+    stop "CAPI bundle provenance record does not name this lock with build provenance ATTESTED"
+  log "CAPI bundle matches lock $CAPI_LOCK_SHA256 ($(lock_records image | wc -l | tr -d ' ') images; build provenance ATTESTED)"
+}
+clusterctl_config() {   # isolated HOME and XDG config with only the local provider repository: no overrides, no defaults
+  local cm; cm=$(lock_meta cert_manager_version)
+  rm -rf "$CC_HOME"; install -d -m 700 "$CC_HOME" "$CC_HOME/.config"
+  cat > "$CC_HOME/clusterctl.yaml" <<EOF
+providers:
+  - name: cluster-api
+    type: CoreProvider
+    url: file://$CAPI_BUNDLE/repo/cluster-api/$CAPI_VERSION/core-components.yaml
+  - name: kubeadm
+    type: BootstrapProvider
+    url: file://$CAPI_BUNDLE/repo/bootstrap-kubeadm/$CAPI_VERSION/bootstrap-components.yaml
+  - name: kubeadm
+    type: ControlPlaneProvider
+    url: file://$CAPI_BUNDLE/repo/control-plane-kubeadm/$CAPI_VERSION/control-plane-components.yaml
+cert-manager:
+  url: file://$CAPI_BUNDLE/repo/cert-manager/$cm/cert-manager.yaml
+  version: $cm
+CLUSTERCTL_DISABLE_VERSIONCHECK: "true"
+EOF
+}
+clusterctl_offline() {   # nothing inherited (variables, tokens, overrides); any download attempt hits a dead proxy
+  local dead=http://127.0.0.1:9
+  env -i PATH="$BIN_DIR:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin" HOME="$CC_HOME" XDG_CONFIG_HOME="$CC_HOME/.config" \
+    HTTPS_PROXY=$dead HTTP_PROXY=$dead https_proxy=$dead http_proxy=$dead NO_PROXY="$GATEWAY_PRIVATE_IP" no_proxy="$GATEWAY_PRIVATE_IP" \
+    GOPROXY=off clusterctl --config "$CC_HOME/clusterctl.yaml" "$@"
+}
+preload_images() {   # every locked image by its linux/amd64 digest, tagged in the kind node; the pods use IfNotPresent
+  local node=$KIND_CLUSTER_NAME-control-plane ref amd64 config id
+  while read -r ref _ amd64 config _; do
+    docker exec "$node" crictl pull "${ref%:*}@$amd64" > /dev/null
+    docker exec "$node" ctr -n k8s.io images tag --force "${ref%:*}@$amd64" "$ref" > /dev/null
+    id=$(docker exec "$node" crictl inspecti -o go-template --template '{{.status.id}}' "$ref")
+    [ "$id" = "$config" ] || stop "kind node image $ref has id $id, not the verified config $config"
+  done < <(lock_records image)
+  log "images: every locked image preloaded into $node by its linux/amd64 digest"
+}
+pods_settled() {   # pods_settled NAMESPACE: no pod of the namespace is terminating any more
+  # 'rollout status' returns while the pod of the previous ReplicaSet is still terminating; that pod specifies and runs
+  # the previous image and would fail the runtime checks although the rollout is correct (seen at the BYOH controller
+  # update of ha1: the first run stopped, the second one verified).
+  local ns=$1 _
+  for _ in $(seq "${OK_LAB_SETTLE_TRIES:-60}"); do
+    [ -n "$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$ns" get pods -o jsonpath='{range .items[*]}{.metadata.deletionTimestamp}{end}')" ] || return 0
+    sleep "${OK_LAB_SETTLE_SLEEP:-2}"
+  done
+  stop "a pod in $ns is still terminating: nothing is retried; run the step again when it is gone"
+}
+runtime_images_ok() {   # every CAPI/cert-manager container runs a locked image with its verified digest
+  local ns img id rec n=0
+  for ns in $CAPI_NAMESPACES; do
+    pods_settled "$ns"
+    kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$ns" get pods \
+      -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.image}{" "}{.imageID}{"\n"}{end}{end}' > "$WORK/runtime-images.txt"
+    [ -s "$WORK/runtime-images.txt" ] || stop "runtime: no containers in namespace $ns"
+    while read -r img id; do
+      rec=$(lock_records image | awk -v r="$img" '$1 == r { print $3, $4 }')
+      [ -n "$rec" ] || stop "runtime image mismatch: $ns runs $img, which is not in the CAPI lock"
+      case " $rec " in *" ${id##*@} "*) ;; *) stop "runtime image mismatch: $img in $ns runs $id, not the verified digest" ;; esac
+      n=$((n + 1))
+    done < "$WORK/runtime-images.txt"
+  done
+  log "runtime: all $n CAPI/cert-manager containers run the verified images"
+}
+
+# ---- BYOH controller bundle (--byoh) ----------------------------------------------------------------------------------
+byoh_meta() { records "$BYOH_LOCK_FILE" meta | awk -v k="$1" '$1 == k { print $2 }'; }
+byoh_check() {   # the pushed BYOH lock is the one TOOLS_ENV pins; REPRODUCED; the bundle is exactly its manifest
+  local commit ref amd64 sum img
+  [[ "${BYOH_LOCK_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || stop "--byoh needs BYOH_LOCK_SHA256 in TOOLS_ENV"
+  [ -f "$BYOH_LOCK_FILE" ] && [ ! -L "$BYOH_LOCK_FILE" ] || stop "BYOH lock $BYOH_LOCK_FILE missing: push it with remote.sh bootstrap --byoh"
+  [ "$(sha256sum "$BYOH_LOCK_FILE" | cut -d' ' -f1)" = "$BYOH_LOCK_SHA256" ] || stop "BYOH lock does not match BYOH_LOCK_SHA256 of TOOLS_ENV"
+  [ "$(byoh_meta build_provenance)" = REPRODUCED ] || stop "BYOH lock: build provenance $(byoh_meta build_provenance) is not installable (REPRODUCED only)"
+  [ "$(byoh_meta manual_csr_approval)" = enable ] || stop "BYOH lock: manual CSR approval must be enabled"
+  commit=$(byoh_meta source_commit)
+  read -r ref _ amd64 _ < <(records "$BYOH_LOCK_FILE" image)
+  [ "$ref" = "ghcr.io/openkubes/byoh-controller:git-${commit:0:12}" ] || stop "BYOH lock: unexpected image source $ref"
+  [ -d "$BYOH_BUNDLE" ] && [ ! -L "$BYOH_BUNDLE" ] || stop "BYOH bundle $BYOH_BUNDLE missing: build it (lib/byoh_bundle.py) and push it with remote.sh bootstrap --byoh"
+  [ -z "$(find "$BYOH_BUNDLE" -type l)" ] || stop "BYOH bundle contains symlinks"
+  [ "$(cd "$BYOH_BUNDLE" && find . -type f | sed 's|^\./||' | sort)" = "$(printf '%s\n' "$BYOH_MANIFEST" PROVENANCE.txt SHA256SUMS | sort)" ] ||
+    stop "BYOH bundle incomplete or with unexpected files"
+  sum=$(records "$BYOH_LOCK_FILE" file | awk -v f="$BYOH_MANIFEST" '$1 == f { print $2 }')
+  [ "$(sha256sum "$BYOH_BUNDLE/$BYOH_MANIFEST" | cut -d' ' -f1)" = "$sum" ] || stop "BYOH manifest does not match the locked sha256"
+  { grep -qx "LOCK_SHA256=$BYOH_LOCK_SHA256" "$BYOH_BUNDLE/PROVENANCE.txt" && grep -qx 'BYOH_BUILD_PROVENANCE=REPRODUCED' "$BYOH_BUNDLE/PROVENANCE.txt"; } ||
+    stop "BYOH bundle provenance record does not name this lock with build provenance REPRODUCED"
+  img=$(sed -n 's/^[[:space:]]*image:[[:space:]]*//p' "$BYOH_BUNDLE/$BYOH_MANIFEST")
+  [ "$img" = "${ref%:*}@$amd64" ] || stop "BYOH manifest image '$img' is not ${ref%:*}@$amd64"
+  grep -A1 -E '^[[:space:]]*- name: MANUAL_CSR_APPROVAL$' "$BYOH_BUNDLE/$BYOH_MANIFEST" | grep -qE '^[[:space:]]*value: "?enable"?$' ||
+    stop "BYOH manifest does not keep MANUAL_CSR_APPROVAL=enable"
+  log "BYOH bundle matches lock $BYOH_LOCK_SHA256 (source $commit, build provenance REPRODUCED)"
+}
+BYOH_BROAD="byoh-secret-reader-clusterrole-binding byoh-byohost-editor-clusterrole-binding"
+filter_broad() {   # filter_broad IN OUT: the manifest without the two broad byoh:hosts ClusterRoleBindings; prints the count
+  local doc="" line n=0 b hit
+  : > "$2"
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$line" = --- ]; then
+      hit=0
+      if [[ $'\n'"$doc" == *$'\nkind: ClusterRoleBinding\n'* ]]; then
+        for b in $BYOH_BROAD; do [[ $'\n'"$doc" == *$'\n  name: '"$b"$'\n'* ]] && hit=1; done
+      fi
+      if [ "$hit" = 1 ]; then n=$((n + 1)); elif [ -n "$doc" ]; then printf '%s---\n' "$doc" >> "$2"; fi
+      doc=""
+    else doc+="$line"$'\n'; fi
+  done < <(cat "$1"; echo; echo ---)
+  echo "$n"
+}
+byoh_install() {   # preload by digest, apply, then verify rollout, certificate, CA bundles and the running image
+  local node=$KIND_CLUSTER_NAME-control-plane ns ref amd64 config pinned id ca img n=0
+  ns=$(byoh_meta namespace); read -r ref _ amd64 config _ < <(records "$BYOH_LOCK_FILE" image); pinned=${ref%:*}@$amd64
+  docker exec "$node" crictl pull "$pinned" > /dev/null
+  id=$(docker exec "$node" crictl inspecti -o go-template --template '{{.status.id}}' "$pinned")
+  [ "$id" = "$config" ] || stop "kind node image $pinned has id $id, not the verified config $config"
+  log "BYOH image preloaded into $node by its linux/amd64 digest"
+  local apply=$BYOH_BUNDLE/$BYOH_MANIFEST hardened="" marker b
+  # fail closed: absent -> unhardened; hardened -> filtered; any read error or other state -> stop before the apply
+  marker=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n byoh-system get configmap ok-lab-byoh-rbac --ignore-not-found \
+    -o jsonpath='{.metadata.name}={.data.state}') || stop "cannot read the BYOH RBAC hardening marker (API/TLS/authorization error): nothing applied"
+  case "$marker" in
+    "") ;;
+    ok-lab-byoh-rbac=hardened) hardened=hardened ;;
+    *) stop "BYOH RBAC hardening marker has an unexpected state '${marker#ok-lab-byoh-rbac=}': nothing applied" ;;
+  esac
+  if [ "$hardened" = hardened ]; then   # B10.2b: a hardened cluster never gets the broad byoh:hosts bindings back
+    apply=$WORK/byoh-apply.yaml
+    [ "$(filter_broad "$BYOH_BUNDLE/$BYOH_MANIFEST" "$apply")" = 2 ] || stop "hardened cluster: the BYOH manifest does not hold exactly the two broad host bindings"
+    log "hardened cluster: applying the BYOH manifest without the broad byoh:hosts bindings"
+  fi
+  kubectl --kubeconfig "$KUBECONFIG_FILE" apply --server-side -f "$apply"
+  kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$ns" rollout status deployment/byoh-controller-manager --timeout=180s
+  kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$ns" wait --for=condition=Ready certificate/byoh-serving-cert --timeout=120s
+  ca=$(kubectl --kubeconfig "$KUBECONFIG_FILE" get validatingwebhookconfiguration byoh-validating-webhook-configuration -o jsonpath='{.webhooks[*].clientConfig.caBundle}')
+  [ -n "$ca" ] || stop "BYOH: no CA bundle injected into the validating webhook configuration"
+  ca=$(kubectl --kubeconfig "$KUBECONFIG_FILE" get crd byohosts.infrastructure.cluster.x-k8s.io -o jsonpath='{.spec.conversion.webhook.clientConfig.caBundle}')
+  [ -n "$ca" ] || stop "BYOH: no CA bundle injected into the byohosts conversion webhook"
+  pods_settled "$ns"
+  kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$ns" get pods \
+    -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.image}{" "}{.imageID}{"\n"}{end}{end}' > "$WORK/runtime-images.txt"
+  [ -s "$WORK/runtime-images.txt" ] || stop "runtime: no containers in namespace $ns"
+  kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$ns" get pods \
+    -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.image}{"\n"}{end}{end}' > "$WORK/runtime-specs.txt"
+  if [ ! -s "$WORK/runtime-specs.txt" ] || grep -qvxF "$pinned" "$WORK/runtime-specs.txt"; then
+    stop "runtime image mismatch: a pod in $ns does not specify $pinned"
+  fi
+  while read -r img id; do
+    case "$id" in *@*) [ "${id%@*}" = "${ref%:*}" ] || stop "runtime image mismatch: $img in $ns runs $id, not from ${ref%:*}" ;; esac
+    if [ "$img" = "$pinned" ] || [ "$img" = "$ref" ]; then
+      case " $amd64 $config " in *" ${id##*@} "*) ;; *) stop "runtime image mismatch: $img in $ns runs $id, not the verified digest" ;; esac
+    elif [ "$img" != "$config" ] || [ "$id" != "$pinned" ]; then
+      # containerd names an untagged image by its ID (= the config verified at preload): only with imageID = pinned digest
+      stop "runtime image mismatch: $ns runs $img ($id), not the BYOH lock's image"
+    fi
+    n=$((n + 1))
+  done < "$WORK/runtime-images.txt"
+  log "runtime: all $n BYOH containers run the verified image; certificate Ready, CA bundles injected"
+  if [ "$hardened" = hardened ]; then
+    for b in $BYOH_BROAD; do
+      ! kubectl --kubeconfig "$KUBECONFIG_FILE" get clusterrolebinding "$b" > /dev/null 2>&1 || stop "hardened cluster: broad binding $b is present"
+    done
+  fi
+}
+
+check_exception() {   # check_exception REF SHA256 EXPIRES: format, not expired, unchanged under the same reference
+  local ref=$1 sha=$2 exp=$3 prev
+  [[ "$ref" =~ ^[A-Za-z0-9._-]{3,80}$ ]] && [[ "$sha" =~ ^[0-9a-f]{64}$ ]] && [[ "$exp" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] ||
+    stop "--clusterctl-exception needs REF (A-Za-z0-9._-), the record's sha256 and its expiry date YYYY-MM-DD"
+  [[ ! "$(date -u +%F)" > "$exp" ]] || stop "clusterctl exception $ref expired on $exp"
+  prev=$( { [ -f "$STATE" ] && awk -F'|' -v r="CLUSTERCTL_EXCEPTION=$ref" '$1 == r { sub(/^sha256=/, "", $2); print $2 }' "$STATE"; } | sort -u || true)
+  [ -z "$prev" ] || [ "$prev" = "$sha" ] || stop "exception record $ref changed since it was first used (a changed record needs a new reference)"
+}
+
+# Read-only discovery is streamed over pinned SSH before the gateway receives a write.
+day0_identity() {
+  local api=$1 context="kind-$2" summary identity uid ca server
+  summary=$("$BIN_DIR/kubectl" --kubeconfig "$KUBECONFIG_FILE" --context "$context" config view \
+      --minify --raw -o json | python3 -c '
+import base64, hashlib, json, sys
+[entry] = json.load(sys.stdin)["clusters"]
+c = entry["cluster"]
+if set(c) != {"server", "certificate-authority-data"}:
+    sys.exit("Day-0 requires an embedded CA and exact TLS settings")
+print(c["server"], hashlib.sha256(base64.b64decode(c["certificate-authority-data"], validate=True)).hexdigest())
+') || stop "Day-0 cannot verify the gateway kubeconfig"
+  read -r server ca <<< "$summary"
+  [ "$server" = "$api" ] || stop "Day-0 management API differs from the gateway contract"
+  identity=$("$BIN_DIR/kubectl" --kubeconfig "$KUBECONFIG_FILE" --context "$context" --request-timeout=15s \
+      get namespaces -o json | python3 -c '
+import json, sys
+namespaces = [item["metadata"] for item in json.load(sys.stdin)["items"]]
+if any("benchmark.openkubes.org/disposable" in (item.get("labels") or {}) for item in namespaces):
+    sys.exit("Day-0 refuses RAW management scopes")
+[system] = [item for item in namespaces if item["name"] == "kube-system" and not item.get("deletionTimestamp")]
+print(system["uid"])
+') || stop "Day-0 cannot establish management identity and isolation"
+  uid=$identity
+  [[ "$uid" =~ ^[a-f0-9-]{36}$ && "$ca" =~ ^[a-f0-9]{64}$ ]] || stop "invalid Day-0 management identity"
+  echo "resume:$uid:$ca"
+}
+
+day0_discover() {
+  local name=$1 api=$2 kubesum=$3 capisum=$4 byohsum=$5 containers step live
+  containers=$(docker ps -a --filter label=io.x-k8s.kind.cluster --format '{{.Names}} {{.Label "io.x-k8s.kind.cluster"}}') ||
+    stop "Day-0 cannot enumerate gateway kind containers"
+  if [ -z "$containers" ]; then
+    local listening
+    listening=$(ss -H -ltn "sport = :${api##*:}") || stop "Day-0 cannot inspect the management API listener"
+    [ -z "$listening" ] || stop "Day-0 found an unowned management API listener"
+    [ ! -e "$STATE" ] && [ ! -e "$KUBECONFIG_FILE" ] && [ ! -L "$STATE" ] && [ ! -L "$KUBECONFIG_FILE" ] ||
+      stop "Day-0 found orphaned management state on the gateway"
+    echo fresh
+    return
+  fi
+  [ "$containers" = "$name-control-plane $name" ] ||
+    stop "Day-0 requires an exclusive gateway kind cluster matching the pinned name"
+  [ -f "$STATE" ] && [ ! -L "$STATE" ] && [ -f "$KUBECONFIG_FILE" ] && [ ! -L "$KUBECONFIG_FILE" ] ||
+    stop "Day-0 cannot establish management bootstrap ownership"
+  [ "$(sha256sum "$BIN_DIR/kubectl" | cut -d' ' -f1)" = "$kubesum" ] ||
+    stop "Day-0 requires the locked gateway kubectl to verify the existing cluster"
+  live=$(day0_identity "$api" "$name") || return 1
+  [ "$(docker port "$name-control-plane" 6443/tcp)" = "${api#https://}" ] ||
+    stop "Day-0 management API publishing differs from the gateway contract"
+  step=$(state_get STEP)
+  [ "$(state_get CLUSTER)" = "$name" ] && [ "$(state_get DAY0_IDENTITY)" = "$live" ] ||
+    stop "existing cluster lacks a matching Day-0 identity checkpoint; verify it separately in existing-management mode"
+  case "$step" in
+    byoh|capi) [[ "$(state_get CLUSTERCTL_PROVENANCE)" = "VERIFIED|build=ATTESTED|lock=$capisum|"* ]] ||
+      stop "Day-0 CAPI checkpoint pin differs" ;;
+    kind) ;;
+    *) stop "Day-0 bootstrap checkpoint is incomplete; inspect before retry" ;;
+  esac
+  if [ "$step" = byoh ]; then
+    [[ "$(state_get BYOH_PROVENANCE)" = "VERIFIED|build=REPRODUCED|lock=$byohsum|"* ]] ||
+      stop "Day-0 BYOH checkpoint pin differs"
+  fi
+  echo "$live"
+}
+
+up() {   # MODE=up (kind + CAPI [+ BYOH]) or MODE=kind (kind only)
+  local tools_env=${1:?usage: kind-up.sh up|kind TOOLS_ENV [...]} byoh=0 step exc="" exc_sha="" exc_exp="" pos=() installed day0="" live
+  shift
+  [ -z "${OK_LAB_CLUSTERCTL_EXCEPTION:-}" ] || stop "OK_LAB_CLUSTERCTL_EXCEPTION is not used: exceptions are explicit arguments only"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --clusterctl-exception) [ $# -ge 4 ] || stop "usage: --clusterctl-exception REF RECORD_SHA256 EXPIRES"
+        [ -z "$exc" ] || stop "--clusterctl-exception given twice"; exc=$2 exc_sha=$3 exc_exp=$4; shift 4 ;;
+      --day0-scope) [ "$#" -ge 2 ] && [ -z "$day0" ] || stop "invalid Day-0 bootstrap scope"
+        day0=$2; shift 2 ;;
+      --byoh) [ "$byoh" = 0 ] || stop "--byoh given twice"; byoh=1; shift ;;
+      -*) stop "unknown option $1" ;;
+      *) pos+=("$1"); shift ;;
+    esac
+  done
+  [ "${#pos[@]}" = 0 ] || stop "BYOH components come only from the verified BYOH bundle: use --byoh (usage: kind-up.sh up TOOLS_ENV [--clusterctl-exception REF SHA256 EXPIRES] [--byoh])"
+  [ "$MODE" = up ] || [ "$byoh" = 0 ] || stop "kind only takes no --byoh"
+  load_env "$tools_env"; load_env "$GW_ENV"
+  if [ "$MODE" = up ]; then
+    [ "${CLUSTERCTL_PROVENANCE:-}" != VERIFIED ] ||
+      stop "CLUSTERCTL_PROVENANCE=VERIFIED is never a TOOLS_ENV input: kind-up records it after the bundle and runtime image checks"
+    case "${CLUSTERCTL_SOURCE:-}" in
+      bundle) [ -z "$exc" ] || stop "clusterctl comes from the verified CAPI bundle: no exception is needed (refusing --clusterctl-exception)"
+        bundle_gate; bundle_check ;;
+      github) [ "${CLUSTERCTL_PROVENANCE:-}" = UNVERIFIED ] || stop "CLUSTERCTL_SOURCE=github needs CLUSTERCTL_PROVENANCE=UNVERIFIED"
+        [ -n "$exc" ] || stop "clusterctl provenance is UNVERIFIED (open release blocker): nothing installed." \
+          "Use 'remote.sh bootstrap --kind-only', or a separately approved exception: remote.sh bootstrap --clusterctl-exception REF"
+        check_exception "$exc" "$exc_sha" "$exc_exp"
+        # evidence before the first access to the excepted artifact (download, pin check or run of clusterctl)
+        state_set CLUSTERCTL_EXCEPTION "$exc|sha256=$exc_sha|expires=$exc_exp|utc=$(date -u +%Y%m%dT%H%M%SZ)"
+        log "clusterctl provenance UNVERIFIED: this run proceeds under exception $exc (record sha256 $exc_sha, expires $exc_exp)" ;;
+      *) stop "TOOLS_ENV must set CLUSTERCTL_SOURCE=bundle|github" ;;
+    esac
+    [ "$byoh" = 0 ] || byoh_check   # before anything is downloaded or created
+  fi
+  : "${GATEWAY_PRIVATE_IP:?}" "${KIND_API_PORT:?}" "${WG_GATEWAY_IP:?}" "${KIND_CLUSTER_NAME:?}"
+  [[ "${KIND_NODE_IMAGE:-}" =~ ^kindest/node:v[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]] ||
+    stop "KIND_NODE_IMAGE must be pinned by digest (kindest/node:vX.Y.Z@sha256:<64 hex>, from the kind release notes)"
+  [[ "${KIND_EVICTION_MEMORY:-}" =~ ^[1-9][0-9]*(Mi|Gi)$ ]] && [[ "${KIND_SYSTEM_RESERVED_MEMORY:-}" =~ ^[1-9][0-9]*(Mi|Gi)$ ]] ||
+    stop "KIND_EVICTION_MEMORY and KIND_SYSTEM_RESERVED_MEMORY must be set in TOOLS_ENV (e.g. 1Gi)"
+  trap 'echo "kind-up: FAILED after step ${step:-none}. Re-run the same remote.sh bootstrap command to resume, or remote.sh bootstrap-reset to start over." >&2' ERR
+  [ "$(uname -m)" = x86_64 ] || stop "expected an amd64 gateway"
+  if ! command -v docker >/dev/null || ! systemctl is-active -q docker; then stop "docker is not running (did ok-lab-gw setup finish?)"; fi
+  [ "$(sysctl -n fs.inotify.max_user_watches)" -ge 524288 ] && [ "$(sysctl -n fs.inotify.max_user_instances)" -ge 512 ] ||
+    stop "inotify limits below 524288/512: apply the current ok-lab-gw setup first (scripts/mgmt/remote.sh reconfigure)"
+  if [ -n "$day0" ]; then
+    [ "$MODE" = up ] && [ "$byoh" = 1 ] && [ "$CLUSTERCTL_SOURCE" = bundle ] ||
+      stop "Day-0 requires the verified CAPI and BYOH bootstrap"
+    live=$(day0_discover "$KIND_CLUSTER_NAME" "https://$GATEWAY_PRIVATE_IP:$KIND_API_PORT" \
+      "$KUBECTL_SHA256" "$CAPI_LOCK_SHA256" "$BYOH_LOCK_SHA256")
+    [ "$live" = "$day0" ] || stop "Day-0 gateway scope changed before tool installation"
+  fi
+  install_tool kind "https://github.com/kubernetes-sigs/kind/releases/download/$KIND_VERSION/kind-linux-amd64" "$KIND_SHA256"
+  install_tool kubectl "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl" "$KUBECTL_SHA256"
+  if [ "$MODE" = up ] && [ "$CLUSTERCTL_SOURCE" = bundle ]; then
+    install -m 0755 "$CAPI_BUNDLE/$(lock_records binary | awk '{ print $1 }')" "$BIN_DIR/clusterctl"
+    [ "$(sha256sum "$BIN_DIR/clusterctl" | cut -d' ' -f1)" = "$(lock_records binary | awk '{ print $2 }')" ] || stop "installed clusterctl differs from the lock"
+    log "clusterctl installed from the CAPI bundle (build provenance ATTESTED)"
+  elif [ "$MODE" = up ]; then
+    install_tool clusterctl "https://github.com/kubernetes-sigs/cluster-api/releases/download/$CLUSTERCTL_VERSION/clusterctl-linux-amd64" "$CLUSTERCTL_SHA256"
+  fi
+  install -d -m 700 "$WORK"
+  step=$(state_get STEP)
+
+  if cluster_exists; then
+    [ "$(state_get CLUSTER)" = "$KIND_CLUSTER_NAME" ] ||
+      stop "kind cluster $KIND_CLUSTER_NAME exists but was not created by this bootstrap; it is never modified"
+    [ -n "$step" ] || stop "cluster $KIND_CLUSTER_NAME exists but its creation never completed: run remote.sh bootstrap-reset"
+    log "resuming: cluster $KIND_CLUSTER_NAME exists, last completed step: $step"
+  else
+    [ -z "$step" ] || stop "bootstrap.state records step '$step' but cluster $KIND_CLUSTER_NAME is gone: run remote.sh bootstrap-reset"
+    [ ! -e "$KUBECONFIG_FILE" ] || stop "$KUBECONFIG_FILE exists from an earlier cluster; move it away first"
+    cat > "$WORK/kind.yaml" <<EOF
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  apiServerAddress: "$GATEWAY_PRIVATE_IP"
+  apiServerPort: $KIND_API_PORT
+# The kubelet sees the whole VM's memory: evict pods while the host (sshd, WireGuard, HAProxy, dockerd) keeps headroom.
+# kind's own disk thresholds stay as they are (the patch merges into its KubeletConfiguration).
+kubeadmConfigPatches:
+  - |
+    kind: KubeletConfiguration
+    evictionHard:
+      memory.available: "$KIND_EVICTION_MEMORY"
+    systemReserved:
+      memory: "$KIND_SYSTEM_RESERVED_MEMORY"
+nodes:
+  - role: control-plane
+    kubeadmConfigPatches:
+      - |
+        kind: ClusterConfiguration
+        apiServer:
+          certSANs: ["$GATEWAY_PRIVATE_IP", "$WG_GATEWAY_IP"]
+EOF
+    log "creating kind $KIND_CLUSTER_NAME ($KIND_NODE_IMAGE) on https://$GATEWAY_PRIVATE_IP:$KIND_API_PORT"
+    state_set CLUSTER "$KIND_CLUSTER_NAME"   # recorded before creation: a half-created cluster is still ours to reset
+    kind create cluster --name "$KIND_CLUSTER_NAME" --image "$KIND_NODE_IMAGE" --config "$WORK/kind.yaml" \
+      --kubeconfig "$KUBECONFIG_FILE" --wait 300s
+    chmod 600 "$KUBECONFIG_FILE"
+    if [ -n "$day0" ]; then
+      live=$(day0_identity "https://$GATEWAY_PRIVATE_IP:$KIND_API_PORT" "$KIND_CLUSTER_NAME")
+      state_set DAY0_IDENTITY "$live"
+    fi
+    step=kind; state_set STEP kind
+  fi
+  local server missing="" p args=()
+  server=$(kubectl --kubeconfig "$KUBECONFIG_FILE" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+  [ "$server" = "https://$GATEWAY_PRIVATE_IP:$KIND_API_PORT" ] || stop "unexpected kind API server $server"
+  api_published_privately || stop "the kind API is not published exactly on $GATEWAY_PRIVATE_IP:$KIND_API_PORT (docker port); stop and inspect"
+  ensure_gateway_ready   # every run, whatever step is recorded: firewall order, API bindings, services
+  if [ "$MODE" = kind ]; then
+    trap - ERR
+    log "kind only: done (step $step). clusterctl was neither downloaded nor run; CAPI not installed." \
+      "clusterctl provenance: ${CLUSTERCTL_PROVENANCE:-${CLUSTERCTL_SOURCE:-unset}} (release gate unchanged). Kubeconfig: $KUBECONFIG_FILE"
+    return
+  fi
+
+  if [ "$step" = kind ]; then
+    [ "$CLUSTERCTL_SOURCE" != bundle ] || { clusterctl_config; preload_images; }
+    for p in $CAPI_PROVIDERS; do installed_providers | grep -Fxq "$p" || missing="$missing $p"; done
+    if [ -n "$missing" ]; then   # an interrupted 'clusterctl init' may have installed only some providers
+      for p in $missing; do case $p in
+        cluster-api) args+=(--core "cluster-api:$CAPI_VERSION") ;;
+        bootstrap-kubeadm) args+=(--bootstrap "kubeadm:$CAPI_VERSION") ;;
+        control-plane-kubeadm) args+=(--control-plane "kubeadm:$CAPI_VERSION") ;;
+      esac; done
+      log "clusterctl init (CAPI $CAPI_VERSION; missing:$missing; source $CLUSTERCTL_SOURCE)"
+      if [ "$CLUSTERCTL_SOURCE" = bundle ]; then clusterctl_offline init --kubeconfig "$KUBECONFIG_FILE" "${args[@]}" --wait-providers
+      else clusterctl init --kubeconfig "$KUBECONFIG_FILE" "${args[@]}" --wait-providers; fi
+    else
+      log "CAPI providers already installed (resumed run): verifying rollout"
+    fi
+    for p in $CAPI_NAMESPACES; do
+      kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$p" rollout status deployment --timeout=180s
+    done
+    if [ "$CLUSTERCTL_SOURCE" = bundle ]; then
+      runtime_images_ok
+      state_set CLUSTERCTL_PROVENANCE "VERIFIED|build=ATTESTED|lock=$CAPI_LOCK_SHA256|utc=$(date -u +%Y%m%dT%H%M%SZ)"
+      log "clusterctl provenance VERIFIED (bundle, offline init, runtime images); build provenance ATTESTED, no SLSA build provenance claimed"
+    fi
+    step=capi; state_set STEP capi
+  fi
+
+  if [ "$byoh" = 1 ] && [ "$step" = capi ]; then
+    byoh_install
+    state_set BYOH_PROVENANCE "VERIFIED|build=REPRODUCED|lock=$BYOH_LOCK_SHA256|source=$(byoh_meta source_commit)|utc=$(date -u +%Y%m%dT%H%M%SZ)"
+    step=byoh; state_set STEP byoh
+    log "BYOH controller VERIFIED (bundle, image digest, runtime image); build provenance REPRODUCED"
+  elif [ "$byoh" = 1 ] && [ "$step" = byoh ]; then
+    # the installed controller is the one of the lock that the last BYOH_PROVENANCE record names
+    installed=$(state_get BYOH_PROVENANCE | sed -n 's/.*|lock=\([0-9a-f]\{64\}\)|.*/\1/p')
+    if [ "$installed" = "$BYOH_LOCK_SHA256" ]; then
+      log "BYOH controller already installed (step byoh): nothing to do"
+    else   # another lock (a newer or, for recovery, the previous controller): the same verified install again
+      log "BYOH controller: installed from lock ${installed:-unknown}, TOOLS_ENV pins $BYOH_LOCK_SHA256: installing the pinned one"
+      byoh_install
+      state_set BYOH_PROVENANCE "VERIFIED|build=REPRODUCED|lock=$BYOH_LOCK_SHA256|source=$(byoh_meta source_commit)|utc=$(date -u +%Y%m%dT%H%M%SZ)"
+      log "BYOH controller VERIFIED (bundle, image digest, runtime image); build provenance REPRODUCED; replaced lock ${installed:-unknown}"
+    fi
+  elif [ "$byoh" = 0 ] && [ "$step" = capi ]; then
+    log "BYOH provider NOT installed: re-run with --byoh (verified BYOH bundle)"
+  fi
+  trap - ERR
+  kubectl --kubeconfig "$KUBECONFIG_FILE" get providers.clusterctl.cluster.x-k8s.io -A || true
+  log "done (step $step). Kubeconfig: $KUBECONFIG_FILE (fetch with scripts/mgmt/remote.sh kubeconfig)"
+}
+
+status() {
+  echo "bootstrap.state: $(tr '\n' ' ' < "$STATE" 2>/dev/null || echo 'none')"
+  echo "kind clusters: $(kind get clusters 2>/dev/null | tr '\n' ' ')"
+}
+
+reset() {
+  local name
+  [ "${1:-}" = --confirm ] && [ -n "${2:-}" ] || stop "usage: reset --confirm CLUSTER_NAME"
+  name=$(state_get CLUSTER)
+  [ -n "$name" ] || stop "no bootstrap.state: nothing this script created"
+  [ "$2" = "$name" ] || stop "confirmation '$2' does not match the cluster this bootstrap created ($name)"
+  if kind get clusters 2>/dev/null | grep -Fxq "$name"; then kind delete cluster --name "$name"; fi
+  if [ -e "$KUBECONFIG_FILE" ]; then mv "$KUBECONFIG_FILE" "$KUBECONFIG_FILE.reset-$(date -u +%Y%m%dT%H%M%SZ)"; fi
+  mv "$STATE" "$STATE.reset-$(date -u +%Y%m%dT%H%M%SZ)"
+  log "cluster $name deleted; the next 'up' starts from scratch"
+}
+
+case "${1:-}" in
+  up) shift; [ $# -ge 1 ] || stop "usage: kind-up.sh up TOOLS_ENV [--clusterctl-exception REF SHA256 EXPIRES] [--byoh]"; MODE=up up "$@" ;;
+  kind) shift; [ $# = 1 ] || stop "usage: kind-up.sh kind TOOLS_ENV"; MODE=kind up "$@" ;;
+  clusterctl-config) [ $# = 2 ] || stop "usage: kind-up.sh clusterctl-config TOOLS_ENV"; load_env "$2"
+    [ "${CLUSTERCTL_SOURCE:-}" = bundle ] || stop "clusterctl-config needs CLUSTERCTL_SOURCE=bundle"
+    bundle_gate; bundle_check; clusterctl_config; echo "$CC_HOME/clusterctl.yaml" ;;
+  day0-discover) shift; [ "$#" = 5 ] || stop "invalid Day-0 discovery arguments"; day0_discover "$@" ;;
+  status) status ;;
+  reset) shift; reset "$@" ;;
+  *) sed -n '2,26p' "$0"; exit 2 ;;
+esac

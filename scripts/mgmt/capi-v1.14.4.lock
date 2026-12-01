@@ -1,0 +1,36 @@
+# CAPI v1.14.4 offline artifact lock (data only, never evaluated). Verified on the Mac by lib/capi_bundle.py (digests,
+# platform, signatures) and on the gateway by kind-up.sh (bundle hashes, images, runtime image IDs). tools.env pins the
+# sha256 of this file (CAPI_LOCK_SHA256). Decisions and evidence: docs/lab-notes.md (H1, Gates B7.1/B7.2).
+#
+#   meta   KEY VALUE
+#   key    NAME URL SHA256                                        public key a signature policy uses
+#   binary PATH SHA256 IMAGE INDEX_DIGEST AMD64_DIGEST MEMBER POLICY   clusterctl, extracted from the image (never run)
+#   file   PATH SHA256 URL                                        clusterctl local repository / cert-manager
+#   image  REF INDEX_DIGEST AMD64_DIGEST CONFIG_DIGEST POLICY     every image the YAMLs reference (linux/amd64)
+#
+# build_provenance ATTESTED: publisher-signed promotion attestation + VSA, pinned digests, embedded source commit = tag.
+# No SLSA build provenance is claimed (the VSA says SLSA_BUILD_LEVEL_UNEVALUATED); no independent rebuild was done.
+meta capi_version v1.14.4
+meta source_commit 4356c154f4a76b8939748ef7ebc2d0793ffe47e8
+meta cert_manager_version v1.21.3
+meta build_provenance ATTESTED
+
+key cert-manager https://cert-manager.io/public-keys/cert-manager-pubkey-2021-09-20.pem 62151ffda7bb5350367480750ff1cb75d53f0f83baca524044e5274aa83b63a6
+
+binary bin/clusterctl 8820756915444f9c2d4f880af0d2a6538bbb19f30e9f38bde63feb49300c917c registry.k8s.io/cluster-api/clusterctl:v1.14.4 sha256:f90d5946ebb4f65ab317a143669a0cc4168fa71e967d5ed6b1ef93010d24389b sha256:bd79fd6d4089705d720378fd44e8819d2fbde423c1b698be34f395908fc373ee /clusterctl k8s-releng
+
+file repo/cluster-api/v1.14.4/metadata.yaml c470906f551ac3e3e9aedc9a3e733b5a5994428693df43e95f65ea67c035f9fe https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.14.4/metadata.yaml
+file repo/cluster-api/v1.14.4/core-components.yaml 0030264eb0a0d90ebacc9da8f6bbb717bee32e45ffadc4a74784fb5ad7b9bb0b https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.14.4/core-components.yaml
+file repo/bootstrap-kubeadm/v1.14.4/metadata.yaml c470906f551ac3e3e9aedc9a3e733b5a5994428693df43e95f65ea67c035f9fe https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.14.4/metadata.yaml
+file repo/bootstrap-kubeadm/v1.14.4/bootstrap-components.yaml cf805775f24d197581b06e938bcd0eb9a9ed49d675f67e0f689ce7b71e5e397c https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.14.4/bootstrap-components.yaml
+file repo/control-plane-kubeadm/v1.14.4/metadata.yaml c470906f551ac3e3e9aedc9a3e733b5a5994428693df43e95f65ea67c035f9fe https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.14.4/metadata.yaml
+file repo/control-plane-kubeadm/v1.14.4/control-plane-components.yaml 7fecb41843dcff7e05ab539dbe497c050a9aa7c888d4fb68be12d3c1805be438 https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.14.4/control-plane-components.yaml
+file repo/cert-manager/v1.21.3/cert-manager.yaml c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74 https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml
+
+image registry.k8s.io/cluster-api/cluster-api-controller:v1.14.4 sha256:ee7b274a4c237d7831840c1a05a950c383f11a1755d3cca6292103cabb00bd26 sha256:95df6399eb611fb729dbe3417e0aad15903e3586d1ed177b9c67f46aaa2fb7ef sha256:07c15f8bd7afbb52aaa6b7e5b87e2775c477e20a64229b36678b738ad9886710 k8s-releng
+image registry.k8s.io/cluster-api/kubeadm-bootstrap-controller:v1.14.4 sha256:674dd5e666d209c7bdb72525dd3bb40a670c068bd12d610b596b532a84463e62 sha256:e52744f0f9f05e3eee91ed236fd988244b5441e9689fe66a86286a7381970a8f sha256:0ec7d12eb6dd72ee7f1958c4da81eebc65f5b94a6a08c866b1ade4401e5ab112 k8s-releng
+image registry.k8s.io/cluster-api/kubeadm-control-plane-controller:v1.14.4 sha256:49f5cc1a0f9b3f909434e1cccf87d5d868e85e5c9ce849e8ae65ff409458befc sha256:25a02bb160702a9d4bc69b07e5bd5ea8d10b90a70002c7fbf6c5cbc31d72d019 sha256:21918d225837a5260de7ae107437cfc71a96e83f6f8c045fc450a093d9498575 k8s-releng
+image quay.io/jetstack/cert-manager-cainjector:v1.21.3 sha256:083d0e906f8eb44e255fe4ff817ae54e49f9ed82e22f1011bb4e9e4f4b8a641f sha256:165691f631d61931a27e4fbbb82bbed8205431d0446b3c14d170081aeff75f0a sha256:b6ed72fd9725ac0724bb1337643d420556f7c58bd1b6b340e453c7a9f0124643 cert-manager-key
+image quay.io/jetstack/cert-manager-controller:v1.21.3 sha256:9f4f96a33c7774cef24466fcd85031997531a03a8d117f151126baa8d1290dcc sha256:9b262e9493ab3e0daebc2c9cfbddc6df68b9ac91afc036a759584f3d49d607e5 sha256:25f8df3be27654a78b2e9f5e11bb777a700c58c97e8e911bc71f1ca8567caabf cert-manager-key
+image quay.io/jetstack/cert-manager-webhook:v1.21.3 sha256:055ac8e9de6a0ba6763794838fe38944acc650f68ebe1b01dd8be079e580f458 sha256:fc2845cc042ab57c8b98c5ff62462d50dcd5d8d3302f9e6875cd05042ce1020b sha256:bc48c0f9725728e67b00fc72d2b63aa6db96fcf5c3092dd836f4e85ba6f1b777 cert-manager-key
+image quay.io/jetstack/cert-manager-acmesolver:v1.21.3 sha256:c8c1225bb2fe8ab37a330b77f0d8c2ee6a41210fcb54fc07ca606ab9a022b8b7 sha256:5d9c98380d108c34fba252ce675857a9b63e00271ecb64ecfa7f58626723dac0 sha256:c3b99f0ee2b69e17c86089868185304510d27221a9b323f36657a9770e1132ee cert-manager-key

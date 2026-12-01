@@ -1,0 +1,8 @@
+# Pre-pull of the 1.21.0-pre.4 images (Cilium's upgrade pre-flight): only the cilium-pre-flight-check DaemonSet and
+# Deployment, no agent and no operator. Rendered with clusters/ha1/cni/cilium-values.yaml and upgrade-values.yaml;
+# applied before the upgrade and removed once Ready on every node (docs/cilium-upgrade.md).
+preflight:
+  enabled: true
+agent: false
+operator:
+  enabled: false

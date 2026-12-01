@@ -1,0 +1,11 @@
+OpenKubes OK Lab
+Copyright 2026 Kubernauts GmbH for original OKLab material
+
+The OpenTofu Scaleway adapter uses material from the OpenKubes ok-rke2
+project. OKLab adapted the provider configuration, Elastic Metal catalog
+selection, input validation, saved-plan and inventory workflows, and offline
+testing patterns for its separate management and workload stacks.
+
+This source distribution includes Cilium Helm chart-derived manifests for
+Cilium 1.20.5 and 1.21.0-pre.4, rendered using OKLab values. See
+THIRD_PARTY_NOTICES.md for source and file details.

@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# Offline tests of scripts/mgmt/inplace-up.sh: the pushed locks and bundle are re-checked before anything is used, each
+# step has its preconditions and its proof, and nothing is written when a check fails. kubectl and docker are fakes with
+# a small state (what was applied, labels, feature gates); no root, no network, no cluster.
+# Prints "RESULT: N passed, M failed".
+# shellcheck disable=SC2015,SC2016  # "check && ok || ko": ok/ko always succeed; literal fake-script payloads
+set -uo pipefail
+R=$(cd "$(dirname "$0")/.." && pwd)
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+B=$T/bin; W=$T/work; S=$T/state; mkdir -p "$B" "$W" "$S"
+PASS=0 FAIL=0
+ok() { PASS=$((PASS + 1)); echo "PASS | $*"; }
+ko() { FAIL=$((FAIL + 1)); echo "FAIL | $*"; }
+UID0=99999999-0000-4000-8000-000000000001
+hx() { printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1; }
+COMMIT=4fa332e6243bdd4597486f3aaec8d650241ea041
+
+cat > "$B/docker" <<'EOF'
+#!/usr/bin/env bash
+echo "docker $*" >> "$FAKE_LOG"
+all="$*"
+case "$all" in
+  *"crictl pull "*) [ ! -e "$FAKE_STATE/pull_fail" ] || exit 1; echo "${all##* }" >> "$FAKE_STATE/pulled" ;;
+  *"crictl inspecti"*) ref=${all##* }
+    if [ -e "$FAKE_STATE/wrong_id" ]; then echo sha256:bad; else sed -n "s|^$ref ||p" "$FAKE_STATE/configs"; fi ;;
+esac
+exit 0
+EOF
+# The fake API: files under $FAKE_STATE. applied.<step> = a step manifest was applied; label = value of the lab label;
+# gates.<deployment> = its --feature-gates argument.
+cat > "$B/kubectl" <<'EOF'
+#!/usr/bin/env bash
+echo "kubectl $*" >> "$FAKE_LOG"
+st=$FAKE_STATE all="$*"
+dep() { case "$*" in *no-replacement-guard*) echo guard ;; *inplace-extension*) echo extension ;;
+          *capi-kubeadm-control-plane-controller-manager*) echo kcp ;; *capi-controller-manager*) echo core ;; esac; }
+case "$*" in
+  *"get crd certificates.cert-manager.io"*) [ ! -e "$st/no_certmanager" ] || exit 1 ;;
+  *"get namespaces kube-system ha1 -o json"*) cat "$st/bootstrap-namespaces" ;;
+  *"get clusters.cluster.x-k8s.io -A -o name"*) cat "$st/bootstrap-clusters" ;;
+  *"get namespace okx-inplace-system --ignore-not-found -o name"*) [ ! -e "$st/applied.10-namespace" ] || echo namespace/okx-inplace-system ;;
+  *"get configmaps -o json"*) cat "$st/bootstrap-configmaps" ;;
+  *"get clusters.cluster.x-k8s.io"*"controlPlaneRef"*) cat "$st/cpref" ;;
+  *"get clusters.cluster.x-k8s.io"*) cat "$st/cluster_uid" ;;
+  *"get kubeadmcontrolplanes"*"ownerReferences"*) cat "$st/kcp_owner" ;;
+  *"get kubeadmcontrolplanes"*"conditions"*) cat "$st/kcp_conds" ;;
+  *"get kubeadmcontrolplanes"*"readyReplicas"*) echo "$(cat "$st/kcp_uid") $(cat "$st/kcp_rv") $(cat "$st/kcp_surge") $(cat "$st/kcp_replicas")" ;;
+  *"get kubeadmcontrolplanes"*"items"*) echo "ha1-control-plane=$(cat "$st/kcp_surge")" ;;
+  *"get kubeadmcontrolplanes"*) echo "$(cat "$st/kcp_uid") $(cat "$st/kcp_surge")" ;;
+  *"patch kubeadmcontrolplanes"*) p=${all##*-p }
+    uid=$(sed -n 's/.*"uid":"\([^"]*\)".*/\1/p' <<< "$p"); rv=$(sed -n 's/.*"resourceVersion":"\([^"]*\)".*/\1/p' <<< "$p"); v=$(sed -n 's/.*"maxSurge":\([0-9]*\).*/\1/p' <<< "$p")
+    [ "$uid" = "$(cat "$st/kcp_uid")" ] && [ "$rv" = "$(cat "$st/kcp_rv")" ] && [ ! -e "$st/kcp_conflict" ] || { echo "Operation cannot be fulfilled: the object has been modified" >&2; exit 1; }
+    [ "$p" = "{\"metadata\":{\"uid\":\"$uid\",\"resourceVersion\":\"$rv\"},\"spec\":{\"rollout\":{\"strategy\":{\"rollingUpdate\":{\"maxSurge\":$v}}}}}" ] || { echo "unexpected patch" >&2; exit 1; }
+    echo "$v" > "$st/kcp_surge"; echo $((rv + 1)) > "$st/kcp_rv" ;;
+  *"apply --server-side"*) f=${all##*/}; [ ! -e "$st/apply_fail.${f%.yaml}" ] || { echo "apply failed" >&2; exit 1; }; touch "$st/applied.${f%.yaml}" ;;
+  *"rollout status"*) d=$(dep "$*")
+    case "$d" in guard) [ -e "$st/applied.40-guard" ] && [ ! -e "$st/guard_down" ] || exit 1 ;;
+                 extension) [ -e "$st/applied.60-extension" ] && [ ! -e "$st/extension_down" ] || exit 1 ;;
+                 *) [ ! -e "$st/rollout_fail.$d" ] || exit 1 ;; esac ;;
+  *"wait --for=condition=Ready certificate/"*) [ ! -e "$st/cert_fail" ] || exit 1 ;;
+  *"wait --for=condition=Discovered"*) [ ! -e "$st/not_discovered" ] || exit 1 ;;
+  *"get pods"*"deletionTimestamp"*) case "$*" in *app=no-replacement-guard*) f=$st/terminating.guard ;; *) f=$st/terminating.extension ;; esac
+    if [ -s "$f" ]; then head -1 "$f"; tail -n +2 "$f" > "$f.n"; mv "$f.n" "$f"; echo polled >> "$st/polls"; fi ;;
+  *"get pods"*".spec.containers"*) case "$*" in *app=no-replacement-guard*) cat "$st/spec.guard" ;; *) cat "$st/spec.extension" ;; esac ;;
+  *"get pods"*) case "$*" in *app=no-replacement-guard*) cat "$st/run.guard" ;; *) cat "$st/run.extension" ;; esac ;;
+  *"get validatingwebhookconfiguration"*".failurePolicy"*) [ -e "$st/applied.50-webhooks" ] || exit 1; cat "$st/policies" ;;
+  *"get validatingwebhookconfiguration"*"caBundle"*) [ -e "$st/no_ca" ] || for _ in 1 2 3 4 5 6; do echo Q0E=; done ;;
+  *"get deployment no-replacement-guard"*"volumes"*) echo okx-no-replacement-registry-abc ;;
+  *"get configmap okx-no-replacement-registry-abc"*) cat "$st/registry" ;;
+  *"get machines.cluster.x-k8s.io"*) cat "$st/machines" 2>/dev/null ;;
+  *"get namespace okx-inplace-system"*) [ -e "$st/applied.10-namespace" ] || exit 1 ;;
+  *"get namespace "*"labels"*) cat "$st/label" 2>/dev/null ;;
+  *"label namespace "*) [ ! -e "$st/label_fail" ] || exit 1; echo true > "$st/label" ;;
+  *"delete machines.cluster.x-k8s.io"*"--dry-run=server"*)
+    if [ "$(cat "$st/label" 2>/dev/null)" = true ] && [ ! -e "$st/guard_silent" ]; then
+      if [ -e "$st/other_denial" ]; then echo 'Error from server (Forbidden): machines is forbidden' >&2
+      else echo 'Error from server (Forbidden): admission webhook "vmachine.no-replacement.openkubes.org" denied the request: Machine DELETE is forbidden' >&2; fi
+      exit 1
+    fi
+    echo "machine deleted (server dry run)" ;;
+  *"delete "*) echo "REAL DELETE" >> "$st/violations" ;;
+  *"get deployment"*".containers[0].name"*) echo manager ;;
+  *"get deployment"*".args"*) d=$(dep "$*"); printf -- '--leader-elect\n%s\n--v=2\n' "$(cat "$st/gates.$d")" ;;
+  *"patch deployment"*) d=$(dep "$*"); p=${all##*-p }
+    old=$(sed -n 's/.*"op":"test","path":"[^"]*","value":"\([^"]*\)".*/\1/p' <<< "$p"); new=$(sed -n 's/.*"op":"replace","path":"[^"]*","value":"\([^"]*\)".*/\1/p' <<< "$p")
+    [[ "$p" == *"/spec/template/spec/containers/0/args/1\""* ]] || { echo "wrong index" >&2; exit 1; }
+    [ "$old" = "$(cat "$st/gates.$d")" ] && [ ! -e "$st/gates_race" ] || { echo "test failed" >&2; exit 1; }
+    echo "$new" > "$st/gates.$d" ;;
+  *"get extensionconfig"*"handlers"*) cat "$st/handlers" ;;
+esac
+exit 0
+EOF
+chmod +x "$B"/*
+
+# ---- locks, bundle, tools.env -------------------------------------------------------------------------------------------
+lock() {   # lock NAME REPOSITORY [PROVENANCE] [COMMIT]
+  { printf 'meta source_repo openkubes/ok-baremetal-byoh\nmeta source_commit %s\nmeta source_tree %s\nmeta build_provenance %s\n' "${4:-$COMMIT}" "$(hx tree | cut -c1-40)" "${3:-REPRODUCED}"
+    echo "image ghcr.io/openkubes/$2:git-$(cut -c1-12 <<< "${4:-$COMMIT}") sha256:$(hx "i$2") sha256:$(hx "a$2") sha256:$(hx "c$2") reproduced"
+    echo "binary /$2 $(hx "b$2")"; } > "$1"
+}
+GIMG=ghcr.io/openkubes/no-replacement-guard@sha256:$(hx ano-replacement-guard); EIMG=ghcr.io/openkubes/inplace-extension@sha256:$(hx ainplace-extension)
+fresh() {   # a good work directory: locks, bundle, state of a cluster that kind-up created, a pristine fake API
+  rm -rf "$W" "$S" "$T/log"; mkdir -p "$W/inplace-bundle/manifest" "$S"
+  lock "$W/inplace-guard.lock" no-replacement-guard; lock "$W/inplace-extension.lock" inplace-extension
+  local s
+  for s in 10-namespace 20-identities 30-policies 70-extensionconfig; do echo "# $s" > "$W/inplace-bundle/manifest/$s.yaml"; done
+  printf 'kind: Deployment\n        image: %s\n' "$GIMG" > "$W/inplace-bundle/manifest/40-guard.yaml"
+  printf 'kind: Deployment\n      - image: %s\n' "$EIMG" > "$W/inplace-bundle/manifest/60-extension.yaml"
+  for s in 1 2 3 4 5 6; do echo "  failurePolicy: Fail"; done > "$W/inplace-bundle/manifest/50-webhooks.yaml"
+  (cd "$W/inplace-bundle" && shasum -a 256 manifest/*.yaml) > "$W/inplace-bundle/SHA256SUMS"
+  GSHA=$(shasum -a 256 "$W/inplace-guard.lock" | cut -d' ' -f1); ESHA=$(shasum -a 256 "$W/inplace-extension.lock" | cut -d' ' -f1)
+  printf 'GUARD_LOCK_SHA256=%s\nEXTENSION_LOCK_SHA256=%s\nLAB=ha1\nCLUSTER_UID=%s\nINPLACE_BUILD_PROVENANCE=REPRODUCED\n' "$GSHA" "$ESHA" "$UID0" > "$W/inplace-bundle/PROVENANCE.txt"
+  printf 'KIND_CLUSTER_NAME=ok-lab-mgmt\nINPLACE_GUARD_LOCK_SHA256=%s\nINPLACE_EXTENSION_LOCK_SHA256=%s\n' "$GSHA" "$ESHA" > "$T/tools.env"
+  echo "CLUSTER=ok-lab-mgmt" > "$W/bootstrap.state"; : > "$W/mgmt.kubeconfig"
+  echo "$UID0" > "$S/cluster_uid"; echo cp-1 > "$S/machines"
+  printf '%s sha256:%s\n%s sha256:%s\n' "$GIMG" "$(hx cno-replacement-guard)" "$EIMG" "$(hx cinplace-extension)" > "$S/configs"
+  echo "$GIMG" > "$S/spec.guard"; echo "$GIMG $GIMG" > "$S/run.guard"; echo "$EIMG" > "$S/spec.extension"; echo "$EIMG $EIMG" > "$S/run.extension"
+  for s in 1 2 3 4 5 6; do echo Fail; done > "$S/policies"
+  printf '{"registrations": [{"namespace": "ha1", "clusterName": "ha1", "clusterUID": "%s"}]}\n' "$UID0" > "$S/registry"
+  echo "--feature-gates=MachinePool=true,RuntimeSDK=false,InPlaceUpdates=false,PriorityQueue=true" > "$S/gates.core"
+  echo "--feature-gates=MachinePool=true,ClusterTopology=false,InPlaceUpdates=false" > "$S/gates.kcp"
+  printf 'CanUpdateMachine\nCanUpdateMachineSet\nUpdateMachine\n' > "$S/handlers"
+  echo "KubeadmControlPlane/ha1-control-plane" > "$S/cpref"; echo "$UID0" > "$S/kcp_owner"; echo "99999999-0000-4000-8000-000000000002" > "$S/kcp_uid"
+  echo 1236 > "$S/kcp_rv"; echo 1 > "$S/kcp_surge"; echo "3 3 3" > "$S/kcp_replicas"
+  printf 'Available=True\nRollingOut=False\nScalingUp=False\nScalingDown=False\n' > "$S/kcp_conds"
+}
+run() { PATH="$B:$PATH" FAKE_LOG=$T/log FAKE_STATE=$S OK_LAB_WORK=$W OK_LAB_INPLACE_WAIT=0 bash "$R/scripts/mgmt/inplace-up.sh" "$@" > "$T/out" 2>&1; }
+applied() { find "$S" -maxdepth 1 -name 'applied.*' | sed 's|.*/applied\.||' | sort | tr '\n' ' '; }
+writes() { local n; n=$(grep -cE 'kubectl .*(apply|label|patch) ' "$T/log" 2>/dev/null); echo "${n:-0}"; }
+edit() { sed "$1" "$2" > "$T/edit.tmp" && cat "$T/edit.tmp" > "$2"; }   # in place, without a backup file next to it
+refused() {   # refused MESSAGE EXPECTED-TEXT ARGS...: exit 1 with the text, and no write to the cluster
+  local msg=$1 want=$2; shift 2
+  if ! run "$@" && grep -q -- "$want" "$T/out" && [ "$(writes)" = 0 ]; then ok "$msg"; else ko "$msg"; sed 's/^/    /' "$T/out"; fi
+}
+
+# ---- check: locks and bundle ---------------------------------------------------------------------------------------------
+fresh; run check "$T/tools.env" ha1 && grep -q "build provenance REPRODUCED, lab ha1" "$T/out" && [ ! -e "$T/log" ] && ok "check: good locks and bundle, without any cluster access" || { ko "check: good locks and bundle"; cat "$T/out"; }
+fresh; echo "# changed" >> "$W/inplace-guard.lock"; refused "a guard lock that TOOLS_ENV does not pin is refused" "does not match the sha256 of TOOLS_ENV" apply "$T/tools.env" ha1 guard
+fresh; sed -i.bak '/INPLACE_EXTENSION_LOCK_SHA256/d' "$T/tools.env"; refused "TOOLS_ENV without the extension lock pin is refused" "does not pin the sha256" apply "$T/tools.env" ha1 guard
+fresh; lock "$W/inplace-guard.lock" no-replacement-guard CI-PUBLISHED
+sed -i.bak "s/^INPLACE_GUARD_LOCK_SHA256=.*/INPLACE_GUARD_LOCK_SHA256=$(shasum -a 256 "$W/inplace-guard.lock" | cut -d' ' -f1)/" "$T/tools.env"
+refused "a lock classified CI-PUBLISHED is refused" "REPRODUCED only" apply "$T/tools.env" ha1 guard
+fresh; lock "$W/inplace-guard.lock" evil-guard
+sed -i.bak "s/^INPLACE_GUARD_LOCK_SHA256=.*/INPLACE_GUARD_LOCK_SHA256=$(shasum -a 256 "$W/inplace-guard.lock" | cut -d' ' -f1)/" "$T/tools.env"
+refused "a lock of another image repository is refused" "unexpected image source" apply "$T/tools.env" ha1 guard
+fresh; lock "$W/inplace-extension.lock" inplace-extension REPRODUCED 28fd408738b6b563080930fbe0d5bb3765456e42
+sed -i.bak "s/^INPLACE_EXTENSION_LOCK_SHA256=.*/INPLACE_EXTENSION_LOCK_SHA256=$(shasum -a 256 "$W/inplace-extension.lock" | cut -d' ' -f1)/" "$T/tools.env"
+refused "locks of different source commits are refused" "different source commits" apply "$T/tools.env" ha1 guard
+fresh; echo "# x" >> "$W/inplace-bundle/manifest/30-policies.yaml"; refused "a modified step manifest is refused" "does not have the sha256" apply "$T/tools.env" ha1 guard
+fresh; echo x > "$W/inplace-bundle/manifest/80-extra.yaml"; refused "an extra file in the bundle is refused" "unexpected files" apply "$T/tools.env" ha1 guard
+fresh; ln -s /etc/hosts "$W/inplace-bundle/manifest/link"; refused "a symlink in the bundle is refused" "symlinks" apply "$T/tools.env" ha1 guard
+fresh; edit 's/REPRODUCED/CI-PUBLISHED/' "$W/inplace-bundle/PROVENANCE.txt"; refused "a bundle that is not REPRODUCED is refused" "REPRODUCED only" apply "$T/tools.env" ha1 guard
+fresh; edit 's/^GUARD_LOCK_SHA256=.*/GUARD_LOCK_SHA256=0000/' "$W/inplace-bundle/PROVENANCE.txt"; refused "a bundle built from other locks is refused" "not built from the locks" apply "$T/tools.env" ha1 guard
+fresh; refused "a bundle of another lab is refused" "was built for lab 'ha1', not ha2" apply "$T/tools.env" ha2 guard
+fresh; printf '        image: docker.io/evil/x:1\n' >> "$W/inplace-bundle/manifest/60-extension.yaml"; (cd "$W/inplace-bundle" && shasum -a 256 manifest/*.yaml) > "$W/inplace-bundle/SHA256SUMS"
+refused "a third image in the manifests is refused" "other images than the two locked ones" apply "$T/tools.env" ha1 guard
+fresh; edit '1s/Fail/Ignore/' "$W/inplace-bundle/manifest/50-webhooks.yaml"; (cd "$W/inplace-bundle" && shasum -a 256 manifest/*.yaml) > "$W/inplace-bundle/SHA256SUMS"
+refused "a webhook that does not fail closed is refused" "failurePolicy Fail" apply "$T/tools.env" ha1 guard
+fresh; echo "00000000-0000-4000-8000-000000000000" > "$S/cluster_uid"; refused "a bundle whose registry is not the live Cluster UID is refused" "rebuild the bundle" apply "$T/tools.env" ha1 guard
+fresh; echo "CLUSTER=other" > "$W/bootstrap.state"; refused "a cluster that this bootstrap did not create is never modified" "never modified" apply "$T/tools.env" ha1 guard
+fresh; refused "an unknown step is refused" "apply takes" apply "$T/tools.env" ha1 everything
+
+# ---- guard ----------------------------------------------------------------------------------------------------------------
+fresh
+if run apply "$T/tools.env" ha1 guard && [ "$(applied)" = "10-namespace 20-identities 30-policies 40-guard 50-webhooks " ]; then
+  ok "guard: namespace, identities, policies, guard and webhooks are applied"; else ko "guard: the five manifests are applied"; cat "$T/out"; fi
+order=$(grep -n 'apply --server-side' "$T/log" | sed 's|.*/||' | tr '\n' ' ')
+[ "$order" = "10-namespace.yaml 20-identities.yaml 30-policies.yaml 40-guard.yaml 50-webhooks.yaml " ] && ok "guard: in the order of the rollout plan (identities before the policies, webhooks last)" || ko "guard order: $order"
+pull=$(grep -n 'crictl pull' "$T/log" | cut -d: -f1); g40=$(grep -n '40-guard.yaml' "$T/log" | cut -d: -f1)
+[ "$(cat "$S/pulled")" = "$GIMG" ] && [ "$pull" -lt "$g40" ] && ok "guard: the image is pulled into the kind node by its digest before the Deployment is applied" || ko "guard: image preload"
+grep -q '^STEP=guard|lab=ha1|' "$W/inplace.state" && [ ! -e "$S/label" ] && ok "guard: the step is recorded; no namespace is labelled by it" || ko "guard: state record / no label"
+fresh; touch "$S/wrong_id"; ! run apply "$T/tools.env" ha1 guard && grep -q "not the verified config" "$T/out" && [ "$(applied)" = "10-namespace 20-identities 30-policies " ] && [ ! -e "$W/inplace.state" ] &&
+  ok "guard: an image whose id is not the locked config stops before the Deployment; the step is not recorded" || { ko "guard: wrong image id"; cat "$T/out"; }
+fresh; echo "$GIMG ghcr.io/openkubes/no-replacement-guard@sha256:$(hx other)" > "$S/run.guard"
+! run apply "$T/tools.env" ha1 guard && grep -q "runtime image mismatch" "$T/out" && [ ! -e "$S/applied.50-webhooks" ] && ok "guard: a pod that runs another digest stops before the webhooks" || { ko "guard: runtime mismatch"; cat "$T/out"; }
+# A pod of the previous ReplicaSet that is still terminating after 'rollout status' (ha1: every rollout ended with a false
+# "runtime image mismatch" and the step was not recorded): the check waits for it instead of judging it.
+fresh; echo "old-image ghcr.io/openkubes/no-replacement-guard@sha256:$(hx old)" > "$S/run.guard.old"; printf 't1\nt2\n' > "$S/terminating.guard"
+if OK_LAB_SETTLE_SLEEP=0 run apply "$T/tools.env" ha1 guard && [ "$(wc -l < "$S/polls" | tr -d ' ')" = 2 ] && [ -e "$S/applied.50-webhooks" ] && grep -q '^STEP=guard|lab=ha1|' "$W/inplace.state"; then
+  ok "guard: a terminating pod of the previous ReplicaSet is waited for; the step completes and is recorded"; else ko "guard: terminating pod"; cat "$T/out"; fi
+fresh; printf 't1\nt2\nt3\nt4\nt5\n' > "$S/terminating.guard"
+! OK_LAB_SETTLE_TRIES=2 OK_LAB_SETTLE_SLEEP=0 run apply "$T/tools.env" ha1 guard && grep -q "still terminating" "$T/out" && [ ! -e "$S/applied.50-webhooks" ] && [ ! -e "$W/inplace.state" ] &&
+  ok "guard: a pod that keeps terminating stops the step before the webhooks; nothing is recorded or retried" || { ko "guard: stuck terminating pod"; cat "$T/out"; }
+fresh; touch "$S/no_ca"; ! run apply "$T/tools.env" ha1 guard && grep -q "injected CA" "$T/out" && [ ! -e "$W/inplace.state" ] && ok "guard: webhooks without the injected CA fail the step" || { ko "guard: no CA"; cat "$T/out"; }
+fresh; touch "$S/no_certmanager"; refused "guard: without cert-manager nothing is applied" "cert-manager is not installed" apply "$T/tools.env" ha1 guard
+fresh; touch "$S/apply_fail.30-policies"; ! run apply "$T/tools.env" ha1 guard && grep -q "FAILED in step guard" "$T/out" && [ "$(applied)" = "10-namespace 20-identities " ] &&
+  ok "guard: a failed apply stops the step where it is (nothing after it, no rollback)" || { ko "guard: failed apply"; cat "$T/out"; }
+
+bootstrap_fixture() {
+  fresh
+  cat > "$S/bootstrap-namespaces" <<EOF
+{"items":[{"metadata":{"name":"kube-system","uid":"$UID0"}},{"metadata":{"name":"ha1","uid":"$UID0"}}]}
+EOF
+  : > "$S/bootstrap-clusters"
+  echo '{"items":[]}' > "$S/bootstrap-configmaps"
+  sed 's/^CLUSTER_UID=.*/CLUSTER_UID=bootstrap-empty/' "$W/inplace-bundle/PROVENANCE.txt" > "$T/prov"
+  mv "$T/prov" "$W/inplace-bundle/PROVENANCE.txt"
+  printf "  registry.json: '%s'\n" '{"registrations":[]}' >> "$W/inplace-bundle/manifest/40-guard.yaml"
+  (cd "$W/inplace-bundle" && shasum -a 256 manifest/*.yaml > SHA256SUMS)
+}
+bootstrap_fixture
+if run apply "$T/tools.env" ha1 bootstrap-guard "$UID0" "$UID0" && [ ! -e "$S/label" ] &&
+   [ "$(applied)" = "10-namespace 20-identities 30-policies 40-guard 50-webhooks " ]; then
+  ok "fresh Day-0 bootstrap installs only the unarmed guard"
+else ko "bootstrap-guard"; cat "$T/out"; fi
+bootstrap_fixture
+echo cluster.cluster.x-k8s.io/other > "$S/bootstrap-clusters"
+refused "bootstrap guard refuses any workload" "requires management without workloads" apply "$T/tools.env" ha1 bootstrap-guard "$UID0" "$UID0"
+bootstrap_fixture
+refused "bootstrap guard refuses namespace replacement" "identity changed" apply "$T/tools.env" ha1 bootstrap-guard "$UID0" 00000000-0000-4000-8000-000000000000
+
+# ---- protect --------------------------------------------------------------------------------------------------------------
+fresh; refused "protect: without an available guard the namespace is not labelled" "guard Deployment is not available" apply "$T/tools.env" ha1 protect
+fresh; run apply "$T/tools.env" ha1 guard; : > "$T/log"
+if run apply "$T/tools.env" ha1 protect && [ "$(cat "$S/label")" = true ] && grep -q "protected: the guard denies a dry-run delete of Machine ha1/cp-1" "$T/out" && [ ! -e "$S/violations" ]; then
+  ok "protect: the namespace is labelled and the guard denies a dry-run Machine delete (nothing is really deleted)"; else ko "protect"; cat "$T/out"; fi
+grep -q 'delete machines.cluster.x-k8s.io cp-1 --dry-run=server' "$T/log" && ok "protect: the proof is a server-side dry-run" || ko "protect: dry-run flag"
+: > "$T/log"; run apply "$T/tools.env" ha1 protect && grep -q "already labelled" "$T/out" && ! grep -q 'label namespace' "$T/log" && ok "protect: repeating the step does not label again and proves the protection again" || { ko "protect: repeat"; cat "$T/out"; }
+fresh; run apply "$T/tools.env" ha1 guard; touch "$S/guard_silent"
+! run apply "$T/tools.env" ha1 protect && grep -q "NOT PROTECTED" "$T/out" && ! grep -q '^STEP=protect' "$W/inplace.state" && ok "protect: an admitted dry-run delete is reported as NOT PROTECTED and the step is not recorded" || { ko "protect: silent guard"; cat "$T/out"; }
+fresh; run apply "$T/tools.env" ha1 guard; touch "$S/other_denial"
+! run apply "$T/tools.env" ha1 protect && grep -q "not by a denial of the guard" "$T/out" && ok "protect: a failure that is not the guard's denial is not taken as proof" || { ko "protect: other denial"; cat "$T/out"; }
+fresh; run apply "$T/tools.env" ha1 guard; : > "$T/log"; printf '{"registrations": [{"namespace": "ha1", "clusterName": "ha1", "clusterUID": "00000000-0000-4000-8000-000000000000"}]}\n' > "$S/registry"
+refused "protect: a mounted registry with another Cluster UID leaves the namespace unlabelled" "does not register ha1" apply "$T/tools.env" ha1 protect
+fresh; run apply "$T/tools.env" ha1 guard; : > "$T/log"; : > "$S/machines"; refused "protect: without a Machine to prove it with, nothing is labelled" "no Machine" apply "$T/tools.env" ha1 protect
+fresh; run apply "$T/tools.env" ha1 guard; : > "$T/log"; echo false > "$S/label"; refused "protect: an unexpected label value is not overwritten" "unexpected value" apply "$T/tools.env" ha1 protect
+
+# ---- extension, gates, extensionconfig ----------------------------------------------------------------------------------
+fresh; refused "extension: needs the namespace of the guard step" "run the guard step first" apply "$T/tools.env" ha1 extension
+fresh; run apply "$T/tools.env" ha1 guard
+run apply "$T/tools.env" ha1 extension && [ -e "$S/applied.60-extension" ] && [ ! -e "$S/applied.70-extensionconfig" ] && grep -qx "$EIMG" "$S/pulled" &&
+  ok "extension: image preloaded by digest, extension applied and verified; the ExtensionConfig is not part of this step" || { ko "extension"; cat "$T/out"; }
+: > "$T/log"; refused "extensionconfig: refused while RuntimeSDK is off on the core controller" "run the gates step first" apply "$T/tools.env" ha1 extensionconfig
+if run apply "$T/tools.env" ha1 gates && [ "$(cat "$S/gates.core")" = "--feature-gates=MachinePool=true,RuntimeSDK=true,InPlaceUpdates=true,PriorityQueue=true" ] &&
+   [ "$(cat "$S/gates.kcp")" = "--feature-gates=MachinePool=true,ClusterTopology=false,InPlaceUpdates=true" ]; then
+  ok "gates: RuntimeSDK and InPlaceUpdates on the core controller, InPlaceUpdates on KCP; no gate is added that a controller does not list"
+else ko "gates"; cat "$T/out" "$S/gates.core" "$S/gates.kcp"; fi
+grep -q '"op":"test"' "$T/log" && [ "$(grep -c 'rollout status deployment capi' "$T/log")" = 2 ] && ok "gates: each patch tests the value it read (compare-and-swap) and awaits the rollout" || ko "gates: test op / rollout"
+: > "$T/log"; run apply "$T/tools.env" ha1 gates && grep -q "already enabled" "$T/out" && ! grep -q 'patch deployment' "$T/log" && ok "gates: repeating the step patches nothing" || { ko "gates: repeat"; cat "$T/out"; }
+run apply "$T/tools.env" ha1 extensionconfig && [ -e "$S/applied.70-extensionconfig" ] && grep -q "Discovered with CanUpdateMachine, CanUpdateMachineSet and UpdateMachine" "$T/out" &&
+  ok "extensionconfig: applied after the gates, Discovered with the three handlers" || { ko "extensionconfig"; cat "$T/out"; }
+[ "$(sed -n 's/^STEP=\([a-z0-9-]*\)|.*/\1/p' "$W/inplace.state" | tr '\n' ' ')" = "guard extension gates gates extensionconfig " ] && ok "every completed step is recorded with the lock digests" || ko "state: $(cat "$W/inplace.state")"
+fresh; run apply "$T/tools.env" ha1 guard; run apply "$T/tools.env" ha1 extension; : > "$T/log"; echo "--feature-gates=MachinePool=true,PriorityQueue=true" > "$S/gates.kcp"
+! run apply "$T/tools.env" ha1 gates && grep -q "does not list the feature gate InPlaceUpdates" "$T/out" && ok "gates: a controller that does not know InPlaceUpdates stops the step (the gate is never added)" || { ko "gates: unknown gate"; cat "$T/out"; }
+fresh; run apply "$T/tools.env" ha1 guard; run apply "$T/tools.env" ha1 extension; touch "$S/gates_race"
+! run apply "$T/tools.env" ha1 gates && [ "$(cat "$S/gates.core")" = "--feature-gates=MachinePool=true,RuntimeSDK=false,InPlaceUpdates=false,PriorityQueue=true" ] &&
+  ok "gates: a Deployment that changed since it was read is not patched (the test fails)" || { ko "gates: race"; cat "$T/out"; }
+fresh; run apply "$T/tools.env" ha1 guard; : > "$T/log"; refused "gates: refused before the extension is available" "run the extension step first" apply "$T/tools.env" ha1 gates
+fresh; run apply "$T/tools.env" ha1 guard; run apply "$T/tools.env" ha1 extension; run apply "$T/tools.env" ha1 gates; printf 'CanUpdateMachine\n' > "$S/handlers"
+! run apply "$T/tools.env" ha1 extensionconfig && grep -q "discovered the handlers" "$T/out" && ! grep -q '^STEP=extensionconfig' "$W/inplace.state" && ok "extensionconfig: fewer than the three handlers fail the step" || { ko "extensionconfig: handlers"; cat "$T/out"; }
+
+# ---- kcp-surge-0 / kcp-surge-1: maxSurge of the KubeadmControlPlane for the upgrade window -------------------------
+kcp_patches() { local n; n=$(grep -c 'kubectl .*patch kubeadmcontrolplanes' "$T/log" 2>/dev/null); echo "${n:-0}"; }
+fresh
+if run apply "$T/tools.env" ha1 kcp-surge-0 && [ "$(cat "$S/kcp_surge")" = 0 ] && grep -q "maxSurge 1 -> 0, bound to resourceVersion 1236" "$T/out" &&
+   grep -q -- '-p {"metadata":{"uid":"99999999-0000-4000-8000-000000000002","resourceVersion":"1236"},"spec":{"rollout":{"strategy":{"rollingUpdate":{"maxSurge":0}}}}}' "$T/log" &&
+   grep -q '^STEP=kcp-surge-0|lab=ha1|' "$W/inplace.state"; then
+  ok "kcp-surge-0: only maxSurge is patched, bound to the UID and resourceVersion that were read; the step is recorded"; else ko "kcp-surge-0"; cat "$T/out"; fi
+: > "$T/log"; run apply "$T/tools.env" ha1 kcp-surge-0 && grep -q "already has maxSurge 0" "$T/out" && [ "$(kcp_patches)" = 0 ] && ok "kcp-surge-0: repeating the step patches nothing (idempotent)" || { ko "kcp-surge-0 repeat"; cat "$T/out"; }
+: > "$T/log"; run apply "$T/tools.env" ha1 kcp-surge-1 && [ "$(cat "$S/kcp_surge")" = 1 ] && grep -q "maxSurge 0 -> 1" "$T/out" && ok "kcp-surge-1: back to the bootstrap value on an unprotected namespace" || { ko "kcp-surge-1"; cat "$T/out"; }
+surge_refused() {   # surge_refused MESSAGE EXPECTED-TEXT STEP: exit 1 with the text, no patch of the KubeadmControlPlane
+  : > "$T/log"; if ! run apply "$T/tools.env" ha1 "$3" && grep -q -- "$2" "$T/out" && [ "$(kcp_patches)" = 0 ] && ! grep -q "^STEP=$3|" "$W/inplace.state" 2>/dev/null; then ok "$1"; else ko "$1"; cat "$T/out"; fi
+}
+fresh; echo 0 > "$S/kcp_surge"; echo true > "$S/label"; surge_refused "kcp-surge-1: refused while the namespace is protected (the guard only lets maxSurge be lowered)" "Decommission the namespace first" kcp-surge-1
+fresh; echo 0 > "$S/kcp_surge"; echo false > "$S/label"; surge_refused "kcp-surge-1: any value of the protection label is refused (fail closed)" "Decommission the namespace first" kcp-surge-1
+fresh; printf 'Available=True\nRollingOut=True\nScalingUp=False\nScalingDown=False\n' > "$S/kcp_conds"; surge_refused "kcp-surge-0: a control plane that is rolling out is not patched" "is not steady" kcp-surge-0
+fresh; echo "3 2 3" > "$S/kcp_replicas"; surge_refused "kcp-surge-0: a control plane with a replica that is not ready is not patched" "is not steady" kcp-surge-0
+fresh; echo "1 1 1" > "$S/kcp_replicas"; surge_refused "kcp-surge-0: maxSurge 0 is refused below three replicas" "needs at least 3" kcp-surge-0
+fresh; echo "00000000-0000-4000-8000-000000000000" > "$S/kcp_owner"; surge_refused "kcp-surge-0: a KubeadmControlPlane that the Cluster of the registry does not own is not patched" "is not owned by Cluster" kcp-surge-0
+fresh; echo "DockerControlPlane/x" > "$S/cpref"; surge_refused "kcp-surge-0: another kind of control plane is refused" "not a KubeadmControlPlane" kcp-surge-0
+fresh; echo 2 > "$S/kcp_surge"; surge_refused "kcp-surge-0: an unexpected current value is not overwritten" "unexpected UID, resourceVersion or maxSurge" kcp-surge-0
+fresh; touch "$S/kcp_conflict"; : > "$T/log"
+! run apply "$T/tools.env" ha1 kcp-surge-0 && [ "$(cat "$S/kcp_surge")" = 1 ] && grep -q "FAILED in step kcp-surge-0" "$T/out" && ! grep -q '^STEP=kcp-surge-0' "$W/inplace.state" 2>/dev/null &&
+  ok "kcp-surge-0: an object that changed since it was read is not patched (resourceVersion conflict); the step is not recorded" || { ko "kcp-surge-0 conflict"; cat "$T/out"; }
+
+# ---- status ---------------------------------------------------------------------------------------------------------------
+fresh; run apply "$T/tools.env" ha1 guard; : > "$T/log"
+run status "$T/tools.env" ha1 && grep -q "recorded steps: guard" "$T/out" && grep -q "webhooks: " "$T/out" && [ "$(writes)" = 0 ] && ok "status: read-only summary of what is installed and enabled" || { ko "status"; cat "$T/out"; }
+
+echo "RESULT: $PASS passed, $FAIL failed"
+[ "$FAIL" = 0 ]

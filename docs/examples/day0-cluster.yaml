@@ -1,0 +1,29 @@
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: Cluster
+metadata:
+  name: example-ha
+  namespace: example-ha
+spec:
+  clusterNetwork:
+    pods:
+      cidrBlocks: ["10.244.0.0/16"]
+    services:
+      cidrBlocks: ["10.96.0.0/12"]
+  topology:
+    classRef:
+      name: openkubes-byoh-kubeadm-v0.1.0
+    version: v1.36.6
+    controlPlane:
+      replicas: 3
+    workers:
+      machineDeployments:
+        - name: workers
+          class: byoh-worker
+          replicas: 2
+    variables:
+      - name: hostPool
+        value: example-pool
+      - name: apiEndpoint
+        value:
+          host: 192.0.2.10
+          port: 6443

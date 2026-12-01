@@ -1,0 +1,67 @@
+# Control plane of ha1. Starts with replicas: 1 (the first control plane initializes the cluster and receives Cilium);
+# the scale-up to 3 is a later, separately approved patch of spec.replicas. Hosts are selected by the label
+# ok-lab.kubernauts.io/role=control-plane, which only the operator sets on a ByoHost (a host cannot change its labels).
+# No MachineHealthCheck exists for this cluster: a failed machine is never remediated (replaced, reset) automatically.
+apiVersion: controlplane.cluster.x-k8s.io/v1beta2
+kind: KubeadmControlPlane
+metadata:
+  name: ha1-control-plane
+  namespace: ha1
+spec:
+  replicas: 1
+  version: v1.36.6
+  # maxSurge 1 is the value of a normal bootstrap and of normal operation (the Cluster API default, stated here so
+  # that it cannot drift). An in-place upgrade needs 0 for its whole window (a surge would create a replacement
+  # Machine): 'remote.sh inplace ha1 kcp-surge-0' sets it on the live object, 'kcp-surge-1' restores this value
+  # afterwards. During that window the live value differs from this file on purpose; do not re-apply this file then.
+  rollout:
+    strategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxSurge: 1
+  machineTemplate:
+    spec:
+      infrastructureRef:
+        apiGroup: infrastructure.cluster.x-k8s.io
+        kind: ByoMachineTemplate
+        name: ha1-control-plane
+  kubeadmConfigSpec:
+    # cloud-config is the default and the only format the BYOH agent runs; v1beta2 refuses empty configuration objects.
+    format: cloud-config
+    clusterConfiguration:
+      apiServer:
+        certSANs:
+          - 172.16.0.10
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: ByoMachineTemplate
+metadata:
+  name: ha1-control-plane
+  namespace: ha1
+spec:
+  template:
+    spec:
+      selector:
+        matchLabels:
+          ok-lab.kubernauts.io/role: control-plane
+      installerRef:
+        apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+        kind: K8sInstallerConfigTemplate
+        name: ha1-control-plane
+        namespace: ha1
+---
+# The installer's defaults, stated explicitly so that they cannot drift with a controller update; the expected results
+# are in scripts/mgmt/byoh-installer-v1.36.6-containerd-2.4.2.lock.
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: K8sInstallerConfigTemplate
+metadata:
+  name: ha1-control-plane
+  namespace: ha1
+spec:
+  template:
+    spec:
+      kubernetesRepository: "https://pkgs.k8s.io/core:/stable:"
+      containerdVersion: 2.4.2
+      containerdReleaseURL: https://github.com/containerd/containerd/releases/download
+      runcVersion: 1.5.2
+      runcReleaseURL: https://github.com/opencontainers/runc/releases/download

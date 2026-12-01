@@ -1,0 +1,24 @@
+# BYOH No-Replacement guard (6 fail-closed webhooks, B5) lock for the committed source openkubes/ok-baremetal-byoh@0e77c56
+# (data only, never evaluated). This revision holds the guard change of PR #43: a registry must declare its
+# registrations, and an explicitly empty list ("registrations": []) is a valid registry. The 7cac257 guard does not
+# start with an empty registry, so the last protected Cluster of a management cluster could not be taken out of the
+# registry. PREPARED for the host reuse work on ha1; tools.env still names byoh-guard-7cac257.lock, so nothing is
+# rolled out from this file until that pin is changed.
+#
+#   meta   KEY VALUE
+#   base   NAME REF DIGEST                                        BuildKit build inputs (index digests, from provenance)
+#   image  REF INDEX_DIGEST AMD64_DIGEST CONFIG_DIGEST POLICY     the CI-published image (GHCR, unsigned)
+#   binary PATH SHA256                                            /no-replacement-guard in the linux/amd64 image
+#
+# build_provenance REPRODUCED is the claim that lib/inplace_bundle.py build proves on every build (see
+# byoh-guard-4fa332e.lock for the procedure). No signature.
+meta source_repo openkubes/ok-baremetal-byoh
+meta source_commit 0e77c566d6c6eac986d604d008a2da37d5c85ed2
+meta source_tree 2f90ebfb9626110ad52051e226aee1675041d1db
+meta build_provenance REPRODUCED
+
+base golang docker.io/library/golang:1.26.10 sha256:cfa27959837144bf4649802ba38e59daffd0dd2a7994aa83daaf113285b0f551
+base distroless gcr.io/distroless/static:nonroot sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+
+image ghcr.io/openkubes/no-replacement-guard:git-0e77c566d6c6 sha256:93067e2e092081cffaf53b4fb9d3d30618dbc4f4459170743346e0789f9f8ccb sha256:17509f1cdd22199deea1db20914ff76e4c5f43449090a05ad801e556637a1a22 sha256:27d9e2314c5ab66ef330bcd805eeb4fa0e3d6fe6ffebcc5016c1c681429849e2 reproduced
+binary /no-replacement-guard 8338008e7662ae5bf223ba70a38e3d1ded0eaf8c5ee96e7bd21e3016d91d27ca

@@ -1,0 +1,18 @@
+# Example only. Replace addresses and machine IDs with the trusted enrollment inventory.
+cp-a:
+  role: control-plane
+  private_ip: 192.0.2.11
+  machine_id: "00000000000000000000000000000011"
+cp-b:
+  role: control-plane
+  private_ip: 192.0.2.12
+  machine_id: "00000000000000000000000000000012"
+worker-a:
+  role: worker
+  private_ip: 192.0.2.21
+  machine_id: "00000000000000000000000000000021"
+reserved-a:
+  role: worker
+  private_ip: 192.0.2.22
+  machine_id: "00000000000000000000000000000022"
+  reserved: true

@@ -1,0 +1,67 @@
+# OpenTofu: state, plans, inputs, local data dirs. State lives in GitLab; inputs and evidence in $OK_LAB_HOME.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfplan.json
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+crash.log
+crash.*.log
+*.override.tf
+*.override.tf.json
+override.tf
+override.tf.json
+.terraformrc
+terraformrc
+*.tofurc
+*.log
+
+# bin/lab plan evidence (plan.json carries the prior state and the inputs)
+plan.json
+plan.txt
+scope.txt
+MANIFEST.txt
+RESULT.txt
+SHA256SUMS
+APPLY-*.txt
+leftovers.txt
+
+# Credentials and private material
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+id_ecdsa*
+known_hosts
+known_hosts.old
+gw.env
+*kubeconfig*
+!**/kubeconfig.md
+wg*.conf
+ok-lab.conf
+.env
+.env.*
+*.secret
+*secrets*.y*ml
+
+# Local tooling / evidence
+.ok-scaleway-lab/
+evidence/
+.tools/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Editors, local assistant settings, backups
+.claude/
+.vscode/
+.idea/
+*.swp
+*~
+*.bak
+*.bak-*
+*.orig

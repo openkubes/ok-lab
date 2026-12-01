@@ -1,0 +1,20 @@
+cp-a:
+  role: control-plane
+  private_ip: 192.0.2.11
+  machine_id: "00000000000000000000000000000011"
+cp-b:
+  role: control-plane
+  private_ip: 192.0.2.12
+  machine_id: "00000000000000000000000000000012"
+cp-c:
+  role: control-plane
+  private_ip: 192.0.2.13
+  machine_id: "00000000000000000000000000000013"
+worker-a:
+  role: worker
+  private_ip: 192.0.2.21
+  machine_id: "00000000000000000000000000000021"
+worker-b:
+  role: worker
+  private_ip: 192.0.2.22
+  machine_id: "00000000000000000000000000000022"

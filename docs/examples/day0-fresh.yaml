@@ -1,0 +1,5 @@
+lab: example-ha
+hostPool: example-pool
+management:
+  mode: fresh
+  gatewayContract: /absolute/private/operator/gateway-contract.json

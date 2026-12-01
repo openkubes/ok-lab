@@ -1,0 +1,21 @@
+# Stack A inputs. Copy to $OK_LAB_HOME/mgmt/mgmt.tfvars (default ~/.ok-scaleway-lab, outside Git) and fill in.
+# No secrets belong here: Scaleway and GitLab credentials come from the environment / macOS Keychain (bin/lab).
+project_id = "00000000-0000-0000-0000-000000000000" # Scaleway project UUID (placeholder is rejected)
+zone       = "fr-par-2"                             # zone with DEV1-M (and, for cli-baremetal, the EM offer)
+
+# Public keys only. Create the operator key pair with: bin/lab wg-keygen
+wireguard_peers = [
+  { name = "operator", public_key = "REPLACE-WITH-OUTPUT-OF-bin-lab-wg-keygen=", address = "192.168.99.2" },
+]
+
+# Required decision. Your current public IP (/32 only) for the first SSH contact, which fetches the WireGuard
+# server key after you verified the host key fingerprint from the console. Set [] (and apply) once WireGuard works.
+ssh_admin_cidrs = ["203.0.113.10/32"]
+
+# Optional (defaults shown)
+# pn_cidr               = "172.16.0.0/22"
+# gateway_hostnum       = 10            # gateway 172.16.0.10
+# workload_cp_hostnums  = [11, 12, 13]  # HAProxy backends 172.16.0.11-13
+# wireguard_cidr        = "192.168.99.0/24"
+# gateway_type          = "DEV1-M"
+# gateway_protected     = true

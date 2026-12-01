@@ -1,0 +1,319 @@
+# Host reuse of a BYOH lab cluster: Decommission -> Reset -> Clean & Verify -> Reprovision (docs/make-lifecycle.md).
+# Every target that changes something asks for a typed phrase; read-only targets are marked. LAB selects the lab,
+# HOST one host of it (cleanup, verify, hosts-install-hard-clean).
+quote_path = '$(subst ','"'"',$(1))'
+makefile_dir := $(shell file=$$(printf '%s' $(call quote_path,$(MAKEFILE_LIST)) | sed 's/^ *//'); \
+	[ -f "$$file" ] || file=$(call quote_path,$(lastword $(MAKEFILE_LIST))); \
+	[ -f "$$file" ] || exit 1; \
+	while [ -L "$$file" ]; do \
+		target=$$(readlink "$$file") || exit 1; \
+		if [ "$$(printf '%.1s' "$$target")" = / ]; then file=$$target; else file=$$(dirname "$$file")/$$target; fi; \
+	done; cd "$$(dirname "$$file")" && pwd -P)
+ifeq ($(makefile_dir),)
+$(error Could not resolve the reviewed Makefile)
+endif
+working_dir := $(shell pwd -P)
+
+# Initial setup uses the same file from the reviewed checkout.
+.DEFAULT_GOAL := help
+.PHONY: init
+init: export OKC_INIT_WORKSPACE = $(WORKSPACE)
+init: export OKC_INIT_MODE = $(MANAGEMENT_MODE)
+init: export OKC_INIT_PYTHON = $(PYTHON)
+init:
+	@set -eu; python="$${OKC_INIT_PYTHON:-}"; \
+	if [ -z "$$python" ] && [ -x .venv/bin/python ]; then python=./.venv/bin/python; fi; \
+	exec "$${python:-python3}" -I $(call quote_path,$(makefile_dir)/lib/day0.py) init
+
+retire-enrollments: export OKX_RETIRE_WITHOUT_BACKUP = $(RETIRE_WITHOUT_BACKUP)
+
+# A private deployment can link to this file and invoke the same Day-0 entry
+# point directly. Never fall through to the legacy lab from that directory.
+ifneq ($(makefile_dir),$(working_dir))
+
+.PHONY: help
+help:
+	@echo 'Prepare a private deployment: make init from the reviewed checkout with WORKSPACE=/absolute/private/path'
+	@echo 'Day-0 deployment: bootstrap enroll provision-plan provision scale protect lifecycle-status'
+	@echo 'Reset and reuse: native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard'
+	@echo 'Upgrade: upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover'
+
+day0_targets := bootstrap enroll provision-plan provision scale protect lifecycle-status status native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
+day0_upgrades := upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover
+.PHONY: $(day0_targets) $(day0_upgrades)
+$(day0_targets) $(day0_upgrades): export OKC_DAY0_CONFIG = $(DAY0_CONFIG)
+$(day0_targets) $(day0_upgrades): export OKC_INVENTORY = $(INVENTORY)
+$(day0_targets) $(day0_upgrades): export OKC_CLUSTER = $(CLUSTER)
+$(day0_targets) $(day0_upgrades): export OKX_EXPLICIT_LAB = $(LAB)
+$(day0_targets) $(day0_upgrades): export OKC_PYTHON = $(PYTHON)
+$(day0_targets) $(day0_upgrades): export OKC_MGMT_KUBECONFIG = $(MGMT_KUBECONFIG)
+$(day0_targets) $(day0_upgrades): export OKC_MGMT_CONTEXT = $(MGMT_CONTEXT)
+$(day0_targets) $(day0_upgrades): export OKC_MGMT_API = $(MGMT_API)
+$(day0_targets) $(day0_upgrades): export OKC_MGMT_CA_SHA256 = $(MGMT_CA_SHA256)
+$(day0_targets) $(day0_upgrades): export OKC_KNOWN_HOSTS = $(KNOWN_HOSTS)
+$(day0_targets) $(day0_upgrades): export OKC_AGENT_DIR = $(AGENT_DIR)
+native-reset hard-reset: export OKX_VERIFY_RESET_BACKUP = $(VERIFY_RESET_BACKUP)
+$(day0_upgrades): export OKX_NETCHECK_CONCURRENCY = $(or $(NETCHECK_CONCURRENCY),1)
+upgrade-run: export OKX_APPROVAL_MODE = $(APPROVAL_MODE)
+upgrade-run: export OKX_RAW_AUTH = $(RUN_AUTH)
+upgrade-run: export OKX_VERIFICATION_PROFILE = $(VERIFICATION_PROFILE)
+upgrade-run: export OKX_APPLICATION_URL = $(APPLICATION_URL)
+upgrade-run: export OKX_APPLICATION_BODY_SHA256 = $(APPLICATION_BODY_SHA256)
+upgrade-close-recover: export OKX_CLOSE_RUN_ID = $(RUN_ID)
+
+define day0_run
+	@set -eu; workspace=$$(pwd -P); \
+	if [ -n "$${OK_LAB_HOME:-}" ] && [ "$$(cd "$$OK_LAB_HOME" && pwd -P)" != "$$workspace" ]; then \
+		echo 'STOP: OK_LAB_HOME conflicts with the current deployment directory' >&2; exit 1; \
+	fi; \
+	if [ ! -f "$$workspace/day0.yaml" ]; then \
+		echo 'STOP: the current deployment directory requires day0.yaml' >&2; exit 1; \
+	fi; \
+	export OK_LAB_HOME="$$workspace"; \
+	if [ -z "$${OKC_PYTHON:-}" ]; then \
+		if [ -x "$$workspace/.venv/bin/python" ]; then OKC_PYTHON="$$workspace/.venv/bin/python"; \
+		else OKC_PYTHON=python3; fi; \
+	fi; \
+	"$$OKC_PYTHON" -I -c 'import yaml' 2>/dev/null || { \
+		echo 'STOP: Python with PyYAML is required. Prepare .venv or pass PYTHON explicitly.' >&2; exit 1; }; \
+	export OKC_PYTHON; \
+	exec "$$OKC_PYTHON" -I $(call quote_path,$(makefile_dir)/lib/day0.py) $(1)
+endef
+
+$(day0_targets):
+	$(call day0_run,$(patsubst status,lifecycle-status,$@) "$$OKX_EXPLICIT_LAB" $(if $(filter verify-clean retire-enrollments,$@),"$${HOST:-}"))
+
+$(filter-out upgrade upgrade-run,$(day0_upgrades)):
+	$(call day0_run,upgrade "$$OKX_EXPLICIT_LAB" $(patsubst upgrade-%,%,$@))
+upgrade:
+	$(call day0_run,upgrade "$$OKX_EXPLICIT_LAB" start)
+upgrade-run:
+	$(call day0_run,upgrade "$$OKX_EXPLICIT_LAB" run)
+
+else
+
+EXPLICIT_LAB := $(LAB)
+LAB ?= ha1
+HOST ?=
+HR := scripts/host-reuse/host-reuse.sh
+REMOTE := scripts/mgmt/remote.sh
+
+UP := scripts/upgrade/upgrade.sh
+# In-place Kubernetes upgrade (docs/inplace-upgrade-automation.md): K8S_VERSION is the one target version,
+# CILIUM_PRERELEASE the explicit acceptance of a pinned Cilium pre-release, UPGRADE_WINDOW_HOURS the grant lifetime.
+K8S_VERSION ?=
+CILIUM_PRERELEASE ?=
+UPGRADE_WINDOW_HOURS ?= 6
+NETCHECK_CONCURRENCY ?= 1
+UPENV := K8S_VERSION='$(K8S_VERSION)' HOST='$(HOST)' CILIUM_PRERELEASE='$(CILIUM_PRERELEASE)' UPGRADE_WINDOW_HOURS='$(UPGRADE_WINDOW_HOURS)'
+
+.PHONY: help status shims hosts-install-hard-clean hosts-verify-hard-clean reset reset-recover cleanup verify reprovision-check reprovision protect provision-plan provision test
+.PHONY: upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-verify upgrade-close upgrade-monitor
+.PHONY: scale handoff-check upgrade-run native-reset hard-reset verify-clean lifecycle-status
+.PHONY: install-reset-guard
+
+help:
+	@echo 'make init WORKSPACE=/absolute/private/path [MANAGEMENT_MODE=fresh|existing]   local Day-0 workspace scaffolding'
+	@echo "make status                    read-only: cluster objects, ByoHosts, guard, host tools of LAB=$(LAB)"
+	@echo "make hosts-install-hard-clean  install or update okx-host-hard-clean (entry point, scripts, host configuration,"
+	@echo "                               sha256 checked on the host) on all registered hosts, or HOST=<name>; idempotent,"
+	@echo "                               starts no cleanup. Also run automatically by 'remote.sh byoh-enroll LAB HOST stage'"
+	@echo "make hosts-verify-hard-clean   read-only: the installed tool is the pinned one on every host"
+	@echo "make shims                     read-only: leftover containerd shims on every host"
+	@echo "make reset                     delete the cluster LAB and let every host be reset by its agent (2 phrases);"
+	@echo "                               run again after an interruption: it resumes"
+	@echo "make reset-recover             only after a reset that stopped before its delete: guard, label and roles back"
+	@echo "make cleanup [HOST=<name>]     okx-host-hard-clean clean + verify, one host at a time"
+	@echo "make verify [HOST=<name>]      read-only: okx-host-hard-clean verify on the host(s)"
+	@echo "make reprovision-check         read-only: everything reprovision needs, with a server dry run"
+	@echo "make reprovision               create LAB again from clusters/LAB on its registered hosts; resumes after an"
+	@echo "                               interruption, never re-applies or replaces"
+	@echo "make bootstrap INVENTORY=...    prepare management and scoped RBAC (DAY0_CONFIG)"
+	@echo "make enroll INVENTORY=...       trusted enrollment, with individual CSR approvals (DAY0_CONFIG)"
+	@echo "make provision-plan INVENTORY=... CLUSTER=...  offline ClusterClass profile and capacity plan"
+	@echo "make provision INVENTORY=... CLUSTER=...  authorized lab ClusterClass provisioning"
+	@echo "make protect                   put the new Cluster under the No-Replacement guard"
+	@echo "make upgrade-check K8S_VERSION=vX.Y.Z    read-only: everything the in-place upgrade needs, every blocker"
+	@echo "make upgrade-prepare K8S_VERSION=vX.Y.Z  KCP maxSurge 0, drainer identity, netcheck workload"
+	@echo "make upgrade K8S_VERSION=vX.Y.Z          open the window (backup, baselines), control-plane grant and version"
+	@echo "                                         patch; again after the control planes: worker grant and patch"
+	@echo "make upgrade-host K8S_VERSION=vX.Y.Z HOST=<name>   one host: gate, typed approval, wait, verify, connectivity"
+	@echo "make upgrade-status                      read-only: recorded run, progress, the next step"
+	@echo "make upgrade-monitor                     read-only, own terminal: API and etcd monitor of the open window"
+	@echo "make upgrade-verify                      final identity comparison, versions, guard, connectivity"
+	@echo "make upgrade-close                       revoke the drainer, remove the netcheck workload, seal the evidence"
+	@echo "                                         (a pinned Cilium pre-release needs CILIUM_PRERELEASE=<version> on"
+	@echo "                                         upgrade-check, upgrade-prepare and upgrade)"
+	@echo "make test                      the offline test suite (tests/run.sh)"
+	@echo "make scale INVENTORY=... CLUSTER=...    authorized native ClusterClass scale-out"
+	@echo "make upgrade-run LAB=... K8S_VERSION=...  run or resume the approved upgrade and close workflow"
+	@echo "make native-reset LAB=...                native BYOH reset with checkpoint recovery"
+	@echo "make install-reset-guard LAB=...         install the guard prerequisite on a Day-0 management cluster"
+	@echo "make handoff-check LAB=...      read-only native reset verification with configured lab defaults"
+	@echo "make hard-reset LAB=...                  native reset, hard cleanup and clean-host verification"
+	@echo "make retire-enrollments                 retire the authenticated transition fleet after hard reset"
+	@echo "make verify-clean LAB=...                read-only clean-host verification"
+	@echo "make lifecycle-status LAB=...            read-only lab and lifecycle checkpoint status"
+	@echo "make benchmark-provision | benchmark-scale | benchmark-upgrade   disposable raw benchmarks"
+	@echo "make upgrade-run APPROVAL_MODE=automatic VERIFICATION_PROFILE=operational   opt-in, requires RUN_AUTH"
+
+status:
+	@$(HR) $(LAB) status
+shims:
+	@$(HR) $(LAB) shims
+hosts-install-hard-clean:
+	@$(REMOTE) host-tools $(LAB) $(if $(HOST),$(HOST),all) install
+hosts-verify-hard-clean:
+	@$(REMOTE) host-tools $(LAB) $(if $(HOST),$(HOST),all) verify
+reset:
+	@$(HR) $(LAB) reset
+reset-recover:
+	@$(HR) $(LAB) reset-recover
+cleanup:
+	@$(HR) $(LAB) cleanup $(HOST)
+verify:
+	@$(HR) $(LAB) verify $(HOST)
+reprovision-check:
+	@$(HR) $(LAB) reprovision-check
+reprovision:
+	@$(HR) $(LAB) reprovision
+protect:
+	@$(HR) $(LAB) protect
+
+# Explicit inputs for the opt-in topology path. Existing lab targets do not consume them.
+EXPLICIT_PYTHON := $(PYTHON)
+PYTHON ?= python3
+bootstrap enroll provision-plan provision scale handoff-check native-reset hard-reset verify-clean reset-recover install-reset-guard: export OKC_INVENTORY = $(INVENTORY)
+provision-plan provision scale handoff-check: export OKC_CLUSTER = $(CLUSTER)
+provision-plan:
+	@test -n "$$OKC_INVENTORY" && test -n "$$OKC_CLUSTER" || { echo "usage: make provision-plan INVENTORY=... CLUSTER=..." >&2; exit 1; }
+	@$(PYTHON) -I lib/provision_inputs.py -- "$$OKC_INVENTORY" "$$OKC_CLUSTER"
+bootstrap enroll provision scale: export OKC_PYTHON = $(PYTHON)
+handoff-check: export OKC_PYTHON = $(EXPLICIT_PYTHON)
+provision scale handoff-check: export OKC_MGMT_KUBECONFIG = $(MGMT_KUBECONFIG)
+provision scale handoff-check: export OKC_MGMT_CONTEXT = $(MGMT_CONTEXT)
+provision scale handoff-check: export OKC_MGMT_API = $(MGMT_API)
+provision scale handoff-check: export OKC_MGMT_CA_SHA256 = $(MGMT_CA_SHA256)
+provision scale handoff-check: export OKC_KNOWN_HOSTS = $(KNOWN_HOSTS)
+enroll provision scale handoff-check: export OKC_AGENT_DIR = $(AGENT_DIR)
+.PHONY: bootstrap enroll
+DAY0_LIFECYCLE := protect scale handoff-check lifecycle-status upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-verify upgrade-close upgrade-monitor upgrade-close-recover retire-enrollments
+bootstrap enroll provision native-reset hard-reset verify-clean reset-recover install-reset-guard $(DAY0_LIFECYCLE): export OKC_DAY0_CONFIG = $(DAY0_CONFIG)
+$(filter-out scale handoff-check,$(DAY0_LIFECYCLE)): export OKC_INVENTORY = $(INVENTORY)
+$(filter-out scale handoff-check,$(DAY0_LIFECYCLE)): export OKC_PYTHON = $(PYTHON)
+bootstrap enroll:
+	@$(PYTHON) -I lib/day0.py $@
+install-reset-guard: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
+install-reset-guard:
+	@$(PYTHON) -I lib/day0.py $@ "$${OKX_EXPLICIT_LAB:?set LAB explicitly}"
+provision:
+	@if [ -n "$$OKC_DAY0_CONFIG" ] || [ -e "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ] || [ -L "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ]; then OK_LAB_HOME="$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}" $(PYTHON) -I lib/day0.py provision; else $(HR) provision; fi
+scale: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
+scale:
+	@if [ -n "$$OKC_DAY0_CONFIG" ] || [ -e "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ] || [ -L "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ]; then $(HR) scale "$$OKX_EXPLICIT_LAB"; else $(HR) scale; fi
+handoff-check: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
+handoff-check:
+	@$(HR) handoff-check "$$OKX_EXPLICIT_LAB"
+
+upgrade-run native-reset hard-reset verify-clean lifecycle-status: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
+upgrade-check upgrade-prepare upgrade upgrade-host upgrade-verify upgrade-close upgrade-run: export OKX_NETCHECK_CONCURRENCY = $(NETCHECK_CONCURRENCY)
+upgrade-run: export K8S_VERSION := $(K8S_VERSION)
+upgrade-run: export CILIUM_PRERELEASE := $(CILIUM_PRERELEASE)
+upgrade-run: export UPGRADE_WINDOW_HOURS := $(UPGRADE_WINDOW_HOURS)
+upgrade-run: export OKX_APPROVAL_MODE = $(APPROVAL_MODE)
+upgrade-run: export OKX_RAW_AUTH = $(RUN_AUTH)
+upgrade-run: export OKX_VERIFICATION_PROFILE = $(VERIFICATION_PROFILE)
+upgrade-run: export OKX_APPLICATION_URL = $(APPLICATION_URL)
+upgrade-run: export OKX_APPLICATION_BODY_SHA256 = $(APPLICATION_BODY_SHA256)
+upgrade-run:
+	@case "$$OKX_APPROVAL_MODE" in \
+	  ""|manual) $(UP) "$$OKX_EXPLICIT_LAB" run ;; \
+	  automatic) $(UP) "$$OKX_EXPLICIT_LAB" automatic-run ;; \
+	  *) echo "APPROVAL_MODE must be manual or automatic" >&2; exit 2 ;; \
+	esac
+native-reset hard-reset: export OKX_VERIFY_RESET_BACKUP = $(VERIFY_RESET_BACKUP)
+native-reset hard-reset verify-clean reset reset-recover: export OKC_PYTHON = $(PYTHON)
+verify-clean: export OKX_VERIFY_HOST = $(HOST)
+native-reset hard-reset verify-clean:
+	@$(HR) "$${OKX_EXPLICIT_LAB:?set LAB explicitly}" $@ $(if $(filter verify-clean,$@),"$$OKX_VERIFY_HOST")
+lifecycle-status:
+	@$(HR) "$${OKX_EXPLICIT_LAB:?set LAB explicitly}" lifecycle-status
+
+.PHONY: retire-enrollments
+retire-enrollments: export OKX_RETIRE_HOST = $(HOST)
+retire-enrollments: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
+retire-enrollments:
+	@bash scripts/host-reuse/retire-enrollments.sh "$$OKX_RETIRE_HOST" "$$OKX_EXPLICIT_LAB"
+
+test:
+	@tests/run.sh
+
+upgrade-check:
+	@$(UPENV) $(UP) $(LAB) check
+upgrade-prepare:
+	@$(UPENV) $(UP) $(LAB) prepare
+upgrade:
+	@$(UPENV) $(UP) $(LAB) start
+upgrade-host:
+	@$(UPENV) $(UP) $(LAB) host
+upgrade-status:
+	@$(UPENV) $(UP) $(LAB) status
+upgrade-verify:
+	@$(UPENV) $(UP) $(LAB) verify
+upgrade-close:
+	@$(UPENV) $(UP) $(LAB) close
+upgrade-monitor:
+	@$(UPENV) $(UP) $(LAB) monitor
+
+# Disposable benchmarks use explicit subcommands and inputs. No production
+# target inherits the benchmark authorization or its execution policy.
+.PHONY: benchmark-provision benchmark-scale benchmark-upgrade
+benchmark-provision benchmark-scale benchmark-upgrade: export OKX_RAW_AUTH = $(RUN_AUTH)
+benchmark-provision benchmark-scale benchmark-upgrade: export OKX_RAW_CACHE_MODE = $(CACHE_MODE)
+benchmark-provision benchmark-scale benchmark-upgrade: export OKX_RAW_CACHE_EVIDENCE = $(CACHE_EVIDENCE)
+benchmark-provision benchmark-scale benchmark-upgrade: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
+benchmark-provision benchmark-scale benchmark-upgrade: export OKC_INVENTORY = $(INVENTORY)
+benchmark-provision benchmark-scale: export OKC_CLUSTER = $(CLUSTER)
+benchmark-provision benchmark-scale benchmark-upgrade: export OKC_PYTHON = $(PYTHON)
+benchmark-provision benchmark-scale: export OKC_MGMT_KUBECONFIG = $(MGMT_KUBECONFIG)
+benchmark-provision benchmark-scale: export OKC_MGMT_CONTEXT = $(MGMT_CONTEXT)
+benchmark-provision benchmark-scale: export OKC_MGMT_API = $(MGMT_API)
+benchmark-provision benchmark-scale: export OKC_MGMT_CA_SHA256 = $(MGMT_CA_SHA256)
+benchmark-provision benchmark-scale: export OKC_KNOWN_HOSTS = $(KNOWN_HOSTS)
+benchmark-provision benchmark-scale: export OKC_AGENT_DIR = $(AGENT_DIR)
+benchmark-provision benchmark-scale:
+	@$(HR) raw-$(patsubst benchmark-%,%,$@) "$$OKX_EXPLICIT_LAB"
+
+benchmark-upgrade: export K8S_VERSION := $(K8S_VERSION)
+benchmark-upgrade: export CILIUM_PRERELEASE := $(CILIUM_PRERELEASE)
+benchmark-upgrade: export UPGRADE_WINDOW_HOURS := $(UPGRADE_WINDOW_HOURS)
+benchmark-upgrade:
+	@$(UP) "$$OKX_EXPLICIT_LAB" raw-run
+
+.PHONY: upgrade-close-recover
+upgrade-close-recover: export OKX_CLOSE_LAB = $(EXPLICIT_LAB)
+upgrade-close-recover: export OKX_CLOSE_RUN_ID = $(RUN_ID)
+upgrade-close-recover:
+	@$(UP) "$$OKX_CLOSE_LAB" close-recover
+
+# Standalone artifact packaging. Does not invoke lifecycle targets.
+.PHONY: airgap-bundle
+airgap-bundle:
+	@$(PYTHON) -B scripts/airgap-bundle.py build $(BUNDLE_ARGS)
+
+.PHONY: airgap-publish
+airgap-publish:
+	@$(PYTHON) -B scripts/airgap-publish.py $(PUBLISH_ARGS)
+
+.PHONY: airgap-publish-files airgap-pull-files
+airgap-publish-files:
+	@$(PYTHON) -B scripts/airgap-files.py publish $(FILES_ARGS)
+
+airgap-pull-files:
+	@$(PYTHON) -B scripts/airgap-files.py pull $(FILES_ARGS)
+
+.PHONY: airgap-preload
+airgap-preload:
+	@$(PYTHON) -B scripts/airgap-preload.py $(PRELOAD_ARGS)
+
+endif

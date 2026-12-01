@@ -1,0 +1,24 @@
+# BYOH No-Replacement guard (6 fail-closed webhooks, B5) lock for the committed source openkubes/ok-baremetal-byoh@28fd408 (data only, never evaluated).
+# Gate B10.24. NOT YET INSTALLABLE BY LAB TOOLING: lib/byoh_bundle.py verifies only the controller image; extending it
+# to this image (published-vs-rebuilt binary, provenance, rendered config/inplace manifest) is a prerequisite of B5/B6.
+#
+#   meta   KEY VALUE
+#   base   NAME REF DIGEST                                        BuildKit build inputs (index digests, from provenance)
+#   image  REF INDEX_DIGEST AMD64_DIGEST CONFIG_DIGEST POLICY     the CI-published image (GHCR, unsigned)
+#   binary PATH SHA256                                            /no-replacement-guard in the linux/amd64 image
+#
+# build_provenance REPRODUCED (B10.24, 2026-11-24): /no-replacement-guard extracted from the published linux/amd64 image (pulled by
+# digest, never run) is bit-identical to three independent local builds from 'git archive <source_commit>': two
+# clean-room builds with the Dockerfile's go build line (modules via proxy.golang.org and direct, go.sum-verified,
+# native arm64 host cross-compiling for linux/amd64) and the Dockerfile itself (docker buildx, linux/amd64). The
+# provenance names builder linux/amd64 and workflow_run head_sha = source_commit. No signature.
+meta source_repo openkubes/ok-baremetal-byoh
+meta source_commit 28fd408738b6b563080930fbe0d5bb3765456e42
+meta source_tree d1fb0988cc0c80762ec0feb5fcabe23c80afd830
+meta build_provenance REPRODUCED
+
+base golang docker.io/library/golang:1.26.10 sha256:cfa27959837144bf4649802ba38e59daffd0dd2a7994aa83daaf113285b0f551
+base distroless gcr.io/distroless/static:nonroot sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+
+image ghcr.io/openkubes/no-replacement-guard:git-28fd408738b6 sha256:752a3ff4d4dc85369d056529359dddfb4fbe9e754f278ac17888f2e8d82e7d92 sha256:4570136f8cc9dc531274f75371441984bf9b63acb4714618af14c0eddf1e3161 sha256:e09ffd7007a8f73de4c2eac614a0c5422b344d46e7170466799e962489ec21e1 reproduced
+binary /no-replacement-guard fd968949eff70d6acf070e39d5251971d507cf4df12c71e75bd95205de90d334

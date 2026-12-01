@@ -1,0 +1,24 @@
+# BYOH No-Replacement guard (6 fail-closed webhooks, B5) lock for the committed source openkubes/ok-baremetal-byoh@7cac257
+# (data only, never evaluated). This revision holds the guard change of PR #37: after the in-place move of a worker
+# Machine, the MachineSet labels of its ByoMachine (cluster.x-k8s.io/set-name, machine-template-hash) may follow the
+# Machine, bound to the owner Machine, the source and the target MachineSet, their MachineDeployment and its claimed
+# grant. The 4fa332e guard denied that update, which blocks the reconcile of the new MachineSet (seen on ha1). It
+# supersedes byoh-guard-4fa332e.lock on ha1: the step 'guard' is applied from this revision.
+#
+#   meta   KEY VALUE
+#   base   NAME REF DIGEST                                        BuildKit build inputs (index digests, from provenance)
+#   image  REF INDEX_DIGEST AMD64_DIGEST CONFIG_DIGEST POLICY     the CI-published image (GHCR, unsigned)
+#   binary PATH SHA256                                            /no-replacement-guard in the linux/amd64 image
+#
+# build_provenance REPRODUCED is the claim that lib/inplace_bundle.py build proves on every build (see
+# byoh-guard-4fa332e.lock for the procedure). No signature.
+meta source_repo openkubes/ok-baremetal-byoh
+meta source_commit 7cac257ab5ec382d7f6a1d2cce8d5763794e7f95
+meta source_tree d2e379fd67fe22e15f2c9842cdb14254262e6b93
+meta build_provenance REPRODUCED
+
+base golang docker.io/library/golang:1.26.10 sha256:cfa27959837144bf4649802ba38e59daffd0dd2a7994aa83daaf113285b0f551
+base distroless gcr.io/distroless/static:nonroot sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+
+image ghcr.io/openkubes/no-replacement-guard:git-7cac257ab5ec sha256:199b3e518c69da584403404888c8db621e8e23e01a29e63e0a62d30fca63a453 sha256:e9a601dee4afd5b36f4f65c10c220dbb41c5fb9a4ede908082148b942453aef8 sha256:ed39f5d132c1fe530b59bbc81c4ef39d4153f959bf00eb03da05997fd3a5678e reproduced
+binary /no-replacement-guard 29a45226ada0a4f869d7077b489ce3aa9f5196a30db136675d4000a5c37921f0

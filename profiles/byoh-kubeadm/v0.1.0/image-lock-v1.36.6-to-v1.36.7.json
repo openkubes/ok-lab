@@ -1,0 +1,137 @@
+{
+  "format": "openkubes.airgap-images/v1",
+  "images": {
+    "docker.io/kindest/node:v1.36.4": {
+      "digest": "sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed",
+      "evidence": {}
+    },
+    "docker.io/library/busybox:1.37.0-musl": {
+      "digest": "sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478",
+      "evidence": {}
+    },
+    "ghcr.io/openkubes/byoh-controller:git-7c8b292bde1e": {
+      "digest": "sha256:3ffc3c77fcedb274cec90dc4e4c99bc0cd89fce4a8e58a564c1b75e0958828ed",
+      "evidence": {}
+    },
+    "ghcr.io/openkubes/inplace-extension:git-7c8b292bde1e": {
+      "digest": "sha256:b16c0953cce1b19923d484599716140798fa97b8c207c32fca443bd3d881e3fe",
+      "evidence": {}
+    },
+    "ghcr.io/openkubes/no-replacement-guard:git-7c8b292bde1e": {
+      "digest": "sha256:b305ec48b9f332c3d1392ab29ff6d4dbba230e2794d87d0981e662ddbb512875",
+      "evidence": {}
+    },
+    "quay.io/cilium/cilium:v1.20.5": {
+      "digest": "sha256:aa72499f075ad729947ea91b026218aceba24f1a8e4534bf36b8368c7c561526",
+      "evidence": {}
+    },
+    "quay.io/cilium/operator-generic:v1.20.5": {
+      "digest": "sha256:c6e7de6665aa9701db86c4fe46828a75a0d167afe084a9ffb5bce34b2c4fa8c4",
+      "evidence": {}
+    },
+    "quay.io/jetstack/cert-manager-acmesolver:v1.21.3": {
+      "digest": "sha256:c8c1225bb2fe8ab37a330b77f0d8c2ee6a41210fcb54fc07ca606ab9a022b8b7",
+      "evidence": {
+        "signature": "sha256:57c3ccb9c405af606cd60ce6613f70457346fc77ed638ef89ac0782ade66bde7"
+      }
+    },
+    "quay.io/jetstack/cert-manager-cainjector:v1.21.3": {
+      "digest": "sha256:083d0e906f8eb44e255fe4ff817ae54e49f9ed82e22f1011bb4e9e4f4b8a641f",
+      "evidence": {
+        "signature": "sha256:3289cef4f96ce04ccd869f5ccaa0783f332b7fe43d78994fe1d0b146ea4f741a"
+      }
+    },
+    "quay.io/jetstack/cert-manager-controller:v1.21.3": {
+      "digest": "sha256:9f4f96a33c7774cef24466fcd85031997531a03a8d117f151126baa8d1290dcc",
+      "evidence": {
+        "signature": "sha256:eeaff77a81a1137e287cabdbe74a7da50710462ac5facb121f1a8bf7cc1f0973"
+      }
+    },
+    "quay.io/jetstack/cert-manager-webhook:v1.21.3": {
+      "digest": "sha256:055ac8e9de6a0ba6763794838fe38944acc650f68ebe1b01dd8be079e580f458",
+      "evidence": {
+        "signature": "sha256:319d4b184cbf8aac3cbc26b6c549dd813b18d6c70d1f37ac424f2ac4db4ea947"
+      }
+    },
+    "registry.k8s.io/cluster-api/cluster-api-controller:v1.14.4": {
+      "digest": "sha256:ee7b274a4c237d7831840c1a05a950c383f11a1755d3cca6292103cabb00bd26",
+      "evidence": {
+        "https://k8s.io/promo-tools/promotion/v1": "sha256:77703114e410b17e6ff034b0aa3891c1b45edc461545f5f938bda0e7e2053eee",
+        "https://slsa.dev/verification_summary/v1": "sha256:62f37e83a84fe9489888e7f9be05bde7b9e9cdcbafc6d8ca66c55e202fc8e20f"
+      }
+    },
+    "registry.k8s.io/cluster-api/clusterctl:v1.14.4": {
+      "digest": "sha256:f90d5946ebb4f65ab317a143669a0cc4168fa71e967d5ed6b1ef93010d24389b",
+      "evidence": {
+        "https://k8s.io/promo-tools/promotion/v1": "sha256:16b69f26f7cc906c3eacdd92426663a40991e6fc601b5e52b46e88192596a784",
+        "https://slsa.dev/verification_summary/v1": "sha256:ad6a9e8c5270e91c0d13e819b3854c0a1ce82b2c8908c5a353385fe3770a5b9e"
+      }
+    },
+    "registry.k8s.io/cluster-api/kubeadm-bootstrap-controller:v1.14.4": {
+      "digest": "sha256:674dd5e666d209c7bdb72525dd3bb40a670c068bd12d610b596b532a84463e62",
+      "evidence": {
+        "https://k8s.io/promo-tools/promotion/v1": "sha256:2ce519536c481839d1aeae533f433bd5ca17bd982b2239efeff5cb0eb387a612",
+        "https://slsa.dev/verification_summary/v1": "sha256:10a0b17d9a0a721f7cebe63a3bbc74db958b533e400212203193056d3c5467ab"
+      }
+    },
+    "registry.k8s.io/cluster-api/kubeadm-control-plane-controller:v1.14.4": {
+      "digest": "sha256:49f5cc1a0f9b3f909434e1cccf87d5d868e85e5c9ce849e8ae65ff409458befc",
+      "evidence": {
+        "https://k8s.io/promo-tools/promotion/v1": "sha256:896c0e507917a7d7270ab6328976e927c3f784c9155314a30379287a28914ad9",
+        "https://slsa.dev/verification_summary/v1": "sha256:72cd988a666ab6347c686f85eb894e0f14bec3700a53419f847fb7c953eb2d85"
+      }
+    },
+    "registry.k8s.io/coredns/coredns:v1.14.2": {
+      "digest": "sha256:e7e6440cfd1e919280958f5b5a6ab2b184d385bba774c12ad2a9e1e4183f90d9",
+      "evidence": {}
+    },
+    "registry.k8s.io/e2e-test-images/agnhost:2.56": {
+      "digest": "sha256:352a050380078cb2a1c246357a0dfa2fcf243ee416b92ff28b44a01d1b4b0294",
+      "evidence": {}
+    },
+    "registry.k8s.io/etcd:3.6.8-0": {
+      "digest": "sha256:397189418d1a00e500c0605ad18d1baf3b541a1004d768448c367e48071622e5",
+      "evidence": {}
+    },
+    "registry.k8s.io/kube-apiserver:v1.36.6": {
+      "digest": "sha256:c627b6c01a056b30feab4f277aecc0d690afab061f935615c0d67b32e39d7823",
+      "evidence": {}
+    },
+    "registry.k8s.io/kube-apiserver:v1.36.7": {
+      "digest": "sha256:159ce7303f983e007c3b34bba0ffba1ab9d021c85a332e8b05e5e096763dec36",
+      "evidence": {}
+    },
+    "registry.k8s.io/kube-controller-manager:v1.36.6": {
+      "digest": "sha256:8548e3b0aa48070c69535a13b5728e337d99176451ddd5656a8d5203dedb937b",
+      "evidence": {}
+    },
+    "registry.k8s.io/kube-controller-manager:v1.36.7": {
+      "digest": "sha256:409b8bf1183ff6e8728faf3519c7d7e6932011c14d18e20bab50ca498281285d",
+      "evidence": {}
+    },
+    "registry.k8s.io/kube-proxy:v1.36.6": {
+      "digest": "sha256:70871b645aecbca013bfb8254ce29f49143822054b743b78485db1f5f0d5de2c",
+      "evidence": {}
+    },
+    "registry.k8s.io/kube-proxy:v1.36.7": {
+      "digest": "sha256:b96a60ec0ba3e6b2526fb648d5dd4d51ca094b7a785f77b1e32f87938cbae234",
+      "evidence": {}
+    },
+    "registry.k8s.io/kube-scheduler:v1.36.6": {
+      "digest": "sha256:a3f959875bf26c1219e5aa33032c673aee9c394d4bc10a48b9b1ac5e5c819068",
+      "evidence": {}
+    },
+    "registry.k8s.io/kube-scheduler:v1.36.7": {
+      "digest": "sha256:6e673468ba00e468722553edea8982751939460da83fba9f926a593ec4b2924c",
+      "evidence": {}
+    },
+    "registry.k8s.io/pause:3.10.2": {
+      "digest": "sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4",
+      "evidence": {}
+    }
+  },
+  "kubernetes": [
+    "v1.36.6",
+    "v1.36.7"
+  ]
+}

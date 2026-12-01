@@ -1,0 +1,8 @@
+lab: example-ha
+hostPool: example-pool
+management:
+  mode: existing
+  kubeconfig: /absolute/private/operator/management.kubeconfig
+  context: management-context
+  api: https://management.example.test:6444
+  caSHA256: "REPLACE_WITH_INDEPENDENTLY_VERIFIED_DECODED_CA_SHA256"

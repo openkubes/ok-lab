@@ -1,0 +1,1631 @@
+"""Targeted offline Day-0 contracts. All management and host actions are faked."""
+import base64
+from contextlib import ExitStack
+import copy
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import subprocess
+import shutil
+import shlex
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+import day0 as d
+
+ORIGINAL_RUN = d.run
+ORIGINAL_SSH = d.enroll.ssh
+ORIGINAL_SUBPROCESS = subprocess.run
+
+LAB, HOST = "example-ha", "cp-a"
+IDENTITY = {"address": "192.0.2.11", "machineID": "0" * 31 + "1"}
+CERT = b"issued certificate"
+
+
+def csr():
+    return {"metadata": {"uid": "csr-a", "resourceVersion": "23"},
+            "spec": {"request": "request-a"}}
+
+
+def approved(nonce="run-a"):
+    result = csr()
+    result["status"] = {"certificate": base64.b64encode(CERT).decode(), "conditions": [
+        {"type": "Approved", "status": "True", "reason": d.APPROVAL, "message": nonce}]}
+    return result
+
+
+def deployment():
+    return {"metadata": {"name": "manager", "namespace": "cap", "uid": "controller-a", "resourceVersion": "19"},
+            "spec": {"template": {"spec": {"containers": [
+                {"name": "sidecar", "args": ["--other"]},
+                {"name": "manager", "args": ["--feature-gates=ClusterTopology=false,Other=true", "--log"]},
+            ]}}}}
+
+
+def reviewed_retirement_fixture(checkout, *, linked=False):
+    """Provide an isolated reviewed HEAD for the real retirement pin checks."""
+    checkout.mkdir()
+    if linked:
+        shutil.copyfile(ROOT / "Makefile", checkout / "Makefile")
+        for part in ("lib", "scripts", "profiles"):
+            shutil.copytree(ROOT / part, checkout / part, ignore=shutil.ignore_patterns("__pycache__"))
+        for directory in (checkout / "scripts", checkout / "scripts/mgmt"):
+            directory.chmod(directory.stat().st_mode | 0o200)
+    mgmt = checkout / "scripts/mgmt"
+    mgmt.mkdir(parents=True, exist_ok=True)
+    tools = mgmt / "tools.env"
+    if not linked:
+        shutil.copyfile(ROOT / "scripts/mgmt/tools.env", tools)
+    values = dict(line.split("=", 1) for line in tools.read_text().splitlines()
+                  if line and not line.startswith("#") and "=" in line)
+    lock = mgmt / values["BYOH_AGENT_LOCK"]
+    if not linked:
+        shutil.copyfile(ROOT / "scripts/mgmt" / lock.name, lock)
+    env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+
+    def git(*args):
+        ORIGINAL_SUBPROCESS(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=checkout, env=env, check=True, capture_output=True)
+    git("init", "--template=", "-q")
+    git("add", "--", str(tools), str(lock))
+    git("commit", "-qm", "Reviewed fixture pins")
+    return tools, lock
+
+
+def fixture_retirement_pins(flow, checkout):
+    with patch.object(d, "ROOT", checkout), patch.object(d, "MGMT", checkout / "scripts/mgmt"):
+        return flow.retirement_artifact_pins()
+
+
+class DeploymentDirectory(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name).resolve()
+        self.workspace = self.path / "private deployment"
+        self.workspace.mkdir(mode=0o700)
+        (self.workspace / "Makefile").symlink_to(ROOT / "Makefile")
+        for source, destination in (
+            ("day0-existing.yaml", "day0.yaml"),
+            ("day0-inventory.yaml", "inventory.yaml"),
+            ("day0-cluster.yaml", "cluster.yaml"),
+        ):
+            shutil.copyfile(ROOT / "docs/examples" / source, self.workspace / destination)
+        interpreter = self.workspace / ".venv/bin/python"
+        if sys.prefix != sys.base_prefix:
+            (self.workspace / ".venv").symlink_to(sys.prefix, target_is_directory=True)
+        else:
+            interpreter.parent.mkdir(parents=True)
+            interpreter.symlink_to(sys.executable)
+        self.env = {"HOME": str(self.path), "PATH": os.environ["PATH"]}
+
+    def make(self, *args):
+        return ORIGINAL_SUBPROCESS(
+            ["make", *args], cwd=self.workspace, env=self.env, text=True, capture_output=True)
+
+    def test_init_scaffolds_private_workspace_without_replacing_inputs(self):
+        target = self.path / "new deployment"
+        for mode in ("fresh", "existing"):
+            with self.subTest(mode=mode):
+                home = target / mode
+                args = ["make", "init", f"WORKSPACE={home}", f"MANAGEMENT_MODE={mode}", f"PYTHON={sys.executable}"]
+                result = ORIGINAL_SUBPROCESS(args, cwd=ROOT, env=self.env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(home.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((home / "Makefile").resolve(), ROOT / "Makefile")
+                self.assertTrue((home / "cluster.yaml").is_file())
+                self.assertFalse((home / "known_hosts").exists())
+                self.assertEqual((home / "gateway-contract.json").exists(), mode == "fresh")
+                config = d.doc(home / "day0.yaml", "deployment")["management"]
+                self.assertEqual(config["mode"], mode)
+                if mode == "fresh":
+                    self.assertEqual(config["gatewayContract"], str(home / "gateway-contract.json"))
+                (home / "inventory.yaml").rename(home / "inventory.yml")
+                (home / "cluster.yaml").write_text("# operator data\n")
+                again = ORIGINAL_SUBPROCESS(args, cwd=ROOT, env=self.env, text=True, capture_output=True)
+                self.assertEqual(again.returncode, 0, again.stderr)
+                self.assertEqual((home / "cluster.yaml").read_text(), "# operator data\n")
+                self.assertFalse((home / "inventory.yaml").exists())
+                self.assertFalse((home / "workload-example-ha").exists())
+
+    def test_init_refuses_foreign_makefile_before_copying_templates(self):
+        target = self.path / "foreign"
+        target.mkdir(mode=0o700)
+        (target / "Makefile").write_text("# foreign\n")
+        result = ORIGINAL_SUBPROCESS(
+            ["make", "init", f"WORKSPACE={target}", f"PYTHON={sys.executable}"],
+            cwd=ROOT, env=self.env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("workspace Makefile does not link", result.stderr)
+        self.assertEqual([f.name for f in target.iterdir()], ["Makefile"])
+
+    def test_absolute_makefile_resumes_interrupted_fresh_initialization(self):
+        checkout = self.path / "reviewed checkout"
+        checkout.mkdir()
+        shutil.copyfile(ROOT / "Makefile", checkout / "Makefile")
+        shutil.copytree(ROOT / "lib", checkout / "lib")
+        shutil.copytree(ROOT / "profiles", checkout / "profiles")
+        shutil.copytree(ROOT / "docs/examples", checkout / "docs/examples")
+        (checkout / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+        makefile = checkout / "Makefile"
+        first = self.make("-f", str(makefile), "init", f"PYTHON={sys.executable}")
+        self.assertNotEqual(first.returncode, 0)
+        self.assertIn("workspace Makefile does not link", first.stderr)
+        (self.workspace / "Makefile").unlink()
+        config = self.workspace / "day0.yaml"
+        config.write_text((ROOT / "docs/examples/day0-fresh.yaml").read_text().replace(
+            "/absolute/private/operator/gateway-contract.json", "gateway-contract.json") + "# operator comment\n")
+        (self.workspace / "cluster.yaml").unlink()
+        original = config.read_bytes()
+        result = self.make("-f", str(makefile), "init", f"PYTHON={sys.executable}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertEqual((self.workspace / "Makefile").resolve(), makefile)
+        self.assertTrue((self.workspace / "gateway-contract.json").is_file())
+        self.assertTrue((self.workspace / "cluster.yaml").is_file())
+        self.assertEqual(self.make("provision-plan").returncode, 0)
+
+    def retirement_fixture(self):
+        self.reviewed = self.path / "reviewed-retirement-fixture"
+        self.reviewed_tools, self.reviewed_lock = reviewed_retirement_fixture(self.reviewed, linked=True)
+        (self.workspace / "Makefile").unlink()
+        (self.workspace / "Makefile").symlink_to(self.reviewed / "Makefile")
+        home = self.workspace
+        scope = {"managementUID": "mgmt-uid", "namespaceUID": "ns-uid",
+                 "api": "https://management.example.test:6444", "caSHA256": d.digest(b"fixture-ca"),
+                 "pool": "example-pool"}
+        config = {"lab": LAB, "hostPool": scope["pool"], "management": {
+            "mode": "existing", "kubeconfig": str(home / "management.kubeconfig"),
+            "context": "management", "api": scope["api"], "caSHA256": scope["caSHA256"]}}
+        (home / "day0.yaml").write_text(json.dumps(config))
+        (home / "management.kubeconfig").touch(mode=0o600)
+        inventory = {HOST: d.doc(home / "inventory.yaml", "inventory")[HOST]}
+        (home / "inventory.yaml").write_text(json.dumps(inventory))
+        identity = d.host_inventory(inventory, scope["pool"])[HOST]
+        scope["hosts"] = {HOST: identity}
+        key = self.path / "test-key"
+        ORIGINAL_SUBPROCESS(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        known = home / "known_hosts"
+        known.write_text(identity["address"] + " " + key.with_suffix(".pub").read_text())
+        uid = "64151acf-55a1-4564-af42-afd7659ab23f"
+        work = home / f"workload-{LAB}"
+        enrolled = work / "day0"
+        enrolled.mkdir(parents=True, mode=0o700)
+        work.chmod(0o700)
+        def save(path, value):
+            d.save_record(path, value)
+        save(enrolled / "management.json", {"ready": True, "scope": scope})
+        save(enrolled / f"host-{HOST}.json", {"complete": True, "hostUID": "host-uid", "identity": identity,
+             "sshFingerprint": d.enroll.pinned_fingerprint(identity["address"], known)})
+        reset_dir = work / "host-reuse"
+        reset_dir.mkdir(mode=0o700)
+        save(reset_dir / "topology-state.json", {"phase": "done", "clusterUID": uid})
+        reset = {"phase": "released", "clusterUID": uid, "namespaceUID": scope["namespaceUID"],
+                 "native": {"namespaceUID": scope["namespaceUID"]}, "placement": {"native": True},
+                 "hosts": {HOST: {**identity, "uid": "host-uid", "byoMachineUID": "byomachine-uid"}},
+                 "recoveryBackup": None, "snapshot": "", "resetLabelIntent": None,
+                 "opened": "2026-04-01T12:00:00Z", "deleteSent": "2026-04-01T12:01:00Z",
+                 "released": "2026-04-01T12:02:00Z", "cleaned": "2026-04-01T12:03:00Z"}
+        save(reset_dir / "reset-state.json", reset)
+        host = {"kind": "ByoHost", "metadata": {"name": HOST, "uid": "host-uid", "labels": {
+            "ok-lab.kubernauts.io/role": "quarantined-control-plane", "ok-lab.kubernauts.io/pool": scope["pool"]}},
+            "status": {"lastReset": {"byoMachineUID": "byomachine-uid"}}}
+        bin_dir = self.path / "bin"
+        bin_dir.mkdir()
+        kubectl = bin_dir / "kubectl"
+        kubeconfig = {"contexts": [{"name": "management", "context": {"cluster": "management"}}],
+                      "clusters": [{"name": "management", "cluster": {
+                          "server": scope["api"], "certificate-authority-data": base64.b64encode(b"fixture-ca").decode()}}]}
+        Path(config["management"]["kubeconfig"]).write_text(json.dumps(kubeconfig))
+        kubectl.write_text(f"""#!{sys.executable}
+import json, sys
+args = sys.argv[1:]
+if 'auth' in args:
+    i = args.index('can-i')
+    allow = args[i+2].startswith('byohosts.') and args[i+1] in ('get','create','patch')
+    print('yes' if allow else 'no')
+    sys.exit(0 if allow else 1)
+if 'config' in args:
+    from pathlib import Path
+    print(Path(args[args.index('--kubeconfig')+1]).read_text())
+    sys.exit(0)
+i = args.index('get')
+target = args[i+1]
+if target == '--raw=/readyz':
+    print('ok')
+else:
+    result = {{
+        'namespace/kube-system': {{'metadata': {{'uid': 'mgmt-uid'}}}},
+        'namespace/{LAB}': {{'metadata': {{'uid': 'ns-uid'}}}},
+        'clusters.cluster.x-k8s.io,byohosts.infrastructure.cluster.x-k8s.io': {{'items': [{host!r}]}},
+        'byohosts.infrastructure.cluster.x-k8s.io/{HOST}': {host!r},
+        'clusterrolebindings': {{'items': []}},
+        'rolebindings': {{'items': []}},
+    }}
+    print(json.dumps(result[target]))
+""")
+        kubectl.chmod(0o700)
+        ssh_log = self.path / "ssh.jsonl"
+        ssh = bin_dir / "ssh"
+        ssh.write_text(f"""#!{sys.executable}
+import json, sys
+sys.stdin.read()
+host, _, agent, unit, _, _, run, mode, _ = sys.argv[-9:]
+with open({str(ssh_log)!r}, 'a') as stream:
+    print(json.dumps([mode, host, agent, unit]), file=stream)
+if mode == 'retire':
+    print(f'RETIRE PASS {{host}}, prior hard-clean evidence preserved under /var/lib/okx-hard-reset/host-reuse.sealed-{{run}}')
+elif mode != 'check':
+    sys.exit(1)
+""")
+        ssh.chmod(0o700)
+        self.env.update(OK_LAB_KUBECTL=str(kubectl), OK_LAB_SSH=str(ssh), PATH=f"{bin_dir}:{self.env['PATH']}")
+        return work, ssh_log, reset
+
+    def wp2_closure(self, work, reset, outcome, *, other_ca=False, decoded_hash=False, corrupt_field=""):
+        # Exercise the WP2 writer itself. Only API calls and the prior backup/rollout
+        # are fixtures. The writer computes mgmtCA, writes state and seals the run.
+        source = (ROOT / "scripts/upgrade/upgrade.sh").read_text()
+        functions = []
+        for name in ("stop", "now", "sha", "keep", "sset", "mgmt_identity", "new_run", "seal"):
+            found = re.search(r"^" + name + r"\(\) \{[^\n]*?(?:\}[^\S\r\n]*$|\n[\s\S]*?^\})",
+                              source, flags=re.MULTILINE)
+            self.assertIsNotNone(found, name)
+            functions.append(found.group())
+        config = self.workspace / "management.kubeconfig"
+        ca = b"fixture-ca"
+        if other_ca:
+            ca = b"another-management-ca"
+            value = json.loads(config.read_text())
+            value["clusters"][0]["cluster"]["certificate-authority-data"] = base64.b64encode(ca).decode()
+            config = self.path / "other.kubeconfig"
+            config.write_text(json.dumps(value))
+        updir = work / "upgrade"
+        updir.mkdir(mode=0o700, exist_ok=True)
+        run_id = f"fixture-{len(list(updir.glob('run-*'))) + 1}"
+        snapshot = work / "etcd-snapshots" / "verified.db"
+        if outcome == "completed":
+            snapshot.parent.mkdir(mode=0o700, exist_ok=True)
+            snapshot.write_bytes(b"verified backup fixture")
+            snapshot.chmod(0o600)
+        result = ORIGINAL_SUBPROCESS(
+            ["bash", "-c", "\n".join(functions) + """
+set -e
+umask 077
+upgrade_grants_verify() { echo 'VERIFY PASS'; }
+mgmt_identity
+new_run
+if [ "$1" = completed ]; then
+    sset "snapshot=$2" "snapshotSha=$(sha "$2")" "snapshotCheckedAt=$(now)" \\
+        workloadKubeSystemUID=workload-system "snapshotCapturedAt=$(now)"
+    sset stage=verified "verifiedAt=$(now)"
+fi
+[ "$3" = no ] || sset "mgmtCA=$OKC_MGMT_CA_SHA256"
+[ -z "$4" ] || sset "$4"
+seal "$1"
+""", "wp2-closure", outcome, str(snapshot), "yes" if decoded_hash else "no", corrupt_field],
+            cwd=self.workspace, text=True, capture_output=True, check=True, env={
+                **self.env, "PATH": f"{Path(sys.executable).parent}:{self.env['PATH']}",
+                "TMPD": str(self.path), "UPDIR": str(updir), "STATE": str(updir / "state.json"), "AUTH_ID": run_id,
+                "KUBECTL": self.env["OK_LAB_KUBECTL"], "KC": str(config), "KCTX": "management",
+                "HRJUDGE": str(ROOT / "scripts/host-reuse/host_reuse_judge.py"),
+                "OKC_DAY0_SCOPE": "fixture", "OKC_MGMT_API": "https://management.example.test:6444",
+                "OKC_MGMT_CA_SHA256": d.digest(ca), "P_UID": reset["clusterUID"],
+                "P_KCP_V": "v1.36.6", "TARGET": "v1.36.7", "PROFILE": "full",
+            })
+        self.assertIn("VERIFY PASS", result.stdout)
+        state = d.read_record(updir / "state.json")
+        self.assertEqual(state["mgmtCA"], d.digest(ca if decoded_hash else base64.b64encode(ca)))
+        if not decoded_hash:
+            self.assertNotEqual(state["mgmtCA"], d.digest(ca))
+        return updir / "state.json", Path(state["runDir"])
+
+    def confirm_retirement(self, *args):
+        master, slave = pty.openpty()
+        try:
+            os.write(master, b"Okay\n")
+            return ORIGINAL_SUBPROCESS(["make", "retire-enrollments", *args], cwd=self.workspace, env=self.env,
+                                       stdin=slave, text=True, capture_output=True, timeout=120)
+        finally:
+            os.close(slave)
+            os.close(master)
+
+    def test_linked_make_retirement_uses_sealed_pins_and_explicit_authorization(self):
+        work, ssh_log, reset = self.retirement_fixture()
+        # A directory-relative decoy has valid-looking hashes and must never be consulted.
+        decoy = self.workspace / "scripts/mgmt"
+        decoy.mkdir(parents=True)
+        lock = decoy / "byoh-agent-a.lock"
+        lock.write_text(f"binary fake {'1' * 64}\nfile fake {'2' * 64}\n")
+        (decoy / "tools.env").write_text(
+            f"BYOH_AGENT_LOCK={lock.name}\nBYOH_AGENT_LOCK_SHA256={d.digest(lock.read_bytes())}\n")
+        missing = self.make("retire-enrollments")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("qualified pre-reset backup", missing.stderr)
+        self.assertFalse(ssh_log.exists())
+        for explicit_no_backup in (False, True):
+            with self.subTest(no_backup=explicit_no_backup):
+                if not explicit_no_backup:
+                    snapshot = work / "etcd-snapshots" / "verified.db"
+                    snapshot.parent.mkdir(mode=0o700)
+                    snapshot.write_bytes(b"verified fixture")
+                    snapshot.chmod(0o600)
+                    stamp = d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    d.save_record(work / "host-reuse/reset-state.json", {**reset, "recoveryBackup": {
+                        "clusterUID": reset["clusterUID"], "snapshot": str(snapshot),
+                        "snapshotSha": d.digest(snapshot.read_bytes()), "snapshotCapturedAt": stamp,
+                        "workloadKubeSystemUID": "workload-system"}})
+                else:
+                    d.save_record(work / "host-reuse/reset-state.json", reset)
+                    retirement = work / "day0/retirement"
+                    if retirement.exists():
+                        shutil.rmtree(retirement)
+                if ssh_log.exists():
+                    ssh_log.unlink()
+                result = self.confirm_retirement(*(["RETIRE_WITHOUT_BACKUP=1"] if explicit_no_backup else []))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual("DATA LOSS" in result.stdout, explicit_no_backup)
+                with patch.dict(os.environ, {"OK_LAB_HOME": str(self.workspace),
+                    "OKC_DAY0_CONFIG": str(self.workspace / "day0.yaml"),
+                    "OKC_INVENTORY": str(self.workspace / "inventory.yaml")}):
+                    agent, unit = fixture_retirement_pins(d.Deployment(), self.reviewed)
+                self.assertEqual([json.loads(line) for line in ssh_log.read_text().splitlines()],
+                                 [[mode, HOST, agent, unit] for mode in ("check", "check", "retire")])
+
+    def test_linked_retirement_accepts_wp2_completed_closure_and_backup(self):
+        work, ssh_log, reset = self.retirement_fixture()
+        _, run = self.wp2_closure(work, reset, "completed")
+        self.assertIsNone(reset["recoveryBackup"])
+        result = self.confirm_retirement()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("DATA LOSS", result.stdout)
+        self.assertIn("retire", ssh_log.read_text())
+        self.assertTrue((run / "SHA256SUMS").is_file())
+
+    def test_linked_retirement_accepts_wp2_abandoned_closure_with_opt_in(self):
+        work, ssh_log, reset = self.retirement_fixture()
+        self.wp2_closure(work, reset, "abandoned-before-any-version-change")
+        result = self.confirm_retirement("RETIRE_WITHOUT_BACKUP=1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("DATA LOSS", result.stdout)
+        self.assertIn("retire", ssh_log.read_text())
+
+    def test_linked_retirement_rejects_wp2_closure_for_another_ca(self):
+        work, ssh_log, reset = self.retirement_fixture()
+        self.wp2_closure(work, reset, "completed", other_ca=True)
+        result = self.make("retire-enrollments")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("existing recovery gate for recorded upgrade evidence", result.stderr)
+        self.assertFalse(ssh_log.exists())
+
+    def test_linked_retirement_rejects_decoded_hash_in_sealed_wp2_evidence(self):
+        work, ssh_log, reset = self.retirement_fixture()
+        self.wp2_closure(work, reset, "abandoned-before-any-version-change", decoded_hash=True)
+        result = self.make("retire-enrollments", "RETIRE_WITHOUT_BACKUP=1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("existing recovery gate for recorded upgrade evidence", result.stderr)
+        self.assertFalse(ssh_log.exists())
+
+    def test_linked_retirement_rejects_corrupted_wp2_evidence_before_ssh(self):
+        work, ssh_log, reset = self.retirement_fixture()
+        state, run = self.wp2_closure(work, reset, "abandoned-before-any-version-change")
+        final = run / "state-final.json"
+        manifest = run / "SHA256SUMS"
+        for target, contents, error in (
+            (final, b"{}", "differs from the original workspace"),
+            (final, None, "differs from the original workspace"),
+            (state, b'{"stage":"prepared","stage":"closed"}', "duplicate record fields"),
+            (manifest, b"wrong  ./state-final.json\n", "failed its evidence seal"),
+            (manifest, manifest.read_bytes() * 2, "failed its evidence seal"),
+        ):
+            with self.subTest(target=target.name, error=error):
+                original = target.read_bytes()
+                try:
+                    if contents is None:
+                        target.unlink()
+                    else:
+                        target.write_bytes(contents)
+                    result = self.make("retire-enrollments", "RETIRE_WITHOUT_BACKUP=1")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                    self.assertFalse(ssh_log.exists())
+                finally:
+                    target.write_bytes(original)
+                    target.chmod(0o600)
+
+    def test_linked_make_blocks_ambiguous_upgrade_before_ssh(self):
+        work, ssh_log, _ = self.retirement_fixture()
+        upgrade = work / "upgrade"
+        upgrade.mkdir(mode=0o700)
+        state = upgrade / "state.json"
+        for contents, error in (
+            ('{"stage":"closed","outcome":"unknown"}', "existing recovery gate for recorded upgrade evidence"),
+            ('{"stage":"open","stage":"closed"}', "duplicate record fields"),
+            ("null", "history has no current checkpoint"),
+        ):
+            with self.subTest(contents=contents):
+                state.write_text(contents)
+                state.chmod(0o600)
+                result = self.make("retire-enrollments", "RETIRE_WITHOUT_BACKUP=1")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertFalse(ssh_log.exists())
+
+    def test_linked_retirement_validates_authentic_current_and_archived_upgrade_evidence(self):
+        work, ssh_log, reset = self.retirement_fixture()
+        old_uid = "7e63d5a2-b417-4b23-9f21-4b6f9b6e32ad"
+        self.assertNotEqual(reset["clusterUID"], old_uid)
+        state, old_run = self.wp2_closure(work, {**reset, "clusterUID": old_uid}, "completed")
+        self.wp2_closure(work, reset, "abandoned-before-any-version-change")
+        archives = list(state.parent.glob("state-closed-*"))
+        self.assertEqual(len(archives), 1)
+        self.assertEqual(archives[0].read_bytes(), (old_run / "state-final.json").read_bytes())
+        options = ("RETIRE_WITHOUT_BACKUP=1",)
+        duplicate = state.parent / "state-closed-duplicate"
+        orphan = state.parent / "run-orphan"
+        for target, error in ((duplicate, "duplicate runs"), (orphan, "unrecorded run")):
+            with self.subTest(target=target.name):
+                if target == duplicate:
+                    shutil.copyfile(archives[0], target)
+                    target.chmod(0o600)
+                else:
+                    target.mkdir()
+                result = self.make("retire-enrollments", *options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertFalse(ssh_log.exists())
+                if target == duplicate:
+                    duplicate.unlink()
+                else:
+                    orphan.rmdir()
+        result = self.confirm_retirement(*options)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("retire", ssh_log.read_text())
+
+    def test_linked_retirement_rejects_sealed_invalid_run_before_ssh(self):
+        work, ssh_log, reset = self.retirement_fixture()
+        for outcome, field, error in (
+            ("abandoned-before-any-version-change", "kcpPatchIntent=unresolved", "existing recovery gate"),
+            ("abandoned-before-any-version-change", "mdPatchIntent=unresolved", "existing recovery gate"),
+            ("abandoned-before-any-version-change", "runId=bad/id", "existing recovery gate"),
+            ("abandoned-before-any-version-change", "mgmtServer=https://foreign.example.test:6444",
+             "existing recovery gate"),
+            ("abandoned-before-any-version-change", "startedAt=2099-01-01T00:00:00Z", "closure timestamp"),
+            ("completed", "verifiedAt=", "closure timestamp"),
+        ):
+            with self.subTest(field=field):
+                try:
+                    self.wp2_closure(work, reset, outcome, corrupt_field=field)
+                    options = () if outcome == "completed" else ("RETIRE_WITHOUT_BACKUP=1",)
+                    result = self.make("retire-enrollments", *options)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                    self.assertFalse(ssh_log.exists())
+                finally:
+                    shutil.rmtree(work / "upgrade")
+
+    def test_linked_make_rejects_rehashed_checkout_pins_before_ssh(self):
+        _, ssh_log, _ = self.retirement_fixture()
+        tools, lock = self.reviewed_tools, self.reviewed_lock
+        values = dict(line.split("=", 1) for line in tools.read_text().splitlines()
+                      if line and not line.startswith("#") and "=" in line)
+        original, original_tools = lock.read_bytes(), tools.read_text()
+        lock.unlink()
+        missing = self.make("retire-enrollments", "RETIRE_WITHOUT_BACKUP=1")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertFalse(ssh_log.exists())
+        lock.write_bytes(original.replace(b"38bb39b8", b"11111111"))
+        self.assertNotEqual(lock.read_bytes(), original)
+        tools.write_text(original_tools.replace(values["BYOH_AGENT_LOCK_SHA256"], d.digest(lock.read_bytes())))
+        result = self.make("retire-enrollments", "RETIRE_WITHOUT_BACKUP=1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("retirement artifact pins differ from the reviewed checkout", result.stderr)
+        self.assertFalse(ssh_log.exists())
+
+    def test_linked_make_rejects_changed_sealed_pins_before_ssh(self):
+        _, ssh_log, _ = self.retirement_fixture()
+        real_ssh_keygen = shutil.which("ssh-keygen")
+        self.assertIsNotNone(real_ssh_keygen)
+        mock = self.path / "bin/ssh-keygen"
+        mock.write_text(f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+if '-l' not in sys.argv:
+    scope = Path(sys.argv[-1]).with_name('day0-retirement.json')
+    value = json.loads(scope.read_text())
+    value['unitSHA256'] = 'a' * 64
+    scope.write_text(json.dumps(value))
+os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
+""")
+        mock.chmod(0o700)
+        result = self.make("retire-enrollments", "RETIRE_WITHOUT_BACKUP=1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("verified Day-0 retirement scope changed", result.stderr)
+        self.assertFalse(ssh_log.exists())
+
+    def test_linked_make_plans_with_no_exports_and_accepts_explicit_inputs(self):
+        result = self.make("provision-plan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan["scope"]["controlPlaneReplicas"], 3)
+        (self.workspace / "inventory.yaml").rename(self.workspace / "inventory.yml")
+        (self.workspace / "cluster.yaml").rename(self.workspace / "desired.yaml")
+        explicit = self.make(
+            "provision-plan", "CLUSTER=desired.yaml", f"PYTHON={sys.executable}",
+            f"OK_LAB_HOME={self.workspace}", "LAB=example-ha")
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertEqual(json.loads(explicit.stdout), plan)
+        self.assertFalse((self.workspace / "workload-example-ha").exists())
+
+    def test_linked_make_rejects_conflicts_before_lifecycle(self):
+        (self.workspace / "other.yaml").write_text(
+            (self.workspace / "day0.yaml").read_text().replace("example-ha", "wrong-lab"))
+        for argument, error in (
+            (f"OK_LAB_HOME={self.path}", "OK_LAB_HOME conflicts"),
+            ("DAY0_CONFIG=other.yaml", "DAY0_CONFIG conflicts"),
+            ("LAB=wrong-lab", "LAB differs"),
+        ):
+            with self.subTest(argument=argument):
+                result = self.make("bootstrap", argument)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertFalse(list(self.workspace.glob("workload-*")))
+        (self.workspace / "day0.yaml").unlink()
+        result = self.make("native-reset")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("current deployment directory requires day0.yaml", result.stderr)
+
+    def test_linked_make_routes_lifecycle_and_upgrade_parameters(self):
+        recorder = self.workspace / "record-python"
+        recorder.write_text(
+            "#!/bin/sh\n"
+            '[ "$2" != -c ] || exit 0\n'
+            'printf "%s\\n" "$OK_LAB_HOME" "$OKX_EXPLICIT_LAB" '
+            '"${OKX_APPROVAL_MODE:-}" "${OKX_CLOSE_RUN_ID:-}" "${K8S_VERSION:-}" "$@"\n')
+        recorder.chmod(0o700)
+        for target, arguments, expected, env_values in (
+            ("bootstrap", [], ["bootstrap", ""], ["", "", ""]),
+            ("enroll", [], ["enroll", ""], ["", "", ""]),
+            ("provision", [], ["provision", ""], ["", "", ""]),
+            ("status", [], ["lifecycle-status", ""], ["", "", ""]),
+            ("protect", [], ["protect", ""], ["", "", ""]),
+            ("scale", [], ["scale", ""], ["", "", ""]),
+            ("native-reset", [], ["native-reset", ""], ["", "", ""]),
+            ("hard-reset", [], ["hard-reset", ""], ["", "", ""]),
+            ("verify-clean", ["HOST=cp-a"], ["verify-clean", "", "cp-a"], ["", "", ""]),
+            ("handoff-check", [], ["handoff-check", ""], ["", "", ""]),
+            ("retire-enrollments", [], ["retire-enrollments", "", ""], ["", "", ""]),
+            ("upgrade-run", ["APPROVAL_MODE=automatic", "K8S_VERSION=v1.36.7"],
+             ["upgrade", "", "run"], ["automatic", "", "v1.36.7"]),
+            ("upgrade-close-recover", ["RUN_ID=original"],
+             ["upgrade", "", "close-recover"], ["", "original", ""]),
+        ):
+            with self.subTest(target=target):
+                result = self.make(target, f"PYTHON={recorder}", *arguments)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [
+                    str(self.workspace), "", *env_values, "-I", str(ROOT / "lib/day0.py"), *expected])
+
+    def test_day0_dispatch_uses_the_verified_lab_for_lifecycle(self):
+        selected = Mock(lab="example-ha", directory=self.workspace)
+        for args, env, expected in (
+            (["native-reset", ""], {}, ("reset", ("native-reset", "example-ha"), {})),
+            (["lifecycle-status", ""], {}, ("lifecycle", ("lifecycle-status", "example-ha"), {})),
+            (["upgrade", "", "run"], {"OKX_APPROVAL_MODE": "automatic"},
+             ("lifecycle", ("automatic-run", "example-ha"), {"upgrade": True})),
+        ):
+            with self.subTest(args=args), patch.dict(os.environ, {
+                "OK_LAB_HOME": str(self.workspace), **env
+            }, clear=True), patch.object(d, "Deployment", return_value=selected), patch.object(
+                sys, "argv", ["day0.py", *args]
+            ):
+                selected.reset_mock()
+                self.assertEqual(d.main(), 0)
+                method, positional, keywords = expected
+                getattr(selected, method).assert_called_once_with(*positional, **keywords)
+
+
+class Day0(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name)
+        self.record = {"nonce": "run-a", "identity": IDENTITY, "sshFingerprint": "fp",
+                       "staged": True, "starting": True, "requestUID": "request-a"}
+        self.facts = {"active": "active", "enabled": "disabled", "present": {d.enroll.CRED}, "fingerprint": "fp"}
+        self.host = {"metadata": {"name": HOST, "uid": "host-a"}, "spec": {}}
+        self.mock = Mock()
+        self.mock.lab, self.mock.k, self.mock.directory = LAB, ("fake-kubectl",), self.path
+        self.journal = self.path / f"host-{HOST}.json"
+        self.request = {"metadata": {"uid": "request-a"}}
+        stack = self.enterContext(ExitStack())
+        stack.enter_context(patch.object(d.enroll, "A", SimpleNamespace(host=HOST, namespace=LAB)))
+        self.confirm = stack.enter_context(patch.object(d, "confirm"))
+        self.run = stack.enter_context(patch.object(d, "run"))
+        self.check_request = stack.enter_context(patch.object(d, "check_request"))
+        self.check_host = stack.enter_context(patch.object(d, "check_host", return_value=self.facts))
+        self.token = stack.enter_context(patch.object(d.enroll, "check_token", return_value=("token-id", 60)))
+        self.bkc = stack.enter_context(patch.object(d.enroll, "bkc", return_value=self.request))
+        self.verified = stack.enter_context(patch.object(d.enroll, "verified_csr", side_effect=csr))
+        self.registered = stack.enter_context(patch.object(d.enroll, "verify_registered"))
+        self.revoke = stack.enter_context(patch.object(d.enroll, "revoke"))
+        stack.enter_context(patch.object(d.enroll, "ssh", return_value=d.digest(CERT) + "  -"))
+        self.token_meta = stack.enter_context(patch.object(d.enroll, "token_meta", return_value=None))
+
+    def test_confirmation_is_exact_and_rejects_eof(self):
+        for answer, expected in (("Okay", 0), ("okay", 1), ("Okay ", 1), ("", 1)):
+            result = ORIGINAL_SUBPROCESS(
+                [sys.executable, "-I", str(ROOT / "lib/day0_confirm.py"), "Review the verified plan."],
+                input=answer + "\n" if answer else "", capture_output=True, text=True)
+            self.assertEqual(result.returncode, expected)
+            self.assertTrue(result.stdout.startswith("Review the verified plan.\n"))
+
+    def test_each_process_reads_only_one_confirmation(self):
+        helper = str(ROOT / "lib/day0_confirm.py")
+        result = ORIGINAL_SUBPROCESS(
+            ["bash", "-c", '"$1" -I "$2" first && "$1" -I "$2" second', "--", sys.executable, helper],
+            input="Okay\nOkay\n", capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("Type Okay to continue: "), 2)
+
+    def test_fleet_authorization_reuse_expiry_and_drift(self):
+        receipt = self.path / "authorization.json"
+        plan = {"lab": LAB, "scope": {"api": "https://management.example.test:6443",
+                                      "hosts": {HOST: {**IDENTITY, "roles": ["control-plane"]}}}}
+        with patch.object(d, "time", return_value=50) as clock:
+            d.authorize_fleet(receipt, plan)
+            confirmed = d.read_record(receipt)
+            self.assertTrue(d.valid_enrollment_authorization(confirmed, plan))
+            d.authorize_fleet(receipt, plan)
+            self.confirm.assert_called_once()
+            with self.assertRaisesRegex(d.Stop, "plan changed"):
+                d.authorize_fleet(receipt, {**plan, "lab": "different"})
+            self.assertEqual(d.read_record(receipt), confirmed)
+            clock.return_value = confirmed["expires"]
+            self.assertFalse(d.valid_enrollment_authorization(confirmed, plan))
+            self.confirm.side_effect = d.Stop("declined")
+            with self.assertRaisesRegex(d.Stop, "declined"):
+                d.authorize_fleet(receipt, plan)
+            self.assertEqual(d.read_record(receipt), confirmed)
+            self.confirm.side_effect = None
+            d.authorize_fleet(receipt, plan)
+            self.assertTrue(d.valid_enrollment_authorization(d.read_record(receipt), plan))
+
+    def test_host_tools_require_the_authorized_host_and_live_management(self):
+        trust = self.path / "known_hosts"
+        trust.write_text("fixture")
+        scope = {"managementUID": "m1", "namespaceUID": "n1", "hosts": {HOST: IDENTITY}}
+        plan = {"lab": LAB, "scope": scope, "trust": d.digest(trust.read_bytes()),
+                "tools": d.digest((d.MGMT / "tools.env").read_bytes())}
+        receipt = self.path / "enroll-authorization.json"
+        authorization = {"plan": plan, "digest": d.plan_digest(plan), "issued": 50,
+                         "expires": 50 + d.ENROLLMENT_VALIDITY}
+        sealed = d.plan_digest(authorization)
+        d.save_record(receipt, authorization)
+        self.mock.home = self.path
+        self.mock.known = str(trust)
+        self.mock.checked_scope.return_value = scope
+        with patch.object(d, "Deployment", return_value=self.mock), patch.object(d, "time", return_value=51):
+            d.check_host_tools_authorization(LAB, HOST, IDENTITY["address"], IDENTITY["machineID"], sealed)
+            with self.assertRaisesRegex(d.Stop, "outside"):
+                d.check_host_tools_authorization(LAB, HOST, IDENTITY["address"], "replacement", sealed)
+            self.mock.checked_scope.return_value = {**scope, "managementUID": "replacement"}
+            with self.assertRaisesRegex(d.Stop, "outside"):
+                d.check_host_tools_authorization(LAB, HOST, IDENTITY["address"], IDENTITY["machineID"], sealed)
+
+    def test_automatic_csr_refuses_expired_authorization_before_submission(self):
+        self.mock.get.return_value = None
+        gate = Mock(side_effect=d.Stop("authorization expired"))
+        with self.assertRaisesRegex(d.Stop, "authorization expired"):
+            d.approved_csr(self.mock, self.journal, self.record, self.request, csr(), authorized=gate)
+        self.confirm.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_automatic_csr_is_exact_and_uses_no_confirmation(self):
+        self.mock.get.side_effect = [None, approved()]
+        gate = Mock(return_value=d.time() + 60)
+        d.approved_csr(self.mock, self.journal, self.record, self.request, csr(), authorized=gate)
+        gate.assert_called_once()
+        self.confirm.assert_not_called()
+        self.run.assert_called_once()
+        self.assertEqual(json.loads(self.run.call_args.args[-1])[:2], d.preconditions(csr()))
+
+    def test_automatic_csr_refuses_token_expiring_while_revalidating_fleet(self):
+        self.mock.get.return_value = None
+        with patch.object(d, "time", return_value=100) as clock:
+            def gate():
+                clock.return_value = 160
+                return 300
+
+            with self.assertRaisesRegex(d.Stop, "expired before approval"):
+                d.approved_csr(self.mock, self.journal, self.record, self.request, csr(), authorized=gate)
+        self.run.assert_not_called()
+
+    def test_missing_original_request_after_interruption_never_creates_a_replacement(self):
+        self.record.pop("staged")
+        self.record.pop("starting")
+        self.record.pop("requestUID")
+        self.record["creatingRequest"] = True
+        d.save_record(self.journal, self.record)
+        self.mock.get.return_value = None
+        self.bkc.return_value = None
+        self.facts.update(active="inactive", present=set())
+        with patch.object(d.enroll, "csrs_for_host", return_value=[]):
+            with self.assertRaisesRegex(d.Stop, "no replacement request"):
+                d.enroll_one(self.mock, HOST, IDENTITY, authorized=Mock(), authorization_digest="sealed")
+        self.assertEqual(d.read_record(self.journal), self.record)
+        self.run.assert_not_called()
+
+    def test_bootstrap_probe_binds_tls_identity_and_rejects_other_http_errors(self):
+        api = "https://management.example.test:6443"
+        scope = {"api": api, "caSHA256": d.digest(b"test-ca")}
+        tid = d.enroll.token_id("request-a")
+        config = json.dumps({
+            "current-context": "test",
+            "contexts": [{"name": "test", "context": {"cluster": "test", "user": "test"}}],
+            "clusters": [{"name": "test", "cluster": {"server": api,
+                                                     "certificate-authority-data": "dGVzdC1jYQ=="}}],
+            "users": [{"name": "test", "user": {"token": tid + ".0123456789abcdef"}}],
+        })
+        probe = d.day0_authn
+        with patch.object(probe.ssl, "create_default_context"), patch.object(probe, "build_opener") as builder:
+            call = builder.return_value.open
+            good = {"status": {"userInfo": {"username": "system:bootstrap:" + tid,
+                                            "groups": [d.enroll.TOKEN_GROUP]}}}
+            response = call.return_value.__enter__ = Mock()
+            call.return_value.__exit__ = Mock()
+            response.return_value.status = 201
+            response.return_value.read.return_value = json.dumps(good)
+            self.assertEqual(probe.bootstrap_status(config, scope, "request-a"), 201)
+            call.side_effect = HTTPError(api, 401, "test error", None, None)
+            self.assertEqual(probe.bootstrap_status(config, scope, "request-a"), 401)
+            call.side_effect = HTTPError(api, 403, "test error", None, None)
+            with self.assertRaisesRegex(d.Stop, "unexpected"):
+                probe.bootstrap_status(config, scope, "request-a")
+            call.reset_mock()
+            with self.assertRaisesRegex(d.Stop, "unexpected"):
+                probe.bootstrap_status(config, {**scope, "caSHA256": "wrong"}, "request-a")
+            call.assert_not_called()
+
+    def test_revocation_is_sealed_before_retry_and_expired_401_is_not_accepted(self):
+        original = "original kubeconfig"
+        identity = {"device": 1, "inode": 2, "digest": d.digest(original.encode())}
+        self.record["tokenProof"] = {"requestUID": "request-a", "file": identity,
+                                     "authenticatedAt": 100, "expires": 200}
+        self.enterContext(patch.object(d, "bootstrap_snapshot", return_value=(identity, original.encode())))
+        with patch.object(d, "time", side_effect=[150, 200, 200]), patch.object(d, "sleep"), \
+                patch.object(d.day0_authn, "bootstrap_status", return_value=401):
+            with self.assertRaisesRegex(d.Stop, "before expiry"):
+                d.observe_revocation(self.journal, self.record, {})
+        self.assertFalse(self.journal.exists())
+        with patch.object(d, "time", return_value=175), \
+                patch.object(d.day0_authn, "bootstrap_status", return_value=401) as status:
+            d.observe_revocation(self.journal, self.record, {})
+            d.observe_revocation(self.journal, d.read_record(self.journal), {})
+            status.assert_called_once_with(original.encode(), {}, "request-a")
+        self.assertNotIn(original, self.journal.read_text())
+        self.assertEqual(d.read_record(self.journal)["tokenProof"]["deniedAt"], 175)
+
+    def test_missing_bootstrap_file_is_not_evidence_of_http_401(self):
+        self.record["tokenProof"] = {"requestUID": "request-a", "file": {},
+                                     "authenticatedAt": 100, "expires": 200}
+        with patch.object(d, "bootstrap_snapshot", side_effect=d.Stop("original bootstrap file is absent")), \
+                patch.object(d.day0_authn, "bootstrap_status") as status:
+            with self.assertRaisesRegex(d.Stop, "file is absent"):
+                d.observe_revocation(self.journal, self.record, {})
+        status.assert_not_called()
+        self.assertNotIn("deniedAt", self.record["tokenProof"])
+
+    def test_fresh_persistence_requires_revocation_and_certificate_authentication(self):
+        self.record.update(hostUID="host-a", certSHA256=d.digest(CERT),
+                           tokenProof={"requestUID": "request-a", "authenticatedAt": 100, "expires": 200})
+        self.mock.checked_scope.return_value = {"managementUID": "management-a"}
+        self.mock.get.return_value = self.host
+        self.bkc.return_value = None
+        scope = self.mock.checked_scope.return_value
+        gate = Mock(return_value=300)
+        with patch.object(d.enroll, "registered_service") as service, \
+                patch.object(d.day0_authn, "host_certificate") as certificate:
+            with self.assertRaisesRegex(d.Stop, "requires verified revocation"):
+                d.persist_fresh_enrollment(self.mock, HOST, self.record, scope, gate)
+            service.assert_not_called()
+            self.record["tokenProof"]["deniedAt"] = 170
+            certificate.side_effect = d.Stop("certificate failed")
+            with self.assertRaisesRegex(d.Stop, "certificate failed"):
+                d.persist_fresh_enrollment(self.mock, HOST, self.record, scope, gate)
+            service.assert_not_called()
+            self.registered.assert_not_called()
+            certificate.side_effect = None
+            service.side_effect = d.Stop("lost enable response")
+            with self.assertRaisesRegex(d.Stop, "lost enable response"):
+                d.persist_fresh_enrollment(self.mock, HOST, self.record, scope, gate)
+            self.assertNotIn("agentPersistent", self.record)
+            service.side_effect = None
+            d.persist_fresh_enrollment(self.mock, HOST, self.record, scope, gate)
+            self.assertTrue(self.record["agentPersistent"])
+            service.assert_called_with("enable", d.digest(CERT), authorized=gate)
+
+    def test_completed_legacy_enrollment_does_not_activate_persistence(self):
+        self.record.update(hostUID="host-a", certSHA256=d.digest(CERT), complete=True)
+        self.mock.get.return_value = self.host
+        d.save_record(self.journal, self.record)
+        gate = Mock()
+        with patch.object(d.enroll, "registered_service") as service, \
+                patch.object(d.day0_authn, "host_certificate"):
+            d.enroll_one(self.mock, HOST, IDENTITY, authorized=gate)
+        service.assert_not_called()
+        self.revoke.assert_not_called()
+        gate.assert_not_called()
+        self.assertEqual(d.read_record(self.journal), self.record)
+
+    def test_final_readback_refuses_deletion_or_scope_drift_after_enablement(self):
+        original_scope = {"managementUID": "management-a", "namespaceUID": "namespace-a"}
+        approval = {"uid": "csr-a", "spec": d.digest(json.dumps(csr()["spec"], sort_keys=True).encode())}
+        self.record.update(hostUID="host-a", approval=approval,
+                           tokenProof={"requestUID": "request-a", "authenticatedAt": 100,
+                                       "deniedAt": 170, "expires": 200})
+        self.bkc.return_value = None
+        self.mock.get.side_effect = lambda resource, *args, **kwargs: approved() if resource.startswith(d.CSR) else self.host
+        for drift in ("deletion", "replacement", "management"):
+            with self.subTest(drift=drift):
+                self.mock.checked_scope.return_value = original_scope
+                self.host["metadata"].pop("deletionTimestamp", None)
+                self.host["metadata"]["uid"] = "host-a"
+                d.save_record(self.journal, self.record)
+                gate = Mock(return_value=300)
+
+                def enable(*args, **kwargs):
+                    if drift == "deletion":
+                        self.host["metadata"]["deletionTimestamp"] = "2026-11-29T12:00:00Z"
+                    elif drift == "replacement":
+                        self.host["metadata"]["uid"] = "replacement"
+                    else:
+                        self.mock.checked_scope.return_value = {**original_scope, "managementUID": "replacement"}
+
+                with patch.object(d.enroll, "registered_service", side_effect=enable) as service, \
+                        patch.object(d.day0_authn, "host_certificate"):
+                    with self.assertRaisesRegex(d.Stop, "ByoHost is deleting|UID changed|management scope changed"):
+                        d.enroll_one(self.mock, HOST, IDENTITY, authorized=gate)
+                service.assert_called_once_with("enable", d.digest(CERT), authorized=gate)
+                stored = d.read_record(self.journal)
+                self.assertEqual(stored["hostUID"], "host-a")
+                self.assertEqual(stored["tokenProof"], self.record["tokenProof"])
+                self.assertNotIn("complete", stored)
+                self.assertNotIn("agentPersistent", stored)
+        self.confirm.assert_not_called()
+        self.assertTrue(all("--subresource=approval" not in call.args for call in self.run.call_args_list))
+
+    def test_completed_rerun_never_adopts_deletion_before_or_during_verification(self):
+        self.record.update(hostUID="host-a", certSHA256=d.digest(CERT), complete=True, agentPersistent=True)
+        d.save_record(self.journal, self.record)
+        deleting = copy.deepcopy(self.host)
+        deleting["metadata"]["deletionTimestamp"] = "2026-11-29T12:00:00Z"
+        gate = Mock()
+        with patch.object(d.enroll, "registered_service") as service, \
+                patch.object(d.enroll, "verify_boot_link") as boot_link, \
+                patch.object(d.day0_authn, "host_certificate"):
+            self.mock.get.side_effect = [deleting]
+            with self.assertRaisesRegex(d.Stop, "ByoHost is deleting"):
+                d.enroll_one(self.mock, HOST, IDENTITY, authorized=gate)
+            boot_link.assert_not_called()
+            self.mock.get.side_effect = [self.host, deleting]
+            with self.assertRaisesRegex(d.Stop, "ByoHost is deleting"):
+                d.enroll_one(self.mock, HOST, IDENTITY, authorized=gate)
+            boot_link.assert_called_once()
+        service.assert_not_called()
+        gate.assert_not_called()
+        self.run.assert_not_called()
+        self.revoke.assert_not_called()
+        self.assertEqual(d.read_record(self.journal), self.record)
+
+    def test_permanent_certificate_probe_runs_entirely_on_host(self):
+        d.day0_authn.host_certificate({"api": "https://management.example.test:6443", "caSHA256": "ca"}, "cert")
+        command = shlex.split(d.enroll.ssh.call_args.args[0])
+        self.assertEqual(command[:2], ["bash", "-c"])
+        ORIGINAL_SUBPROCESS(["bash", "-n", "-c", command[-1]], check=True)
+        self.assertIn("client-key-data", command[-1])
+        self.assertIn(f"byoh:host:{LAB}:{HOST}", command[-1])
+
+    def test_feature_gate_preserves_arguments_and_uses_snapshot(self):
+        original = deployment()
+        patch_doc = d.topology_patch(original)
+        self.assertEqual(patch_doc[:2], d.preconditions(original))
+        self.assertEqual(patch_doc[-2]["value"], "--feature-gates=ClusterTopology=false,Other=true")
+        self.assertEqual(patch_doc[-1]["path"], "/spec/template/spec/containers/1/args/0")
+        self.assertEqual(patch_doc[-1]["value"], "--feature-gates=ClusterTopology=true,Other=true")
+        manager = original["spec"]["template"]["spec"]["containers"][1]
+        manager["args"][0] = patch_doc[-1]["value"]
+        self.assertEqual(d.topology_patch(original), [])
+        manager["args"][0] = "--feature-gates=Other=true"
+        self.assertEqual(d.topology_patch(original)[-1]["value"], "--feature-gates=Other=true,ClusterTopology=true")
+        manager["args"].append("--feature-gates=ClusterTopology=false")
+        with self.assertRaises(d.Stop):
+            d.topology_patch(original)
+
+    def test_lost_approval_response_reuses_original_csr(self):
+        self.run.side_effect = subprocess.CalledProcessError(1, ["fake-kubectl"])
+        with self.assertRaises(subprocess.CalledProcessError):
+            d.approved_csr(self.mock, self.journal, self.record, self.request, csr())
+        stored = d.read_record(self.journal)
+        self.assertEqual(stored["approval"]["uid"], "csr-a")
+        args = self.run.call_args.args
+        self.assertIn("--subresource=approval", args)
+        self.assertEqual(json.loads(args[-1])[:2], d.preconditions(csr()))
+        d.approved_csr(self.mock, self.journal, stored, self.request, approved())
+        self.run.assert_called_once()
+        self.confirm.assert_called_once_with(f"Approve the verified enrollment certificate request for {HOST} in {LAB}.")
+
+    def test_expired_or_changed_pending_csr_is_not_patched(self):
+        original = csr()
+        different = csr()
+        different["metadata"]["resourceVersion"] = "26"
+        self.verified.side_effect = [original, different]
+        with self.assertRaisesRegex(d.Stop, "CSR changed"):
+            d.approved_csr(self.mock, self.journal, self.record, self.request, original)
+        self.verified.side_effect = csr
+        self.token.side_effect = [("token-id", 60), ("token-id", -1)]
+        with self.assertRaisesRegex(d.Stop, "expired"):
+            d.approved_csr(self.mock, self.journal, self.record, self.request, original)
+        self.run.assert_not_called()
+        self.assertFalse(self.journal.exists())
+
+    def test_external_approval_or_foreign_host_is_refused(self):
+        with self.assertRaisesRegex(d.Stop, "operator decision"):
+            d.approved_csr(self.mock, self.journal, self.record, self.request, approved("external"))
+        with self.assertRaises(d.Stop):
+            d.approved_csr(self.mock, self.journal, self.record, self.request, csr(), host_exists=True)
+        self.mock.get.return_value = self.host
+        with self.assertRaisesRegex(d.Stop, "already registered"):
+            d.enroll_one(self.mock, HOST, IDENTITY)
+        self.run.assert_not_called()
+
+    def test_resume_after_lost_revoke_response_keeps_request_uid(self):
+        self.record["approval"] = {"uid": "csr-a", "spec": d.digest(json.dumps(csr()["spec"], sort_keys=True).encode())}
+        d.save_record(self.journal, self.record)
+        self.mock.get.side_effect = lambda resource, *args, **kwargs: approved() if resource.startswith(d.CSR) else self.host
+        self.revoke.side_effect = d.Stop("lost delete response")
+        with self.assertRaisesRegex(d.Stop, "lost delete"):
+            d.enroll_one(self.mock, HOST, IDENTITY)
+        stored = d.read_record(self.journal)
+        self.assertEqual(stored["hostUID"], "host-a")
+        self.assertEqual(stored["requestUID"], "request-a")
+        self.assertNotIn("complete", stored)
+        self.bkc.return_value = None
+        self.revoke.side_effect = None
+        d.enroll_one(self.mock, HOST, IDENTITY)
+        self.assertTrue(d.read_record(self.journal)["complete"])
+        self.assertEqual([call.kwargs for call in self.revoke.call_args_list], [{"request_uid": "request-a"}] * 2)
+        self.confirm.assert_not_called()
+        replaced = copy.deepcopy(self.host)
+        replaced["metadata"]["uid"] = "foreign-uid"
+        self.mock.get.side_effect = None
+        self.mock.get.return_value = replaced
+        with self.assertRaisesRegex(d.Stop, "UID changed"):
+            d.enroll_one(self.mock, HOST, IDENTITY)
+
+    def test_revocation_checks_original_token_even_when_request_is_absent(self):
+        self.bkc.return_value = None
+        self.token_meta.return_value = {"uid": "request-a"}
+        with patch.object(d.enroll, "host_facts", return_value={"active": "inactive", "present": set()}):
+            with self.assertRaisesRegex(d.Stop, "recorded bootstrap token"):
+                ORIGINAL_REVOKE(request_uid="request-a")
+        self.token_meta.assert_called_once_with(d.enroll.token_id("request-a"))
+
+    def test_resumed_staging_reuses_original_bootstrap_request(self):
+        self.record.pop("staged")
+        self.record.pop("starting")
+        self.record.pop("requestUID")
+        self.mock.remote = "fake-remote"
+        self.facts.update(active="inactive", present=set())
+        d.save_record(self.journal, self.record)
+        self.mock.get.return_value = None
+        with patch.object(d.enroll, "stage_files") as files, \
+                patch.object(d.enroll, "stage_credential") as credential, \
+                patch.object(d.enroll, "csrs_for_host", return_value=[]), \
+                patch.object(d.enroll, "start", side_effect=d.Stop("interrupted after staging")):
+            with self.assertRaisesRegex(d.Stop, "after staging"):
+                d.enroll_one(self.mock, HOST, IDENTITY)
+        files.assert_called_once_with(resume=True)
+        credential.assert_called_once_with(enrollment="run-a", obj=self.request)
+        stored = d.read_record(self.journal)
+        self.assertEqual(stored["requestUID"], "request-a")
+        self.assertTrue(stored["starting"])
+
+    def test_existing_management_bootstrap_requires_hardened_rbac(self):
+        self.mock.mode = "existing"
+        self.mock.receipt = self.path / "management.json"
+        self.mock.get.side_effect = [
+            None,  # Namespace absent
+            None,  # Hardening marker absent
+            {"items": [self.host]},
+        ]
+        with self.assertRaisesRegex(d.Stop, "management administrator verify and harden global BYOH RBAC"):
+            d.Deployment.bootstrap(self.mock)
+        self.mock.providers.assert_called_once_with(require_gates=True)
+        self.run.assert_not_called()
+        self.confirm.assert_not_called()
+
+    def test_fresh_bootstrap_reuses_verified_provider_installer(self):
+        self.mock.mode, self.mock.receipt = "fresh", self.path / "management.json"
+        self.mock.remote = "fake-remote"
+        self.mock.kubeconfig = str(self.path / "fresh-kubeconfig")
+        self.mock.identity.return_value = "mgmt-uid"
+        self.mock.scope.return_value = {"managementUID": "mgmt-uid", "namespaceUID": "ns-uid"}
+        self.mock.providers.return_value = []
+        self.mock.bootstrap_guard_plan.return_value = {"scope": self.mock.scope.return_value,
+                                                       "inputs": {"files": {"day0.yaml": "digest"}}}
+        self.mock.hosts = {HOST: IDENTITY}
+        self.mock.get.side_effect = [None, None, {"items": []}, {"items": []}, {"items": []}]
+        self.run.return_value = "fresh\n"
+        with patch.object(d, "bootstrap_inputs", return_value={"files": {"day0.yaml": "digest"}}):
+            d.Deployment.bootstrap(self.mock)
+        self.confirm.assert_not_called()
+        self.assertEqual([call.args for call in self.mock.bundle.call_args_list],
+                         [("capi_bundle", "CAPI_LOCK"), ("byoh_bundle", "BYOH_LOCK")])
+        self.assertEqual([call.args for call in self.run.call_args_list][:3],
+                         [("fake-remote", "bootstrap-discover"), ("fake-remote", "bootstrap", "--byoh", "--day0-scope", "fresh"),
+                          ("fake-remote", "kubeconfig")])
+        self.assertEqual(self.mock.grant.call_args_list[1].args, ("harden",))
+        self.assertEqual(self.run.call_args.args, ("fake-remote", "inplace", self.mock.lab, "bootstrap-guard"))
+        self.mock.guard_ready.assert_called_once()
+        self.assertTrue(d.read_record(self.mock.receipt)["ready"])
+
+    def test_existing_management_missing_guard_stops_before_namespace_or_grant_writes(self):
+        self.mock.mode, self.mock.receipt = "existing", self.path / "management.json"
+        self.mock.get.side_effect = [None, {"data": {"state": "hardened"}}]
+        self.mock.guard_ready.side_effect = d.Stop("administrator must install the pinned guard")
+        with self.assertRaisesRegex(d.Stop, "administrator"):
+            d.Deployment.bootstrap(self.mock)
+        self.run.assert_not_called()
+        self.confirm.assert_not_called()
+        self.mock.grant.assert_not_called()
+
+    def test_fresh_bootstrap_never_calls_installer_after_input_drift(self):
+        self.mock.mode, self.mock.receipt = "fresh", self.path / "management.json"
+        self.mock.remote = "fake-remote"
+        self.mock.kubeconfig = str(self.path / "fresh-kubeconfig")
+        self.run.return_value = "fresh\n"
+        with patch.object(d, "bootstrap_inputs", side_effect=[{"plan": 1}, {"plan": 2}]):
+            with self.assertRaisesRegex(d.Stop, "changed during staging"):
+                d.Deployment.bootstrap(self.mock)
+        self.assertEqual(self.run.call_args.args, ("fake-remote", "bootstrap-discover"))
+        self.run.assert_called_once()
+        self.confirm.assert_not_called()
+    def test_stage_resume_accepts_only_same_request_and_safe_tls_defaults(self):
+        self.mock.api = "https://management.example.test:6444"
+        d.enroll.A.api = self.mock.api
+        req = d.enroll.enrollment_request("test-ca", self.record["nonce"])
+        req["metadata"]["uid"] = "request-a"
+        req["spec"]["insecure-skip-tls-verify"] = False
+        d.enroll.check_enrollment_request(req, d.enroll.enrollment_request("test-ca", self.record["nonce"]))
+        req["spec"]["insecure-skip-tls-verify"] = True
+        with self.assertRaisesRegex(d.Stop, "sealed enrollment"):
+            d.enroll.check_enrollment_request(req, d.enroll.enrollment_request("test-ca", self.record["nonce"]))
+
+    def test_existing_bootstrap_prepares_and_persists_scope(self):
+        self.mock.mode, self.mock.receipt = "existing", self.path / "management.json"
+        self.mock.hosts = {HOST: IDENTITY}
+        bound = {"managementUID": "mgmt-uid", "namespaceUID": "ns-uid"}
+        self.mock.identity.return_value = "mgmt-uid"
+        self.mock.scope.return_value = bound
+        self.mock.providers.return_value = [deployment()]
+        self.mock.get.side_effect = [
+            {"metadata": {"uid": "ns-uid"}}, {"items": []}, {"items": []},
+            {"data": {"state": "hardened"}}, {"items": []},
+        ]
+        d.Deployment.bootstrap(self.mock)
+        self.assertEqual(d.read_record(self.mock.receipt), {"ready": True, "scope": bound})
+        self.assertEqual([call.args for call in self.mock.grant.call_args_list], [("plan",), ("apply",), ("verify",)])
+        self.assertTrue(self.mock.grant.call_args_list[1].kwargs["scoped"])
+        self.mock.providers.assert_called_once_with(require_gates=True)
+        self.run.assert_not_called()
+
+
+    def test_provider_verification_rejects_runtime_digest_drift(self):
+        flow = object.__new__(d.Deployment)
+        flow.k = ("fake-kubectl",)
+        flow.mode = "existing"
+        flow.lockfile = lambda name: d.MGMT / {
+            "CAPI_LOCK": "capi-v1.14.4.lock", "BYOH_LOCK": "byoh-7c8b292bde1e.lock",
+        }[name]
+        roles = [
+            ("capi-controller-manager", "cluster-api", "CoreProvider", "cluster-api-controller", "cap-core"),
+            ("capi-kubeadm-bootstrap-controller-manager", "kubeadm", "BootstrapProvider",
+             "kubeadm-bootstrap-controller", "cap-bootstrap"),
+            ("capi-kubeadm-control-plane-controller-manager", "kubeadm", "ControlPlaneProvider",
+             "kubeadm-control-plane-controller", "cap-kcp"),
+        ]
+        locked = [line.split() for line in flow.lockfile("CAPI_LOCK").read_text().splitlines()
+                  if line.startswith("image ")]
+        byoh = next(line.split() for line in flow.lockfile("BYOH_LOCK").read_text().splitlines()
+                    if line.startswith("image "))
+        objects, pods = [], {}
+        for name, provider, role, component, namespace in roles + [
+                ("byoh-controller-manager", None, None, None, "byoh-system")]:
+            if role:
+                objects.append({"kind": "Provider", "metadata": {"namespace": namespace},
+                                "providerName": provider, "type": role, "version": "v1.14.4"})
+                [entry] = [row for row in locked if row[1].rsplit("/", 1)[1].startswith(component + ":")]
+                image = entry[1]
+            else:
+                entry = byoh
+                image = entry[1].rsplit(":", 1)[0] + "@" + entry[3]
+            manager = {"name": "manager", "image": image, "args": ["--feature-gates=ClusterTopology=true"]}
+            if not role:
+                manager["env"] = [{"name": "MANUAL_CSR_APPROVAL", "value": "enable"}]
+            objects.append({"kind": "Deployment", "metadata": {"name": name, "namespace": namespace, "generation": 1},
+                            "spec": {"selector": {"matchLabels": {"app": name}},
+                                     "template": {"spec": {"containers": [manager]}}},
+                            "status": {"availableReplicas": 1, "observedGeneration": 1}})
+            pods[namespace] = {"kind": "Pod", "metadata": {}, "spec": {"containers": [copy.deepcopy(manager)]},
+                               "status": {"containerStatuses": [{"ready": True, "name": "manager", "image": image,
+                                                                 "imageID": entry[3], "state": {"running": {}}}]}}
+            if not role:
+                revision = {"deployment.kubernetes.io/revision": "8"}
+                objects[-1]["metadata"].update(uid="dep-byoh", annotations=revision)
+                objects[-1]["status"].update(replicas=1, updatedReplicas=1, readyReplicas=1)
+                replica_set = {"kind": "ReplicaSet", "metadata": {"uid": "set-byoh", "annotations": revision,
+                    "ownerReferences": [{"controller": True, "kind": "Deployment", "uid": "dep-byoh"}]}}
+                pods[namespace]["metadata"]["ownerReferences"] = [
+                    {"controller": True, "kind": "ReplicaSet", "uid": "set-byoh"}]
+                byoh_dep = objects[-1]
+        def get(resource, *args):
+            if resource == "replicasets,pods":
+                return {"items": [replica_set, pods[args[1]]]}
+            if resource == "pods":
+                return {"items": [pods[args[1]]]}
+            if resource.startswith("deployment/"):
+                return next(obj for obj in objects if obj["metadata"].get("name") == resource.split("/")[1])
+            return {"items": objects}
+        flow.get = get
+        self.assertEqual(len(flow.providers(require_gates=True)), 2)
+        for mutate in ("stale pod", "manual mode", "unavailable replicas", "stale generation", "wrong digest"):
+            with self.subTest(mutate=mutate):
+                dep, pod = copy.deepcopy(byoh_dep), copy.deepcopy(pods["byoh-system"])
+                if mutate == "stale pod":
+                    pods["byoh-system"]["metadata"]["ownerReferences"][0]["uid"] = "old-set"
+                elif mutate == "manual mode":
+                    pods["byoh-system"]["spec"]["containers"][0]["env"][0]["value"] = "disable"
+                elif mutate == "unavailable replicas":
+                    byoh_dep["status"]["updatedReplicas"] = 0
+                elif mutate == "stale generation":
+                    byoh_dep["status"]["observedGeneration"] = 0
+                else:
+                    pods["byoh-system"]["status"]["containerStatuses"][0]["imageID"] = "sha256:" + "2" * 64
+                with self.assertRaises(d.Stop):
+                    flow.byoh_provider(byoh_dep)
+                byoh_dep.update(dep)
+                pods["byoh-system"] = pod
+        capi = next(obj for obj in objects if obj["metadata"].get("name") == "capi-controller-manager")
+        capi["spec"]["template"]["spec"]["containers"][0]["args"] = ["--feature-gates=ClusterTopology=false"]
+        with self.assertRaisesRegex(d.Stop, "management administrator"):
+            flow.providers(require_gates=True)
+        capi["spec"]["template"]["spec"]["containers"][0]["args"] = ["--feature-gates=ClusterTopology=true"]
+        pods["cap-kcp"]["status"]["containerStatuses"][0]["imageID"] = "sha256:" + "9" * 64
+        with self.assertRaisesRegex(d.Stop, "pinned running image"):
+            flow.providers(require_gates=True)
+
+    def test_raw_gateway_without_local_kubeconfig_performs_no_writes(self):
+        root = self.path / "repo"
+        target = root / "scripts/mgmt"
+        target.mkdir(parents=True)
+        for name in ("remote.sh", "kind-up.sh", "tools.env"):
+            shutil.copy2(d.MGMT / name, target / name)
+        gateway = self.path / "gateway"
+        gateway.mkdir()
+        (gateway / "bootstrap.state").write_text("CLUSTER=ok-lab-mgmt\nSTEP=byoh\n")
+        (gateway / "mgmt.kubeconfig").touch()
+        (self.path / "known_hosts").touch()
+        fake = self.path / "bin"
+        fake.mkdir()
+        def executable(name, body):
+            file = fake / name
+            file.write_text("#!/bin/bash\nset -eu\n" + body)
+            file.chmod(0o700)
+        executable("ssh", 'last=${!#}; echo "SSH $last" >> "$FIXTURE_LOG"\n'
+                   'case "$last" in "bash -s -- day0-discover "*) exec bash -c "$last" ;; *) exit 21 ;; esac\n')
+        executable("scp", 'echo SCP >> "$FIXTURE_LOG"; exit 22\n')
+        executable("ssh-keygen", 'exit 0\n')
+        executable("docker", 'echo "DOCKER $*" >> "$FIXTURE_LOG"\n'
+                   'case "$1" in ps) echo "ok-lab-mgmt-control-plane ok-lab-mgmt" ;; '
+                   'port) echo "192.0.2.10:6444" ;; *) exit 24 ;; esac\n')
+        executable("kubectl", 'echo "KUBECTL $*" >> "$FIXTURE_LOG"\n'
+                   'case "$*" in *"config view"*) cat "$FIXTURE_TLS" ;; *"get namespaces"*) cat "$FIXTURE_NS" ;; *) exit 23 ;; esac\n')
+        tools = target / "tools.env"
+        text = tools.read_text().splitlines()
+        tools.write_text("\n".join("KUBECTL_SHA256=" + d.digest((fake / "kubectl").read_bytes())
+                                   if line.startswith("KUBECTL_SHA256=") else line for line in text) + "\n")
+        contract = self.path / "gateway.json"
+        contract.write_text(json.dumps({"kind_api_endpoint": "192.0.2.10:6444",
+                                        "wireguard_gateway_ip": "192.0.2.10"}))
+        tls = self.path / "tls.json"
+        tls.write_text(json.dumps({"clusters": [{"cluster": {"server": "https://192.0.2.10:6444",
+                                  "certificate-authority-data": base64.b64encode(b"fixture-ca").decode()}}]}))
+        ns = self.path / "ns.json"
+        ns.write_text(json.dumps({"items": [{"metadata": {"name": "kube-system", "uid": "1" * 36,
+                                "labels": {"benchmark.openkubes.org/disposable": "fixture"}}}]}))
+        log = self.path / "calls"
+        self.mock.mode, self.mock.receipt = "fresh", self.path / "management.json"
+        self.mock.kubeconfig = str(self.path / "absent-local-kubeconfig")
+        self.mock.remote = target / "remote.sh"
+        self.run.side_effect = ORIGINAL_RUN
+        environment = {"PATH": f"{fake}:{os.environ['PATH']}", "OK_LAB_HOME": str(self.path),
+                       "OKC_DAY0_CONFIG": "fixture", "OK_LAB_MGMT_CONTRACT": str(contract),
+                       "OK_LAB_GW_VIA": "wg", "OK_LAB_WORK": str(gateway), "OK_LAB_BIN_DIR": str(fake),
+                       "FIXTURE_LOG": str(log), "FIXTURE_TLS": str(tls), "FIXTURE_NS": str(ns)}
+        with patch.dict(os.environ, environment):
+            with self.assertRaises(subprocess.CalledProcessError):
+                d.Deployment.bootstrap(self.mock)
+        self.mock.bundle.assert_not_called()
+        self.mock.identity.assert_not_called()
+        self.confirm.assert_not_called()
+        calls = log.read_text().splitlines()
+        self.assertEqual(len(calls), 4)
+        self.assertIn("day0-discover", calls[0])
+        self.assertTrue(calls[1].startswith("DOCKER ps "))
+        self.assertIn("config view", calls[2])
+        self.assertIn("get namespaces", calls[3])
+        self.assertFalse(Path(self.mock.kubeconfig).exists())
+
+        scope = f"resume:{'1' * 36}:{d.digest(b'fixture-ca')}"
+        ns.write_text(json.dumps({"items": [{"metadata": {"name": "kube-system", "uid": "1" * 36}}]}))
+        with patch.dict(os.environ, environment):
+            with self.assertRaises(subprocess.CalledProcessError):
+                ORIGINAL_RUN(self.mock.remote, "bootstrap-discover", capture=True)
+            state = gateway / "bootstrap.state"
+            state.write_text(f"CLUSTER=ok-lab-mgmt\nSTEP=kind\nDAY0_IDENTITY={scope}\n")
+            self.assertEqual(ORIGINAL_RUN(self.mock.remote, "bootstrap-discover", capture=True).strip(), scope)
+            state.write_text(state.read_text().replace("1" * 36, "2" * 36))
+            with self.assertRaises(subprocess.CalledProcessError):
+                ORIGINAL_RUN(self.mock.remote, "bootstrap-discover", capture=True)
+
+    def test_provider_drift_blocks_token_creation_and_resumed_approval(self):
+        self.mock.byoh_provider.side_effect = d.Stop("stale BYOH")
+        self.record["approval"] = {"uid": "csr-a", "spec": d.digest(json.dumps(csr()["spec"], sort_keys=True).encode())}
+        with self.assertRaisesRegex(d.Stop, "stale BYOH"):
+            d.approved_csr(self.mock, self.journal, self.record, self.request, csr())
+        self.run.assert_not_called()
+        self.record = {key: value for key, value in self.record.items()
+                       if key not in ("staged", "starting", "approval", "requestUID")}
+        d.save_record(self.journal, self.record)
+        self.mock.get.return_value = None
+        self.facts.update(active="inactive", present=set())
+        with patch.object(d.enroll, "stage_files"), patch.object(d.enroll, "csrs_for_host", return_value=[]), \
+                patch.object(d.enroll, "stage_credential") as issue:
+            with self.assertRaisesRegex(d.Stop, "stale BYOH"):
+                d.enroll_one(self.mock, HOST, IDENTITY)
+        issue.assert_not_called()
+
+    def test_handoff_rejects_management_namespace_and_host_replacement(self):
+        from host_reuse_judge import cmd_day0_scope
+        def save(name, value):
+            file = self.path / name
+            file.write_text(json.dumps(value))
+            file.chmod(0o600)
+            return str(file)
+        ca = b"fixture ca"
+        pins = {"MGMT_KUBECONFIG": "/fixture", "MGMT_CONTEXT": "fixture", "KNOWN_HOSTS": save("pins", "pinned"),
+                "MGMT_API": "https://management.example.test:6444", "MGMT_CA_SHA256": d.digest(ca)}
+        inv, intent = save("inventory", {}), save("intent", {})
+        def hash_file(name):
+            return d.digest(Path(name).read_bytes())
+        plan = save("plan", {"scope": {"namespace": LAB, "name": LAB}, "eligible": {HOST: {}}})
+        config = save("config", {"clusters": [{"cluster": {"server": pins["MGMT_API"],
+                                    "certificate-authority-data": base64.b64encode(ca).decode()}}]})
+        contract = save("scope", {"namespace": LAB, "cluster": LAB, "managementUID": "mgmt-a",
+                        "namespaceUID": "ns-a", "hostUIDs": {HOST: "host-a"}, "pins": pins,
+                        "hashes": {"inventory": hash_file(inv), "intent": hash_file(intent),
+                                   "knownHosts": hash_file(pins["KNOWN_HOSTS"])}})
+        namespaces = {"items": [{"kind": "Namespace", "metadata": {"name": name, "uid": uid}}
+                                for name, uid in (("kube-system", "mgmt-a"), (LAB, "ns-a"))]}
+        hosts = {"items": [{"kind": "ByoHost", "metadata": {"name": HOST, "namespace": LAB, "uid": "host-a"}}]}
+        env = {"OKC_" + k: v for k, v in pins.items()}
+        env.update(OKC_INVENTORY=inv, OKC_CLUSTER=intent, OKC_DAY0_SCOPE_SHA256=hash_file(contract))
+        with patch.dict(os.environ, env):
+            cmd_day0_scope(contract, plan, config, save("ns", namespaces), save("hosts", hosts))
+            for location, index in ((namespaces, 0), (namespaces, 1), (hosts, 0)):
+                meta = location["items"][index]["metadata"]
+                previous, meta["uid"] = meta["uid"], "replacement"
+                with self.assertRaisesRegex(ValueError, "identity"):
+                    cmd_day0_scope(contract, plan, config, save("ns", namespaces), save("hosts", hosts))
+                meta["uid"] = previous
+            Path(pins["KNOWN_HOSTS"]).write_text("replacement key")
+            with self.assertRaisesRegex(ValueError, "trust pins"):
+                cmd_day0_scope(contract, plan, config, save("ns", namespaces), save("hosts", hosts))
+        script = (ROOT / "scripts/host-reuse/host-reuse.sh").read_text()
+        provision = script.split("cmd_provision() {", 1)[1].split("scale_snapshot() {", 1)[0]
+        self.assertLess(provision.index("day0_scope"), provision.index("handoff_retire"))
+        self.assertIn('day0_scope "$TMPD/objects.json"', provision.split('confirm "PROVISION', 1)[1])
+        self.assertIn('day0_scope\n\tk -n "$LAB" create', provision)
+
+    def test_day0_ssh_excludes_conflicting_global_pins_and_control_socket(self):
+        config = self.path / "ssh_config"
+        config.write_text(f"Host *\n  GlobalKnownHostsFile {self.path}/conflicting-global\n"
+                          f"  ControlMaster auto\n  ControlPath {self.path}/existing-socket\n")
+        ssh = shutil.which("ssh")
+        original = subprocess.run([ssh, "-G", "-F", str(config), "root@192.0.2.11"],
+                                  capture_output=True, text=True, check=True).stdout
+        self.assertIn("conflicting-global", original)
+        self.assertIn("existing-socket", original)
+        args = SimpleNamespace(host=HOST, address="192.0.2.11", known_hosts=str(self.path / "known_hosts"), day0=True)
+        # The flow tests mock the transport; retain the real helper for argv inspection.
+        effective, arguments = [], []
+        def runner(argv, **kwargs):
+            result = ORIGINAL_SUBPROCESS([ssh, "-G", *argv[1:-1]], capture_output=True, text=True, check=True)
+            effective.append(result.stdout)
+            arguments.extend(argv)
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+        with patch.object(d.enroll, "A", args), patch.object(d.enroll.subprocess, "run", side_effect=runner):
+            ORIGINAL_SSH("true")
+        self.assertIn("globalknownhostsfile /dev/null", effective[0])
+        self.assertIn("controlmaster false", effective[0])
+        self.assertNotIn("existing-socket", effective[0])
+        self.assertIn("ControlPath=none", arguments)
+        self.assertIn("-F", arguments)
+        provision = (ROOT / "scripts/host-reuse/host-reuse.sh").read_text()
+        self.assertIn("trust=(--day0-ssh)", provision)
+        self.assertIn("GlobalKnownHostsFile=/dev/null", provision)
+
+    def test_scope_reads_reuse_the_post_confirmation_host_snapshot(self):
+        script = (ROOT / "scripts/host-reuse/host-reuse.sh").read_text()
+        helper = script[script.index("day0_scope() {"):script.index("topology_secret() {")]
+        bash = r'''
+set -euo pipefail
+DAY0_SCOPE=/fixture-contract
+LAB=example-ha
+INFRA=infrastructure.cluster.x-k8s.io
+PYTHON_CMD=$1
+TMPD=$2
+STOP=1
+k() { echo "config-view" >&2; echo '{"clusters":[]}'; }
+kjson() { shift; echo "$*" >&2; }
+judge() { echo judgement >&2; }
+stop() { exit "$STOP"; }
+'''
+        command = bash + helper + r'''
+day0_scope
+day0_scope "$TMPD/objects.json"
+day0_scope -
+day0_scope
+day0_scope -
+'''
+        result = ORIGINAL_SUBPROCESS(["bash", "-c", command, "--", sys.executable, str(self.path)],
+                                     text=True, capture_output=True, check=True)
+        reads = result.stderr.splitlines()
+        self.assertEqual(reads.count("get namespaces kube-system example-ha"), 5)
+        self.assertEqual(reads.count("-n example-ha get byohosts.infrastructure.cluster.x-k8s.io"), 2)
+        self.assertEqual(reads.count("config-view"), 5)
+
+    def test_existing_config_binds_inventory_and_3_plus_2_provisions_through_original_entrypoint(self):
+        config = ROOT / "docs/examples/day0-existing.yaml"
+        inventory = ROOT / "docs/examples/day0-inventory.yaml"
+        intent = ROOT / "docs/examples/day0-cluster.yaml"
+        with patch.dict(os.environ, {
+                "OKC_DAY0_CONFIG": str(config), "OKC_INVENTORY": str(inventory),
+                "OKC_CLUSTER": str(intent), "OK_LAB_HOME": str(self.path),
+                "OKC_KNOWN_HOSTS": "", "OKC_MGMT_API": "",
+        }):
+            flow = d.Deployment()
+            Path(flow.known).write_text("fixture pin only\n")
+            for name, identity in flow.hosts.items():
+                d.save_record(flow.directory / f"host-{name}.json",
+                              {"complete": True, "identity": identity, "hostUID": name, "sshFingerprint": "trusted"})
+            flow.get = Mock(side_effect=lambda resource, *args, **kwargs: {"metadata": {"uid": resource.split("/")[-1]}})
+            flow.checked_scope = Mock(return_value={"api": flow.api, "caSHA256": "1" * 64,
+                                                    "managementUID": "mgmt-uid", "namespaceUID": "ns-uid"})
+            contracts = []
+            def command(*args, env):
+                contract = Path(env["OKC_DAY0_SCOPE"])
+                self.assertEqual(contract.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(d.digest(contract.read_bytes()), env["OKC_DAY0_SCOPE_SHA256"])
+                contracts.append(json.loads(contract.read_bytes()))
+            self.run.side_effect = command
+            with patch.object(d.enroll, "pinned_fingerprint", return_value="trusted"):
+                flow.provision()
+            self.assertEqual(self.run.call_args.args, (ROOT / "scripts/host-reuse/host-reuse.sh", "provision"))
+            self.assertEqual(contracts[0]["managementUID"], "mgmt-uid")
+            self.assertEqual(contracts[0]["namespaceUID"], "ns-uid")
+            self.assertEqual(contracts[0]["hostUIDs"], {name: name for name in flow.hosts})
+            self.assertEqual(self.run.call_args.kwargs["env"]["OKC_MGMT_CA_SHA256"], "1" * 64)
+            self.assertEqual(len(flow.hosts), 5)
+            self.run.reset_mock()
+            with patch.object(d.enroll, "pinned_fingerprint", return_value="replaced"):
+                with self.assertRaisesRegex(d.Stop, "SSH pin differs"):
+                    flow.provision()
+            self.run.assert_not_called()
+
+    def test_verified_lifecycle_reuses_the_day0_handoff_for_every_engine(self):
+        config = ROOT / "docs/examples/day0-existing.yaml"
+        with patch.dict(os.environ, {
+            "OKC_DAY0_CONFIG": str(config), "OK_LAB_HOME": str(self.path),
+            "OKC_INVENTORY": str(ROOT / "docs/examples/day0-inventory.yaml"),
+            "OKC_CLUSTER": str(ROOT / "docs/examples/day0-cluster.yaml"),
+            "OKC_KNOWN_HOSTS": "",
+        }):
+            flow = d.Deployment()
+            Path(flow.known).write_text("fake pins only")
+            scope = {"api": flow.api, "caSHA256": flow.ca, "managementUID": "mgmt-uid",
+                     "namespaceUID": "ns-uid"}
+            flow.checked_scope = Mock(return_value=scope)
+            expected = {name: name + "-uid" for name in flow.hosts}
+            flow.enrolled_host_uids = Mock(return_value=expected)
+            flow.guard_ready = Mock()
+            observed = []
+            def capture(*args, env):
+                contract = json.loads(Path(env["OKC_DAY0_SCOPE"]).read_bytes())
+                self.assertEqual(contract["hostUIDs"], expected)
+                self.assertEqual(contract["managementUID"], scope["managementUID"])
+                self.assertEqual(contract["namespaceUID"], scope["namespaceUID"])
+                self.assertEqual(contract["pins"]["MGMT_API"], flow.api)
+                self.assertEqual(Path(contract["pins"]["KNOWN_HOSTS"]).read_text(), "fake pins only")
+                observed.append((Path(args[0]).name, contract["operation"]))
+            self.run.side_effect = capture
+            for op in ("provision", "scale", "handoff-check"):
+                flow.provision(op, flow.lab)
+            for op in ("protect", "lifecycle-status", "native-reset", "hard-reset", "verify-clean"):
+                flow.lifecycle(op, flow.lab)
+            for op in ("check", "automatic-run", "monitor", "close-recover"):
+                flow.lifecycle(op, flow.lab, upgrade=True)
+            self.assertEqual(observed, [("host-reuse.sh", op) for op in
+                ("provision", "scale", "handoff-check", "protect", "lifecycle-status", "native-reset",
+                 "hard-reset", "verify-clean")] + [("upgrade.sh", op) for op in
+                ("check", "automatic-run", "monitor", "close-recover")])
+
+    def test_retirement_requires_original_released_scope_and_recovery_bytes(self):
+        config = ROOT / "docs/examples/day0-existing.yaml"
+        with patch.dict(os.environ, {
+            "OKC_DAY0_CONFIG": str(config), "OK_LAB_HOME": str(self.path),
+            "OKC_INVENTORY": str(ROOT / "docs/examples/day0-inventory.yaml"), "OKC_KNOWN_HOSTS": "",
+        }):
+            flow = d.Deployment()
+            reviewed = self.path / "reviewed-retirement-fixture"
+            reviewed_retirement_fixture(reviewed)
+            flow.retirement_artifact_pins = Mock(return_value=fixture_retirement_pins(flow, reviewed))
+            Path(flow.known).write_text("fixture ledger")
+            flow.checked_scope = Mock(return_value={"api": flow.api, "caSHA256": "a" * 64,
+                                                     "managementUID": "mgmt", "namespaceUID": "ns"})
+            identities = {name: f"{name}-uid" for name in flow.hosts}
+            flow.enrolled_host_uids = Mock(return_value=identities)
+            flow.get = Mock(return_value={"items": [
+                {"kind": "ByoHost", "metadata": {"name": name, "uid": uid}}
+                for name, uid in identities.items()]})
+            flow.grant = Mock()
+            directory = flow.work / "host-reuse"
+            directory.mkdir(mode=0o700)
+            state = directory / "reset-state.json"
+            d.save_record(directory / "topology-state.json", {"phase": "done", "clusterUID": "old-cluster"})
+            reset = {"phase": "released", "cleaned": "verified", "clusterUID": "old-cluster",
+                     "native": {"namespaceUID": "ns"},
+                     "hosts": {name: dict(host, uid=identities[name]) for name, host in flow.hosts.items()}}
+            d.save_record(state, reset)
+            with self.assertRaisesRegex(d.Stop, "qualified pre-reset backup"):
+                flow.retirement_plan(flow.lab, "")
+            with patch.dict(os.environ, {"OKX_RETIRE_WITHOUT_BACKUP": "1"}):
+                with self.assertRaisesRegex(d.Stop, "completed no-backup native reset"):
+                    flow.retirement_plan(flow.lab, "")
+                reset.update(recoveryBackup=None, snapshot="", namespaceUID="ns", resetLabelIntent=None,
+                             opened="2026-04-01T12:00:00Z", deleteSent="2026-04-01T12:01:00Z",
+                             released="2026-04-01T12:02:00Z", cleaned="2026-04-01T12:03:00Z")
+                d.save_record(state, reset)
+                no_backup = flow.retirement_plan(flow.lab, "")
+                self.assertEqual(no_backup["backupDisposition"], "authorized-native-reset-without-backup")
+                self.assertIsNone(no_backup["backupSHA256"])
+                for changes, message in (
+                    ({"resetLabelIntent": {"resource": "registry"}}, "completed no-backup native reset"),
+                    ({"cleaned": "2026-04-01T11:59:00Z"}, "ordered native reset evidence"),
+                    ({"recoveryBackup": {"snapshot": "broken"}}, "completed no-backup native reset"),
+                ):
+                    d.save_record(state, {**reset, **changes})
+                    with self.assertRaisesRegex(d.Stop, message):
+                        flow.retirement_plan(flow.lab, "")
+                (flow.work / "upgrade").mkdir(mode=0o700)
+                d.save_record(flow.work / "upgrade/state.json", {"stage": "prepared"})
+                d.save_record(state, reset)
+                with self.assertRaisesRegex(d.Stop, "recorded upgrade evidence"):
+                    flow.retirement_plan(flow.lab, "")
+            recovery = flow.work / "etcd-snapshots"
+            recovery.mkdir(mode=0o700)
+            snapshot = recovery / "etcd-fixture.db"
+            snapshot.write_bytes(b"synthetic restore snapshot")
+            snapshot.chmod(0o600)
+            reset["recoveryBackup"] = {"clusterUID": "old-cluster", "snapshot": str(snapshot),
+                                       "snapshotSha": d.digest(snapshot.read_bytes()), "snapshotCapturedAt": "fake",
+                                       "workloadKubeSystemUID": "workload-kube-system"}
+            d.save_record(state, reset)
+            plan = flow.retirement_plan(flow.lab, "")
+            self.assertEqual(plan["byoHosts"], identities)
+            self.assertEqual(plan["backupSHA256"], reset["recoveryBackup"]["snapshotSha"])
+            first = next(iter(identities))
+            flow.enrolled_host_uids.return_value = {**identities, first: "replacement"}
+            with self.assertRaisesRegex(d.Stop, "sealed reset scope"):
+                flow.retirement_plan(flow.lab, "")
+            flow.enrolled_host_uids.return_value = identities
+            snapshot.write_bytes(b"substituted recovery data")
+            with self.assertRaisesRegex(d.Stop, "snapshot integrity"):
+                flow.retirement_plan(flow.lab, "")
+
+    def test_day0_reset_guard_reuses_installer_for_the_completed_cluster(self):
+        flow = object.__new__(d.Deployment)
+        flow.mode, flow.lab, flow.work, flow.remote = "fresh", LAB, self.path, d.MGMT / "remote.sh"
+        flow.known = self.path / "known_hosts"
+        flow.known.write_text("fixture pin")
+        gateway = self.path / "gateway.json"
+        gateway.write_text("{}")
+        state = self.path / "host-reuse/topology-state.json"
+        state.parent.mkdir()
+        d.save_record(state, {"phase": "done", "clusterUID": "cluster-a"})
+        flow.checked_scope = Mock(return_value={"managementUID": "management", "namespaceUID": "namespace"})
+        objects = {
+            "clusters.cluster.x-k8s.io": {"items": [{"metadata": {"name": LAB, "namespace": LAB, "uid": "cluster-a"},
+                                                   "spec": {"topology": {"classRef": {"name": "class-a"}}}}]},
+            "crd/certificates.cert-manager.io": {"kind": "CustomResourceDefinition"},
+        }
+        flow.get = Mock(side_effect=lambda name, *args, **kwargs: objects.get(name))
+        with patch.dict(os.environ, {"OK_LAB_MGMT_CONTRACT": str(gateway)}):
+            flow.install_reset_guard(LAB)
+            self.assertEqual(self.run.call_args.args, (flow.remote, "inplace", LAB, "guard"))
+            self.assertEqual(self.run.call_args.kwargs["env"]["OKC_DAY0_RESET_GUARD_SHA256"],
+                             d.plan_digest(flow.reset_guard_plan(LAB)))
+            self.run.reset_mock()
+            objects["namespace/okx-inplace-system"] = {"kind": "Namespace"}
+            with self.assertRaisesRegex(d.Stop, "already present"):
+                flow.install_reset_guard(LAB)
+            del objects["namespace/okx-inplace-system"]
+            d.save_record(state, {"phase": "done", "clusterUID": "replacement"})
+            with self.assertRaisesRegex(d.Stop, "provisioning checkpoint"):
+                flow.install_reset_guard(LAB)
+            self.run.assert_not_called()
+
+    def test_guard_scope_drift_after_existing_confirmation_prevents_upload(self):
+        remote = (d.MGMT / "remote.sh").read_text()
+        implementation = remote[remote.index("cmd_inplace() {"):remote.index('case "${1:-}" in')]
+        fixture = self.path / "PROVENANCE.txt"
+        fixture.write_text("CLUSTER_UID=cluster-a\n")
+        script = r'''
+set -euo pipefail
+ROOT=$1
+OK_LAB_HOME=$2
+INPLACE_BUNDLE_DIR=$2 INPLACE_GUARD_PATH=guard.lock INPLACE_EXTENSION_PATH=extension.lock
+OKC_DAY0_RESET_GUARD_SHA256=fixture OKC_DAY0_CONFIG=fixture OK_LAB_MGMT_CONTRACT=fixture
+inplace_locks() { :; }
+inplace_bundle_ready() { :; }
+source_integrity() { :; }
+gw_ready() { :; }
+gw_host() { echo fixture; }
+confirm() { echo "$*"; }
+stop() { echo "$*" >&2; exit 1; }
+gw_scp() { echo UPLOAD; }
+gw_ssh() { echo SSH_WRITE; }
+reject_drift() {
+    echo "$*"
+    if [[ "$*" = *day0_confirm.py* ]]; then return 0; fi
+    if [[ -e "$INPLACE_BUNDLE_DIR/checked" ]]; then return 1; fi
+    if [[ "$*" = *check-reset-guard-scope* ]]; then
+        touch "$INPLACE_BUNDLE_DIR/checked"
+    fi
+}
+OKC_PYTHON=reject_drift
+'''
+        result = ORIGINAL_SUBPROCESS(["bash", "-c", script + implementation + f"\ncmd_inplace {LAB} guard\n",
+                                     "--", str(ROOT), str(self.path)], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"Install the No-Replacement Guard for {LAB}", result.stdout, result.stderr)
+        self.assertIn(f"check-reset-guard-scope {LAB} cluster-a", result.stdout)
+        self.assertIn("scope changed before upload", result.stderr)
+        self.assertNotIn("UPLOAD", result.stdout)
+        self.assertNotIn("SSH_WRITE", result.stdout)
+
+ORIGINAL_REVOKE = d.enroll.revoke
+
+if __name__ == "__main__":
+    unittest.main()

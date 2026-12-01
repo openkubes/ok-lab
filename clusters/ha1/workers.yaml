@@ -1,0 +1,73 @@
+# Workers of ha1. replicas: 0 until the control plane runs with Cilium; the scale-up to 2 is a later, separately
+# approved patch. maxSurge 0: there is no spare host, a rollout replaces one worker at a time.
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta2
+kind: KubeadmConfigTemplate
+metadata:
+  name: ha1-md-0
+  namespace: ha1
+spec:
+  template:
+    spec:
+      # cloud-config: the default and the only format the BYOH agent runs (v1beta2 refuses an empty spec).
+      format: cloud-config
+---
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: MachineDeployment
+metadata:
+  name: ha1-md-0
+  namespace: ha1
+spec:
+  clusterName: ha1
+  replicas: 0
+  selector:
+    matchLabels: {}
+  rollout:
+    strategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxSurge: 0
+        maxUnavailable: 1
+  template:
+    spec:
+      clusterName: ha1
+      version: v1.36.6
+      bootstrap:
+        configRef:
+          apiGroup: bootstrap.cluster.x-k8s.io
+          kind: KubeadmConfigTemplate
+          name: ha1-md-0
+      infrastructureRef:
+        apiGroup: infrastructure.cluster.x-k8s.io
+        kind: ByoMachineTemplate
+        name: ha1-md-0
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: ByoMachineTemplate
+metadata:
+  name: ha1-md-0
+  namespace: ha1
+spec:
+  template:
+    spec:
+      selector:
+        matchLabels:
+          ok-lab.kubernauts.io/role: worker
+      installerRef:
+        apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+        kind: K8sInstallerConfigTemplate
+        name: ha1-md-0
+        namespace: ha1
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: K8sInstallerConfigTemplate
+metadata:
+  name: ha1-md-0
+  namespace: ha1
+spec:
+  template:
+    spec:
+      kubernetesRepository: "https://pkgs.k8s.io/core:/stable:"
+      containerdVersion: 2.4.2
+      containerdReleaseURL: https://github.com/containerd/containerd/releases/download
+      runcVersion: 1.5.2
+      runcReleaseURL: https://github.com/opencontainers/runc/releases/download

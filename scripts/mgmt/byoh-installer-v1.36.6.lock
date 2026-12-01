@@ -1,0 +1,35 @@
+# Expected result of the BYOH default installer (openkubes/ok-baremetal-byoh@15b668d, K8sInstallerConfig) for
+# Kubernetes v1.36.6 on Ubuntu 24.04 amd64 (Gate B10.6; data only, never evaluated). The installer downloads on the host;
+# nothing here is distributed. scripts/node/byoh-install-check.sh compares an installed host against these values
+# (remote.sh byoh-install-verify LAB HOST, read-only).
+#
+# DEV-only supply-chain exception (docs/lab-notes.md §5.4): the install script checks containerd/runc only against the
+# .sha256sum files of the same GitHub release and fetches the pkgs.k8s.io signing key over TLS without a pinned
+# fingerprint. The values below were obtained and cross-checked on 2026-11-23 (tarball = published checksum; runc
+# signature verified with runc.keyring of v1.5.2; key fingerprint from Release.key); a mismatch after installation
+# fails the check, it does not prevent the download.
+#
+#   meta     KEY VALUE
+#   artifact NAME SHA256       release download (as published)
+#   file     PATH SHA256       installed file
+#   deb      PACKAGE VERSION SHA256   pkgs.k8s.io v1.36 Packages (amd64)
+meta kubernetes_version v1.36.6
+meta kubernetes_repository https://pkgs.k8s.io/core:/stable:/v1.36/deb/
+meta repository_key_fingerprint DE15B14486CD377B9E876E1A234654DA9A296436
+meta containerd_version 2.3.7
+meta runc_version 1.5.2
+meta runc_signer_fingerprint C2428CD75720FACDCF76B6EA17DE5ECB75A1100E
+
+artifact containerd-2.3.7-linux-amd64.tar.gz 09a1b669ac6d21e7e24c3c33a9805b48987ba5845e8d88f039c47013a0c0025c
+artifact runc.amd64 599f6f94ff8c5057241eff0d54c3c74f95c34935b6457b33fe545defc61e9488
+
+file /usr/local/bin/containerd 41a7ebd6e9a2e69cb9e38303ad3582af272b1bae526bacc310324f0851fe9457
+file /usr/local/bin/containerd-shim-runc-v2 9c4eb9d87cfa5e8480775949c350ec20a4a6b6fdc24e4568c6ec6197a9b52c45
+file /usr/local/bin/containerd-stress 6f1a872e76b442c3be29c2e7b7faf13c953e203ba272adf9aa63ff674d940bb9
+file /usr/local/bin/ctr 661ff4471e1c1bc19d59ff2471c0778b8fcbcbda0c49f5c2c76bfdebad306c03
+file /usr/local/sbin/runc 599f6f94ff8c5057241eff0d54c3c74f95c34935b6457b33fe545defc61e9488
+file /usr/local/lib/systemd/system/containerd.service 1941362cbaa89dd591b99c32b050d82c583d3cd2e5fa63085d7017457ec5fca8
+
+deb kubelet 1.36.6-1.1 bd58b235d36be657d318ea2e87c655a17c0fc4fd7cc828d5859c5f18af0c62ee
+deb kubeadm 1.36.6-1.1 fc0e20caeb13b9ae5fd77d695797641ec310da0160f95e4d7cb18993c5aeaafc
+deb kubectl 1.36.6-1.1 0588c400146c5287c40deaa007bdff8aecdf8a93d5ae0e374a99c61b76b8d83a

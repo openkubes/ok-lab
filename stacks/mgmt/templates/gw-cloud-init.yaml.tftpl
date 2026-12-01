@@ -1,0 +1,15 @@
+#cloud-config
+# Management gateway, first boot. Contains no secrets: the WireGuard private key is generated on the VM.
+# SSH host key fingerprints go to the serial console: the operator compares them before the first SSH contact.
+ssh:
+  emit_keys_to_console: true
+write_files:
+  - path: /etc/ok-lab/gw.env
+    permissions: "0644"
+    content: ${jsonencode(gateway_env)}
+  - path: /usr/local/sbin/ok-lab-gw
+    permissions: "0755"
+    encoding: b64
+    content: ${base64encode(gw_script)}
+runcmd:
+  - [/usr/local/sbin/ok-lab-gw, setup]

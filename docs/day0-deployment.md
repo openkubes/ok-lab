@@ -1,0 +1,445 @@
+# Day-0 deployment on existing infrastructure
+
+Use a clean, reviewed checkout and one private operator workspace. Keep other
+writers out of its management controllers, namespace and fleet while deploying.
+Copy the examples to private storage and replace all sample values.
+
+| Input | Example |
+| --- | --- |
+| Deployment settings for a fresh management cluster | [Fresh configuration](examples/day0-fresh.yaml) |
+| Deployment settings for existing management | [Existing configuration](examples/day0-existing.yaml) |
+| Fresh management gateway resolver input | [Gateway contract](examples/day0-gateway-contract.json) |
+| Trusted, hostname-keyed enrollment inventory | [Five-host YAML](examples/day0-inventory.yaml) |
+| Native three-control-plane, two-worker Cluster intent | [Cluster YAML](examples/day0-cluster.yaml) |
+
+JSON and YAML inventories use the same schema. The deployment lab, Cluster
+name and namespace must match, and the Cluster host pool must match the
+deployment host pool. Use clean, installer-compatible Ubuntu amd64 hosts with
+working DNS, time synchronization, package/image egress and noninteractive root
+SSH. The pinned agent and installer select the BYOH host identities and
+network interface. Verify the actual hostnames, machine IDs and keys through a
+trusted channel. Management API access from the hosts and a preconfigured
+workload API TCP frontend for all three control planes are prerequisites.
+Use a single disjoint IPv4 pod CIDR and Service CIDR. Reserve hosts in the
+inventory to exclude them from enrollment and placement.
+
+Management mode determines these additional prerequisites:
+
+- **Fresh.** Supply a prepared amd64 Docker gateway that passes the existing
+  `ok-lab-gw ready` check. Prepare its `/etc/ok-lab/gw.env`, private interfaces,
+  WireGuard, firewall, and HAProxy using the existing gateway setup outside
+  these targets. The private gateway contract names its reachable SSH address
+  and private kind API. The stock bootstrap uses the kind name in
+  `scripts/mgmt/tools.env`. Set `OK_LAB_GW_VIA=public` only for a preapproved
+  public SSH path. CAPI and BYOH provider installation uses the existing locked
+  bundles and provenance checks. A read-only probe over the pinned gateway SSH
+  connection runs before any artifact upload or tool installation. A fresh
+  gateway must have no kind containers, management API listener or orphan
+  checkpoint. An interrupted Day-0 bootstrap resumes only with its matching
+  gateway checkpoint, CA and kube-system UID and a management scope free of
+  disposable markers. A legacy or ambiguous checkpoint requires separate
+  administrator verification. An existing RAW cluster blocks even when no
+  operator kubeconfig is present.
+- **Existing.** Supply a kubeconfig, explicit context, independently trusted
+  HTTPS endpoint and SHA256 of the decoded embedded CA. The management cluster
+  must already have the healthy pinned CAPI v1.14.4 and BYOH providers. The
+  management administrator must enable `ClusterTopology=true` on CAPI core
+  and KCP, verify both rollouts and harden BYOH RBAC before using Day-0. This
+  mode issues namespace-scoped grants after verification. Controller patches,
+  rollouts and global RBAC hardening on existing management belong to a
+  separate administrator action. Installing providers into an independent
+  management cluster also remains an operator prerequisite. The administrator
+  must install the pinned No-Replacement Guard with its fail-closed webhooks
+  before bootstrap. Day-0 checks the running guard and reports missing or
+  mismatched prerequisites before namespace or grant writes.
+
+On the operator machine, install Bash, Make, Git, OpenSSH, OpenSSL, kubectl
+and Python 3.12 or newer with PyYAML. Fresh artifact builds also need registry,
+source and module access, cosign for the CAPI bundle, and a usable Docker context
+for BYOH binary reproduction. Set `OK_LAB_BYOH_REPO` to a
+[public BYOH checkout](https://github.com/openkubes/ok-baremetal-byoh) that
+contains the locked source. Set `OK_LAB_DOCKER_CONTEXT` when the existing
+default is unsuitable. Previously verified bundles can be staged in
+`$OK_LAB_HOME/mgmt/artifacts/`; a present but invalid bundle blocks rather
+than being replaced. No OpenTofu initialization is required.
+
+Set up the private workspace and pin the gateway in fresh mode and each host
+before its first use. Repeat the trust command using the exact inventory SSH
+address and fingerprint obtained independently, for example from the VM console.
+Day-0 uses the supplied known-hosts file and a new SSH connection for every
+check. It ignores SSH client configuration files, global host keys, DNS host-key
+verification and control sockets. Supply SSH authentication through an agent
+or default identity file and use directly reachable addresses.
+
+From the reviewed checkout, initialize a private deployment workspace with
+Python 3.12 or newer and PyYAML available on PATH or supplied through `PYTHON`:
+
+```sh
+make init WORKSPACE=/absolute/private/operator MANAGEMENT_MODE=fresh
+```
+
+Use `MANAGEMENT_MODE=existing` for administrator-managed Kubernetes. The
+initializer copies the existing examples, links the reviewed Makefile and
+reuses the invoking virtual environment when one is active. It preserves
+existing inputs and does not generate credentials, enroll hosts or contact
+infrastructure. Replace the example values and establish SSH trust before
+bootstrap. Keep the checkout and link pinned for the lifetime of the deployment.
+Rerun `make init` after an interrupted initialization. It restores missing
+example files, including the default gateway contract when `day0.yaml`
+references it. Supply any missing custom contract separately. An explicit
+absolute `make -f "/path with spaces/Makefile" init` also works from the
+private workspace.
+
+```sh
+cd /absolute/private/operator
+make provision-plan
+make bootstrap
+make enroll
+make provision
+make lifecycle-status
+```
+
+The linked Makefile selects the current directory, reads `day0.yaml`,
+prefers `inventory.yaml` then `inventory.yml` or `inventory.json`, and uses
+`cluster.yaml` for topology intent. Run `make help` there for the Day-0
+lifecycle targets. For example, use `make scale CLUSTER=scaled.yaml` for
+separate desired scale intent or `make upgrade-run K8S_VERSION=v1.36.7`
+when the target is approved. Keep explicit operation inputs such as upgrade
+versions, per-host selections and recovery run IDs where required.
+
+`PYTHON`, `INVENTORY` and `CLUSTER` are optional overrides. An explicit
+`LAB` must match `day0.yaml`. When running from the deployment directory,
+`OK_LAB_HOME` must refer to that same directory and an alternate
+`DAY0_CONFIG` must describe the same deployment. Management, enrollment
+and lifecycle identity checks still run. The original repository-root
+invocation remains available for explicit workspaces and legacy workflows.
+
+For initial SSH pinning, or when using the repository-root invocation,
+select the workspace explicitly:
+
+```sh
+export OK_LAB_HOME=/absolute/private/operator
+export DAY0_CONFIG="$OK_LAB_HOME/day0.yaml"
+export PYTHON=/absolute/path/to/python-with-pyyaml
+install -d -m 700 "$OK_LAB_HOME"
+scripts/mgmt/remote.sh trust-host "$ADDRESS" "$CONSOLE_FINGERPRINT"
+
+make bootstrap INVENTORY="$OK_LAB_HOME/inventory.yaml"
+make enroll INVENTORY="$OK_LAB_HOME/inventory.yaml"
+make provision INVENTORY="$OK_LAB_HOME/inventory.yaml" CLUSTER="$OK_LAB_HOME/cluster.yaml"
+```
+
+On an uninterrupted fresh run, each target displays its plan and requests the
+exact word `Okay` once. Verified no-op reruns and read-only planning do not
+prompt. A recovered bootstrap with a pre-existing gateway checkpoint can
+require separate confirmations for gateway and namespace changes. Retirement
+of previous provisioning artifacts retains its own destructive confirmation.
+
+Bootstrap binds the confirmation to the effective configuration, gateway
+identity, inventory and trust file before remote writes. In fresh mode,
+global BYOH hardening requires zero enrolled hosts and bootstrap requests.
+The same confirmation also authorizes the existing pinned guard installer
+with an empty registry. Bootstrap waits for the guard rollout, serving
+certificate and six fail-closed webhooks. It leaves protection inactive and
+does not install or enable the upgrade extension. The guard bundle uses the
+same pinned release artifact and independent reproduction checks as the
+existing installer.
+For existing management, the topology gates and global hardening remain
+administrator-provided prerequisites.
+
+Enrollment confirms the verified fleet once for 30 minutes. It uses strict
+SSH trust, checks machine identities, verifies pinned tools and installs only
+missing tools. It validates each CSR and patches only its verified UID and
+resourceVersion. Day-0 revalidates the pinned BYOH rollout and manual CSR
+mode before issuing a token, starting an agent or approving a pending CSR.
+The host checks the same fleet deadline immediately before each authorized
+write, including after artifact transfer. A delayed SSH session or expired
+target clock check stops the operation. The operator and enrolled hosts
+require trusted synchronized clocks.
+Runtime evidence requires successful authentication of the original token,
+HTTP 401 before its original expiry, removal of the temporary credential
+and continued authentication with the issued host certificate. Ubuntu hosts
+need Bash, curl and Python 3 for the on-host checks. Per-host preflight and
+enrollment progress appears in the terminal. Detailed CSR diagnostics are in
+the owner-only `csr-<host>.log` files beside the enrollment receipts.
+
+Fresh enrollment enables the original pinned unit only after those checks.
+It verifies the actual `multi-user.target.wants` symlink and re-reads the
+management scope and original, non-deleting ByoHost before marking the
+receipt complete. A failed readback preserves the partial receipt for
+reconciliation. A completed rerun is read-only and verifies the scope and
+ByoHost again. A legacy completed receipt does not authorize unit enablement.
+
+Provision binds confirmation to the sealed native Cluster intent, then
+performs the existing preflight, allocation, early Cilium bootstrap,
+readiness and grant cleanup. It can directly submit 3+2. The wait display
+uses existing observations and includes elapsed time, observed replica
+readiness, host claims and add-on progress. `PROVISION PASS` is the lab
+installation gate.
+
+Keep the same inventory, private workspace and live identities on retry. The
+Day-0 records under `$OK_LAB_HOME/workload-<lab>/day0/` bind management and
+namespace UIDs, fleet, SSH identity, bootstrap request, CSR and ByoHost UIDs.
+They contain no tokens or private keys. A lost response resumes against the
+same recorded request or certificate. An expired bootstrap request, unexpected
+registration, changed identity or conflicting API response blocks automatic
+progression. A resumed fleet with an expired operator authorization requires
+fresh confirmation for the same plan. Changed scope requires reconciliation
+of the original workspace and receipts. A bootstrap create with a lost
+response and no observable original request stops for reconciliation.
+The workflow never creates a replacement under that intent. Server-side
+revocation of an already approved request can proceed after operator
+authorization expires. Removal of the host file requires an active fleet
+authorization. Once HTTP 401 is recorded, retry can resume without reading
+the original credential again.
+If pre-expiry token denial cannot be proved, enrollment remains incomplete.
+The original root-only host bootstrap file can still be used to retry proof
+against the original expiry after server-side revocation. Preserve the
+records and use scoped recovery if the proof window was missed. Enrollment
+does not backfill a missing historical probe for completed legacy receipts.
+The original file is sealed by device, inode and content hash. Host cleanup
+requires an exact root-owned regular mode-0600 file and uses a no-symlink
+directory path and a private same-directory quarantine. It verifies the
+moved inode again before unlinking. An absent file with no pending removal is
+a no-op. A substituted or ambiguous file is preserved for reconciliation.
+
+Use a single designated operator workspace. Its owner holds the management
+and root SSH credentials and is trusted to preserve the local evidence and
+avoid concurrent writes. Scope hashes and UID/RV tests guard supported
+transitions. They cannot make SSH, Kubernetes admissions and changes by
+external writers atomic. The host-side expiry check is immediately before the
+mutation. It cannot make the clock test and the OS or systemd operation one
+atomic action. The protected host directories and exclusive root access are
+part of the cleanup trust boundary.
+The existing provisioning checkpoint still governs a partial Cluster create.
+Protection activation and full network qualification remain separate.
+
+The previous explicit-parameter `make provision` path remains available
+without `DAY0_CONFIG`. It also supports previously enrolled fleets. The
+Day-0 path requires its own enrollment receipts. RAW preparation has its own
+targets and credentials.
+
+
+## Supply-chain limits of the development installer
+
+These exceptions apply to the pinned development BYOH installer and Cilium
+renders on isolated, disposable hosts. Review the [qualification gates](day0-release-qualification.md)
+before operating a lab. The historical references in the installer, CAPI, and
+Cilium locks identify the original verification notes. The locks retain their
+exact bytes.
+
+- The connected BYOH installer checks the containerd and runc downloads against
+  checksum files fetched from the same GitHub release. These checks detect
+  mismatched bytes. A compromised publisher or download origin could supply
+  both changed binaries and matching checksums. The installer does not enforce
+  the reviewed hashes or independently verify release signatures before execution.
+- The connected installer fetches the Kubernetes package repository signing
+  key over TLS and gives it to APT without checking a separately pinned
+  fingerprint first. APT verifies repository metadata against that key. A
+  substituted key and repository could therefore pass the installation check.
+- The Cilium chart archive and image digests pin the reviewed bytes. This path
+  does not verify publisher signatures on the charts or images. Digest equality
+  establishes byte identity and depends on how the approved pins were obtained.
+
+For the development workflow, run
+`scripts/mgmt/remote.sh byoh-install-verify <lab> <host>` over pinned SSH for
+each installed host using the corresponding installer lock. Confirm the
+runtime hashes and versions, package versions and integrity, and APT source and
+key fingerprint before proceeding. This verification happens after installation
+and cannot prevent bytes from having run with root privileges. Treat a mismatch
+as a failed gate and replace or investigate the disposable host before reuse.
+
+For production, require verified mirrors or pre-execution verification that
+enforces reviewed digests, independently trusted release signatures and
+repository key fingerprints. Apply publisher signature verification to the
+Cilium charts and images, and pin the kubeadm image set by digest. The
+[artifact bundle workflow](airgap-bundle.md) verifies its own pinned files,
+repository metadata and named OCI evidence. Those checks apply to that workflow
+and do not change the connected installer or make these DEV-only exceptions
+acceptable for production.
+
+## Provisioning handoff and residual race boundaries
+
+The Python entry point hands the existing provisioning engine an owner-only
+contract sealed with a SHA256 digest. It binds the management kube-system UID,
+namespace UID, enrolled ByoHost UIDs, TLS and SSH pins, and exact inventory and
+Cluster input bytes. The engine checks the live identities before the first
+mutation, after operator confirmation and immediately before Cluster creation.
+Grant cleanup checks the management and namespace identities before making
+writes and leaves the checkpoint unclear on verification failure.
+
+Kubernetes applies resourceVersion and UID preconditions to individual objects.
+ByoHost label writes use the observed resourceVersion, CSR approval uses
+JSON Patch tests for both UID and resourceVersion, and credential and retained
+artifact deletes use object preconditions. Namespace, management and host
+reads and the subsequent Cluster POST are separate requests. A namespace or
+host replacement, or a provider rollout between the last check and the write,
+can still race the client. The same boundary applies to gateway discovery and
+the first upload. Use one designated operator workspace and exclude
+concurrent lifecycle, controller-configuration and gateway writers. The
+[disposable API-server qualification plan](day0-qualification.md) covers the
+server-enforced parts of the contract.
+
+### Operate the native workload
+
+Use the same private workspace and deployment configuration throughout.
+These targets resolve the original management and enrollment receipts, YAML
+or JSON inventory and dedicated SSH trust ledger. Use `Okay` at each
+Day-0 confirmation. The reset, protection, artifact-retirement and enrollment
+retirement authorizations remain separate.
+
+```sh
+make lifecycle-status LAB="$LAB"
+make scale LAB="$LAB" CLUSTER=/absolute/private/scale-intent.yaml
+make protect LAB="$LAB"
+make upgrade-check LAB="$LAB" K8S_VERSION="$TARGET"
+make upgrade-run LAB="$LAB" K8S_VERSION="$TARGET"
+```
+
+Scale before activating protection. The current scaling target refuses
+protected namespaces. Protection requires a completed native provisioning
+receipt and a guard registry containing either no entries or just this
+Cluster UID. For existing management, have the administrator register the
+exact Cluster UID before running `make protect`. The target verifies that
+the guard denies a server dry-run Machine delete.
+
+Upgrade still requires the approved package lock, compatible Cilium,
+pinned extension and discovered hooks, RuntimeSDK and InPlaceUpdates
+feature gates, a protected namespace and the existing recovery backup,
+quorum, drain and networking gates. The existing in-place installer remains
+the separate administrator step for the extension, controller gates and
+ExtensionConfig. On existing management, supply a `management.gatewayContract`
+when using the pinned HAProxy host-step checks. It names the prepared
+gateway and uses the independently pinned SSH ledger. This setting grants
+no authority to alter controllers or gateway configuration.
+
+For fresh management created by the Day-0 gateway bootstrap, use the
+existing installer with the same private gateway contract declared in
+`day0.yaml`. The build is local and verifies the pinned artifacts. Each
+write requests its own `Okay`. Use these steps before upgrade preparation.
+
+```sh
+export OKC_DAY0_CONFIG="$DAY0_CONFIG"
+export OK_LAB_MGMT_CONTRACT=/absolute/private/gateway-contract.json
+K8S_VERSION="$TARGET" scripts/mgmt/remote.sh inplace "$LAB" build
+scripts/mgmt/remote.sh inplace "$LAB" extension
+scripts/mgmt/remote.sh inplace "$LAB" gates
+scripts/mgmt/remote.sh inplace "$LAB" extensionconfig
+```
+
+If a bundle already exists, verify that it has the intended Cluster UID and
+package lock before use. Existing independent management must use its
+administrator-approved installation procedure; the gateway installer
+accepts only the management it bootstrapped.
+
+### Reset and clean an existing Day-0 deployment
+
+Use the original private workspace, management and enrollment receipts, and SSH
+trust ledger for the same lab. The reset targets read `day0.yaml` and prefer
+`inventory.yaml`, then `inventory.yml` or `inventory.json` in `OK_LAB_HOME`.
+Use `DAY0_CONFIG` and `INVENTORY` for explicit paths. They check the recorded
+management, namespace, and ByoHost identities with the same strict SSH policy
+as Day-0 provisioning. No infrastructure provisioning state is required.
+
+Day-0 bootstrap prepares the management providers and scoped RBAC. If the
+guard has never been installed on that bootstrap-managed cluster, install
+the reset prerequisite with `make install-reset-guard LAB="$LAB"` using the
+same `DAY0_CONFIG` and `INVENTORY`. This uses the existing pinned in-place
+bundle builder and guard installer and asks the operator to type `Okay`.
+It leaves the workload namespace unlabelled and the extension undeployed.
+The installer needs the existing cert-manager CRD and a verified bundle
+or the usual independent image reproduction prerequisites.
+
+```sh
+make native-reset LAB="$LAB"
+make hard-reset LAB="$LAB"
+make verify-clean LAB="$LAB"
+```
+
+Execute each line only after the previous one succeeds. Supply the lab name
+from `day0.yaml`. Both reset targets warn of permanent data loss and require
+the existing destructive confirmations. They can proceed without an etcd
+snapshot. The workload kubeconfig must use the Cluster's HTTPS endpoint,
+embedded CA and inline client credentials. The guard and upgrade interlock
+still apply. A hard reset
+can start with native reset or resume from its completed checkpoint. Clean
+verification is read-only and accepts an optional `HOST`. Optional reset
+backup verification reuses the private workload kubeconfig that already
+passed strict validation. Reset records each active guard apply with UID
+and resourceVersion before sending it. Recovery waits for verified fencing
+and the guard rollout before reporting completion. A newly staged registry
+ConfigMap can be left unused after interruption. It cannot change the
+active registry without the bound Deployment apply. An opened reset from
+older code without a guard checkpoint needs operator reconciliation before
+resuming. Keep one designated
+operator workspace with no concurrent writers. Identity reads and operations
+on separate Kubernetes resources remain separate API requests. If the scope
+changes mid-reset, preserve the checkpoint and reconcile before proceeding.
+Quarantine and protection label writes test both the observed UID and
+resourceVersion. The reset checkpoint records each patch before submission.
+On resume or recovery, the workflow checks the same object's version. If
+the version is unchanged, a UID- and version-bound metadata annotation
+advances it so the original patch cannot apply later. The workflow verifies
+the new version before clearing the pending intent and planning further
+writes. A failed read or fence leaves the intent open. Use the existing
+`make reset-recover LAB="$LAB"` to restore protection explicitly.
+An interrupted reset checkpoint created before label intents were recorded
+requires manual reconciliation because it lacks the original patch evidence.
+
+The legacy `make reset` path and upgrades still require their existing backup checks.
+
+
+After a successful hard reset, verify the same namespace and fleet before
+reusing the enrolled hosts.
+
+```sh
+make handoff-check LAB="$LAB" CLUSTER="$CLUSTER"
+make provision INVENTORY="$INVENTORY" CLUSTER="$CLUSTER"
+```
+
+Provisioning verifies the original generation, archives its receipts, and
+asks separately before retiring its approvals and retained artifacts.
+For deliberate enrollment retirement instead of host reuse, provide a
+fresh recovery snapshot qualified before deletion. An operator can opt in
+to validating an existing snapshot with `make native-reset LAB="$LAB"
+VERIFY_RESET_BACKUP=1` or the equivalent hard-reset command. The standard
+destructive reset still permits proceeding without a snapshot. Retirement
+accepts that reset recovery receipt or a verified, closed upgrade backup
+for the same Cluster, within the existing 24-hour freshness window.
+For a completed native reset intentionally performed without a backup, pass
+`RETIRE_WITHOUT_BACKUP=1` to retire that Day-0 enrollment. The workflow
+verifies the original reset, cleanup, UID and host evidence, seals the
+no-backup decision into the retirement plan and warns of data loss before
+the separate confirmation. This option cannot override recorded recovery
+evidence or authorize a legacy or RAW retirement. An open, incomplete or
+inconsistent upgrade history blocks the exception. Any recorded run must
+match its sealed closure and the workspace's management pins.
+
+| Field | Management CA representation |
+| --- | --- |
+| `mgmtCA` in sealed WP2 upgrade records | SHA256 of the exact embedded Base64 CA text |
+| `caSHA256` in the Day-0 management scope | SHA256 of decoded CA bytes |
+| `managementCADecodedSHA256` in the retirement plan | SHA256 of decoded CA bytes |
+| `OKC_MGMT_CA_SHA256` supplied to upgrade tooling | SHA256 of decoded CA bytes |
+
+Retirement verifies the decoded CA pin and management endpoint first. It
+then hashes the exact embedded Base64 text from that same validated
+kubeconfig to check `mgmtCA`. The decoded hash is never accepted for
+`mgmtCA`. Keeping the WP2 representation preserves the original sealed
+state and makes both current and archived records verifiable without a
+schema migration.
+
+```sh
+make retire-enrollments LAB="$LAB"
+# Explicit recovery for just one selected host
+make retire-enrollments LAB="$LAB" HOST="$HOST"
+```
+
+Retirement verifies the cleaned native reset, exact enrollment identities,
+effective SSH trust, snapshot checksum and sealed fleet scope. It records
+per-host results, resumes only when receipts and current state agree, and
+keeps the 30-minute operator authorization. The retired management or
+namespace is handled separately. Keep the designated workspace exclusive.
+Namespace, host, registry and Cluster admission reads are separate
+requests, so per-object preconditions cannot fence an external writer
+across those resources.

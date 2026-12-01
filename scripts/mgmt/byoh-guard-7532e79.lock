@@ -1,0 +1,23 @@
+# BYOH No-Replacement guard (6 fail-closed webhooks, B5) lock for the committed source openkubes/ok-baremetal-byoh@7532e79
+# (data only, never evaluated). The guard did not change since 4fa332e: /no-replacement-guard has the same sha256 as in
+# byoh-guard-4fa332e.lock. It is locked at the revision of the extension, because lib/inplace_bundle.py renders
+# config/inplace for both from one reviewed commit. On ha1 the guard keeps running the 4fa332e image; only the step
+# 'extension' is applied from this revision.
+#
+#   meta   KEY VALUE
+#   base   NAME REF DIGEST                                        BuildKit build inputs (index digests, from provenance)
+#   image  REF INDEX_DIGEST AMD64_DIGEST CONFIG_DIGEST POLICY     the CI-published image (GHCR, unsigned)
+#   binary PATH SHA256                                            /no-replacement-guard in the linux/amd64 image
+#
+# build_provenance REPRODUCED is the claim that lib/inplace_bundle.py build proves on every build (see
+# byoh-guard-4fa332e.lock for the procedure). No signature.
+meta source_repo openkubes/ok-baremetal-byoh
+meta source_commit 7532e79886e15c06fe867d8d6b8b1a958e4e8f13
+meta source_tree 6b364c4696ddb7eb4130c0f74f7e2d7e86267e77
+meta build_provenance REPRODUCED
+
+base golang docker.io/library/golang:1.26.10 sha256:cfa27959837144bf4649802ba38e59daffd0dd2a7994aa83daaf113285b0f551
+base distroless gcr.io/distroless/static:nonroot sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+
+image ghcr.io/openkubes/no-replacement-guard:git-7532e79886e1 sha256:84ba9d64a5bc6793d01100497232e7367caed2d123e026e6b0472216425af607 sha256:becd8f16c6c2405d0f7a6a8881f8a229c3227f71a18be68b5136d0bf362b0ed6 sha256:0f6cae783bb06c1eb024bec6dcbb559de3595c1ef734232751747477e0bb107d reproduced
+binary /no-replacement-guard b4fc166b5ed442541648d9338981623abfeff3ba3260c94f8a828c260498d25a
