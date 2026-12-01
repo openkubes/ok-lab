@@ -67,6 +67,36 @@ class ProfileInputs(unittest.TestCase):
                 plans.append(p.stdout)
             self.assertEqual(plans, [plans[0]] * 3)
 
+    def test_explicit_placement_with_full_and_partial_fleets(self):
+        for size, cps, workers, spares in ((1, 1, 0, 0), (2, 1, 1, 0), (5, 1, 1, 3), (14, 3, 5, 6)):
+            with self.subTest(size=size):
+                inventory = {f"node-{n}": host(n, "control-plane" if n <= cps else "worker",
+                                                selected=n <= cps + workers)
+                             for n in range(1, size + 1)}
+                groups = (("batch", workers - 1), ("service", 1)) if workers > 1 else (
+                    (("service", workers),) if workers else ())
+                cluster = intent(cps, groups)
+                plan = self.plan(cluster, inventory)
+                self.assertEqual(len(plan["hosts"]), size - spares)
+                reversed_plan = self.plan(cluster, dict(reversed(list(inventory.items()))))
+                self.assertEqual(plan, reversed_plan)
+                enrolled = p.host_inventory(inventory, plan["scope"]["hostPool"])
+                self.assertEqual(len(enrolled), size)
+                self.assertTrue(all(p.PLACEMENT_LABEL not in h["placementLabels"] for h in enrolled.values()))
+                extra = host(99, "worker")  # no selection flag: remains part of enrollment only
+                self.assertEqual(plan, self.plan(cluster, {**inventory, "other": extra}))
+                self.assertEqual(plan, self.plan(cluster, {k: v for k, v in inventory.items() if v["selected"]}))
+
+    def test_explicit_placement_fails_closed_on_capacity_and_invalid_members(self):
+        inventory = {"cp": host(1, "control-plane", selected=True),
+                     "unused": host(2, "worker")}
+        with self.assertRaisesRegex(p.InputError, "insufficient eligible worker capacity"):
+            self.plan(intent(), inventory)
+        for extras, error in (({"selected": "true"}, "boolean"), ({"selected": True, "reserved": True}, "reserved"),
+                              ({"selected": True, "pool": "another-pool"}, "outside")):
+            with self.subTest(extras=extras), self.assertRaisesRegex(p.InputError, error):
+                self.plan(intent(), {**inventory, "unused": {**inventory["unused"], **extras}})
+
     def test_inventory_loader_rejects_duplicates_and_unsafe_tags(self):
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp) / "inventory.yml"

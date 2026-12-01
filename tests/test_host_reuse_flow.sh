@@ -11,6 +11,7 @@
 set -uo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d)
+T=$(cd "$T" && pwd -P) # linked Make uses the physical workspace path in its receipts
 API_PIDS=()
 cleanup() {   # the API server first (it does not stop cleanly once its etcd is gone), then etcd; both for certain
   local i p
@@ -110,7 +111,7 @@ PYDAY0
 }
 
 native_checkpoint() {
-  python3 - "$R" <<'PYNATIVE'
+  python3 - "$R" "${1:-}" <<'PYNATIVE'
 import contextlib, hashlib, io, json, os, runpy, sys, uuid
 from pathlib import Path
 import yaml
@@ -124,6 +125,18 @@ intent["metadata"].update(name="ha1", namespace="ha1")
 topology = intent["spec"]["topology"]
 topology["variables"][0]["value"] = "ha1"
 topology["variables"][1]["value"]["host"] = "172.16.0.10"
+state = model["load"]()
+if sys.argv[2] == "subset":
+    spare = "ha1-w-2"
+    inventory_path = home / "inventory.yaml"
+    inventory = yaml.safe_load(inventory_path.read_text())
+    for name, entry in inventory.items():
+        entry["selected"] = name != spare
+    inventory_path.write_text(yaml.safe_dump(inventory))
+    topology["workers"]["machineDeployments"][0]["replicas"] = 1
+    state["md"] = {"replicas": 1, "ready": 1}
+    state["machines"] = [m for m in state["machines"] if m["host"] != spare]
+    state["hosts"][spare].update(bm=None, inplace=None)
 intent_file = home / "cluster.yaml"
 intent_file.write_text(yaml.safe_dump(intent))
 state_path = home / "workload-ha1/host-reuse"
@@ -132,27 +145,36 @@ evidence.mkdir(parents=True)
 with contextlib.redirect_stdout(io.StringIO()):
     judge["cmd_topology_inputs"](home / "inventory.yaml", intent_file, evidence)
 plan = json.loads((evidence / "plan.json").read_text())
-state = model["load"]()
 state["cluster"].update(topology=topology, labels={judge["TOPOLOGY_RUN"]: plan["runId"]})
 state["artifacts"] = [obj for name in ("profile", "cni")
                       for obj in json.loads((evidence / f"{name}.json").read_text())["items"]]
 for obj in state["artifacts"]:
     obj["metadata"].update(uid=str(uuid.uuid4()), resourceVersion="42")
 for name, host in state["hosts"].items():
-    host["placement"] = plan["eligible"][name]["placementLabels"]
+    if name in plan["eligible"]:
+        host["placement"] = plan["eligible"][name]["placementLabels"]
 model["save"](state)
 files = ("plan.json", "profile.json", "cni.json")
 (evidence / "SHA256SUMS").write_text("".join(
     hashlib.sha256((evidence / name).read_bytes()).hexdigest() + "  " + name + "\n" for name in files))
-(state_path / "topology-state.json").write_text(json.dumps({
-    "phase": "done", "clusterUID": state["cluster"]["uid"], "runId": plan["runId"],
-    "log": str(evidence), "artifacts": [judge["artifact_record"](obj) for obj in state["artifacts"]]}))
+record = {"phase": "done", "clusterUID": state["cluster"]["uid"], "runId": plan["runId"],
+          "log": str(evidence), "artifacts": [judge["artifact_record"](obj) for obj in state["artifacts"]]}
+if "placement" in plan:
+    record["placementHostUIDs"] = {name: state["hosts"][name]["uid"] for name in plan["eligible"]}
+checkpoint = state_path / "topology-state.json"
+checkpoint.touch(mode=0o600)
+checkpoint.write_text(json.dumps(record))
 PYNATIVE
 }
 
 day0_make() {
   FAKE_DAY0_RESET=1 OK_LAB_BIN="$T/no-infrastructure-resolver" \
     make -C "$R" LAB=ha1 DAY0_CONFIG="$OK_LAB_HOME/day0.yaml" PYTHON="$(command -v python3)" "$@" > "$T/o" 2>&1
+}
+
+day0_linked_reset() {
+  env -u OK_LAB_HOME FAKE_DAY0_RESET=1 OK_LAB_BIN="$T/no-infrastructure-resolver" \
+    make -C "$OK_LAB_HOME" reset > "$T/o" 2>&1
 }
 
 if [ -z "$BYOH" ] || [ ! -x "${OK_LAB_KUSTOMIZE:-$BYOH/bin/kustomize-v5.7.0}" ] || ! git -C "$BYOH" cat-file -e "$(awk '$1 == "meta" && $2 == "source_commit" {print $3}' "$R/scripts/mgmt/$(tv INPLACE_GUARD_LOCK)")" 2> /dev/null; then
@@ -182,6 +204,47 @@ before=$(writes)
 day0_make verify-clean "INVENTORY=$OK_LAB_HOME/inventory.json" HOST=ha1-w-1; rc=$?
 [ "$rc" = 0 ] && [ "$(writes)" = "$before" ] && grep -q 'VERIFY PASS: ha1-w-1' "$T/o" &&
   ok "Day-0 verify-clean accepts an explicit JSON inventory and remains read-only" || { ko "Day-0 verify-clean"; cat "$T/o"; }
+
+scenario; day0_workspace; native_checkpoint; rm "$SNAP" "$SNAP.sha256"
+ln -s "$R/Makefile" "$OK_LAB_HOME/Makefile"
+day0_linked_reset <<< no; rc=$?
+[ "$rc" != 0 ] && [ "$(writes)" = 0 ] && grep -q 'DATA LOSS:' "$T/o" &&
+  grep -q 'RESET FAIL: ha1 (native-reset,' "$T/o" && ! grep -q '^RESET PASS:' "$T/o" &&
+  ok "linked Day-0 reset stops without writes when authorization is declined" || { ko "linked reset authorization"; cat "$T/o"; }
+
+touch "$FAKE_DIR/cleanfail.ha1-w-2"
+printf 'Okay\nOkay\nOkay\n' | day0_linked_reset; rc=$?
+[ "$rc" != 0 ] && [ "$(rphase)" = released ] && [ "$(calls 'delete --raw')" = 1 ] &&
+  grep -q '^RESET PHASE PASS: native-reset$' "$T/o" && grep -q 'RESET FAIL: ha1 (hard-cleanup,' "$T/o" &&
+  ! grep -Eq '^RESET PHASE PASS: verify-clean$|^RESET PASS:' "$T/o" &&
+  [ ! -e "$FAKE_DIR/cleaned.ha1-cp-1" ] &&
+  ok "linked Day-0 reset stops on interrupted cleanup and preserves native release" || { ko "linked reset interruption"; cat "$T/o"; }
+rm "$FAKE_DIR/cleanfail.ha1-w-2"
+
+# A worker cleaned before the failure must be observed and verified on retry.
+worker_receipt=$(cat "$FAKE_DIR/cleaned.ha1-w-1" 2>/dev/null || true)
+worker_clean_calls=$(calls 'OKX_CONFIRM=ha1-w-1')
+day0_linked_reset <<< Okay; rc=$?
+[ "$rc" = 0 ] && [ "$(calls 'OKX_CONFIRM=ha1-w-1')" = "$worker_clean_calls" ] && [ "$(calls 'delete --raw')" = 1 ] &&
+  [ -n "$worker_receipt" ] && [ "$worker_receipt" = "$(cat "$FAKE_DIR/cleaned.ha1-w-1")" ] &&
+  grep -q 'clean is not repeated, verify only' "$T/o" &&
+  [ "$(grep -c '^RESET PHASE PASS:' "$T/o")" = 3 ] && grep -q '^RESET PASS: ha1$' "$T/o" &&
+  ok "linked Day-0 reset resumes without repeating deletion or completed host cleanup" || { ko "linked reset resume"; cat "$T/o"; }
+
+before=$(calls 'OKX_CONFIRM=')
+day0_linked_reset <<< Okay; rc=$?
+[ "$rc" = 0 ] && [ "$(calls 'delete --raw')" = 1 ] && [ "$(calls 'OKX_CONFIRM=')" = "$before" ] &&
+  grep -q '^RESET PASS: ha1$' "$T/o" &&
+  ok "linked Day-0 reset rechecks the completed run without destructive writes" || { ko "linked reset idempotency"; cat "$T/o"; }
+
+scenario; day0_workspace; native_checkpoint subset; rm "$SNAP" "$SNAP.sha256"
+spare=$(st hosts.ha1-w-2)
+printf 'Okay\nOkay\nOkay\n' | day0_make hard-reset; rc=$?
+[ "$rc" = 0 ] && [ "$(rphase)" = released ] && [ "$(st hosts.ha1-w-2)" = "$spare" ] &&
+  [ "$(calls '^SSH .*root@172\.16\.0\.22')" = 0 ] &&
+  jq -e '.hosts | length == 4 and (has("ha1-w-2") | not)' "$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json" >/dev/null &&
+  ok "Day-0 hard-reset uses the original placement and leaves the unselected host untouched" ||
+  { ko "Day-0 hard-reset scoped placement"; cat "$T/o"; }
 
 scenario; day0_workspace; rm "$SNAP" "$SNAP.sha256"
 day0_make hard-reset <<< no; rc=$?

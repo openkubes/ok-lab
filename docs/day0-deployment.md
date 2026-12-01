@@ -23,6 +23,56 @@ workload API TCP frontend for all three control planes are prerequisites.
 Use a single disjoint IPv4 pod CIDR and Service CIDR. Reserve hosts in the
 inventory to exclude them from enrollment and placement.
 
+### Select a workload placement
+
+The inventory defines the enrollment scope. Keep that scope when running
+`make bootstrap` and `make enroll`. For workload placement, mark eligible
+entries with `selected: true` in the same inventory.
+
+```yaml
+node-a:
+  machine_id: "00000000000000000000000000000001"
+  private_ip: 192.0.2.11
+  role: control-plane
+  selected: true
+node-b:
+  machine_id: "00000000000000000000000000000002"
+  private_ip: 192.0.2.12
+  role: worker
+  selected: true
+node-c:
+  machine_id: "00000000000000000000000000000003"
+  private_ip: 192.0.2.13
+  role: worker
+  selected: false
+```
+
+With any `selected` field present, hosts without `selected: true` stay outside
+the workload placement. A placement view may omit unselected entries already
+covered by the completed bootstrap receipt. With no `selected` fields, the
+existing inventory-wide behavior applies. A reserved host cannot be selected.
+New hosts need verified enrollment in the approved scope before selection.
+
+```sh
+make provision-plan
+make handoff-check
+make provision
+```
+
+The plan checks capacity against the native Cluster topology. OpenKubes
+provides one stable selector for the verified candidate set, with disjoint
+control-plane and worker eligibility. BYOH makes the claims. Select exactly
+the replica count per role when exact host allocation is required. If you
+select spare candidates for later scale-out, BYOH determines the claim order
+within each role. Keep that candidate set fixed for the live cluster.
+
+Native reset, hard cleanup and retirement use the original placement recorded
+for the workload generation. Handoff checks the previous generation's evidence
+against its original UIDs and checks the next placement independently. After
+the verified handoff, the next generation may use a different cohort already
+covered by enrollment. Keep the original ByoHost registrations and reset
+receipts available until their handoff has completed.
+
 Management mode determines these additional prerequisites:
 
 - **Fresh.** Supply a prepared amd64 Docker gateway that passes the existing
@@ -351,18 +401,25 @@ The installer needs the existing cert-manager CRD and a verified bundle
 or the usual independent image reproduction prerequisites.
 
 ```sh
-make native-reset LAB="$LAB"
-make hard-reset LAB="$LAB"
-make verify-clean LAB="$LAB"
+make reset
 ```
 
-Execute each line only after the previous one succeeds. Supply the lab name
-from `day0.yaml`. Both reset targets warn of permanent data loss and require
-the existing destructive confirmations. They can proceed without an etcd
-snapshot. The workload kubeconfig must use the Cluster's HTTPS endpoint,
-embedded CA and inline client credentials. The guard and upgrade interlock
-still apply. A hard reset
-can start with native reset or resume from its completed checkpoint. Clean
+From the linked Day-0 workspace, `make reset` runs native reset, hard cleanup
+and clean-host verification under the existing lifecycle lock. It stops at
+the first failed phase and prints `RESET PASS` only after the phases and
+release checks succeed. Rerun from the same workspace to resume. The existing
+release checkpoint and host cleanup evidence determine what can be skipped.
+Each destructive gate retains its own confirmation. Reset deletes workload
+data and preserves management, enrollments, host identities and deployment
+configuration.
+
+`make native-reset`, `make hard-reset` and `make verify-clean` remain available
+for individual operations and recovery. The legacy `make reset LAB=...`
+from the repository checkout retains its native reset and backup workflow.
+Day-0 reset can proceed without an etcd snapshot. The workload kubeconfig
+must use the Cluster's HTTPS endpoint, embedded CA and inline client
+credentials. The Guard and upgrade interlocks still apply. A hard reset can
+start with native reset or resume from its completed checkpoint. Clean
 verification is read-only and accepts an optional `HOST`. Optional reset
 backup verification reuses the private workload kubeconfig that already
 passed strict validation. Reset records each active guard apply with UID
@@ -402,9 +459,10 @@ asks separately before retiring its approvals and retained artifacts.
 For deliberate enrollment retirement instead of host reuse, provide a
 fresh recovery snapshot qualified before deletion. An operator can opt in
 to validating an existing snapshot with `make native-reset LAB="$LAB"
-VERIFY_RESET_BACKUP=1` or the equivalent hard-reset command. The standard
-destructive reset still permits proceeding without a snapshot. Retirement
-accepts that reset recovery receipt or a verified, closed upgrade backup
+VERIFY_RESET_BACKUP=1` or `make reset VERIFY_RESET_BACKUP=1` from the linked
+workspace. The standard destructive reset still permits proceeding without
+a snapshot. Retirement accepts that reset recovery receipt or a verified,
+closed upgrade backup
 for the same Cluster, within the existing 24-hour freshness window.
 For a completed native reset intentionally performed without a backup, pass
 `RETIRE_WITHOUT_BACKUP=1` to retire that Day-0 enrollment. The workflow

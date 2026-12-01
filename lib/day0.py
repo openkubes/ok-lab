@@ -27,9 +27,9 @@ import byoh_enroll as enroll
 import byoh_grants as grants
 import day0_authn
 from day0_confirm import okay
-from host_reuse_judge import topology_management
+from host_reuse_judge import scoped_byohosts, topology_management
 from provision_inputs import (address, cluster_scope, dns_label, host_inventory, object_at,
-                              PROFILE, provision_plan, read_documents, single_object)
+                              PROFILE, placement_hosts, provision_plan, read_documents, single_object)
 
 Stop = enroll.Stop
 BYOHOST = f"byohosts.{enroll.INFRA}"
@@ -520,11 +520,18 @@ class Deployment:
         return {"managementUID": management_uid, "namespaceUID": meta["uid"],
                 "api": self.api, "caSHA256": self.ca, "pool": self.pool, "hosts": self.hosts}
 
-    def checked_scope(self, **scope_options):
+    def checked_scope(self, *, allow_inventory_subset=False, **scope_options):
         record = read_record(self.receipt)
-        if not record or not record.get("ready") or record["scope"] != self.scope(**scope_options):
+        if not record or not record.get("ready"):
             raise Stop("management, namespace or inventory differs from the completed bootstrap")
-        return record["scope"]
+        original, current = record["scope"], self.scope(**scope_options)
+        if allow_inventory_subset:
+            current_hosts, original_hosts = current["hosts"], original["hosts"]
+            if all(original_hosts.get(name) == host for name, host in current_hosts.items()):
+                current = {**current, "hosts": original_hosts}
+        if original != current:
+            raise Stop("management, namespace or inventory differs from the completed bootstrap")
+        return original
 
     def bootstrap(self):
         print(f"== Check management and bootstrap scope for {self.lab}", flush=True)
@@ -804,7 +811,9 @@ class Deployment:
         if lab and lab != self.lab:
             raise Stop("requested topology operation differs from the Day-0 lab")
         print(f"== Verify native ClusterClass intent and enrolled hosts for {self.lab}", flush=True)
-        scope = self.checked_scope()
+        inventory = doc(self.inventory, "inventory")
+        _, explicit = placement_hosts(inventory, host_inventory(inventory, self.pool))
+        scope = self.checked_scope(allow_inventory_subset=True) if explicit else self.checked_scope()
         with tempfile.TemporaryDirectory(prefix="provision-", dir=self.directory) as directory:
             files = {"OKC_INVENTORY": self.inventory, "OKC_CLUSTER": Path(os.environ["OKC_CLUSTER"]),
                      "OKC_KNOWN_HOSTS": Path(self.known)}
@@ -819,19 +828,26 @@ class Deployment:
                 self.provision_snapshot(scope, inputs, operation)
 
     def provision_snapshot(self, scope, inputs, operation="provision"):
-        if self.eligible(inputs["OKC_INVENTORY"]) != self.hosts:
+        inventory = doc(inputs["OKC_INVENTORY"], "inventory")
+        enrolled = host_inventory(inventory, self.pool)
+        if {name: host for name, host in enrolled.items() if host["eligible"]} != self.hosts:
             raise Stop("inventory changed before provisioning")
         cluster = doc(inputs["OKC_CLUSTER"], "Cluster")
         intent = cluster_scope(cluster, read_documents(PROFILE)[0], scaling=operation in ("scale", "handoff-check"))
         if (intent["name"], intent["namespace"], intent["hostPool"]) != (self.lab, self.lab, self.pool):
             raise Stop("Cluster intent does not match the Day-0 scope")
         known_hosts = inputs["OKC_KNOWN_HOSTS"]
-        host_uids = self.enrolled_host_uids(known_hosts)
+        selected, explicit = placement_hosts(inventory, enrolled)
+        if explicit and any(scope.get("hosts", {}).get(name) != host for name, host in selected.items()):
+            raise Stop("selected hosts differ from verified bootstrap enrollment")
+        if not explicit and "hosts" in scope and scope["hosts"] != self.hosts:
+            raise Stop("partial inventory requires explicit host selection")
+        host_uids = self.enrolled_host_uids(known_hosts, selected) if explicit else self.enrolled_host_uids(known_hosts)
         self.host_reuse(operation, scope, inputs, host_uids)
 
-    def enrolled_host_uids(self, known_hosts):
+    def enrolled_host_uids(self, known_hosts, hosts=None):
         host_uids = {}
-        for name, host in self.hosts.items():
+        for name, host in (self.hosts if hosts is None else hosts).items():
             record = read_record(self.directory / f"host-{name}.json")
             current = self.get(f"{BYOHOST}/{name}", "-n", self.lab)
             if not record or not record.get("complete") or record["identity"] != host:
@@ -842,40 +858,73 @@ class Deployment:
             host_uids[name] = record["hostUID"]
         return host_uids
 
+    def lifecycle_hosts(self, enrollment=None):
+        path = self.work / "host-reuse/topology-state.json"
+        state = read_record(path) or {}
+        if "placementHostUIDs" not in state:
+            return self.hosts, None, None
+        uids = state["placementHostUIDs"]
+        enrollment = self.hosts if enrollment is None else enrollment
+        if (state.get("phase") not in ("applied", "done") or not state.get("clusterUID")
+                or not isinstance(uids, dict) or not uids or set(uids) - enrollment.keys()
+                or any(not isinstance(uid, str) or not uid for uid in uids.values())):
+            raise Stop("original placement scope is invalid or outside verified enrollment")
+        return {name: enrollment[name] for name in uids}, uids, state["clusterUID"]
+
     def reset(self, operation, lab, host=""):
         self.lifecycle(operation, lab, host)
 
     def lifecycle(self, operation, lab, host="", *, upgrade=False):
-        if lab != self.lab or (host and (operation not in ("verify-clean", "retire-enrollments") or host not in self.hosts)):
+        if lab != self.lab or (host and operation not in ("verify-clean", "retire-enrollments")):
             raise Stop("requested lifecycle target differs from the Day-0 inventory")
-        scope = self.checked_scope(allow_protected=True)
+        scope = self.checked_scope(allow_protected=True, allow_inventory_subset=True)
         if operation == "protect":
             self.guard_ready()
         with tempfile.TemporaryDirectory(prefix=f"{operation}-", dir=self.directory) as directory:
             known = Path(directory) / "known_hosts"
             known.write_bytes(Path(self.known).read_bytes())
-            self.host_reuse(operation, scope, {"OKC_KNOWN_HOSTS": str(known)},
-                            self.enrolled_host_uids(known), host, upgrade=upgrade)
+            hosts, recorded, cluster_uid = self.lifecycle_hosts(scope.get("hosts"))
+            if recorded is None and scope.get("hosts", self.hosts) != self.hosts:
+                raise Stop("a partial inventory requires a recorded placement scope")
+            if host and host not in hosts:
+                raise Stop("requested host is outside the recorded placement")
+            current = self.enrolled_host_uids(known) if recorded is None else self.enrolled_host_uids(known, hosts)
+            if recorded is not None and current != recorded:
+                raise Stop("enrolled host UID differs from the provisioning checkpoint")
+            self.host_reuse(operation, scope, {"OKC_KNOWN_HOSTS": str(known)}, current, host,
+                            upgrade=upgrade, placement=hosts if recorded is not None else None, cluster_uid=cluster_uid)
 
     def retirement_plan(self, lab, selection):
-        if lab != self.lab or (selection and selection not in self.hosts):
+        if lab != self.lab:
             raise Stop("retirement selection is outside the verified Day-0 inventory")
-        scope = self.checked_scope()
+        scope = self.checked_scope(allow_inventory_subset=True)
         reset = read_record(self.work / "host-reuse/reset-state.json")
         topology = read_record(self.work / "host-reuse/topology-state.json")
+        hosts, recorded, _ = self.lifecycle_hosts(scope.get("hosts"))
+        if recorded is None and scope.get("hosts", self.hosts) != self.hosts:
+            raise Stop("a partial inventory requires a recorded placement scope")
+        if selection and selection not in hosts:
+            raise Stop("retirement selection is outside the recorded reset")
         if (not reset or reset.get("phase") != "released" or not reset.get("cleaned")
                 or reset.get("native", {}).get("namespaceUID") != scope["namespaceUID"]
-                or set(reset["hosts"]) != set(self.hosts) or not topology
+                or set(reset["hosts"]) != set(hosts) or not topology
                 or topology.get("phase") != "done" or topology.get("clusterUID") != reset["clusterUID"]):
             raise Stop("retirement requires the completed, cleaned native reset of this generation")
         targets = self.get(f"clusters.cluster.x-k8s.io,{BYOHOST}", "-n", lab)["items"]
-        if any(obj["kind"] != "ByoHost" for obj in targets) or len(targets) != len(self.hosts):
+        if any(obj["kind"] != "ByoHost" for obj in targets):
             raise Stop("retirement requires the original released hosts and no workload Cluster")
-        host_uids = self.enrolled_host_uids(self.known)
+        host_uids = (self.enrolled_host_uids(self.known) if recorded is None
+                     else self.enrolled_host_uids(self.known, hosts))
+        if recorded is not None and host_uids != recorded:
+            raise Stop("retirement host UID differs from the provisioning checkpoint")
+        if recorded is not None:
+            targets = scoped_byohosts({"items": targets}, recorded, self.lab)["items"]
+        if len(targets) != len(hosts) or {obj["metadata"]["name"] for obj in targets} != hosts.keys():
+            raise Stop("retirement requires the complete original released host scope")
         for obj in targets:
             name = obj["metadata"]["name"]
             saved = reset["hosts"][name]
-            current = self.hosts[name]
+            current = hosts[name]
             if (saved["uid"] != host_uids[name] or saved["address"] != current["address"]
                     or saved["machineID"] != current["machineID"] or saved["role"] != current["role"]
                     or saved["pool"] != self.pool):
@@ -885,7 +934,7 @@ class Deployment:
         actual, evidence_seal = self.retirement_recovery(reset, scope)
         self.grant("verify", capture=True)
         agent, unit = self.retirement_artifact_pins()
-        plan = {"fleet": [{"name": name, **self.hosts[name]} for name in sorted(self.hosts)],
+        plan = {"fleet": [{"name": name, **hosts[name]} for name in sorted(hosts)],
                 "byoHosts": host_uids, "managementApi": scope["api"], "managementCADecodedSHA256": scope["caSHA256"],
                 "runId": reset["clusterUID"], "lab": lab, "managementUID": scope["managementUID"],
                 "namespaceUID": scope["namespaceUID"], "agentSHA256": agent, "unitSHA256": unit,
@@ -1001,7 +1050,7 @@ class Deployment:
             raise Stop("retirement upgrade history contains an unrecorded run")
         return plan_digest(verified)
 
-    def host_reuse(self, operation, scope, inputs, host_uids, host="", *, upgrade=False):
+    def host_reuse(self, operation, scope, inputs, host_uids, host="", *, upgrade=False, placement=None, cluster_uid=None):
         known_hosts = inputs["OKC_KNOWN_HOSTS"]
         pins = {"MGMT_KUBECONFIG": self.kubeconfig, "MGMT_CONTEXT": self.context,
                 "MGMT_API": scope["api"], "MGMT_CA_SHA256": scope["caSHA256"], "KNOWN_HOSTS": known_hosts}
@@ -1025,7 +1074,9 @@ class Deployment:
             args = (operation, self.lab) if operation == "handoff-check" else (operation,)
         else:
             data.update(operation=operation, selectedHost=host, knownHostsSHA256=digest(Path(known_hosts).read_bytes()),
-                        hosts=self.hosts)
+                        hosts=self.hosts if placement is None else placement)
+            if placement is not None:
+                data.update(placementSubset=True, placementClusterUID=cluster_uid)
             args = (self.lab, operation, host)
         engine = ROOT / ("scripts/upgrade/upgrade.sh" if upgrade else "scripts/host-reuse/host-reuse.sh")
         if upgrade:

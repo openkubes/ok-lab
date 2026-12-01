@@ -591,7 +591,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
             "#!/bin/sh\n"
             '[ "$2" != -c ] || exit 0\n'
             'printf "%s\\n" "$OK_LAB_HOME" "$OKX_EXPLICIT_LAB" '
-            '"${OKX_APPROVAL_MODE:-}" "${OKX_CLOSE_RUN_ID:-}" "${K8S_VERSION:-}" "$@"\n')
+            '"${OKX_APPROVAL_MODE:-}" "${OKX_CLOSE_RUN_ID:-}" "${K8S_VERSION:-}" "${OKX_VERIFY_RESET_BACKUP:-}" "$@"\n')
         recorder.chmod(0o700)
         for target, arguments, expected, env_values in (
             ("bootstrap", [], ["bootstrap", ""], ["", "", ""]),
@@ -602,6 +602,8 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
             ("scale", [], ["scale", ""], ["", "", ""]),
             ("native-reset", [], ["native-reset", ""], ["", "", ""]),
             ("hard-reset", [], ["hard-reset", ""], ["", "", ""]),
+            ("reset", [], ["hard-reset", ""], ["", "", ""]),
+            ("reset", ["VERIFY_RESET_BACKUP=1"], ["hard-reset", ""], ["", "", ""]),
             ("verify-clean", ["HOST=cp-a"], ["verify-clean", "", "cp-a"], ["", "", ""]),
             ("handoff-check", [], ["handoff-check", ""], ["", "", ""]),
             ("retire-enrollments", [], ["retire-enrollments", "", ""], ["", "", ""]),
@@ -614,7 +616,16 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
                 result = self.make(target, f"PYTHON={recorder}", *arguments)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.splitlines(), [
-                    str(self.workspace), "", *env_values, "-I", str(ROOT / "lib/day0.py"), *expected])
+                    str(self.workspace), "", *env_values,
+                    "1" if "VERIFY_RESET_BACKUP=1" in arguments else "",
+                    "-I", str(ROOT / "lib/day0.py"), *expected])
+
+    def test_repository_reset_retains_legacy_dispatch(self):
+        result = ORIGINAL_SUBPROCESS(
+            ["make", "-n", "reset", "LAB=legacy-fixture"], cwd=ROOT,
+            env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "scripts/host-reuse/host-reuse.sh legacy-fixture reset")
 
     def test_day0_dispatch_uses_the_verified_lab_for_lifecycle(self):
         selected = Mock(lab="example-ha", directory=self.workspace)
@@ -1346,7 +1357,9 @@ class Day0(unittest.TestCase):
         provision = script.split("cmd_provision() {", 1)[1].split("scale_snapshot() {", 1)[0]
         self.assertLess(provision.index("day0_scope"), provision.index("handoff_retire"))
         self.assertIn('day0_scope "$TMPD/objects.json"', provision.split('confirm "PROVISION', 1)[1])
-        self.assertIn('day0_scope\n\tk -n "$LAB" create', provision)
+        final_gate = provision.split("start_watch", 1)[1].split('create -f "$TMPD/intent.json"', 1)[0]
+        self.assertIn('day0_scope "$TMPD/objects.json"', final_gate)
+        self.assertIn('else\n\t\tday0_scope', final_gate)
 
     def test_day0_ssh_excludes_conflicting_global_pins_and_control_socket(self):
         config = self.path / "ssh_config"
@@ -1443,6 +1456,50 @@ day0_scope -
                 with self.assertRaisesRegex(d.Stop, "SSH pin differs"):
                     flow.provision()
             self.run.assert_not_called()
+
+    def test_day0_selection_uses_bootstrap_enrollment_and_lifecycle_uses_original_cohort(self):
+        config = ROOT / "docs/examples/day0-existing.yaml"
+        inventory = self.path / "inventory.yaml"
+        enrolled = d.doc(ROOT / "docs/examples/day0-inventory.yaml", "inventory")
+        inventory.write_text(json.dumps(enrolled))
+        with patch.dict(os.environ, {
+                "OKC_DAY0_CONFIG": str(config), "OK_LAB_HOME": str(self.path),
+                "OKC_INVENTORY": str(inventory), "OKC_KNOWN_HOSTS": "",
+                "OKC_CLUSTER": str(ROOT / "docs/examples/day0-cluster.yaml"),
+        }):
+            flow = d.Deployment()
+            Path(flow.known).write_text("fixture pins")
+            base = {"api": flow.api, "caSHA256": flow.ca, "managementUID": "m-uid",
+                    "namespaceUID": "ns-uid", "hosts": flow.hosts, "pool": flow.pool}
+            d.save_record(flow.receipt, {"ready": True, "scope": base})
+            first, second = sorted(enrolled)[:2]
+            narrowed = {second: {**enrolled[second], "selected": True}}
+            inventory.write_text(json.dumps(narrowed))
+            flow = d.Deployment()
+            flow.scope = Mock(return_value={**base, "hosts": flow.hosts})
+            flow.enrolled_host_uids = Mock(
+                side_effect=lambda known, hosts: {name: name + "-uid" for name in hosts})
+            scopes = []
+            def collect(*args, env):
+                scopes.append(json.loads(Path(env["OKC_DAY0_SCOPE"]).read_text()))
+            self.run.side_effect = collect
+            flow.provision("handoff-check", flow.lab)
+            self.assertEqual(scopes[-1]["hostUIDs"], {second: second + "-uid"})
+            checkpoints = flow.work / "host-reuse"
+            checkpoints.mkdir()
+            d.save_record(checkpoints / "topology-state.json",
+                          {"phase": "done", "clusterUID": "c-uid", "placementHostUIDs": {first: first + "-uid"}})
+            flow.lifecycle("native-reset", flow.lab)
+            self.assertEqual(scopes[-1]["hostUIDs"], {first: first + "-uid"})
+            self.assertTrue(scopes[-1]["placementSubset"])
+            self.assertEqual(scopes[-1]["placementClusterUID"], "c-uid")
+            flow.enrolled_host_uids.side_effect = None
+            flow.enrolled_host_uids.return_value = {first: "foreign-uid"}
+            with self.assertRaisesRegex(d.Stop, "UID differs from the provisioning checkpoint"):
+                flow.lifecycle("native-reset", flow.lab)
+            flow.scope.return_value = {**base, "hosts": {"foreign": base["hosts"][first]}}
+            with self.assertRaisesRegex(d.Stop, "inventory differs"):
+                flow.provision()
 
     def test_verified_lifecycle_reuses_the_day0_handoff_for_every_engine(self):
         config = ROOT / "docs/examples/day0-existing.yaml"

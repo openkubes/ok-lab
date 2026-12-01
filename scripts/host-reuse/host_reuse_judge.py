@@ -26,7 +26,8 @@ import tempfile
 
 ROLE = "ok-lab.kubernauts.io/role"
 POOL = "ok-lab.kubernauts.io/pool"
-ELIGIBILITY = ("ok-lab.kubernauts.io/eligible-control-plane", "ok-lab.kubernauts.io/eligible-worker")
+PLACEMENT = "ok-lab.kubernauts.io/placement"
+ELIGIBILITY = (PLACEMENT, "ok-lab.kubernauts.io/eligible-control-plane", "ok-lab.kubernauts.io/eligible-worker")
 PROTECT = "safety.openkubes.org/in-place-only"
 OURS = "ok-lab-inplace"            # the field manager of scripts/mgmt/inplace-up.sh and of this workflow
 LEGACY = "kubectl-client-side-apply"   # the only legacy field manager accepted for adoption
@@ -274,7 +275,9 @@ def cmd_reset_placement(objects, state_or_empty, lab, mode):
                 or not re.fullmatch(r"[0-9]+", meta.get("resourceVersion", ""))):
             raise ValueError("reset host UID or resourceVersion is invalid")
         values = recorded.get(name, {})
-        if set(values) - set(keys) or any(value != "true" for value in values.values()):
+        if set(values) - set(keys) or any(
+                not re.fullmatch(r"[0-9a-f]{40}", value) if key == PLACEMENT else value != "true"
+                for key, value in values.items()):
             raise ValueError("invalid recorded native placement label")
         current = labels(host)
         actual = {key: current[key] for key in keys if key in current} if recorded else {}
@@ -744,10 +747,72 @@ def day0_identities(scope, pins, config_file, namespaces_file, objects_file, eli
         if set(expected) != set(eligible) or not all(expected.values()):
             raise ValueError("Day-0 eligible host scope differs from the contract")
         hosts = [md(item) for item in load(objects_file)["items"]
-                 if item["kind"] == "ByoHost" and (reset or md(item)["name"] in eligible)]
+                 if item["kind"] == "ByoHost" and ((reset and not scope.get("placementSubset")) or md(item)["name"] in eligible)]
         if (len(hosts) != len(expected) or {host["name"]: host["uid"] for host in hosts} != expected
                 or any(host["namespace"] != scope["namespace"] or host.get("deletionTimestamp") for host in hosts)):
             raise ValueError("Day-0 ByoHost identity changed")
+
+
+def cmd_host_names(snapshot, namespace):
+    names = set()
+    for item in load(snapshot)["items"]:
+        name = md(item)["name"]
+        if (item["kind"] != "ByoHost" or md(item)["namespace"] != namespace or name in names
+                or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name)):
+            raise ValueError("invalid ByoHost list for the Secret denial audit")
+        names.add(name)
+    if not names:
+        raise ValueError("empty ByoHost list for the Secret denial audit")
+    print(" ".join(sorted(names)))
+
+
+def scoped_byohosts(document, expected, namespace, *, attached_only=False):
+    """Project only after proving the full snapshot cannot hide a live claim."""
+    found = set()
+    keep = []
+    for obj in document["items"]:
+        meta = md(obj)
+        if obj["kind"] != "ByoHost" or meta["namespace"] != namespace:
+            keep.append(obj)
+            continue
+        spec = obj.get("spec") or {}
+        name = meta["name"]
+        if name not in expected:
+            if any(spec.get(key) for key in ("byoMachineRef", "bootstrapSecret", "installationSecret",
+                                             "resetRequested", "inPlaceUpgrade")):
+                raise ValueError(f"{name}: out-of-scope host has active lifecycle state")
+            continue
+        if name in found or meta["uid"] != expected[name] or meta.get("deletionTimestamp"):
+            raise ValueError(f"{name}: scoped ByoHost UID changed or is deleting")
+        found.add(name)
+        if not attached_only or spec.get("byoMachineRef"):
+            keep.append(obj)
+        elif any(spec.get(key) for key in ("bootstrapSecret", "installationSecret", "resetRequested", "inPlaceUpgrade")):
+            raise ValueError(f"{name}: unallocated host has active lifecycle state")
+    if found != expected.keys():
+        raise ValueError("snapshot is missing original scoped ByoHosts")
+    return {**document, "items": keep}
+
+
+def cmd_day0_lifecycle_objects(contract_file, objects_file, mode):
+    scope, _ = day0_contract(contract_file)
+    document = load(objects_file)
+    if scope.get("placementSubset"):
+        clusters = [md(obj) for obj in document["items"]
+                    if obj["kind"] == "Cluster" and md(obj)["namespace"] == scope["namespace"]]
+        if clusters and (len(clusters) != 1 or clusters[0]["name"] != scope["cluster"]
+                         or clusters[0]["uid"] != scope["placementClusterUID"]):
+            raise ValueError("live workload Cluster differs from the recorded placement generation")
+        document = scoped_byohosts(document, scope["hostUIDs"], scope["namespace"], attached_only=mode == "upgrade")
+    print(json.dumps(document))
+
+
+def cmd_handoff_objects(state_file, objects_file, namespace):
+    state = load(state_file)
+    if state["native"]["namespaceUID"] == "":
+        raise ValueError("handoff lacks its original namespace identity")
+    expected = {name: info["uid"] for name, info in state["hosts"].items()}
+    print(json.dumps(scoped_byohosts(load(objects_file), expected, namespace)))
 
 
 def cmd_day0_reset_scope(contract_file, config_file, namespaces_file, objects_file, lab, operation, host):
@@ -761,6 +826,8 @@ def cmd_day0_reset_scope(contract_file, config_file, namespaces_file, objects_fi
                         "route": os.environ.get("OK_LAB_GW_VIA", "")}):
             raise ValueError("Day-0 gateway contract changed")
     hosts = scope["hosts"]
+    if scope.get("placementSubset"):
+        scoped_byohosts(load(objects_file), scope["hostUIDs"], scope["namespace"])
     day0_identities(scope, pins, config_file, namespaces_file, objects_file, hosts, reset=True)
     for name, identity in sorted(hosts.items()):
         print(name, identity["address"], identity["role"], identity["machineID"])
@@ -830,6 +897,8 @@ def topology_hosts(plan, items, prospective, *, claimed=()):
         if matches != set(desired["roles"] if desired else []):
             raise ValueError(f"{name}: selectors overlap, miss an authorized host, or match a reserved or foreign host")
         if not desired:
+            if "placement" in plan and ((item.get("spec") or {}).get("byoMachineRef") or name in claimed):
+                raise ValueError(f"{name}: claim outside the authorized placement")
             continue
         if placement.get(ROLE) != desired["role"]:
             raise ValueError(f"{name}: legacy role differs from the approved provisioning inventory")
@@ -839,6 +908,8 @@ def topology_hosts(plan, items, prospective, *, claimed=()):
                 or (name not in claimed and any(spec.get(key) for key in
                                                 ("byoMachineRef", "bootstrapSecret", "installationSecret", "inPlaceUpgrade")))):
             raise ValueError(f"{name}: a selected host is deleting, paused, attached or resetting")
+        if name in found or not md(item)["uid"] or not md(item)["resourceVersion"]:
+            raise ValueError(f"{name}: missing or duplicate placement identity")
         found[name] = {"uid": md(item)["uid"], "resourceVersion": md(item)["resourceVersion"]}
     if found.keys() != expected.keys():
         raise ValueError("eligible inventory hosts must already be registered in this namespace")
@@ -850,10 +921,21 @@ def cmd_topology_hosts(plan_file, objects_file, mode):
     items = load(objects_file)["items"]
     others = [(item["kind"], md(item)["name"]) for item in items if item["kind"] != "ByoHost"]
     expected = [] if mode == "prospective" else [("ClusterResourceSet", plan["cni"])]
-    if others != expected or any(md(item)["namespace"] != plan["scope"]["namespace"] for item in items):
+    if ((mode != "handoff" and others != expected)
+            or any(md(item)["namespace"] != plan["scope"]["namespace"] for item in items)):
         raise ValueError("dedicated workload namespace contains a Cluster, lifecycle object or competing add-on")
     hosts = [item for item in items if item["kind"] == "ByoHost"]
-    print(json.dumps(topology_hosts(plan, hosts, mode == "prospective"), sort_keys=True))
+    print(json.dumps(topology_hosts(plan, hosts, mode in ("prospective", "handoff")), sort_keys=True))
+
+
+def cmd_topology_placement_patch(plan_file, objects_file, hostmap_file, name):
+    plan, recorded = load(plan_file), load(hostmap_file)[name]
+    [target] = [item for item in load(objects_file)["items"] if item["kind"] == "ByoHost" and md(item)["name"] == name]
+    meta = md(target)
+    if (meta["namespace"] != plan["scope"]["namespace"] or
+            recorded != {key: meta[key] for key in ("uid", "resourceVersion")}):
+        raise ValueError("placement patch target differs from the authorized snapshot")
+    print(json.dumps(label_patch(target, {**labels(target), **plan["eligible"][name]["placementLabels"]})))
 
 
 def cmd_topology_artifacts(directory, objects_file):
@@ -1435,6 +1517,10 @@ def cmd_handoff_inventory(reset_file, plan_file):
     reset, plan = load(reset_file), load(plan_file)
     hosts = reset["hosts"]
     scope = plan["scope"]
+    if "placement" in plan:
+        if scope["name"] != scope["namespace"]:
+            raise ValueError("handoff requires the same named Cluster")
+        return
     if scope["name"] != scope["namespace"] or set(plan["eligible"]) != set(hosts):
         raise ValueError("handoff requires the same named Cluster and sealed eligible host set")
     for name, entry in plan["eligible"].items():
@@ -1462,8 +1548,9 @@ def main(a):
              "topology-scale-admission": (cmd_topology_scale_admission, 3),
              "topology-scale-resume": (cmd_topology_scale_resume, 4),
              "topology-provision-resume": (cmd_topology_provision_resume, 5), "topology-target": (cmd_topology_target, 4),
+             "host-names": (cmd_host_names, 2), "day0-lifecycle-objects": (cmd_day0_lifecycle_objects, 3), "handoff-objects": (cmd_handoff_objects, 3),
              "day0-scope": (cmd_day0_scope, 5), "day0-reset-scope": (cmd_day0_reset_scope, 7),
-             "topology-management": (cmd_topology_management, 3), "topology-hosts": (cmd_topology_hosts, 3),
+             "topology-management": (cmd_topology_management, 3), "topology-hosts": (cmd_topology_hosts, 3), "topology-placement-patch": (cmd_topology_placement_patch, 4),
              "topology-artifacts": (cmd_topology_artifacts, 2), "topology-intent": (cmd_topology_intent, 2),
              "topology-kubeconfig": (cmd_topology_kubeconfig, 5),
              "topology-observe": (cmd_topology_observe, 4), "topology-ready": (cmd_topology_ready, 7),

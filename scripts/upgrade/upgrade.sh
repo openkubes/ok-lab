@@ -398,7 +398,13 @@ host_ip() { awk -v h="$1" '$1 == h { print $2 }' "$TMPD/hosts"; }
 
 # ---- live objects ---------------------------------------------------------------------------------------------------
 objects() {
-	kjson "$TMPD/objects.json" -n "$LAB" get "clusters.cluster.x-k8s.io,kubeadmcontrolplanes.controlplane.cluster.x-k8s.io,machinedeployments.cluster.x-k8s.io,machinesets.cluster.x-k8s.io,machines.cluster.x-k8s.io,byomachines.$INFRA,byohosts.$INFRA"
+	kjson "$TMPD/objects-full.json" -n "$LAB" get "clusters.cluster.x-k8s.io,kubeadmcontrolplanes.controlplane.cluster.x-k8s.io,machinedeployments.cluster.x-k8s.io,machinesets.cluster.x-k8s.io,machines.cluster.x-k8s.io,byomachines.$INFRA,byohosts.$INFRA"
+	if [ -n "${OKC_DAY0_SCOPE:-}" ]; then
+		backup_judge day0-lifecycle-objects "$OKC_DAY0_SCOPE" "$TMPD/objects-full.json" upgrade > "$TMPD/objects.json" ||
+			stop "live upgrade snapshot exceeds the authorized placement"
+	else
+		mv "$TMPD/objects-full.json" "$TMPD/objects.json"
+	fi
 }
 plan() {   # the live plan; sets P_* from it
 	day0_upgrade_scope
@@ -524,28 +530,43 @@ workload() {
 	WREADY=1
 }
 nodes() { wjson "$TMPD/nodes.json" get nodes; NODES=$(python3 -I -c 'import json, sys; print(",".join(sorted(i["metadata"]["name"] for i in json.load(open(sys.argv[1]))["items"])))' "$TMPD/nodes.json"); [ -n "$NODES" ] || stop "the workload cluster reports no Node"; }
+upgrade_host_snapshot() {
+	local out=$1
+	if [ -n "${OKC_DAY0_SCOPE:-}" ]; then
+		kjson "$TMPD/upgrade-hosts-full.json" -n "$LAB" get "byohosts.$INFRA"
+		backup_judge day0-lifecycle-objects "$OKC_DAY0_SCOPE" "$TMPD/upgrade-hosts-full.json" upgrade > "$out" ||
+			stop "live ByoHosts exceed the authorized upgrade placement"
+	else
+		kjson "$out" -n "$LAB" get "byohosts.$INFRA"
+	fi
+}
 uids_snapshot() {   # OUT: the identities as uids.py reads them
 	kjson "$TMPD/u-machines.json" -n "$LAB" get machines.cluster.x-k8s.io -l "cluster.x-k8s.io/cluster-name=$LAB"
 	kjson "$TMPD/u-byomachines.json" -n "$LAB" get "byomachines.$INFRA"
-	kjson "$TMPD/u-byohosts.json" -n "$LAB" get "byohosts.$INFRA"
+	upgrade_host_snapshot "$TMPD/u-byohosts.json"
 	workload; nodes
 	if [ "$PROFILE" != full ]; then pinned_use hack/inplace/uids.py; fi
 	python3 -I "$HI/uids.py" snapshot "$TMPD/u-machines.json" "$TMPD/u-byomachines.json" "$TMPD/u-byohosts.json" "$TMPD/nodes.json" > "$TMPD/uids.json" && [ -s "$TMPD/uids.json" ] || stop "the identity snapshot could not be built"
 	keep "$TMPD/uids.json" "$1"
 }
 # ---- gates shared by the commands -------------------------------------------------------------------------------------
-host_access() {   # no host needs a Secret during an in-place upgrade, and none may have access
-	kjson "$TMPD/byohosts.json" -n "$LAB" get "byohosts.$INFRA"
+host_access() {   # still audit all managed Roles, including unallocated hosts
+	upgrade_host_snapshot "$TMPD/byohosts.json"
 	kjson "$TMPD/roles.json" -n "$LAB" get roles
 	judge hosts "$TMPD/byohosts.json" "$TMPD/roles.json" "$LAB" 2> "$TMPD/jerr"
 }
 # The denial is asked of the API server for every host identity (user and its groups) and every Secret of the
 # namespace, as the reset does it: an answer other than "no" is never taken as a denial.
 secret_denial() {
-	local names h s n=0
+	local names h s n=0 audited
+	audited=$(tr ',' ' ' <<< "$P_SEQ")
+	if [ -n "${OKC_DAY0_SCOPE:-}" ] && jq -e '.placementSubset == true' "$OKC_DAY0_SCOPE" >/dev/null; then
+		kjson "$TMPD/upgrade-audit-hosts.json" -n "$LAB" get "byohosts.$INFRA"
+		audited=$(backup_judge host-names "$TMPD/upgrade-audit-hosts.json" "$LAB") || return 1
+	fi
 	names=$(k -n "$LAB" get secrets -o 'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}' 2> "$TMPD/kerr") || { echo "the Secrets of $LAB could not be listed: $(tail -1 "$TMPD/kerr")"; return 1; }
 	[ -n "$names" ] || { echo "no Secret was listed in $LAB: a denial cannot be shown"; return 1; }
-	for h in $(tr ',' ' ' <<< "$P_SEQ"); do
+	for h in $audited; do
 		for s in $names; do
 			[ "$(k auth can-i get "secret/$s" -n "$LAB" --as "byoh:host:$LAB:$h" --as-group byoh:hosts --as-group system:authenticated 2> /dev/null || true)" = no ] || { echo "the host identity of $h is not denied Secret $s"; return 1; }
 			n=$((n + 1))

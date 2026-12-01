@@ -35,10 +35,10 @@ ifneq ($(makefile_dir),$(working_dir))
 help:
 	@echo 'Prepare a private deployment: make init from the reviewed checkout with WORKSPACE=/absolute/private/path'
 	@echo 'Day-0 deployment: bootstrap enroll provision-plan provision scale protect lifecycle-status'
-	@echo 'Reset and reuse: native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard'
+	@echo 'Reset and reuse: reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard'
 	@echo 'Upgrade: upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover'
 
-day0_targets := bootstrap enroll provision-plan provision scale protect lifecycle-status status native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
+day0_targets := bootstrap enroll provision-plan provision scale protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
 day0_upgrades := upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover
 .PHONY: $(day0_targets) $(day0_upgrades)
 $(day0_targets) $(day0_upgrades): export OKC_DAY0_CONFIG = $(DAY0_CONFIG)
@@ -52,7 +52,7 @@ $(day0_targets) $(day0_upgrades): export OKC_MGMT_API = $(MGMT_API)
 $(day0_targets) $(day0_upgrades): export OKC_MGMT_CA_SHA256 = $(MGMT_CA_SHA256)
 $(day0_targets) $(day0_upgrades): export OKC_KNOWN_HOSTS = $(KNOWN_HOSTS)
 $(day0_targets) $(day0_upgrades): export OKC_AGENT_DIR = $(AGENT_DIR)
-native-reset hard-reset: export OKX_VERIFY_RESET_BACKUP = $(VERIFY_RESET_BACKUP)
+reset native-reset hard-reset: export OKX_VERIFY_RESET_BACKUP = $(VERIFY_RESET_BACKUP)
 $(day0_upgrades): export OKX_NETCHECK_CONCURRENCY = $(or $(NETCHECK_CONCURRENCY),1)
 upgrade-run: export OKX_APPROVAL_MODE = $(APPROVAL_MODE)
 upgrade-run: export OKX_RAW_AUTH = $(RUN_AUTH)
@@ -81,7 +81,7 @@ define day0_run
 endef
 
 $(day0_targets):
-	$(call day0_run,$(patsubst status,lifecycle-status,$@) "$$OKX_EXPLICIT_LAB" $(if $(filter verify-clean retire-enrollments,$@),"$${HOST:-}"))
+	$(call day0_run,$(patsubst status,lifecycle-status,$(patsubst reset,hard-reset,$@)) "$$OKX_EXPLICIT_LAB" $(if $(filter verify-clean retire-enrollments,$@),"$${HOST:-}"))
 
 $(filter-out upgrade upgrade-run,$(day0_upgrades)):
 	$(call day0_run,upgrade "$$OKX_EXPLICIT_LAB" $(patsubst upgrade-%,%,$@))
