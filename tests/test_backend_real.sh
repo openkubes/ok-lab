@@ -55,6 +55,13 @@ lab workload ha1 init > "$T/local-workload.log" 2>&1 &&
   ok "standalone workload initializes with distinct local state and no backend service or credentials" ||
   { ko "workload local init"; cat "$T/local-workload.log"; }
 
+# The release entry point above is unchanged. Check the HTTP deny gate
+# before separately exercising the internally retained HTTP test fixtures.
+python3 -B "$R/tests/test_backend_policy.py" || exit 1
+mkdir "$T/dormant-repo"
+cp -R "$R/bin" "$R/lib" "$R/stacks" "$R/scripts" "$R/tests" "$T/dormant-repo/" || exit 1
+R=$T/dormant-repo
+http_fixture_enable_dormant_backend "$R" || exit 1
 http_fixture_start "$R" "$T" || exit 1
 http_fixture_profile "$T" ha1
 http_fixture_creds

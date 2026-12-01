@@ -41,3 +41,18 @@ http_fixture_creds() {
   export OK_LAB_STATE_LOCK_USERNAME=coordinator OK_LAB_STATE_LOCK_PASSWORD=fixture-backend-password-coordinator
   export OK_LAB_STATE_WORKLOAD_USERNAME=workload-ha1 OK_LAB_STATE_WORKLOAD_PASSWORD=fixture-backend-password-workload-ha1
 }
+
+# Preserve internal regressions for the retained HTTP recovery implementation
+# in an expendable source copy. The shipped entry point has no runtime bypass.
+http_fixture_enable_dormant_backend() {
+  python3 - "$1/bin/lab" <<'PY'
+from pathlib import Path
+import sys
+
+wrapper = Path(sys.argv[1])
+gate = 'state_tool local-profile "$OK_LAB_HOME"'
+source = wrapper.read_text()
+assert source.count(gate) == 1
+wrapper.write_text(source.replace(gate, 'state_tool profile "$OK_LAB_HOME/backend.json"'))
+PY
+}

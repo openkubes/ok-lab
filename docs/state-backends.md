@@ -8,92 +8,28 @@ private, backed up and on a filesystem that supports atomic directory creation
 and OpenTofu locking. Use one operator workspace for the deployment. OpenTofu
 locks each state and OKLab uses `$OK_LAB_HOME/change.lock` across both stacks.
 
-## Shared HTTP state
+## Existing HTTP profiles and bindings
 
-**Native redirect limitation.** OpenTofu 1.13.9 can follow redirects on state
-and native lock requests, including HTTPS-to-HTTP redirects. A redirect can
-forward credentials and request bodies beyond the configured endpoint.
-The OKLab authorization and coordination client rejects redirects. Use local
-state for production until native requests have a verified no-redirect policy.
+This version of the CLI accepts local OpenTofu state only. Use the implicit
+local default or put `{"mode":"local"}` in a mode-600 `$OK_LAB_HOME/backend.json`.
+OpenTofu 1.13.9 can follow redirects on native HTTP state and lock requests,
+including HTTPS-to-HTTP redirects. OKLab therefore rejects HTTP profiles and
+persisted non-local deployment or stack bindings before initiating any backend
+request. The workspace scan checks both stacks, including when a command
+targets just one of them.
 
-
-Before running either init, save an operator-owned, mode-600
-`$OK_LAB_HOME/backend.json`. Use a trusted HTTPS service that supports the
-OpenTofu HTTP state protocol, atomic locks, and the authorization contract
-below. Register every workload identity in the deployment before its first
-init. Replace the example origin and paths with your service's endpoints.
-
-```json
-{
-  "mode": "http",
-  "management": {
-    "address": "https://state.example.org/state/management",
-    "lock_address": "https://state.example.org/locks/management",
-    "unlock_address": "https://state.example.org/locks/management"
-  },
-  "workloads": {
-    "example-lab": {
-      "address": "https://state.example.org/state/example-lab",
-      "lock_address": "https://state.example.org/locks/example-lab",
-      "unlock_address": "https://state.example.org/locks/example-lab"
-    }
-  },
-  "coordination": {
-    "lock_address": "https://state.example.org/locks/deployment",
-    "unlock_address": "https://state.example.org/locks/deployment"
-  },
-  "authorization_url": "https://state.example.org/authorize",
-  "lock_method": "LOCK",
-  "unlock_method": "UNLOCK"
-}
-```
-
-All endpoints must use the same canonical HTTPS origin with distinct paths for
-each state, its native lock, deployment coordination and authorization. A lock
-and its corresponding unlock may share a path. Use either `LOCK`/`UNLOCK`
-or `POST`/`DELETE` for both lock layers. The service must answer successful
-locks and unlocks with HTTP 200, reject conflicting lock requests, require the
-same lock ID on unlock, and retain locks until explicitly released. Endpoint
-URLs must omit user information, query strings, fragments and escapes. Operate
-the service without endpoint redirects. Use separate deployments for unrelated
-management stacks and share the same coordination endpoint and profile among
-all operators of a single deployment. All state writers must respect the
-deployment lock.
-
-Set the following scoped Basic Auth pairs via your credential manager. Keep
-them out of the profile, shell history, checkout and evidence.
-
-| Environment variable prefix | Required server-side grant |
-| --- | --- |
-| `OK_LAB_STATE_MGMT` | Read and write the management state and use its native lock |
-| `OK_LAB_STATE_WORKLOAD` | Read and write the selected workload state and use its native lock; supply that lab's credentials |
-| `OK_LAB_STATE_MGMT_READER` | Read the management state for workload contract sync and validation |
-| `OK_LAB_STATE_LOCK` | Acquire and release the deployment-wide lock |
-
-For each prefix supply `_USERNAME` and `_PASSWORD`. State credentials are
-passed only to the client that needs them. Use a distinct principal for each row
-and each workload. Backend credentials do not belong in OpenTofu options.
-Provision versioned backups, access controls and TLS on the service, and verify
-that server logs redact authorization headers.
-
-The authenticated authorization endpoint must return a JSON object with
-`profile_sha256`, `read`, `write` and `lock`. Compute `profile_sha256` from
-the server-configured profile serialized as UTF-8 compact JSON with sorted
-object keys and no trailing newline. The other fields are arrays of exact
-endpoint URLs derived from the caller's effective server-side grants. Return
-empty arrays for capabilities the caller lacks. The service must validate the
-same policy for actual state and lock requests, including denied access
-elsewhere in the deployment. OKLab fails closed when the authorization
-endpoint is missing, unreachable or returns broader or narrower grants.
-The state protocol alone supplies no way to attest those permissions.
+Keep any existing HTTP profile, backend metadata, state, and recovery files
+intact. To adopt a deployment that already uses HTTP state, arrange an
+explicit offline migration into a separate private local workspace after
+reconciling any outstanding recovery. A newly initialized empty state is
+unsafe for infrastructure already under management.
 
 ## Recovery and migration
 
 Recover native state locks using the typed `bin/lab … force-unlock <id>`
 workflow after verifying that the holder has stopped. For the deployment lock,
-inspect the owner and operation before clearing a stale lock through the
-coordinator. In local mode, inspect `change.lock/info` and verify the PID
-against the operator host before removing the stale directory. Restore from a
+inspect `change.lock/info` and verify the PID against the operator host before
+removing the stale directory. Restore from a
 verified backup before planning if state is lost, and keep both stacks on the
 same backend profile.
 
@@ -107,15 +43,15 @@ and approvals. Never point a fresh initialization at an empty destination for
 resources you already manage. Existing initialized local workspaces can be
 adopted in place only when all existing bindings match the local paths.
 
-### Failed remote applies
+### Recovery for earlier remote applies
 
-Before starting an HTTP apply, OKLab creates a private
-`$OK_LAB_HOME/.state-recovery-pending` directory and records the backend
-binding and deployment lease. The actual apply runs from a module inside
-that directory. A failed or interrupted apply keeps the directory and
-lease, including `errored.tfstate` or any related files OpenTofu wrote.
-If OpenTofu uses its console fallback, OKLab saves it privately as
-`emergency-state-output` and suppresses the failed command output in the
+The earlier HTTP apply workflow used a private
+`$OK_LAB_HOME/.state-recovery-pending` directory containing the backend
+binding, deployment lease and staged module. A failed or interrupted apply
+can leave the directory and lease, including `errored.tfstate` and related
+files OpenTofu wrote. When OpenTofu used its console fallback, the wrapper
+saved it privately as
+`emergency-state-output` and suppressed the failed command output in the
 terminal and approval evidence. A failed apply can leave a pending record
 without a recovery file. Treat that state as unresolved too.
 

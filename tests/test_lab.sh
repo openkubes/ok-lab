@@ -16,6 +16,7 @@ R=$T/repo; mkdir -p "$R"; cp -R "$R0/bin" "$R0/lib" "$R0/stacks" "$R0/scripts" "
 CURL=$(command -v curl)
 # shellcheck source=tests/http-state-fixture.sh
 source "$R/tests/http-state-fixture.sh"
+http_fixture_enable_dormant_backend "$R" || exit 1
 http_fixture_start "$R" "$T" || exit 1
 http_fixture_profile "$T" ha1 ha2 ha4
 http_fixture_creds

@@ -78,9 +78,11 @@ state_auth() {
 load_state_profile() {
   check_private "$OK_LAB_HOME"
   OK_LAB_HOME=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$OK_LAB_HOME") || exit 1
+  local profile
+  profile=$(state_tool local-profile "$OK_LAB_HOME") || exit 1
   tmpdir
   STATE_PROFILE=$TMPD/backend-profile.json
-  state_tool profile "$OK_LAB_HOME/backend.json" > "$STATE_PROFILE" || exit 1
+  printf '%s' "$profile" > "$STATE_PROFILE"
   BACKEND=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["mode"])' "$STATE_PROFILE")
   LOCAL_LOCK=$OK_LAB_HOME/change.lock
   RECOVERY_DIR=$OK_LAB_HOME/.state-recovery-pending

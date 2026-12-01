@@ -128,6 +128,30 @@ def check_binding(expected, actual):
     return errors
 
 
+def require_local(home, data):
+    if data["mode"] != "local":
+        raise Invalid("HTTP state is disabled by the native redirect policy; no backend was changed")
+    home = Path(home)
+    if os.path.lexists(home / ".state-recovery-pending"):
+        raise Invalid("deployment has unresolved remote state recovery; see docs/state-backends.md")
+    binding = home / ".state-deployment.json"
+    if os.path.lexists(binding):
+        private(binding)
+        if load(binding) != {"mode": "local"}:
+            raise Invalid("existing deployment is bound to non-local state; HTTP state is disabled")
+    for stack in [home / "mgmt", *home.glob("workload-*")]:
+        data_dir = stack / ".terraform"
+        if stack.is_symlink() or data_dir.is_symlink():
+            raise Invalid("cannot verify a symlinked state binding")
+        metadata = data_dir / "terraform.tfstate"
+        if os.path.lexists(metadata):
+            private(metadata)
+            stored = load(metadata)
+            backend = stored.get("backend") if isinstance(stored, dict) else None
+            if not isinstance(backend, dict) or backend.get("type") != "local":
+                raise Invalid("existing stack is bound to non-local state; HTTP state is disabled")
+
+
 def deployment(data, home, action):
     home = Path(home)
     binding = home / ".state-deployment.json"
@@ -322,6 +346,11 @@ def main(action, *args):
     elif action == "options":
         for key, value in load(args[0])["config"].items():
             print(f"{key}={value if isinstance(value, str) else dump(value)}")
+    elif action == "local-profile":
+        home = Path(args[0])
+        data = profile(home / "backend.json")
+        require_local(home, data)
+        print(dump(data), end="")
     elif action == "deployment":
         deployment(load(args[0]), *args[1:])
     elif action == "authorize":

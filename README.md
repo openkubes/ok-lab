@@ -34,7 +34,7 @@ Keep the locked commits available on the checkout's `origin/main`. The builders 
 
 ## Scaleway adapter and recovery
 
-The optional Scaleway OpenTofu adapter provisions a management gateway and VM or Elastic Metal workload hosts. Each stack uses its own local state by default. Teams can opt in to an [HTTP state backend](docs/state-backends.md) with a shared deployment lock and separate credentials. The provider-neutral lifecycle above also works with existing hosts and needs no cloud account.
+The optional Scaleway OpenTofu adapter provisions a management gateway and VM or Elastic Metal workload hosts. Each stack uses its own [local state](docs/state-backends.md). Both stacks share a deployment lock. The CLI currently requires local state. The provider-neutral lifecycle above also works with existing hosts and needs no cloud account.
 
 Use OpenTofu 1.13.9, Python, OpenSSH, and WireGuard tools. Choose your own project, regions and zones, addresses, and SSH keys. Protect inputs and evidence in a private operator directory. The adapter verifies its chosen state backend, holds the relevant change lock, and applies only a saved, explicitly approved plan.
 
