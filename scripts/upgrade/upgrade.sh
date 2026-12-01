@@ -1701,13 +1701,14 @@ cmd_status() {
 	fi
 }
 final_verification() {   # full|light: light leaves out the connectivity check (the netcheck workload is removed)
-	local h out
+	local h out suffix=""
+	[ "$1" != light ] || [ -z "$(sget manualClosureBinding)" ] || suffix=-closure-recheck
 	plan; bind_state; window_env
 	say "identities: before the window and now (uids.py compare --expect-version $TARGET)"
-	uids_snapshot "$RUN/uids-final.json"
-	python3 -I "$HI/uids.py" compare "$UIDS_BASELINE" "$RUN/uids-final.json" --expect-version "$TARGET" > "$TMPD/uids-compare.json" || { cat "$TMPD/uids-compare.json"; stop "a Machine, ByoMachine, ByoHost or Node was added, removed or replaced, or is not at $TARGET"; }
+	uids_snapshot "$RUN/uids-final$suffix.json"
+	python3 -I "$HI/uids.py" compare "$UIDS_BASELINE" "$RUN/uids-final$suffix.json" --expect-version "$TARGET" > "$TMPD/uids-compare.json" || { cat "$TMPD/uids-compare.json"; stop "a Machine, ByoMachine, ByoHost or Node was added, removed or replaced, or is not at $TARGET"; }
 	grep -q '"verdict": "PASS"' "$TMPD/uids-compare.json" || stop "uids.py reported no PASS"
-	keep "$TMPD/uids-compare.json" "$RUN/uids-compare.json"
+	keep "$TMPD/uids-compare.json" "$RUN/uids-compare$suffix.json"
 	pass "every Machine, ByoMachine, ByoHost and Node keeps its UID and reports $TARGET"
 	say "rollout state"
 	judge final "$TMPD/objects.json" "$LAB" "$TARGET" 2> "$TMPD/jerr" || stop "the rollout is not complete: $(cat "$TMPD/jerr")"
@@ -1723,13 +1724,13 @@ final_verification() {   # full|light: light leaves out the connectivity check (
 	say "etcd, Nodes, Cilium, CoreDNS, HAProxy (host-step.sh verify)"
 	h=$(tr ',' '\n' <<< "$P_SEQ" | tail -1)
 	tool host-step.sh verify "$TARGET" "$h" > "$TMPD/verify-final.txt" 2>&1 && grep -q "^VERIFY PASS: $h\$" "$TMPD/verify-final.txt" || { cat "$TMPD/verify-final.txt"; stop "the final health check failed"; }
-	keep "$TMPD/verify-final.txt" "$RUN/verify-final.txt"; grep -E '^(PASS|VERIFY)' "$RUN/verify-final.txt"
+	keep "$TMPD/verify-final.txt" "$RUN/verify-final$suffix.txt"; grep -E '^(PASS|VERIFY)' "$RUN/verify-final$suffix.txt"
 	say "the guard and the extension still run the locked images"
 	out=$(components) || stop "in-place components: $(cat "$TMPD/jerr")"; echo "$out"
 	[ -z "$RAW" ] || return 0
 	[ "$1" != live ] || return 0
 	tool negative-tests.sh > "$TMPD/negative.txt" 2>&1 && grep -q -E '^RESULT: [1-9][0-9]* denied by the guard, 0 not$' "$TMPD/negative.txt" || { cat "$TMPD/negative.txt"; stop "the No-Replacement guard does not deny every case"; }
-	keep "$TMPD/negative.txt" "$RUN/negative-final.txt"; tail -1 "$RUN/negative-final.txt"
+	keep "$TMPD/negative.txt" "$RUN/negative-final$suffix.txt"; tail -1 "$RUN/negative-final$suffix.txt"
 	if [ "$1" = full ]; then
 		say "connectivity"
 		network policy policy-final
@@ -1740,6 +1741,7 @@ cmd_verify() {
 	lock; start_log; committed; mgmt_identity; gateway; inventory; plan
 	open_run || stop "no open run"
 	bind_state; cilium_notice
+	[ -z "$(sget manualClosureBinding)" ] || stop "closure is already authorized: resume with make upgrade-close"
 	local st; st=$(stage)
 	[ "$st" = md-patched ] || [ "$st" = verified ] || stop "stage $st: the upgrade is not complete (make upgrade-status LAB=$LAB)"
 	[ -z "$(remaining "$P_SEQ")" ] || stop "not every host is verified: $(remaining "$P_SEQ")"
@@ -1767,10 +1769,80 @@ prove_drainer_rejection() {
 	rm -f "$TMPD/drainer.kubeconfig"
 }
 
-# AUTOMATIC cleanup and explicit recovery preserve the original credential in its
+# Manual FULL closure can resume only with the original authorization and
+# the full verification evidence recorded before the first cleanup request.
+manual_closure_binding() {
+	local id verified workload_uid proof evidence digest
+	id=$(sget runId); verified=$(sget verifiedAt)
+	[[ "$id" =~ ^[A-Za-z0-9._-]+$ && "$RUN" = "$UPDIR/run-$id" && ! -L "$RUN" ]] &&
+		[[ "$verified" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
+		stop "manual closure has no valid original run or verification checkpoint"
+	workload
+	wjson "$TMPD/closure-workload.json" get namespace kube-system
+	workload_uid=$(jget "$TMPD/closure-workload.json" metadata.uid)
+	[ -n "$workload_uid" ] && [ "$workload_uid" = "$(sget workloadKubeSystemUID)" ] ||
+		stop "workload identity differs from the verified run"
+	for evidence in netcheck-policy-final.txt uids-final.json uids-compare.json verify-final.txt negative-final.txt; do
+		[ -s "$RUN/$evidence" ] && [ ! -L "$RUN/$evidence" ] &&
+			digest=$(sha "$RUN/$evidence") && [[ "$digest" =~ ^[a-f0-9]{64}$ ]] ||
+			stop "original FULL verification evidence is missing or unreadable ($evidence)"
+		if [ "$evidence" = netcheck-policy-final.txt ]; then
+			[ "$digest" = "$(sget net_policy-final)" ] || stop "original FULL network verification evidence changed"
+		fi
+		proof="${proof:-}$digest "
+	done
+	jq -ce --arg proof "$proof" --arg ns "$LAB" '
+		{runId,runDir,clusterUID,kcpUID,mdUID,identity,mgmtServer,mgmtCA,target,verifiedAt,
+		 workloadKubeSystemUID,drainerSecretUID,drainerSAUID,netnsUID}
+		| select((.mdUID | type) == "string" and (del(.mdUID) | all(.[]; type == "string" and length > 0)))
+		| . + {verification:$proof,namespace:$ns,outcome:"completed",mode:"manual/full"}
+	' "$STATE" > "$TMPD/manual-closure.json" || stop "manual closure binding is incomplete"
+	sha "$TMPD/manual-closure.json"
+}
+
+# A missing object is attributable to cleanup only after its UID-bound intent
+# has been persisted. A replacement is refused even when the intent is pending.
+manual_fixture_state() {
+	local field=$1 live=$2 uid=$3 state
+	state=$(sget "$field") || stop "cannot read manual closure fixture state ($field)"
+	case "$state" in
+	"") [ -n "$uid" ] && [ "$live" = "$uid" ] ;;
+	"delete:$uid") [ -n "$uid" ] && { [ -z "$live" ] || [ "$live" = "$uid" ]; } ;;
+	"done:$uid") [ -n "$uid" ] && [ -z "$live" ] ;;
+	*) false ;;
+	esac || stop "manual closure fixture state is inconsistent ($field)"
+}
+manual_cleanup_fixtures() {
+	local sa secret namespace
+	fixture_uids; same_fixtures
+	sa=$(sget manualCloseSA); secret=$(sget manualCloseSecret); namespace=$(sget manualCloseNamespace)
+	[ -z "$secret" ] || { [[ "$sa" == done:* ]] && [ -n "$(sget drainerRevocationProof)" ]; } ||
+		stop "manual closure Secret deletion is ahead of verified credential revocation"
+	[ -z "$namespace" ] || [[ "$secret" == done:* ]] ||
+		stop "manual closure namespace deletion is ahead of drainer cleanup"
+	manual_fixture_state manualCloseSA "$F_SA" "$(sget drainerSAUID)"
+	manual_fixture_state manualCloseSecret "$F_SECRET" "$(sget drainerSecretUID)"
+	manual_fixture_state manualCloseNamespace "$F_NS" "$(sget netnsUID)"
+}
+manual_delete_fixture() {
+	local field=$1 live_var=$2 uid_key=$3 client=$4 uri=$5 uid end
+	manual_cleanup_fixtures
+	uid=$(sget "$uid_key")
+	[ "$(sget "$field")" != "done:$uid" ] || return 0
+	sset "$field=delete:$uid"
+	[ -z "${!live_var}" ] || delete_fixture "$client" "$uri" "$uid"
+	end=$(($(date +%s) + SETTLE))
+	while manual_cleanup_fixtures; [ -n "${!live_var}" ]; do
+		[ "$(date +%s)" -lt "$end" ] || stop "original fixture remains after UID-bound delete ($field)"
+		sleep 3
+	done
+	sset "$field=done:$uid"
+}
+
+# Resumable cleanup preserves the original credential in its
 # existing Secret until the rejected-token observation is durable.
 revoke_run_drainer() {
-	local proof query secret_uid sa_uid
+	local proof query secret_uid sa_uid manual=${1:-}
 	secret_uid=$(sget drainerSecretUID); sa_uid=$(sget drainerSAUID)
 	[ -n "$secret_uid" ] && [ -n "$sa_uid" ] || stop "original drainer fixture identities are missing"
 	proof="$(sget runId):$P_UID:$secret_uid:$sa_uid:Unauthorized"
@@ -1781,23 +1853,32 @@ revoke_run_drainer() {
 		query="go-template={{if eq .metadata.uid \"$F_SECRET\"}}{{.data.value}}{{end}}"
 		k -n "$LAB" get secret "$LAB-inplace-drainer" -o "$query" 2> "$TMPD/kerr" | base64 -d > "$TMPD/drainer.kubeconfig" &&
 			[ -s "$TMPD/drainer.kubeconfig" ] || stop "the original drainer credential could not be read"
-		[ -z "$F_SA" ] || delete_fixture w "/api/v1/namespaces/kube-system/serviceaccounts/$DRAINER_SA" "$F_SA"
+		if [ -n "$manual" ]; then
+			manual_delete_fixture manualCloseSA F_SA drainerSAUID w "/api/v1/namespaces/kube-system/serviceaccounts/$DRAINER_SA"
+		else
+			[ -z "$F_SA" ] || delete_fixture w "/api/v1/namespaces/kube-system/serviceaccounts/$DRAINER_SA" "$F_SA"
+		fi
 		fixture_uids; same_fixtures
 		[ -z "$F_SA" ] || stop "the original drainer ServiceAccount still exists"
 		prove_drainer_rejection
 		sset "drainerRevocationProof=$proof" "drainerRevokedAt=$(now)"
 	fi
-	[ -z "$F_SECRET" ] || delete_fixture k "/api/v1/namespaces/$LAB/secrets/$LAB-inplace-drainer" "$F_SECRET"
+	if [ -n "$manual" ]; then
+		manual_delete_fixture manualCloseSecret F_SECRET drainerSecretUID k "/api/v1/namespaces/$LAB/secrets/$LAB-inplace-drainer"
+	else
+		[ -z "$F_SECRET" ] || delete_fixture k "/api/v1/namespaces/$LAB/secrets/$LAB-inplace-drainer" "$F_SECRET"
+	fi
 	pass "the recorded former drainer token was rejected (Unauthorized)"
 }
 
 # Only the objects this run recorded are removed; replacements are refused.
 cleanup() {
-	local out end
-	fixture_uids; same_fixtures
+	local out end manual
+	manual=$(sget manualClosureBinding)
+	if [ -n "$manual" ]; then manual_cleanup_fixtures; else fixture_uids; same_fixtures; fi
 	say "drainer identity"
-	if [ -n "$AUTO" ] || [ "$CMD" = close-recover ]; then
-		revoke_run_drainer
+	if [ -n "$manual$AUTO" ] || [ "$CMD" = close-recover ]; then
+		revoke_run_drainer "$manual"
 	elif [ -n "$F_SECRET$F_SA" ]; then
 		if [ -n "$F_SECRET" ]; then
 			k -n "$LAB" get secret "$LAB-inplace-drainer" -o 'jsonpath={.data.value}' 2> "$TMPD/kerr" |
@@ -1808,7 +1889,7 @@ cleanup() {
 	fi
 	fixture_uids
 	[ -z "$F_SECRET$F_SA" ] || stop "the drainer Secret or ServiceAccount still exists after the revocation"
-	if [ -z "$AUTO" ] && [ "$CMD" != close-recover ]; then
+	if [ -z "$manual$AUTO" ] && [ "$CMD" != close-recover ]; then
 		if [ -s "$TMPD/drainer.kubeconfig" ]; then
 			prove_drainer_rejection
 			pass "drainer Secret and ServiceAccount are gone, and the workload cluster rejects the drainer token (Unauthorized)"
@@ -1818,7 +1899,9 @@ cleanup() {
 	fi
 	say "netcheck workload"
 	[ -z "$F_NS" ] || [ "$F_NS" = "$(sget netnsUID)" ] || stop "the namespace $NETNS (UID $F_NS) is not the one this run recorded ($(sget netnsUID)): it is not removed"
-	if [ -n "$F_NS" ]; then
+	if [ -n "$manual" ]; then
+		manual_delete_fixture manualCloseNamespace F_NS netnsUID w "/api/v1/namespaces/$NETNS"
+	elif [ -n "$F_NS" ]; then
 		if [ "$CMD" = close-recover ]; then
 			delete_fixture w "/api/v1/namespaces/$NETNS" "$F_NS"
 		else
@@ -1857,7 +1940,10 @@ abandon_gate() {
 cmd_close() {
 	lock; start_log; committed; mgmt_identity; gateway
 	open_run || stop "no open run"
-	local st outcome live pending until
+	local st outcome live pending until manual binding
+	manual=$(sget manualClosureBinding) || stop "cannot read manual closure binding"
+	[ -n "$manual" ] || [ -z "$(sget manualCloseSA)$(sget manualCloseSecret)$(sget manualCloseNamespace)" ] ||
+		stop "manual fixture progress has no original closure binding"
 	st=$(stage); RUN=$(sget runDir); [ -d "$RUN" ] || stop "the evidence directory of the run ($RUN) is gone"
 	kjson "$TMPD/clusters.json" -n "$LAB" get clusters.cluster.x-k8s.io
 	live=$(python3 -I -c 'import json, sys
@@ -1865,7 +1951,7 @@ c = json.load(open(sys.argv[1]))["items"]
 print(c[0]["metadata"]["uid"] if len(c) == 1 else ("" if not c else "ambiguous"))' "$TMPD/clusters.json") || stop "the Clusters of $LAB could not be read"
 	[ "$live" != ambiguous ] || stop "ambiguous Cluster scope: cannot close or archive"
 	if [ "$live" != "$(sget clusterUID)" ]; then
-		if [ -n "$(sget clusterClass)" ]; then
+		if [ -n "$manual$(sget clusterClass)" ]; then
 			stop "recorded native Cluster is missing or replaced: investigate its topology and patch intent before recovery"
 		fi
 		case "$st" in
@@ -1897,7 +1983,14 @@ print(c[0]["metadata"]["uid"] if len(c) == 1 else ("" if not c else "ambiguous")
 		outcome=abandoned-before-any-version-change ;;
 	*) stop "stage $st: a version change is applied and the upgrade is not verified. Finish it host by host (make upgrade-status LAB=$LAB); an unfinished upgrade is never closed" ;;
 	esac
-	if [ "$st" != closure-pending ]; then
+	if [ -n "$manual" ]; then
+		[ -z "$AUTO" ] && [ "$PROFILE" = full ] && [ "$outcome" = completed ] &&
+			[ "$(sget outcome)" = completed ] || stop "manual closure binding cannot be used for this run"
+		binding=$(manual_closure_binding) || stop "cannot verify the authorized manual closure"
+		[ "$binding" = "$manual" ] || stop "original manual closure authorization or verification changed"
+		manual_cleanup_fixtures
+		final_verification light
+	elif [ "$st" != closure-pending ]; then
 		echo "This closes run $(sget runId) of lab $LAB as '$outcome'. $([ "$outcome" = completed ] && echo 'The upgrade is verified again now. ')The drainer identity is revoked and"
 		echo "the netcheck workload is removed (only the objects this run recorded). The upgrade grants cannot be deleted (the guard"
 		echo "denies it): the run is closed when no grant of this Cluster is usable any more; until then the closure stays pending."
@@ -1910,7 +2003,13 @@ print(c[0]["metadata"]["uid"] if len(c) == 1 else ("" if not c else "ambiguous")
 				final_verification full
 			fi
 		fi
-		sset "outcome=$outcome"
+		if [ -z "$AUTO" ] && [ "$PROFILE" = full ] && [ "$outcome" = completed ]; then
+			manual_cleanup_fixtures
+			binding=$(manual_closure_binding) || stop "cannot bind the authorized manual closure"
+			sset "outcome=$outcome" "manualClosureBinding=$binding"
+		else
+			sset "outcome=$outcome"
+		fi
 	else
 		echo "closure of run $(sget runId) ('$outcome') was pending: the cluster and the cleanup are checked again"
 		[ "$outcome" != completed ] || final_verification light
@@ -1922,6 +2021,13 @@ print(c[0]["metadata"]["uid"] if len(c) == 1 else ("" if not c else "ambiguous")
 		[ "$P_TOPO_V" = "$TARGET" ] && [ -z "$P_HOLD" ] || stop "completed topology or worker release changed"
 	fi
 	cleanup
+	if [ -n "$(sget manualClosureBinding)" ]; then
+		plan; bind_state
+		binding=$(manual_closure_binding) || stop "cannot verify the authorized manual closure after cleanup"
+		[ "$binding" = "$(sget manualClosureBinding)" ] || stop "original manual closure changed during cleanup"
+		manual_cleanup_fixtures
+		[ -z "$F_SECRET$F_SA$F_NS" ] || stop "manual closure fixtures remain after cleanup"
+	fi
 	# The full close verification and cleanup succeeded. Retrying a failed seal
 	# cannot re-run probes in the netcheck namespace we just removed.
 	if [ "$st" != closure-pending ]; then

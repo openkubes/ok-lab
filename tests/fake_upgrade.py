@@ -379,6 +379,14 @@ def kubectl(args):
         if options["preconditions"]["uid"] != s[key]:
             fail("fixture UID conflict")
         s[key] = None
+        if key == "netns":
+            if s["knobs"].get("netns_stuck"):
+                return
+            s["policy"] = False
+            if s["knobs"].get("expire_on_netcheck_cleanup"):
+                for grant in s["grants"]:
+                    grant["data"]["notAfter"] = "2020-01-01T00:00:00Z"
+            s["knobs"].update(s["knobs"].get("closure_secret_drift", {}))
         save(s)
         if after:
             fail("lost fixture delete response")

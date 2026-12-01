@@ -316,6 +316,88 @@ order=$(grep -n -E 'TOOL preflight.sh|TOOL negative-tests.sh|TOOL netcheck.sh po
 verified; a=$?; echo "UPGRADE-CLOSE ha1" | up close; b=$?
 [ "$a$b" = 03 ] && [ "$(sv stage)" = closure-pending ] && [ -z "$(st drainer)$(st sa)$(st netns)" ] && ok "full run: five hosts, verify, close (cleanup done; closure pending while grants are usable)" || ko "full run"
 
+# Complete an actual MANUAL/FULL rollout once, then replay each interruption
+# from its exact verified state and evidence in the disposable harness.
+manual_full_close() {
+  local rc cur before matrix suffix field proof
+  verified || { ko "manual FULL closure setup"; return; }
+  cp -R "$FAKE_DIR" "$T/manual-baseline"
+  manual_restore() {
+    rm -rf "$FAKE_DIR"
+    cp -R "$T/manual-baseline" "$FAKE_DIR"
+  }
+  setk knobs.closure_secret_drift '{"secret_watch":["ha1-cp-1"]}'
+  echo "UPGRADE-CLOSE ha1" | up close; rc=$?
+  [ "$rc" = 1 ] && [ "$(sv stage)" = verified ] && [ -n "$(sv manualClosureBinding)" ] &&
+    [ -z "$(st drainer)$(st sa)$(st netns)" ] &&
+    grep -q 'ha1-cp-1 may watch secrets' "$T/o" &&
+    ok "manual FULL: permission drift during cleanup blocks the closure seal" || ko "manual FULL permission drift"
+  matrix=$(calls '^MATRIX policy')
+  proof=$(sv drainerRevocationProof)
+  setk knobs.secret_watch '[]'
+  up close </dev/null; rc=$?
+  [ "$rc" = 3 ] && [ "$(sv stage)" = closure-pending ] && [ "$(calls '^MATRIX policy')" = "$matrix" ] &&
+    ok "manual FULL: retry after remediation skips removed fixtures and waits for grant expiry" || ko "manual FULL grant wait"
+  expire
+  up close </dev/null; rc=$?
+  [ "$rc" = 0 ] && [ "$(sv stage)" = closed ] && [ "$(calls '^MATRIX policy')" = "$matrix" ] &&
+    [ -n "$proof" ] && [ "$(sv drainerRevocationProof)" = "$proof" ] &&
+    (cd "$(sv runDir)" && shasum -a 256 -c SHA256SUMS >/dev/null) &&
+    ok "manual FULL: expiry permits sealing the same authorized closure with original revocation proof" || ko "manual FULL seal"
+
+  for cur in serviceaccounts secret namespace; do
+    manual_restore
+    case "$cur" in
+      serviceaccounts) suffix='serviceaccounts/okx-inplace-drainer'; field=manualCloseSA ;;
+      secret) suffix='secrets/ha1-inplace-drainer'; field=manualCloseSecret ;;
+      namespace) suffix='namespaces/okx-netcheck'; field=manualCloseNamespace ;;
+    esac
+    setk knobs.fail_after "$(jq -nc --arg regex "delete --raw .*$suffix " '[$regex]')"
+    echo "UPGRADE-CLOSE ha1" | up close; rc=$?
+    [ "$rc" = 1 ] && [[ "$(sv "$field")" = delete:* ]] && [ "$(sv stage)" = verified ] &&
+      ok "manual FULL: lost $cur delete response preserves the original UID-bound intent" || ko "manual FULL lost $cur"
+    before=$(calls "delete --raw .*$suffix ")
+    matrix=$(calls '^MATRIX policy')
+    setk knobs.fail_after '[]'
+    expire
+    up close </dev/null; rc=$?
+    [ "$rc" = 0 ] && [ "$(sv stage)" = closed ] && [[ "$(sv "$field")" = done:* ]] &&
+      [ "$(calls "delete --raw .*$suffix ")" = "$before" ] && [ "$(calls '^MATRIX policy')" = "$matrix" ] &&
+      ok "manual FULL: reconciles $cur absence without repeating deletion or probes" || ko "manual FULL retry $cur"
+  done
+
+  manual_restore
+  setk knobs.fail '["delete --raw .*serviceaccounts/okx-inplace-drainer "]'
+  echo "UPGRADE-CLOSE ha1" | up close; rc=$?
+  [ "$rc" = 1 ] && [ "$(sv manualCloseSA)" = "delete:$(st sa)" ] &&
+    [ -n "$(st drainer)" ] && [ -z "$(sv drainerRevocationProof)" ] &&
+    ok "manual FULL: interruption before ServiceAccount removal keeps evidence and credential" || ko "manual FULL interrupted delete"
+  before=$(writes)
+  cur=$(st sa)
+  setk sa '"replacement-sa"'
+  up close </dev/null; rc=$?
+  [ "$rc" = 1 ] && [ "$(writes)" = "$before" ] && grep -q 'ServiceAccount is not the fixture' "$T/o" &&
+    ok "manual FULL: pending intent rejects a replacement fixture with zero writes" || ko "manual FULL replacement"
+  setk sa "$(jq -nc --arg uid "$cur" '$uid')"
+  cp "$UD/state.json" "$T/manual-state"
+  ss verifiedAt=2099-01-01T00:00:00Z
+  up close </dev/null; rc=$?
+  [ "$rc" = 1 ] && [ "$(writes)" = "$before" ] && grep -q 'original manual closure authorization or verification changed' "$T/o" &&
+    ok "manual FULL: rejects changed verification identity with zero writes" || ko "manual FULL verification drift"
+  cp "$T/manual-state" "$UD/state.json"
+  ss manualClosureBinding=
+  up close </dev/null; rc=$?
+  [ "$rc" = 1 ] && [ "$(writes)" = "$before" ] && grep -q 'fixture progress has no original closure binding' "$T/o" &&
+    ok "manual FULL: rejects orphaned cleanup progress with zero writes" || ko "manual FULL orphaned progress"
+  cp "$T/manual-state" "$UD/state.json"
+  setk knobs.fail '[]'
+  expire
+  up close </dev/null; rc=$?
+  [ "$rc" = 0 ] && [ "$(sv stage)" = closed ] &&
+    ok "manual FULL: an original UID still present is safely retried" || ko "manual FULL interrupted retry"
+}
+manual_full_close
+
 # ---- topology uses one Cluster version write and a grant-bound worker release --------------------------
 DIRECT_V=$V DIRECT_C=$C
 V=v1.36.7 C=
