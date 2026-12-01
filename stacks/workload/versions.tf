@@ -2,9 +2,7 @@
 terraform {
   required_version = "~> 1.13.0"
 
-  # Local state per lab, bound by bin/lab only (init -backend-config=path=$OK_LAB_HOME/workload-<lab>/state/
-  # terraform.tfstate); never a path here. bin/lab reads the backend type from this line: switching it back to
-  # 'backend "http" {}' restores the GitLab-managed mode (state ok-lab-workload-<lab> in the workload project).
+  # bin/lab binds an explicit state path or stages a reviewed HTTP declaration.
   backend "local" {}
 
   required_providers {

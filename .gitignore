@@ -1,4 +1,9 @@
-# OpenTofu: state, plans, inputs, local data dirs. State lives in GitLab; inputs and evidence in $OK_LAB_HOME.
+# OpenTofu: state, plans, inputs, local data dirs. Keep backend configuration, state and evidence in $OK_LAB_HOME.
+backend.json
+.state-deployment.json
+change.lock/
+.state-recovery-pending/
+.state-recovery-archive/
 .terraform/
 *.tfstate
 *.tfstate.*

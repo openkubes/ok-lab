@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 """Backend identity of a saved OpenTofu plan. Read-only.
 
-  planfile.py --address STATE_ADDRESS PLANFILE      (STATE_ADDRESS: an http address, or local:/abs/path)
+  planfile.py --config EXPECTED_BACKEND_JSON PLANFILE
 
-A saved plan embeds the backend configuration that 'tofu apply PLANFILE' uses (not the data dir, not TF_HTTP_*).
-The backend block is decoded structurally - planfile 'tfplan' protobuf: Plan.backend (field 13) = Backend{type (1),
-config (2) = DynamicValue{msgpack (1)}, workspace (3)} - and passes only if it is exactly what bin/lab's init sets:
-type http, workspace default, address STATE_ADDRESS, lock/unlock address STATE_ADDRESS/lock, methods POST/DELETE,
-TLS verification on, and no password, client certificate/key, CA override or extra headers. A local-state identity
-(local:PATH) passes only with type local, workspace default, path PATH and no other setting (no workspace_dir).
-Prints PASS/FAIL lines; exit 0 only without FAIL.
+OpenTofu applies the backend embedded in the saved plan. Decode its
+protobuf/MessagePack structure and validate the same non-secret settings
+used to verify the initialized data directory.
 """
 import argparse
+from pathlib import Path
 import struct
 import sys
 import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from state_backend import check_binding, load
 
 
 def varint(b, i):
@@ -121,38 +121,26 @@ def backend(plan_bytes):
     return btype, config, workspace
 
 
-def check(planfile, address):
+def check(planfile, expected):
     try:
-        with zipfile.ZipFile(planfile) as z:
-            btype, cfg, ws = backend(z.read("tfplan"))
-    except Exception as e:   # a plan we cannot decode is never accepted
-        return [(False, f"backend block of the plan could not be decoded: {e}")]
-    cfg = cfg if isinstance(cfg, dict) else {}
-    if address.startswith("local:"):
-        path = address[len("local:"):]
-        return [(btype == "local", f"plan's backend type is local (got {btype!r})"),
-                (ws in (None, "", "default"), f"plan's workspace is default (got {ws!r})"),
-                (bool(path) and cfg.get("path") == path, f"plan's backend path is {path}" + ("" if cfg.get("path") == path else f" (got {cfg.get('path')!r})")),
-                (not any(v not in (None, "") for k, v in cfg.items() if k != "path"), "plan's local backend sets nothing but its path")]
-    want = {"address": address, "lock_address": address + "/lock", "unlock_address": address + "/lock",
-            "lock_method": "POST", "unlock_method": "DELETE"}
-    res = [(btype == "http", f"plan's backend type is http (got {btype!r})"),
-           (ws in (None, "", "default"), f"plan's workspace is default (got {ws!r})")]
-    for k, v in want.items():
-        res.append((cfg.get(k) == v, f"plan's backend {k} is {v}" + ("" if cfg.get(k) == v else f" (got {cfg.get(k)!r})")))
-    res.append((not cfg.get("skip_cert_verification"), "plan's backend verifies TLS"))
-    for k in ("password", "client_ca_certificate_pem", "client_certificate_pem", "client_private_key_pem"):
-        res.append((cfg.get(k) in (None, ""), f"plan embeds no backend {k}"))
-    res.append((cfg.get("headers") in (None, {}), "plan's backend sets no extra headers"))
-    return res
+        with zipfile.ZipFile(planfile) as archive:
+            btype, cfg, workspace = backend(archive.read("tfplan"))
+        errors = check_binding(expected, {"type": btype, "config": cfg})
+    except (OSError, ValueError, UnicodeError, KeyError, IndexError, struct.error, zipfile.BadZipFile):
+        return [(False, "backend block of the plan could not be decoded")]
+    if workspace not in (None, "", "default"):
+        errors.append("plan's workspace is not default")
+    if errors:
+        return [(False, error) for error in errors]
+    return [(True, f"plan's backend {key} is {value}") for key, value in expected["config"].items()]
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--address", required=True)
+    ap.add_argument("--config", required=True)
     ap.add_argument("planfile")
-    a = ap.parse_args(argv)
-    res = check(a.planfile, a.address)
+    args = ap.parse_args(argv)
+    res = check(args.planfile, load(args.config))
     for ok, msg in res:
         print(("PASS " if ok else "FAIL ") + msg)
     return 0 if all(ok for ok, _ in res) else 1

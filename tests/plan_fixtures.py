@@ -211,9 +211,9 @@ def _msgpack(v):
 
 def backend_config(address, **over):
     cfg = {"address": address, "lock_address": address + "/lock", "unlock_address": address + "/lock", "lock_method": "POST",
-           "unlock_method": "DELETE", "username": "tester", "password": None, "skip_cert_verification": False, "headers": None,
+           "unlock_method": "DELETE", "username": None, "password": None, "skip_cert_verification": False, "headers": None,
            "client_ca_certificate_pem": None, "client_certificate_pem": None, "client_private_key_pem": None,
-           "retry_wait_min": 5, "retry_wait_max": None, "retry_max": None, "update_method": None}
+           "retry_wait_min": None, "retry_wait_max": None, "retry_max": None, "update_method": None}
     cfg.update(over)
     return cfg
 

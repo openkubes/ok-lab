@@ -7,7 +7,7 @@
 # 1. tofu fmt -check; per stack on a scratch copy: init -backend=false from the mirror, lock file unchanged,
 #    validate, tofu test (mock provider: profiles, parameters, tags, cloud-init, input validation)
 # 2. lib/scope.py unit tests + static resource-scope check      (tests/test_scope.py)
-# 2b. real tofu against a local fake GitLab state server: backend binding, planfile identity (tests/test_backend_real.sh)
+# 2b. real tofu against a loopback HTTP state fixture: backend binding, planfile identity (tests/test_backend_real.sh)
 # 3. bin/lab wrapper tests with fake tofu/Keychain/API (bash and, if present, macOS /bin/bash 3.2)
 # 3b. operator/host scripts: remote.sh, ok-lab-gw.sh, node scripts, kind-up.sh, verify/network.sh (tests/test_*.sh)
 # 3c. CAPI offline bundle: lib/capi_bundle.py against a local fake registry (tests/test_capi_bundle.py); if Docker,

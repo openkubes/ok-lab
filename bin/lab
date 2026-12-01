@@ -9,120 +9,101 @@
 #
 # Adapted from OpenKubes OK-RKE2. See THIRD_PARTY_NOTICES.md for provenance.
 #
-# State identities (one per identity, with locking). The backend TYPE comes from the stack's versions.tf, never from
-# the environment; the data dir must be bound to exactly that type and location (no local/remote mixing):
-#   Stack A  ok-lab-mgmt                 stacks/mgmt       GitLab project $OK_LAB_GITLAB_PROJECT_MGMT (http backend)
-#   Stack B  ok-lab-workload-<LAB>       stacks/workload   local:  $OK_LAB_HOME/workload-<LAB>/state/terraform.tfstate
-#                                                          (http:  GitLab project $OK_LAB_GITLAB_PROJECT_WORKLOAD, optional)
-# In GitLab mode the two stacks use separate GitLab projects and credentials, so that the Stack B identity can be
-# denied write access to Stack A server-side ('access-check'). In local mode Stack B has no GitLab identity; Stack A's
-# contract and change lock are read (never written) with Stack A's credential. Each identity has its own private
-# directory $OK_LAB_HOME/<mgmt|workload-LAB> (mode 700, outside Git): inputs, local state (Stack B), OpenTofu data dir
-# (backend binding, fully checked before every operation) and plan evidence. Local state is never deleted by bin/lab;
-# every apply first keeps a copy in state/backups/.
-#
-# Changes happen only through 'apply' of a saved plan. 'plan' writes evidence with an approval manifest (MANIFEST.txt)
-# that binds plan digest, plan JSON digest, input copies, configuration digest, backend identity, mode and option; the
-# owner approves the manifest's sha256 (--approve). 'apply' re-verifies all of it from private copies, asks for the typed
-# confirmation, then - holding the change lock (one change at a time across both stacks) - re-plans to rule out drift,
-# re-checks the Stack A contract / inventory, and applies the approved private plan copy.
-# Change lock: each stack locks 'ok-lab-change-lock' in ITS OWN GitLab project (Stack B in local mode: the directory
-# $OK_LAB_HOME/workload-change.lock, created atomically), then reads (read-only) whether the other stack's lock is held;
-# if it is, or cannot be read reliably, it releases its own and stops. Lock-then-check on both sides means two changes
-# can never proceed together, and Stack B never needs write access to Stack A.
-# Full teardown: every Stack B lab first, then Stack A ('mgmt plan-destroy' refuses while Stack B resources remain).
-#
-# Credentials (never in Git, argv, files of this repo or evidence), per stack S = MGMT | WORKLOAD:
-#   Scaleway  access key OK_LAB_SCW_ACCESS_KEY_S; secret from the macOS Keychain (service openkubes-scaleway-secret-<stack>,
-#             account $USER) or OK_LAB_SCW_SECRET_KEY_S (CI). Stack B uses its own Scaleway credential only when
-#             OK_LAB_SCW_ACCESS_KEY_WORKLOAD is set (separate mode); otherwise it uses Stack A's (single-user DEV mode,
-#             read from Stack A's entry, never copied). Plan evidence names the credential used.
-#   GitLab    OK_LAB_GITLAB_USER (init only; persisted as backend username); token from the Keychain (service
-#             ok-scaleway-lab-gitlab-token-<stack>) or OK_LAB_GITLAB_TOKEN_S (CI).
-# They reach only the tofu/curl processes, through their environment or mode-600 files in a private temp dir.
+# Backend profiles select local state (default) or an explicitly configured HTTP service.
+# Each stack has its own state and private data directory. One deployment-wide lock
+# serializes plans and applies across both stacks. Only the approved saved plan is applied.
+# Backend and provider credentials are scoped to the subprocess that needs them.
+set +x
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TOFU_VERSION=1.13.9
 OK_LAB_HOME=${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}
-# Fixed targets (H2): GitLab and the Scaleway API can only be redirected to loopback HTTP in the offline tests.
-GITLAB_URL=https://gitlab.com SCW_API=https://api.scaleway.com
-if [ "${OK_LAB_TEST_LOOPBACK_HTTP:-}" = 1 ]; then GITLAB_URL=${OK_LAB_GITLAB_URL:-$GITLAB_URL} SCW_API=${OK_LAB_SCW_API:-$SCW_API}; fi
-GITLAB_PROJECT_MGMT=${OK_LAB_GITLAB_PROJECT_MGMT:-}
-GITLAB_PROJECT_WORKLOAD=${OK_LAB_GITLAB_PROJECT_WORKLOAD:-}
+SCW_API=https://api.scaleway.com
+if [ "${OK_LAB_TEST_LOOPBACK_HTTP:-}" = 1 ]; then SCW_API=${OK_LAB_SCW_API:-$SCW_API}; fi
 SCW_KEYCHAIN=${OK_LAB_SCW_KEYCHAIN_SERVICE:-openkubes-scaleway-secret}
-GL_KEYCHAIN=${OK_LAB_GITLAB_KEYCHAIN_SERVICE:-ok-scaleway-lab-gitlab-token}
-TMPD="" LOCK_BODY="" PLANDIR_ACTIVE="" CRED_STACK=""   # CRED_STACK is internal only, never taken from the environment
-# Credentials exported by the caller stay shell variables only: no child process (tofu, curl, python) inherits them;
-# tofu_run passes exactly the current stack's token/secret (M7).
-# shellcheck disable=SC2163  # the variable NAMED by $_v is un-exported
-for _v in $(compgen -e); do case "$_v" in OK_LAB_GITLAB_TOKEN_*|OK_LAB_SCW_SECRET_KEY_*) export -n "$_v" ;; esac; done
+TMPD="" LOCK_BODY="" PLANDIR_ACTIVE="" CRED_STACK="" STATE_ROLE=""
+STATE_PROFILE="" SECRET_PATTERNS="" RECOVERY_ARMED=0
+unset STATE_HTTP_USER STATE_HTTP_PASSWORD HTTP_USER HTTP_PASSWORD
+# Do not export operator credentials to arbitrary child processes.
+# shellcheck disable=SC2163
+for _v in $(compgen -e); do
+  case "$_v" in OK_LAB_STATE_*|OK_LAB_SCW_SECRET_KEY_*|TF_HTTP_*) export -n "$_v" ;; esac
+done
 unset _v
 
 stop() { echo "STOP: $*" >&2; exit 1; }
 usage() { sed -n '2,10p' "$0" >&2; exit 2; }
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 cleanup() {
-  if [ -n "$LOCK_BODY" ]; then lock_release || true; fi
+  local rc=0
+  if [ -n "$LOCK_BODY" ] && [ "$RECOVERY_ARMED" = 0 ]; then lock_release || rc=1; fi
   if [ -n "$TMPD" ]; then rm -rf -- "$TMPD"; fi
-  return 0
+  return "$rc"
 }
-trap cleanup EXIT
-trap 'if [ -n "$PLANDIR_ACTIVE" ]; then echo "APPLY_INTERRUPTED=1" >> "$PLANDIR_ACTIVE/APPLY-STARTED.txt"; fi; cleanup; echo "INTERRUPTED" >&2; exit 130' INT TERM HUP
+finish() {
+  local exit_status=$1
+  if ! cleanup && [ "$exit_status" = 0 ]; then exit_status=1; fi
+  exit "$exit_status"
+}
+trap 'finish "$?"' EXIT
+trap 'if [ -n "$PLANDIR_ACTIVE" ]; then echo "APPLY_INTERRUPTED=1" >> "$PLANDIR_ACTIVE/APPLY-STARTED.txt"; fi; cleanup || true; echo "INTERRUPTED" >&2; exit 130' INT TERM HUP
 
 valid_lab() {
   [[ "$1" =~ ^[a-z][a-z0-9-]{1,19}$ ]] && [[ "$1" != *- ]] && case "$1" in mgmt|ok-lab|gw) false ;; *) true ;; esac
 }
-urlenc() { python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
-
-# ---- endpoint policy (H2): TLS to the expected hosts only; plain HTTP solely to loopback in the offline tests ------
 check_endpoints() {
   if [ "${OK_LAB_TEST_LOOPBACK_HTTP:-}" != 1 ]; then
-    [ -z "${OK_LAB_GITLAB_URL:-}" ] && [ -z "${OK_LAB_SCW_API:-}" ] ||
-      stop "OK_LAB_GITLAB_URL / OK_LAB_SCW_API can only be set in the offline tests (targets are fixed: $GITLAB_URL, $SCW_API)"
-    return 0
+    [ -z "${OK_LAB_SCW_API:-}" ] || stop "OK_LAB_SCW_API can only be set in offline tests"
+  else
+    [[ "$SCW_API" =~ ^http://127\.0\.0\.1:[0-9]+$ ]] || stop "test endpoint must be http://127.0.0.1:PORT"
   fi
-  local u; for u in "$GITLAB_URL" "$SCW_API"; do
-    [[ "$u" =~ ^http://127\.0\.0\.1:[0-9]+$ ]] || stop "test endpoint $u must be http://127.0.0.1:PORT"
-  done
 }
 
-# ---- identity ------------------------------------------------------------------------------------------------------
-set_identity() {   # set_identity mgmt | set_identity workload LAB
+state_tool() { python3 -I "$ROOT/lib/state_backend.py" "$@"; }
+state_credentials() {
+  local prefix=OK_LAB_STATE_$1 user password
+  user=${prefix}_USERNAME; password=${prefix}_PASSWORD
+  HTTP_USER=${!user:-}; HTTP_PASSWORD=${!password:-}
+}
+state_request() (
+  local role=$1; shift
+  state_credentials "$role"
+  STATE_HTTP_USER=$HTTP_USER STATE_HTTP_PASSWORD=$HTTP_PASSWORD state_tool "$@"
+)
+state_auth() {
+  [ "$BACKEND" = local ] || state_request "$1" authorize "$STATE_PROFILE" "$1" "$LAB"
+}
+load_state_profile() {
+  check_private "$OK_LAB_HOME"
+  OK_LAB_HOME=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$OK_LAB_HOME") || exit 1
+  local profile
+  profile=$(state_tool local-profile "$OK_LAB_HOME") || exit 1
+  tmpdir
+  STATE_PROFILE=$TMPD/backend-profile.json
+  printf '%s' "$profile" > "$STATE_PROFILE"
+  BACKEND=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["mode"])' "$STATE_PROFILE")
+  LOCAL_LOCK=$OK_LAB_HOME/change.lock
+  RECOVERY_DIR=$OK_LAB_HOME/.state-recovery-pending
+}
+set_identity() {
   STACK=$1; LAB=${2:-}
   case "$STACK" in
-    mgmt) ID=ok-lab-mgmt; PDIR=$OK_LAB_HOME/mgmt; VARFILE=$PDIR/mgmt.tfvars; GITLAB_PROJECT=$GITLAB_PROJECT_MGMT ;;
+    mgmt) ID=ok-lab-mgmt; PDIR=$OK_LAB_HOME/mgmt; VARFILE=$PDIR/mgmt.tfvars; STATE_ROLE=MGMT ;;
     workload)
       valid_lab "$LAB" || stop "invalid lab name '$LAB' (2-20 chars [a-z0-9-], starts with a letter; not mgmt/ok-lab/gw)"
-      ID=ok-lab-workload-$LAB; PDIR=$OK_LAB_HOME/workload-$LAB; VARFILE=$PDIR/workload.tfvars; GITLAB_PROJECT=$GITLAB_PROJECT_WORKLOAD ;;
+      ID=ok-lab-workload-$LAB; PDIR=$OK_LAB_HOME/workload-$LAB; VARFILE=$PDIR/workload.tfvars; STATE_ROLE=WORKLOAD ;;
     *) usage ;;
   esac
   SDIR=$ROOT/stacks/$STACK
   DATA_DIR=$PDIR/.terraform
   CONTRACT=$PDIR/contract.json
   CONTRACT_VARS=$PDIR/management.tfvars.json
-  BACKEND=$(backend_type "$SDIR") WORKLOAD_BACKEND=$(backend_type "$ROOT/stacks/workload")
-  case "$STACK/$BACKEND" in
-    mgmt/http|workload/http|workload/local) ;;
-    *) stop "stacks/$STACK/versions.tf declares backend '${BACKEND:-none}' (Stack A: http; Stack B: local or http)" ;;
-  esac
-  [ -n "$GITLAB_PROJECT_MGMT" ] ||
-    stop "set OK_LAB_GITLAB_PROJECT_MGMT to your own GitLab management project path"
-  if [ "$WORKLOAD_BACKEND" = http ]; then
-    [ -n "$GITLAB_PROJECT_WORKLOAD" ] ||
-      stop "set OK_LAB_GITLAB_PROJECT_WORKLOAD to your own GitLab workload project path for HTTP state"
-  fi
-  STATE_DIR=$PDIR/state STATE_PATH=$PDIR/state/terraform.tfstate LOCAL_LOCK=$OK_LAB_HOME/workload-change.lock
-  if [ "$BACKEND" = local ]; then STATE_ADDRESS=local:$STATE_PATH
-  else STATE_ADDRESS=$GITLAB_URL/api/v4/projects/$(urlenc "$GITLAB_PROJECT")/terraform/state/$ID; fi
-  CHANGE_LOCK_URL=$GITLAB_URL/api/v4/projects/$(urlenc "$GITLAB_PROJECT")/terraform/state/ok-lab-change-lock/lock
-  if [ "$STACK" = mgmt ]; then OTHER_PROJECT=$GITLAB_PROJECT_WORKLOAD; else OTHER_PROJECT=$GITLAB_PROJECT_MGMT; fi
-}
-
-backend_type() {   # the backend type declared in a stack's versions.tf (exactly one backend block)
-  [ "$(grep -cE '^[[:space:]]*backend[[:space:]]+"' "$1/versions.tf")" = 1 ] || { echo ""; return; }
-  sed -n 's/^[[:space:]]*backend[[:space:]]*"\([a-z]*\)".*/\1/p' "$1/versions.tf"
+  STATE_DIR=$PDIR/state; STATE_PATH=$STATE_DIR/terraform.tfstate
+  BACKEND_CONFIG=$TMPD/$ID.backend.json
+  state_tool config "$STATE_PROFILE" "$STACK" "$LAB" "$STATE_PATH" > "$BACKEND_CONFIG" || exit 1
+  STATE_ADDRESS=$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["config"]; print("local:"+c["path"] if "path" in c else c["address"])' "$BACKEND_CONFIG")
 }
 private_dir() { mkdir -p "$OK_LAB_HOME" "$PDIR"; chmod 700 "$OK_LAB_HOME" "$PDIR"; }
 tmpdir() { [ -n "$TMPD" ] || { TMPD=$(mktemp -d); chmod 700 "$TMPD"; }; }
@@ -164,14 +145,6 @@ scw_access() {
   [ -n "${!v:-}" ] || { echo "STOP: $v is not set" >&2; return 1; }
   printf '%s' "${!v}"
 }
-gitlab_token() {
-  local v; v=$(cred_var OK_LAB_GITLAB_TOKEN)
-  local t=${!v:-}
-  [ -n "$t" ] || t=$(keychain "$GL_KEYCHAIN-$(cred_stack)")
-  [ -n "$t" ] || { echo "STOP: GitLab token for $(cred_stack) not available ($v or Keychain $GL_KEYCHAIN-$(cred_stack))" >&2; return 1; }
-  printf '%s' "$t"
-}
-
 # ---- inherited environment (H2, M7): nothing may redirect state, add CLI arguments, swap providers or trace secrets --
 check_env() {
   local v f
@@ -190,87 +163,64 @@ check_env() {
   done
 }
 
-# tofu_run [--scw] ARGS: tofu in this identity's stack dir and data dir. Backend address/path, lock settings and user
-# are persisted in the data dir by cmd_init (-backend-config); only the GitLab token (http backend) is passed, via
-# the environment. A local-state identity gets no GitLab token at all.
-tofu_run() {
-  local need_scw=0 tok="" sec="" acc=""
+tofu_run() (
+  local need_scw=0 acc="" sec="" module=$SDIR
   if [ "${1:-}" = --scw ]; then need_scw=1; shift; fi
   check_env
-  if [ "$BACKEND" = http ]; then tok=$(gitlab_token) || exit 1; fi
-  if [ "$need_scw" = 1 ]; then acc=$(scw_access) || exit 1; sec=$(scw_secret) || exit 1; fi
-  # Exported in a subshell (never on a command line, so never visible in the process list).
-  (
-    for v in $(compgen -e); do case "$v" in TF_HTTP_*|TF_LOG*|SCW_*) unset "$v" ;; esac; done
-    export TF_DATA_DIR="$DATA_DIR" TF_IN_AUTOMATION=1
-    if [ -n "$tok" ]; then export TF_HTTP_PASSWORD="$tok"; fi
-    if [ -n "$sec" ]; then export SCW_ACCESS_KEY="$acc" SCW_SECRET_KEY="$sec" SCW_API_URL="$SCW_API"; fi
-    exec tofu -chdir="$SDIR" "$@"
-  )
-}
+  for v in $(compgen -e); do case "$v" in TF_HTTP_*|TF_LOG*|SCW_*) unset "$v" ;; esac; done
+  if [ "$BACKEND" = http ]; then
+    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+    state_auth "$STATE_ROLE" || return 1
+    state_credentials "$STATE_ROLE"
+    case "$1" in
+      init|output|plan|apply|state|force-unlock)
+        export TF_HTTP_USERNAME=$HTTP_USER TF_HTTP_PASSWORD=$HTTP_PASSWORD ;;
+    esac
+    local stage_dir=$TMPD/module-$STACK
+    if [ "$1" = apply ]; then
+      [ "$RECOVERY_ARMED" = 1 ] || stop "remote apply requires a private recovery workspace"
+      stage_dir=$RECOVERY_DIR/module
+    fi
+    module=$stage_dir/stacks/$STACK
+    if [ ! -d "$module" ]; then state_tool stage "$ROOT" "$stage_dir" "$STACK" || return 1; fi
+  fi
+  if [ "$need_scw" = 1 ]; then
+    acc=$(scw_access) || return 1; sec=$(scw_secret) || return 1
+    export SCW_ACCESS_KEY=$acc SCW_SECRET_KEY=$sec SCW_API_URL=$SCW_API
+  fi
+  export TF_DATA_DIR="$DATA_DIR" TF_IN_AUTOMATION=1
+  if [ "$BACKEND" = http ] && [ "$1" = apply ]; then
+    state_tool run-remote-apply "$SECRET_PATTERNS" "$RECOVERY_DIR" tofu -chdir="$module" "$@"
+  else
+    state_tool run "$SECRET_PATTERNS" tofu -chdir="$module" "$@"
+  fi
+)
 
 # ---- preflight -----------------------------------------------------------------------------------------------------
 check_tofu() {
   local v; v=$(tofu version 2>/dev/null | head -1 || true)
   [ "$v" = "OpenTofu v$TOFU_VERSION" ] || stop "tofu reports '${v:-nothing}' (need OpenTofu v$TOFU_VERSION)"
 }
-bound_address() {   # backend recorded in the data dir by 'init' (empty if not initialised): http address or local:PATH
-  [ -f "$DATA_DIR/terraform.tfstate" ] || return 0
-  python3 -c 'import json, sys
-b = json.load(open(sys.argv[1])).get("backend") or {}
-c, t = b.get("config") or {}, b.get("type")
-print((c.get("address") or "") if t == "http" else "local:" + (c.get("path") or "") if t == "local" else f"{t}:?")' \
-    "$DATA_DIR/terraform.tfstate"
-}
-backend_config_ok() {   # the whole persisted backend config must be exactly what cmd_init sets (H2)
-  if [ "$BACKEND" = local ]; then
-    python3 - "$DATA_DIR/terraform.tfstate" "$STATE_PATH" <<'EOF'
-import json, sys
-b = json.load(open(sys.argv[1])).get("backend") or {}
-c = b.get("config") or {}
-bad = [f"type={b.get('type')}"] if b.get("type") != "local" else []
-bad += [f"path={c.get('path')!r}"] if c.get("path") != sys.argv[2] else []
-bad += [f"{k} is set" for k, v in c.items() if k not in ("path", "workspace_dir") and v not in (None, "")]
-bad += ["workspace_dir is set"] if c.get("workspace_dir") not in (None, "") else []
-if bad:
-    print("backend config of the data dir deviates: " + "; ".join(bad)); sys.exit(1)
-EOF
-    return
-  fi
-  python3 - "$DATA_DIR/terraform.tfstate" "$STATE_ADDRESS" <<'EOF'
-import json, sys
-b = json.load(open(sys.argv[1])).get("backend") or {}
-c, a = b.get("config") or {}, sys.argv[2]
-want = {"address": a, "lock_address": a + "/lock", "unlock_address": a + "/lock", "lock_method": "POST", "unlock_method": "DELETE"}
-bad = [f"type={b.get('type')}"] if b.get("type") != "http" else []
-bad += [f"{k}={c.get(k)!r}" for k, v in want.items() if c.get(k) != v]
-bad += [f"{k} is set" for k in ("password", "client_ca_certificate_pem", "client_certificate_pem", "client_private_key_pem", "headers")
-        if c.get(k) not in (None, "", {})]
-bad += ["skip_cert_verification is true"] if c.get("skip_cert_verification") else []
-bad += ["update_method is not POST"] if c.get("update_method") not in (None, "POST") else []
-bad += ["username missing"] if not c.get("username") else []
-if bad:
-    print("backend config of the data dir deviates: " + "; ".join(bad)); sys.exit(1)
-EOF
-}
 check_initialised() {
   [ ! -e "$DATA_DIR/environment" ] || stop "a non-default workspace is selected in $DATA_DIR"
   check_private "$OK_LAB_HOME" "$PDIR" "$DATA_DIR" "$DATA_DIR/terraform.tfstate"
-  local b; b=$(bound_address)
-  [ -n "$b" ] || stop "$ID is not initialised: run 'bin/lab ${STACK}${LAB:+ $LAB} init'"
-  [ "$b" = "$STATE_ADDRESS" ] || stop "data dir $DATA_DIR is bound to $b, not to $ID ($STATE_ADDRESS)"
-  backend_config_ok >&2 || stop "re-initialise deliberately: the backend binding of $ID is not the expected one"
+  [ -f "$DATA_DIR/terraform.tfstate" ] || stop "$ID is not initialised: run 'bin/lab ${STACK}${LAB:+ $LAB} init'"
+  state_tool bound "$BACKEND_CONFIG" "$DATA_DIR/terraform.tfstate" >&2 ||
+    stop "backend binding of $ID differs; refusing implicit rebind or migration"
+  state_tool deployment "$STATE_PROFILE" "$OK_LAB_HOME" check || exit 1
   if [ "$BACKEND" = local ]; then
-    [ -d "$STATE_DIR" ] || stop "local state directory $STATE_DIR is missing (restore it from a backup, see README.md, Scaleway adapter and recovery)"
+    [ -d "$STATE_DIR" ] || stop "local state directory $STATE_DIR is missing (restore it from a backup)"
     check_private "$STATE_DIR" "$STATE_PATH" "$STATE_PATH.backup" "$STATE_DIR/backups"
   fi
 }
+
 check_inputs() {
   [ -f "$VARFILE" ] || stop "missing inputs $VARFILE (copy stacks/$STACK/$STACK.tfvars.example there and fill it in)"
   if [ "$STACK" = workload ]; then
     [ -f "$CONTRACT" ] && [ -f "$CONTRACT_VARS" ] || stop "no Stack A contract for $LAB: run 'bin/lab workload $LAB sync'"
   fi
   input_files; check_private "${INPUT_FILES[@]}"
+  secret_free "${INPUT_FILES[@]}" || stop "inputs contain a credential in use"
   bash "$ROOT/scripts/check-secrets.sh" --paths "${INPUT_FILES[@]}" >&2 || stop "inputs contain secret-like content (inputs must hold no secrets)"
 }
 input_files() { INPUT_FILES=("$VARFILE"); [ "$STACK" != workload ] || INPUT_FILES+=("$CONTRACT_VARS"); }
@@ -311,132 +261,68 @@ read_project() {
   [[ "$PROJECT" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || stop "no project_id UUID in $VARFILE"
 }
 
-# Evidence must never contain the credentials in use (M7). Values go to grep through a private pattern file.
-secret_free() {   # secret_free DIR...
-  local f=$TMPD/secret-patterns rc=0 s
-  : > "$f"; chmod 600 "$f"
-  s=$(gitlab_token 2>/dev/null) && printf '%s\n' "$s" >> "$f"
-  s=$(scw_secret 2>/dev/null) && printf '%s\n' "$s" >> "$f"
-  if [ -s "$f" ] && grep -rlF -f "$f" "$@" 2>/dev/null; then rc=1; fi
-  rm -f "$f"; return "$rc"
+prepare_secret_patterns() {
+  SECRET_PATTERNS=$TMPD/secret-patterns
+  (
+    local role key name
+    for role in MGMT WORKLOAD MGMT_READER LOCK; do
+      for key in USERNAME PASSWORD; do
+        name=OK_LAB_STATE_${role}_${key}
+        export "$name=${!name:-}"
+      done
+    done
+    state_tool pattern
+  ) > "$SECRET_PATTERNS" || stop "could not prepare credential isolation checks"
+  local secret
+  for CRED_STACK in mgmt workload; do
+    if secret=$(scw_secret 2>/dev/null); then printf '%s\n' "$secret" >> "$SECRET_PATTERNS"; fi
+  done
+  CRED_STACK=""
+}
+secret_free() {
+  local rc=0
+  [ -s "$SECRET_PATTERNS" ] || return 0
+  grep -rlaF -f "$SECRET_PATTERNS" "$@" >/dev/null 2>&1 || rc=$?
+  [ "$rc" = 1 ]
 }
 
-# redact FILE...: replace the credentials in use by [REDACTED] in place; exit 0 if anything was replaced (M7).
-redact() {
-  local f=$TMPD/secret-patterns s rc=1
-  : > "$f"; chmod 600 "$f"
-  s=$(gitlab_token 2>/dev/null) && printf '%s\n' "$s" >> "$f"
-  s=$(scw_secret 2>/dev/null) && printf '%s\n' "$s" >> "$f"
-  python3 - "$f" "$@" <<'EOF' && rc=0
-import sys
-secrets = [l.rstrip("\n") for l in open(sys.argv[1]) if l.strip()]
-hit = False
-for p in sys.argv[2:]:
-    try:
-        data = open(p, "rb").read()
-    except OSError:
-        continue
-    new = data
-    for sec in secrets:
-        new = new.replace(sec.encode(), b"[REDACTED]")
-    if new != data:
-        open(p, "wb").write(new); hit = True
-sys.exit(0 if hit else 1)
-EOF
-  rm -f "$f"; return "$rc"
+# One lease across both stacks and all workload identities, in addition to
+# the OpenTofu lock for the selected state.
+check_recovery() {
+  if [ -e "$RECOVERY_DIR" ] || [ -L "$RECOVERY_DIR" ]; then
+    stop "deployment has unresolved remote state recovery; see docs/state-backends.md"
+  fi
 }
-
-# ---- shared change lock (H5): one plan/apply at a time across both stacks, server-side in GitLab -------------------
-lock_auth() {
-  local user tok
-  user=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["backend"]["config"]["username"])' "$DATA_DIR/terraform.tfstate")
-  tok=$(gitlab_token) || return 1
-  printf 'Authorization: Basic %s\n' "$(printf '%s:%s' "$user" "$tok" | base64 | tr -d '\n')" > "$TMPD/lock-auth"
-  printf 'Authorization: Bearer %s\n' "$tok" > "$TMPD/gql-auth"
-}
-# other_lock: read-only GraphQL query of the other stack's change lock. Prints FREE, HELD <info>, ABSENT or ERROR <why>.
-other_lock() {
-  local code
-  # shellcheck disable=SC2016  # $p/$n are GraphQL variables, not shell
-  python3 -c 'import json, sys; print(json.dumps({"query": "query($p: ID!, $n: String!) { project(fullPath: $p) { terraformState(name: $n) { lockedAt lockedByUser { username } } } }", "variables": {"p": sys.argv[1], "n": "ok-lab-change-lock"}}))' \
-    "$OTHER_PROJECT" > "$TMPD/gql-body"
-  code=$(curl -q -sS --max-time 30 -X POST -H @"$TMPD/gql-auth" -H 'Content-Type: application/json' --data-binary @"$TMPD/gql-body" \
-    -o "$TMPD/gql-resp" -w '%{http_code}' "$GITLAB_URL/api/graphql" 2>/dev/null) || code=000
-  [ "$code" = 200 ] || { echo "ERROR HTTP $code"; return; }
-  python3 - "$TMPD/gql-resp" <<'EOF'
-import json, sys
-try:
-    d = json.load(open(sys.argv[1]))
-except Exception:
-    print("ERROR malformed response"); sys.exit()
-if d.get("errors") or not isinstance(d.get("data"), dict):
-    print("ERROR " + json.dumps(d.get("errors"))[:200]); sys.exit()
-p = d["data"].get("project")
-if p is None:
-    print("ABSENT"); sys.exit()
-st = p.get("terraformState")
-if st is None or not st.get("lockedAt"):
-    print("FREE"); sys.exit()
-print(f"HELD since {st['lockedAt']} by {(st.get('lockedByUser') or {}).get('username')}")
-EOF
-}
-# Stack B in local mode: an atomically created directory next to the labs; info names the holder (never a secret).
-local_lock_state() { if [ -e "$LOCAL_LOCK" ]; then echo "HELD $(tr '\n' ' ' < "$LOCAL_LOCK/info" 2>/dev/null)"; else echo FREE; fi; }
-local_lock_acquire() {   # local_lock_acquire OPERATION
-  local other
-  tmpdir
-  mkdir "$LOCAL_LOCK" 2>/dev/null || stop "another Stack B change holds $LOCAL_LOCK ($(local_lock_state)); if a crashed run left it, remove it deliberately"
-  chmod 700 "$LOCAL_LOCK"
-  printf 'OPERATION=%s\nIDENTITY=%s\nPID=%s\nHOST=%s\nUTC=%s\n' "$1" "$ID" "$$" "$(hostname)" "$(date -u +%Y%m%dT%H%M%SZ)" > "$LOCAL_LOCK/info"
-  LOCK_BODY=local
-  # Own lock held; only now look at Stack A's GitLab change lock - read-only, with Stack A's credential.
-  local tok; tok=$(CRED_STACK=mgmt gitlab_token) || { lock_release; stop "no Stack A credential to read its change lock"; }
-  printf 'Authorization: Bearer %s\n' "$tok" > "$TMPD/gql-auth"; unset tok
-  other=$(other_lock)
-  case "$other" in
-    FREE) ;;
-    HELD*) lock_release; stop "Stack A is changing ($OTHER_PROJECT: lock $other); retry later" ;;
-    *) lock_release; stop "Stack A's change lock could not be read ($other); nothing was changed" ;;
-  esac
-  echo "== change lock held ($1 $ID; $LOCAL_LOCK; $OTHER_PROJECT: $other)"
-}
-lock_acquire() {   # lock_acquire OPERATION
-  local code other
-  if [ "$BACKEND" = local ]; then local_lock_acquire "$1"; return; fi
-  tmpdir; lock_auth || stop "no credentials for the change lock"
-  python3 -c 'import json, socket, sys, time, uuid; print(json.dumps({"ID": str(uuid.uuid4()), "Operation": sys.argv[1], "Info": sys.argv[2], "Who": socket.gethostname(), "Version": "bin/lab", "Created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "Path": "ok-lab-change-lock"}))' "$1" "$ID" > "$TMPD/lock-body"
-  code=$(curl -q -sS --max-time 30 -X POST -H @"$TMPD/lock-auth" -H 'Content-Type: application/json' --data-binary @"$TMPD/lock-body" \
-    -o "$TMPD/lock-resp" -w '%{http_code}' "$CHANGE_LOCK_URL" 2>/dev/null) || code=000
-  case "$code" in
-    200) LOCK_BODY=$TMPD/lock-body ;;
-    409|423) stop "another change of this stack is running (change lock held: $(head -c 300 "$TMPD/lock-resp" 2>/dev/null)); retry later" ;;
-    *) stop "change lock not acquired (HTTP $code); nothing was changed" ;;
-  esac
-  # Own lock held; only now look at the other stack (lock-then-check on both sides = mutual exclusion).
-  if [ "$STACK" = mgmt ] && [ "$WORKLOAD_BACKEND" = local ]; then other=$(local_lock_state); OTHER_PROJECT=$LOCAL_LOCK
-  else other=$(other_lock); fi
-  case "$other" in
-    FREE) ;;
-    ABSENT)
-      # Stack A may run before Stack B's project exists - but not once this operator has a Stack B identity.
-      if [ "$STACK" = mgmt ] && ! ls -d "$OK_LAB_HOME"/workload-* > /dev/null 2>&1; then
-        echo "NOTE: Stack B project $OTHER_PROJECT not found (not created yet); no Stack B change can be running"
-      else lock_release; stop "project $OTHER_PROJECT is not visible to this identity: the other stack's lock cannot be checked"; fi ;;
-    HELD*) lock_release; stop "the other stack is changing ($OTHER_PROJECT: lock $other); retry later" ;;
-    *) lock_release; stop "the other stack's change lock could not be read ($other); nothing was changed" ;;
-  esac
-  echo "== change lock held ($1 $ID; $OTHER_PROJECT: $other)"
+lock_acquire() {
+  local operation=$1
+  check_recovery
+  if [ "$BACKEND" = local ]; then
+    mkdir "$LOCAL_LOCK" 2>/dev/null || stop "deployment change lock is held; inspect its owner before recovery"
+    LOCK_BODY=local
+    printf 'PID=%s\nIDENTITY=%s\nOPERATION=%s\n' "$$" "$ID" "$operation" > "$LOCAL_LOCK/info"
+  else
+    state_auth LOCK || stop "remote coordination authorization failed"
+    python3 -c 'import json,socket,sys,uuid; print(json.dumps({"ID":str(uuid.uuid4()),"Operation":sys.argv[1],"Info":sys.argv[2],"Who":socket.gethostname(),"Version":"OKLab"}))' "$operation" "$ID" > "$TMPD/lease.json"
+    state_request LOCK lock "$STATE_PROFILE" "$TMPD/lease.json" ||
+      stop "remote change lock unavailable; inspect the coordinator before retrying"
+    LOCK_BODY=$TMPD/lease.json
+  fi
+  check_recovery
+  echo "== deployment change lock held ($operation $ID)"
 }
 lock_release() {
-  local code
-  if [ "$LOCK_BODY" = local ]; then   # only the lock this process created
-    if grep -qx "PID=$$" "$LOCAL_LOCK/info" 2>/dev/null; then rm -rf -- "$LOCAL_LOCK"; fi
-    LOCK_BODY=""; return 0
+  if [ "$LOCK_BODY" = local ]; then
+    if grep -qx "PID=$$" "$LOCAL_LOCK/info" 2>/dev/null; then
+      rm -f "$LOCAL_LOCK/info"; rmdir "$LOCAL_LOCK"
+    fi
+  else
+    if ! state_request LOCK unlock "$STATE_PROFILE" "$LOCK_BODY"; then
+      echo "WARNING: remote change lock release failed; inspect the coordinator before recovery" >&2
+      LOCK_BODY=""
+      return 1
+    fi
   fi
-  code=$(curl -q -sS --max-time 30 -X DELETE -H @"$TMPD/lock-auth" -H 'Content-Type: application/json' --data-binary @"$LOCK_BODY" \
-    -o /dev/null -w '%{http_code}' "$CHANGE_LOCK_URL" 2>/dev/null) || code=000
   LOCK_BODY=""
-  [ "$code" = 200 ] || echo "WARNING: change lock release returned HTTP $code; release it in GitLab ($GITLAB_PROJECT, state ok-lab-change-lock)" >&2
 }
 
 # ---- read-only Scaleway inventory (H5, M5, M8) ---------------------------------------------------------------------
@@ -447,6 +333,7 @@ scw_list() {
   local mode=$1 label=$2 path=$3 query=$4 key=$5 code; shift 5
   code=$(curl -q -sS --max-time 30 -H @"$TMPD/h" -D "$TMPD/hd" -o "$TMPD/r.json" -w '%{http_code}' "$SCW_API/$path?$query" 2>/dev/null) || code=000
   if [ "$code" != 200 ]; then echo "UNCHECKED $label: HTTP $code"; return; fi
+  if ! secret_free "$TMPD/r.json" "$TMPD/hd"; then echo "UNCHECKED $label: credential found in inventory response"; return; fi
   python3 "$ROOT/lib/inventory.py" "$mode" "$label" "$key" "$TMPD/r.json" "$TMPD/hd" "$@"
 }
 zones_of() { echo "$1-1 $1-2 $1-3"; }
@@ -489,49 +376,58 @@ other_labs() {   # other_labs CONTRACT > OUT: addresses in the Private Network o
 }
 contract_region() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["region"])' "$1"; }
 
-# Authoritative Stack A contract, read with this stack's own (read-only on A) GitLab identity (H4).
-fetch_contract() {   # fetch_contract OUT (a local-state Stack B has no GitLab identity: read with Stack A's, read-only)
-  local lab=$LAB cs=$STACK cred=$STACK
-  [ "$BACKEND" != local ] || cred=mgmt
-  ( CRED_STACK=$cred; set_identity mgmt; check_initialised; tofu_run output -json management_contract ) > "$1" 2>/dev/null
-  set_identity "$cs" "$lab"
-}
+# Workload consumes management output through a separately scoped reader.
+fetch_contract() (
+  set_identity mgmt
+  check_initialised
+  STATE_ROLE=MGMT_READER tofu_run output -json management_contract
+)
 contract_current() {   # contract_current: the synced contract equals Stack A's current output
   tmpdir
-  fetch_contract "$TMPD/contract-now.json" || { echo "FAIL Stack A contract could not be read from ok-lab-mgmt"; return; }
+  fetch_contract > "$TMPD/contract-now.json" || { echo "FAIL Stack A contract could not be read from ok-lab-mgmt"; return; }
   if python3 -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1])) == json.load(open(sys.argv[2])) else 1)' "$TMPD/contract-now.json" "$CONTRACT"; then
     echo "PASS synced Stack A contract equals ok-lab-mgmt's current output"
   else echo "FAIL synced Stack A contract is stale: run 'bin/lab workload $LAB sync' and plan again"; fi
 }
 
 # ---- commands ------------------------------------------------------------------------------------------------------
-cmd_init() {
-  reject_args "$@"; check_tofu; private_dir
-  local b; b=$(bound_address)
-  [ -z "$b" ] || [ "$b" = "$STATE_ADDRESS" ] || stop "data dir $DATA_DIR is bound to $b; refusing to rebind it to $ID"
-  if [ "$BACKEND" = local ]; then
-    mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"
-    tofu_run init -input=false -lock-timeout=60s -backend-config="path=$STATE_PATH"
-    [ "$(bound_address)" = "$STATE_ADDRESS" ] || stop "after init, $DATA_DIR is not bound to $STATE_ADDRESS"
-    check_initialised
-    echo "$ID -> $STATE_ADDRESS"
-    return
+check_init_binding() {
+  check_private "$OK_LAB_HOME" "$PDIR" "$DATA_DIR" "$DATA_DIR/terraform.tfstate" "$DATA_DIR/environment"
+  [ ! -e "$DATA_DIR/environment" ] || stop "a non-default workspace is selected in $DATA_DIR"
+  if [ -e "$DATA_DIR/terraform.tfstate" ]; then
+    state_tool bound "$BACKEND_CONFIG" "$DATA_DIR/terraform.tfstate" ||
+      stop "refusing to rebind or migrate initialized state"
+    [ "$BACKEND" != local ] || [ -d "$STATE_DIR" ] || stop "local state directory is missing; restore it first"
+  elif [ -e "$STATE_PATH" ] || [ -L "$STATE_PATH" ] || [ -e "$DATA_DIR/environment" ] || [ -L "$DATA_DIR/environment" ]; then
+    stop "state or workspace exists without initialized backend metadata; recover it first"
   fi
-  [ -n "${OK_LAB_GITLAB_USER:-}" ] || stop "OK_LAB_GITLAB_USER is not set (GitLab user name for the state backend)"
-  # Non-secret backend settings as -backend-config: OpenTofu persists them in the data dir and in every saved plan.
-  tofu_run init -input=false -lock-timeout=60s -backend-config="address=$STATE_ADDRESS" \
-    -backend-config="lock_address=$STATE_ADDRESS/lock" -backend-config="unlock_address=$STATE_ADDRESS/lock" \
-    -backend-config=lock_method=POST -backend-config=unlock_method=DELETE -backend-config=retry_wait_min=5 \
-    -backend-config=skip_cert_verification=false -backend-config="username=$OK_LAB_GITLAB_USER"
-  [ "$(bound_address)" = "$STATE_ADDRESS" ] || stop "after init, $DATA_DIR is not bound to $STATE_ADDRESS"
+}
+cmd_init() {
+  reject_args "$@"; check_tofu
+  check_init_binding
+  state_auth "$STATE_ROLE" || stop "state authorization failed"
+  state_auth LOCK || stop "remote coordination authorization failed"
+  private_dir
+  state_tool deployment "$STATE_PROFILE" "$OK_LAB_HOME" init || exit 1
+  lock_acquire init
+  check_init_binding
+  if [ "$BACKEND" = local ]; then
+    check_private "$STATE_DIR"
+    mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"
+  fi
+  local options=() item
+  state_tool options "$BACKEND_CONFIG" > "$TMPD/backend-options" || exit 1
+  while IFS= read -r item; do options+=("-backend-config=$item"); done < "$TMPD/backend-options"
+  tofu_run init -input=false -lock-timeout=60s "${options[@]}"
   check_initialised
   echo "$ID -> $STATE_ADDRESS"
 }
 
 cmd_sync() {   # workload: copy Stack A's contract into this lab's private inputs
   [ "$STACK" = workload ] || usage
-  check_tofu; private_dir; tmpdir
-  fetch_contract "$TMPD/contract.json" || stop "could not read management_contract from ok-lab-mgmt (is Stack A applied and initialised?)"
+  check_tofu; check_initialised; private_dir; tmpdir
+  lock_acquire sync
+  fetch_contract > "$TMPD/contract.json" || stop "could not read management_contract from ok-lab-mgmt (is Stack A applied and initialised?)"
   python3 - "$TMPD/contract.json" "$CONTRACT" "$CONTRACT_VARS" <<'EOF'
 import json, sys
 src, contract_f, vars_f = sys.argv[1:]
@@ -544,32 +440,18 @@ EOF
   chmod 600 "$CONTRACT" "$CONTRACT_VARS"
 }
 
-# Stack B's GitLab identity must not be able to write Stack A's state (H2). Read-only GitLab API call.
 cmd_access_check() {
   [ "$STACK" = workload ] || usage
-  local code level tok
   if [ "$BACKEND" = local ]; then
-    echo "PASS Stack B uses local state ($STATE_PATH) and has no GitLab identity of its own: it holds no credential for Stack A's state (Stack A's contract and lock are only read)"
-    return 0
+    echo "PASS Stack B uses separate local state under the workspace owner"
+  else
+    if state_auth WORKLOAD && state_auth MGMT_READER; then
+      echo "PASS workload writer and management reader have separate state permissions"
+    else
+      echo "FAIL backend did not prove workload writer and management reader separation"
+      return 1
+    fi
   fi
-  tmpdir; tok=$(gitlab_token) || exit 1
-  printf 'PRIVATE-TOKEN: %s\n' "$tok" > "$TMPD/gl"; unset tok
-  code=$(curl -q -sS --max-time 30 -H @"$TMPD/gl" -o "$TMPD/p.json" -w '%{http_code}' \
-    "$GITLAB_URL/api/v4/projects/$(urlenc "$GITLAB_PROJECT_MGMT")" 2>/dev/null) || code=000
-  rm -f "$TMPD/gl"
-  case "$code" in
-    404|403) echo "PASS Stack B identity cannot see project $GITLAB_PROJECT_MGMT (HTTP $code)"; return 0 ;;
-    200) level=$(python3 -c 'import json, sys
-p = json.load(open(sys.argv[1])).get("permissions")
-lv = [(p.get(k) or {}).get("access_level") for k in ("project_access", "group_access")] if isinstance(p, dict) else []
-lv = [l for l in lv if isinstance(l, int)]
-print(max(lv) if lv else "unknown")' "$TMPD/p.json") ;;
-    *) echo "FAIL access check of $GITLAB_PROJECT_MGMT returned HTTP $code"; return 1 ;;
-  esac
-  [ "$GITLAB_PROJECT_MGMT" != "$GITLAB_PROJECT_WORKLOAD" ] || { echo "FAIL Stack A and Stack B share GitLab project $GITLAB_PROJECT_MGMT"; return 1; }
-  [ "$level" != unknown ] || { echo "FAIL access level of Stack B on $GITLAB_PROJECT_MGMT cannot be determined (no permissions in the response)"; return 1; }
-  if [ "$level" -lt 40 ]; then echo "PASS Stack B identity has access level $level (< Maintainer) on $GITLAB_PROJECT_MGMT: no state writes"; return 0; fi
-  echo "FAIL Stack B identity has access level $level (>= Maintainer) on $GITLAB_PROJECT_MGMT: it could write Stack A's state"; return 1
 }
 
 plan_args() {   # plan_args MODE OPT INPUT_FILE...
@@ -606,15 +488,14 @@ cmd_plan() {   # cmd_plan apply|destroy [allow-replace|unprotect]
   fi
   plan_args "$mode" "$opt" "${copies[@]}"
   # The plan is written to, checked from and hashed in the private temp dir; evidence gets a copy of exactly that file.
-  local leak=0
   rc=0; tofu_run --scw plan -input=false -lock-timeout=60s -no-color "${PLAN_ARGS[@]}" -out="$TMPD/plan.tfplan" > "$out/plan.txt" 2>&1 || rc=$?
-  if redact "$out/plan.txt"; then leak=1; echo "WARNING: the plan output contained a credential in use; it was redacted" >&2; fi
   tail -n 20 "$out/plan.txt" | sed 's/^/  /'
   [ "$rc" = 0 ] && [ -s "$TMPD/plan.tfplan" ] || stop "tofu plan failed (exit $rc), see $out/plan.txt (redacted); nothing was changed"
+  state_tool plan-secrets "$SECRET_PATTERNS" "$TMPD/plan.tfplan" || exit 1
   tofu_run show -json -no-color "$TMPD/plan.tfplan" > "$out/plan.json" || stop "tofu show -json failed"
   scope_args "$mode" "$opt"
   run_scope "$out/plan.json" "$TMPD/scope.txt"; cat "$TMPD/scope.txt" >> "$out/scope.txt"
-  python3 "$ROOT/lib/planfile.py" --address "$STATE_ADDRESS" "$TMPD/plan.tfplan" >> "$out/scope.txt" 2>&1 ||
+  python3 "$ROOT/lib/planfile.py" --config "$BACKEND_CONFIG" "$TMPD/plan.tfplan" >> "$out/scope.txt" 2>&1 ||
     grep -q '^FAIL' "$out/scope.txt" || echo "FAIL plan backend identity could not be checked" >> "$out/scope.txt"
   install -m 600 "$TMPD/plan.tfplan" "$out/plan.tfplan"
   if [ "$STACK" = mgmt ] && [ "$mode" = destroy ]; then
@@ -632,7 +513,10 @@ cmd_plan() {   # cmd_plan apply|destroy [allow-replace|unprotect]
       echo "FAIL Stack B resources remain or could not be checked: destroy every workload lab first" >> "$out/scope.txt"
     else echo "PASS no Stack B resources remain in the Private Network or project" >> "$out/scope.txt"; fi
   fi
-  if [ "$leak" = 1 ] || ! secret_free "$out"; then echo "FAIL a credential in use appeared in the plan output or evidence (redacted/deleted); investigate before planning again" >> "$out/scope.txt"; fi
+  if ! secret_free "$out"; then
+    rm -rf -- "$out"
+    stop "plan evidence failed credential isolation; evidence discarded"
+  fi
   n_fail=$(grep -c '^FAIL' "$out/scope.txt" || true)
   echo "== scope check: $(grep -c '^PASS' "$out/scope.txt" || true) passed, $n_fail failed (details: $out/scope.txt)"
   grep -E '^(FAIL|CHANGE|COUNTS)' "$out/scope.txt" | sed 's/^/  /'
@@ -640,7 +524,7 @@ cmd_plan() {   # cmd_plan apply|destroy [allow-replace|unprotect]
     echo "OK_LAB_APPROVAL_MANIFEST=1"
     { [ "$n_fail" = 0 ] && echo "PLAN=READY_FOR_APPROVAL"; } || echo "PLAN=NOT_READY"
     echo "IDENTITY=$ID"; echo "STACK=$STACK"; echo "LAB=$LAB"; echo "MODE=$mode"; echo "OPTION=$opt"
-    echo "STATE_ADDRESS=$STATE_ADDRESS"; echo "PROJECT=$PROJECT"; echo "TOFU_VERSION=$TOFU_VERSION"
+    echo "STATE_ADDRESS=$STATE_ADDRESS"; echo "BACKEND_PROFILE_SHA256=$(sha "$STATE_PROFILE")"; echo "PROJECT=$PROJECT"; echo "TOFU_VERSION=$TOFU_VERSION"
     echo "PLAN_SHA256=$(sha "$TMPD/plan.tfplan")"; echo "PLAN_JSON_SHA256=$(sha "$out/plan.json")"
     echo "INPUTS_SHA256=$(inputs_sha "${copies[@]}")"; echo "CONFIG_SHA256=$(config_sha)"
     echo "PLAN_TXT_SHA256=$(sha "$out/plan.txt")"; echo "SCOPE_SHA256=$(sha "$out/scope.txt")"
@@ -657,6 +541,7 @@ cmd_plan() {   # cmd_plan apply|destroy [allow-replace|unprotect]
 }
 
 cmd_apply() {
+  check_recovery
   local plandir="" approve="" mode opt word ans rc
   while [ $# -gt 0 ]; do
     case "$1" in --plan) plandir=${2:?}; shift ;; --approve) approve=${2:?}; shift ;; *) stop "unknown argument $1" ;; esac; shift
@@ -677,11 +562,12 @@ cmd_apply() {
   [ "$(field OK_LAB_APPROVAL_MANIFEST)" = 1 ] && [ "$(field PLAN)" = READY_FOR_APPROVAL ] || stop "manifest is not READY_FOR_APPROVAL"
   [ "$(field IDENTITY)" = "$ID" ] && [ "$(field STATE_ADDRESS)" = "$STATE_ADDRESS" ] ||
     stop "the plan was made for $(field IDENTITY) ($(field STATE_ADDRESS)), not for $ID"
+  [ "$(field BACKEND_PROFILE_SHA256)" = "$(sha "$STATE_PROFILE")" ] || stop "backend profile changed; create a new plan"
   check_tofu; check_initialised; read_project
   [ "$(field PLAN_SHA256)" = "$(sha "$plan")" ] || stop "plan bytes differ from the approved manifest"
   [ "$(field PLAN_TXT_SHA256)" = "$(sha "$TMPD/plan.txt")" ] && [ "$(field SCOPE_SHA256)" = "$(sha "$TMPD/scope-approved.txt")" ] ||
     stop "the reviewed plan.txt / scope.txt differ from the approved manifest"
-  python3 "$ROOT/lib/planfile.py" --address "$STATE_ADDRESS" "$plan" > "$TMPD/identity.txt" 2>&1 ||
+  python3 "$ROOT/lib/planfile.py" --config "$BACKEND_CONFIG" "$plan" > "$TMPD/identity.txt" 2>&1 ||
     { grep '^FAIL' "$TMPD/identity.txt" || true; stop "the saved plan's backend is not $ID ($STATE_ADDRESS)"; }
   local copies=()
   for f in "$TMPD"/inputs/*; do copies+=("$f"); done
@@ -704,15 +590,18 @@ cmd_apply() {
 
   # After the confirmation, under the shared change lock (H5): fresh plan (drift), contract, inventory.
   lock_acquire "apply-$mode"
+  check_initialised
   plan_args "$mode" "$opt" "${copies[@]}"
   rc=0; tofu_run --scw plan -input=false -lock-timeout=60s -no-color "${PLAN_ARGS[@]}" -out="$TMPD/fresh.tfplan" > "$TMPD/fresh.txt" 2>&1 || rc=$?
-  if redact "$TMPD/fresh.txt"; then echo "WARNING: the fresh plan output contained a credential in use; it was redacted" >&2; fi
   [ "$rc" = 0 ] || { tail -5 "$TMPD/fresh.txt"; stop "fresh plan failed (exit $rc); nothing was changed"; }
+  state_tool plan-secrets "$SECRET_PATTERNS" "$TMPD/fresh.tfplan" || exit 1
+  python3 "$ROOT/lib/planfile.py" --config "$BACKEND_CONFIG" "$TMPD/fresh.tfplan" > "$TMPD/fresh-backend.txt" ||
+    stop "fresh plan has a different backend; nothing was changed"
   tofu_run show -json -no-color "$TMPD/fresh.tfplan" > "$TMPD/fresh.json" || stop "tofu show -json (fresh) failed"
   python3 "$ROOT/lib/replan.py" "$TMPD/plan.json" "$TMPD/fresh.json" > "$TMPD/replan.txt" 2>&1 ||
     { cat "$TMPD/replan.txt"; stop "infrastructure or state changed since the approval: make and approve a new plan"; }
   if [ "$STACK" = workload ]; then
-    cmd_access_check > "$TMPD/access.txt" 2>&1 || { cat "$TMPD/access.txt"; stop "Stack B identity could write Stack A (access-check)"; }
+    cmd_access_check > "$TMPD/access.txt" 2>&1 || { cat "$TMPD/access.txt"; stop "workload writer and management reader authorization failed"; }
     contract_current > "$TMPD/contract-check.txt"
     if grep -q '^FAIL' "$TMPD/contract-check.txt"; then cat "$TMPD/contract-check.txt"; stop "Stack A contract changed since the plan"; fi
     if [ "$mode" = apply ]; then
@@ -750,12 +639,28 @@ EOF
     snap=$STATE_DIR/backups/$(date -u +%Y%m%dT%H%M%SZ)-before-$mode-$$.tfstate
     install -m 600 "$STATE_PATH" "$snap" || stop "could not back up $STATE_PATH; nothing was changed"
   fi
+  if [ "$BACKEND" = http ]; then
+    # Arm before invoking OpenTofu. Even a killed wrapper leaves the workspace
+    # and shared lease in place, including partially written recovery state.
+    state_tool recovery-start "$RECOVERY_DIR" "$LOCK_BODY" "$BACKEND_CONFIG" || exit 1
+    RECOVERY_ARMED=1
+  fi
   # Marker before the apply (M8): even a hard interruption leaves the plan consumed and the attempt recorded.
   { echo "MANIFEST_SHA256=$approve"; echo "UTC=$(date -u +%Y%m%dT%H%M%SZ)"; echo "STATE_BACKUP=$snap"; } > "$plandir/APPLY-STARTED.txt"
   PLANDIR_ACTIVE=$plandir
   rc=0; tofu_run --scw apply -input=false -lock-timeout=60s -no-color "$plan" > "$plandir/apply.txt" 2>&1 || rc=$?
   PLANDIR_ACTIVE=""
-  if redact "$plandir/apply.txt"; then echo "WARNING: the apply output contained a credential in use; it was redacted" >&2; fi
+  if [ "$BACKEND" = http ]; then
+    if [ "$rc" = 0 ]; then
+      state_tool recovery-complete "$RECOVERY_DIR" || rc=1
+      if [ "$rc" = 0 ]; then RECOVERY_ARMED=0; fi
+    fi
+    if [ "$rc" != 0 ]; then
+      printf 'APPLY_EXIT=%s\n' "$rc" > "$plandir/APPLY-RESULT.txt"
+      echo "STOP: remote apply exit $rc; deployment lease retained for state reconciliation; see docs/state-backends.md" >&2
+      exit "$rc"
+    fi
+  fi
   tail -n 15 "$plandir/apply.txt" | sed 's/^/  /'
   local left; left=$(tofu_run state list 2>/dev/null || echo "state-list-failed")
   { echo "APPLY_EXIT=$rc"; echo "STATE_LIST_AFTER=$(printf '%s' "$left" | tr '\n' ' ')"; echo "UTC=$(date -u +%Y%m%dT%H%M%SZ)"; } > "$plandir/APPLY-RESULT.txt"
@@ -786,6 +691,7 @@ cmd_force_unlock() {   # M8: release a stuck state lock after a crash, deliberat
   check_tofu; check_initialised
   printf 'Type exactly "UNLOCK %s %s" to continue: ' "$ID" "$id"; read -r ans || true
   [ "$ans" = "UNLOCK $ID $id" ] || stop "not confirmed"
+  lock_acquire recovery
   tofu_run force-unlock -force "$id"
 }
 
@@ -804,14 +710,16 @@ cmd_wg_keygen() {
 [ $# -ge 1 ] || usage
 check_endpoints
 case "$1" in
-  mgmt) shift; set_identity mgmt ;;
-  workload) [ $# -ge 2 ] || usage; set_identity workload "$2"; shift 2 ;;
+  mgmt) shift; load_state_profile; set_identity mgmt ;;
+  workload) [ $# -ge 2 ] || usage; load_state_profile; set_identity workload "$2"; shift 2 ;;
   wg-keygen) cmd_wg_keygen; exit 0 ;;
   -h|--help|help) usage ;;
   *) usage ;;
 esac
 [ $# -ge 1 ] || usage
 CMD=$1; shift
+prepare_secret_patterns
+secret_free "$STATE_PROFILE" || stop "backend profile contains a credential in use"
 case "$CMD" in
   init) cmd_init "$@" ;;
   validate) check_tofu; check_initialised; tofu_run validate -no-color ;;
