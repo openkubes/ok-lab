@@ -238,6 +238,22 @@ day0_linked_reset <<< Okay; rc=$?
   ok "linked Day-0 reset rechecks the completed run without destructive writes" || { ko "linked reset idempotency"; cat "$T/o"; }
 
 scenario; day0_workspace; native_checkpoint subset; rm "$SNAP" "$SNAP.sha256"
+python3 - "$FAKE" <<'PYOUTSCOPE'
+import runpy, sys
+fake = runpy.run_path(sys.argv[1])
+state = fake["load"]()
+for obj in state["artifacts"]:
+    if obj["kind"] == "ByoMachineTemplate":
+        obj["spec"]["template"]["spec"]["selector"] = {}
+fake["save"](state)
+PYOUTSCOPE
+printf 'Okay\nOkay\n' | day0_make native-reset; rc=$?
+[ "$rc" != 0 ] && grep -q 'out-of-cohort reset template' "$T/o" &&
+  [ "$(writes)" = 0 ] && [ "$(calls 'delete --raw')" = 0 ] &&
+  ok "Day-0 reset rejects unclaimed out-of-cohort eligibility before any write" ||
+  { ko "Day-0 reset full selector snapshot"; cat "$T/o"; }
+
+scenario; day0_workspace; native_checkpoint subset; rm "$SNAP" "$SNAP.sha256"
 spare=$(st hosts.ha1-w-2)
 printf 'Okay\nOkay\nOkay\n' | day0_make hard-reset; rc=$?
 [ "$rc" = 0 ] && [ "$(rphase)" = released ] && [ "$(st hosts.ha1-w-2)" = "$spare" ] &&

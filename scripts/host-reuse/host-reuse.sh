@@ -973,6 +973,7 @@ sys.exit(not (re.fullmatch(r"[0-9a-f-]{36}", m.get("uid", "")) and not m.get("de
 	[ "$phase" != opened ] || echo "An interrupted reset of this Cluster is recorded: its steps are repeated (they are idempotent)."
 	confirm "RESET $LAB"
 	day0_reset_scope > /dev/null
+	if [ -n "$DAY0_RESET_SCOPE" ]; then objects; fi
 	if [ "$phase" != opened ]; then
 		placement=$(judge reset-placement "$TMPD/objects.json" "$RSTATE" "$LAB" record) ||
 			stop "cannot record native placement for recovery"

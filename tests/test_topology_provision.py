@@ -50,6 +50,32 @@ def conditions(*names):
 
 
 class TopologyProvision(unittest.TestCase):
+    def test_out_of_cohort_selector_is_rejected_before_projection(self):
+        kept = obj("ByoHost", "selected")
+        spare = obj("ByoHost", "spare")
+        spare["metadata"]["labels"] = {"role": "worker"}
+        template = obj("ByoMachineTemplate", "template")
+        expected = {"selected": "selected"}
+        contract = {"placementSubset": True, "hostUIDs": expected,
+                    "namespace": NS, "cluster": NAME, "placementClusterUID": "original"}
+        for selector in (None, {}, {"matchLabels": {"role": "worker"}},
+                         {"matchExpressions": [{"key": "role", "operator": "In", "values": ["worker"]}]},
+                         {"matchExpressions": [{"key": "other", "operator": "DoesNotExist"}]}):
+            with self.subTest(selector=selector):
+                template["spec"] = {"template": {"spec": {"selector": selector}}}
+                document = self.save("objects", {"items": [kept, spare, template]})
+                with patch.dict(judge["cmd_day0_lifecycle_objects"].__globals__, {
+                        "day0_contract": lambda _: (contract, None)}):
+                    with self.assertRaisesRegex(ValueError, "out-of-cohort"):
+                        judge["cmd_day0_lifecycle_objects"]("scope", document, "reset")
+        template["spec"] = {"template": {"spec": {"selector": {
+            "matchExpressions": [{"key": "role", "operator": "In", "values": ["control-plane"]}]}}}}
+        document = self.save("objects", {"items": [kept, spare, template]})
+        with patch.dict(judge["cmd_day0_lifecycle_objects"].__globals__, {
+                "day0_contract": lambda _: (contract, None)}), contextlib.redirect_stdout(io.StringIO()) as out:
+            judge["cmd_day0_lifecycle_objects"]("scope", document, "reset")
+        self.assertEqual(json.loads(out.getvalue())["items"], [kept, template])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

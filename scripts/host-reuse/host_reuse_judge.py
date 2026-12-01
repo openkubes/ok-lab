@@ -81,10 +81,33 @@ class Checks:
 
 
 def selects(template, host):
-    s = template["spec"]["template"]["spec"].get("selector")
-    if not s or s.get("matchExpressions"):
-        return True   # no selector takes every host; expressions are not evaluated here
-    return all(labels(host).get(a) == b for a, b in (s.get("matchLabels") or {}).items())
+    selector = template["spec"]["template"]["spec"].get("selector")
+    if selector is None:
+        return True
+    if not isinstance(selector, dict) or set(selector) - {"matchLabels", "matchExpressions"}:
+        raise ValueError("invalid BYOH template selector")
+    match_labels = selector.get("matchLabels", {})
+    expressions = selector.get("matchExpressions", [])
+    if (not isinstance(match_labels, dict) or any(not isinstance(value, str) for value in match_labels.values())
+            or not isinstance(expressions, list)):
+        raise ValueError("invalid BYOH template selector")
+    host_labels = labels(host)
+    match = all(host_labels.get(key) == value for key, value in match_labels.items())
+    for expression in expressions:
+        if not isinstance(expression, dict) or set(expression) - {"key", "operator", "values"}:
+            raise ValueError("invalid BYOH template selector expression")
+        key, operator, values = (expression.get("key"), expression.get("operator"), expression.get("values", []))
+        if (not isinstance(key, str) or not key or not isinstance(values, list)
+                or any(not isinstance(value, str) for value in values)):
+            raise ValueError("invalid BYOH template selector expression")
+        if operator in ("In", "NotIn") and values:
+            contains = key in host_labels and host_labels[key] in values
+            match = match and (contains if operator == "In" else not contains)
+        elif operator in ("Exists", "DoesNotExist") and not values:
+            match = match and ((key in host_labels) == (operator == "Exists"))
+        else:
+            raise ValueError("invalid BYOH template selector operator or values")
+    return match
 
 
 def cmd_inventory(path):
@@ -804,6 +827,16 @@ def scoped_byohosts(document, expected, namespace, *, attached_only=False):
     return {**document, "items": keep}
 
 
+def validate_reset_selectors(document, expected, namespace):
+    items = [obj for obj in document["items"] if md(obj).get("namespace") == namespace]
+    templates = [obj for obj in items if obj["kind"] == "ByoMachineTemplate"]
+    for host in items:
+        if host["kind"] == "ByoHost" and md(host)["name"] not in expected:
+            for template in templates:
+                if selects(template, host):
+                    raise ValueError(f"{md(host)['name']}: matches out-of-cohort reset template {md(template)['name']}")
+
+
 def cmd_day0_lifecycle_objects(contract_file, objects_file, mode):
     scope, _ = day0_contract(contract_file)
     document = load(objects_file)
@@ -813,6 +846,8 @@ def cmd_day0_lifecycle_objects(contract_file, objects_file, mode):
         if clusters and (len(clusters) != 1 or clusters[0]["name"] != scope["cluster"]
                          or clusters[0]["uid"] != scope["placementClusterUID"]):
             raise ValueError("live workload Cluster differs from the recorded placement generation")
+        if mode == "reset":
+            validate_reset_selectors(document, scope["hostUIDs"], scope["namespace"])
         document = scoped_byohosts(document, scope["hostUIDs"], scope["namespace"], attached_only=mode == "upgrade")
     print(json.dumps(document))
 
@@ -822,7 +857,9 @@ def cmd_handoff_objects(state_file, objects_file, namespace):
     if state["native"]["namespaceUID"] == "":
         raise ValueError("handoff lacks its original namespace identity")
     expected = {name: info["uid"] for name, info in state["hosts"].items()}
-    print(json.dumps(scoped_byohosts(load(objects_file), expected, namespace)))
+    document = load(objects_file)
+    validate_reset_selectors(document, expected, namespace)
+    print(json.dumps(scoped_byohosts(document, expected, namespace)))
 
 
 def cmd_day0_reset_scope(contract_file, config_file, namespaces_file, objects_file, lab, operation, host):
