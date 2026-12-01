@@ -586,6 +586,68 @@ echo "UPGRADE-CLOSE ha1" | up close; rc=$?
 [ "$rc" = 1 ] && [ "$(sv stage)" != closed ] && grep -q 'original-absent may list secrets' "$T/o" &&
   ok "upgrade closure audits the original identity even when absent from the live fleet" ||
   { ko "upgrade closure original identity"; tail -25 "$T/o"; }
+# Drift after version change must stop forward writes, including the legacy
+# helper's post-confirmation write, even for an original host no longer live.
+secret_continuation() {
+  local phase=$1 next rc before recovery_stage change
+  if [ "$phase" = kcp ]; then
+    started && host ha1-cp-1 || { ko "KCP continuation setup"; return; }
+    next=ha1-cp-2; recovery_stage=kcp-granted
+  else
+    cps_done && echo "UPGRADE-WORKERS ha1 $V" | up start K8S_VERSION=$V &&
+      host ha1-w-1 || { ko "MD continuation setup"; return; }
+    next=ha1-w-2; recovery_stage=md-granted
+  fi
+  ss preview=original-absent
+  before=$(writes)
+  for change in 'secret_allowed:get secret' 'secret_broad:list secrets' 'secret_watch:watch secrets' 'sar_api_error:authorization API unavailable' 'sar_forbidden:Forbidden'; do
+    local knob=${change%%:*} expected=${change#*:} value='["original-absent"]'
+    if [[ "$knob" == sar_* ]]; then value=true; fi
+    setk "knobs.$knob" "$value"
+    host "$next"; rc=$?
+    [ "$rc" = 1 ] && [ "$(writes)" = "$before" ] &&
+      grep -q "host Secret access:.*$expected" "$T/o" &&
+      ok "$phase: $knob stops subsequent host release with zero writes" || ko "$phase: host release $knob"
+    if [[ "$knob" == sar_* ]]; then value=false; else value='[]'; fi
+    setk "knobs.$knob" "$value"
+  done
+  setk knobs.approval_secret_drift '{"secret_watch":["original-absent"]}'
+  host "$next"; rc=$?
+  [ "$rc" = 1 ] && [ "$(writes)" = "$before" ] &&
+    grep -q 'original-absent may watch secrets' "$T/o" &&
+    ok "$phase: drift during confirmation stops the legacy approval write" || ko "$phase: late host drift"
+  setk knobs.approval_secret_drift '{}'
+  ss "stage=$recovery_stage"
+  echo "UPGRADE-RECOVER ha1 $V" | up start K8S_VERSION=$V; rc=$?
+  [ "$rc" = 1 ] && [ "$(writes)" = "$before" ] && [ "$(sv stage)" = "$recovery_stage" ] &&
+    grep -q 'host Secret access:.*original-absent may watch secrets' "$T/o" &&
+    ok "$phase: observed-patch recovery stops before continuing on permission drift" || ko "$phase: observed-patch drift"
+  ss "stage=$phase-patched"
+  expire
+  echo "UPGRADE-RENEW ha1 $V" | up start K8S_VERSION=$V; rc=$?
+  [ "$rc" = 1 ] && [ "$(writes)" = "$before" ] &&
+    grep -q 'host Secret access:.*original-absent may watch secrets' "$T/o" &&
+    ok "$phase: manual grant renewal stops on permission drift with zero writes" || ko "$phase: renewal drift"
+  setk knobs.secret_watch '[]'
+  setk knobs.grant_secret_drift '{"sar_forbidden":true}'
+  echo "UPGRADE-RENEW ha1 $V" | up start K8S_VERSION=$V; rc=$?
+  [ "$rc" = 1 ] && [ "$(writes)" = "$before" ] &&
+    grep -q 'host Secret access:.*Forbidden' "$T/o" &&
+    ok "$phase: drift after grant dry run blocks real issuance" || ko "$phase: late grant drift"
+}
+secret_continuation kcp
+secret_continuation md
+scenario
+echo "UPGRADE-PREPARE ha1 $V" | up prepare K8S_VERSION=$V
+setk knobs.secret_watch '["ha1-cp-1"]'
+echo "UPGRADE-CLOSE ha1" | up close; a=$?
+if grep -q 'ha1-cp-1 may watch secrets' "$T/o" && [ -z "$(st drainer)$(st sa)$(st netns)" ]; then b=0; else b=1; fi
+setk knobs.secret_watch '[]'
+echo "UPGRADE-CLOSE ha1" | up close; rc=$?
+[ "$a:$b:$rc" = 1:0:0 ] && [ "$(sv outcome)" = abandoned-before-any-version-change ] &&
+  [ "$(st kcp.version):$(st md.version)" = 'v1.36.6:v1.36.6' ] &&
+  ok "Secret drift allows revocation and cleanup, then closure after remediation" || ko "Secret drift closure cleanup"
+
 scenario; echo "UPGRADE-PREPARE ha1 $V" | up prepare K8S_VERSION=$V; echo "UPGRADE-CLOSE ha1" | up close; rc=$?
 [ $rc = 0 ] && [ -z "$(st drainer)$(st sa)$(st netns)" ] && [ "$(sv outcome)" = abandoned-before-any-version-change ] && ok "M2: an abandoned preparation is cleaned up by 'make upgrade-close'" || ko "M2 prepared cleanup"
 started; setk knobs.outcome '{"ha1-cp-1": "stale"}'; host ha1-cp-1; a=$?

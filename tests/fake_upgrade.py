@@ -353,9 +353,12 @@ def kubectl(args):
             fail("wrong certificate groups")
         if s["knobs"].get("sar_forbidden"):
             fail("Forbidden: cannot create SubjectAccessReview")
+        if s["knobs"].get("sar_api_error"):
+            fail("InternalError: authorization API unavailable")
         review["status"] = {"allowed": (
             (attrs["verb"] == "get" and bool(attrs.get("name")) and subject in s["knobs"].get("secret_allowed", []))
-            or (attrs["verb"] in ("list", "watch") and subject in s["knobs"].get("secret_broad", [])))}
+            or (attrs["verb"] in ("list", "watch") and subject in s["knobs"].get("secret_broad", []))
+            or (attrs["verb"] == "watch" and subject in s["knobs"].get("secret_watch", [])))}
         if s["knobs"].get("sar_incomplete"):
             del review["status"]["allowed"]
         return print(json.dumps(review))
@@ -545,6 +548,9 @@ def kubectl(args):
             fail("denied the request: a grant is created without a claim")
         if any(x["name"] == g["metadata"]["name"] for x in s["grants"]):
             fail("Error from server (AlreadyExists)")
+        if dry and s["knobs"].get("grant_secret_drift"):
+            s["knobs"].update(s["knobs"]["grant_secret_drift"])
+            save(s)
         if not dry:
             data = dict(g["data"])
             if s["knobs"].get("grant_altered"):
@@ -791,6 +797,9 @@ def tool(name, args):
                 save(s)
             if s["knobs"].get("approval_rv_after_helper_read"):
                 h["rv"] += 1
+                save(s)
+            if s["knobs"].get("approval_secret_drift"):
+                s["knobs"].update(s["knobs"]["approval_secret_drift"])
                 save(s)
             # The pinned shell helper dispatches this call after its own health
             # checks and confirmation. Run it in Bash to exercise the adapter.

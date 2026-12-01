@@ -558,18 +558,35 @@ host_access() {   # still audit all managed Roles, including unallocated hosts
 # Upgrade grants authorize controller transitions, not host reads of Secrets.
 # Use the same denial contract as provisioning and retirement, including hosts
 # that were in the sealed enrollment but no longer appear in live snapshots.
-secret_denial() {
-	local audited=$P_SEQ original live
+sealed_audit_hosts() {
+	local audited=$P_SEQ original
 	original=$(sget preview) || return 1
 	[ -z "$original" ] || audited+=",$original"
 	if [ -n "${OKC_DAY0_SCOPE:-}" ]; then
 		original=$(backup_judge day0-audit-hosts "$OKC_DAY0_SCOPE") || return 1
 		audited+=",$original"
 	fi
-	k -n "$LAB" get "byohosts.$INFRA" -o json > "$TMPD/upgrade-audit-hosts.json" || return 1
-	live=$(backup_judge host-names "$TMPD/upgrade-audit-hosts.json" "$LAB") || return 1
-	OK_LAB_KUBECTL="$KUBECTL" "${OKC_PYTHON:-python3}" -I "$ROOT/lib/byoh_grants.py" verify-secret-denials \
-		--kubeconfig "$KC" --context "$KCTX" --namespace "$LAB" --cluster "$LAB" --hosts "$audited,${live// /,}" 2>&1
+	printf '%s\n' "$audited"
+}
+
+# Also called in the pinned legacy helper's child shell at the actual approval write.
+secret_denial_live() {
+	local audited=$1 cli=$2 kc=$3 ctx=$4 ns=$5 resource=$6 dir=$7 judge=$8 py=$9 audit=${10} live
+	"$cli" --kubeconfig "$kc" --context "$ctx" --request-timeout=30s -n "$ns" get "$resource" -o json \
+		> "$dir/upgrade-audit-hosts.json" || return 1
+	live=$(python3 -I "$judge" host-names "$dir/upgrade-audit-hosts.json" "$ns") || return 1
+	OK_LAB_KUBECTL="$cli" "$py" -I "$audit" verify-secret-denials \
+		--kubeconfig "$kc" --context "$ctx" --namespace "$ns" --cluster "$ns" --hosts "$audited,${live// /,}"
+}
+secret_denial() {
+	local audited
+	audited=$(sealed_audit_hosts) || return 1
+	secret_denial_live "$audited" "$KUBECTL" "$KC" "$KCTX" "$LAB" "byohosts.$INFRA" "$TMPD" "$HRJUDGE" \
+		"${OKC_PYTHON:-python3}" "$ROOT/lib/byoh_grants.py" 2>&1
+}
+require_secret_denial() {
+	local out
+	out=$(secret_denial) || stop "host Secret access: $out"
 }
 
 components() {   # the guard and the extension run exactly the images of the pinned locks
@@ -1083,8 +1100,10 @@ grant_automatic() {
 	status=$(grant_intent_status "$dir" "$short") || stop "original grant cannot be reconciled"
 	if [ "$status" = absent ]; then
 		[ -z "$(jget "$TMPD/grants.json" usable)" ] || stop "another usable grant exists"
+		require_secret_denial
 		as_identity "$APPROVER"
 		ka "$APPROVER" create --dry-run=server -f "$record" || stop "original grant dry run failed"
+		require_secret_denial
 		raw_current
 		[ "$(grant_intent_status "$dir" "$short")" = absent ] || stop "original grant intent is no longer usable"
 		ka "$APPROVER" create -f "$record" || echo "grant create response uncertain; verifying original intent"
@@ -1106,9 +1125,11 @@ grant_automatic() {
 			sset "${short}ClaimIntentSHA=$(sha "$dir/claim.json")"
 		fi
 		[ "$(grant_intent_status "$dir" "$short")" = unclaimed ] || stop "original claim cannot be replayed"
+		require_secret_denial
 		as_identity "$INITIATOR"
 		ka "$INITIATOR" -n "$LAB" patch configmap "$gname" --type merge --dry-run=server --patch-file "$dir/claim.json" ||
 			stop "original claim dry run failed"
+		require_secret_denial
 		raw_current
 		[ "$(grant_intent_status "$dir" "$short")" = unclaimed ] || stop "original claim intent is no longer usable"
 		ka "$INITIATOR" -n "$LAB" patch configmap "$gname" --type merge --patch-file "$dir/claim.json" ||
@@ -1126,6 +1147,7 @@ grant_automatic() {
 grant() {   # KIND NAME UID SHORT
 	local kind=$1 name=$2 uid=$3 short=$4 gname claimed rv not_after claim dir mine
 	grants_of "$kind" "$name" "$uid" "$FROM" || stop "upgrade grants: $(cat "$TMPD/jerr")"
+	require_secret_denial
 	dir=$RUN/grant-$short; install -d -m 700 "$dir"
 	mine=$(sget "${short}Grant")
 	if [ -n "$RAW" ]; then raw_event grant_begin "$short"; fi
@@ -1139,8 +1161,10 @@ grant() {   # KIND NAME UID SHORT
 		not_after=$(jget "$dir/grant.json" data.notAfter)
 		sset "${short}Grant=$gname" "${short}GrantEnd=$not_after"
 		mine=$gname
+		require_secret_denial
 		as_identity "$APPROVER"
 		ka "$APPROVER" create --dry-run=server -f "$dir/grant.json" > "$TMPD/approver-create.txt" 2>&1 || { cat "$TMPD/approver-create.txt"; stop "the server dry run of the grant was refused"; }
+		require_secret_denial
 		ka "$APPROVER" create -f "$dir/grant.json" >> "$TMPD/approver-create.txt" 2>&1 || echo "the create call returned an error: its effect is read from the API server, not assumed"
 		rm -f "$TMPD/$APPROVER.kubeconfig"
 		keep "$TMPD/approver-create.txt" "$dir/approver-create.txt"
@@ -1155,10 +1179,12 @@ sys.exit(0 if json.load(open(sys.argv[2]))["usable"]["data"] == json.load(open(s
 	[ "$gname" = "$mine" ] || [[ "$claim" == "$INITIATOR/$(sget runId)-$short/"* ]] || stop "a usable grant of $kind $name exists that this run did not create ($gname, until $not_after): it is not used; wait for its end"
 	if [ "$claimed" != True ]; then
 		claim="$INITIATOR/$(sget runId)-$short/$(date -u +%Y%m%dT%H%M%SZ)"
+		require_secret_denial
 		as_identity "$INITIATOR"
 		printf '{"metadata":{"resourceVersion":"%s"},"data":{"claim":"%s"}}' "$rv" "$claim" > "$TMPD/claim.json"
 		keep "$TMPD/claim.json" "$dir/claim.json"
 		ka "$INITIATOR" -n "$LAB" patch configmap "$gname" --type merge --dry-run=server --patch-file "$dir/claim.json" > "$TMPD/initiator-claim.txt" 2>&1 || { cat "$TMPD/initiator-claim.txt"; stop "the server dry run of the claim was refused"; }
+		require_secret_denial
 		ka "$INITIATOR" -n "$LAB" patch configmap "$gname" --type merge --patch-file "$dir/claim.json" >> "$TMPD/initiator-claim.txt" 2>&1 || echo "the claim call returned an error: its effect is read from the API server, not assumed"
 		rm -f "$TMPD/$INITIATOR.kubeconfig"
 		keep "$TMPD/initiator-claim.txt" "$dir/initiator-claim.txt"
@@ -1261,6 +1287,7 @@ topology_patch() {   # PHASE KIND NAME UID of the claimed grant
 		if [ "$short" = kcp ]; then raw_event technical_begin upgrade; else raw_event worker_release_begin upgrade; fi
 	fi
 	day0_upgrade_scope
+	require_secret_denial
 	record_patch_intent "$short" "$uid" "$rv"
 	if ! ( usable_grant "$kind" "$name" "$uid" &&
 		[ "$(jget "$TMPD/grants.json" usable.name)" = "$(sget "${short}Grant")" ] &&
@@ -1301,6 +1328,7 @@ version_patch() {   # RESOURCE NAME UID JSONPATH PATCH-SPEC SHORT
 	printf '{"metadata":{"uid":"%s","resourceVersion":"%s"},"spec":%s}' "$uid" "$rv" "$spec" > "$TMPD/patch.json"
 	keep "$TMPD/patch.json" "$RUN/patch-$short.json"
 	k -n "$LAB" patch "$res" "$name" --type merge --dry-run=server --patch-file "$RUN/patch-$short.json" > "$TMPD/patch.txt" 2>&1 || { cat "$TMPD/patch.txt"; stop "the guard or the API server refused the version patch as a dry run"; }
+	require_secret_denial
 	record_patch_intent "$short" "$uid" "$rv"
 	echo "$(now) patch $(cat "$RUN/patch-$short.json")" >> "$TMPD/patch.txt"
 	if ! k -n "$LAB" patch "$res" "$name" --type merge --patch-file "$RUN/patch-$short.json" --v=4 >> "$TMPD/patch.txt" 2>&1; then
@@ -1336,6 +1364,7 @@ recover() {   # KIND NAME UID SHORT
 	echo "its patch is in the evidence and its claimed grant $(sget "${short}Grant") is on the API server, but the answer of the patch was not recorded."
 	echo "Confirming records the version change as this run's and checks the cluster before any host is approved."
 	confirm "UPGRADE-RECOVER $LAB $TARGET"
+	require_secret_denial
 	approvals "$(sget approved)" > /dev/null || stop "$(cat "$TMPD/jerr")"
 	window_env
 	if [ -z "$RAW" ]; then
@@ -1489,6 +1518,7 @@ print(json.dumps({"metadata": {"uid": sys.argv[1], "resourceVersion": sys.argv[2
 		[ "$P_SELECTED" = "$HOST" ] && [ "$(hval "$HOST" byoHostUID) $(hval "$HOST" byoHostRV)" = "$reviewed_uid $reviewed_rv" ] ||
 			stop "native host selection changed after the gate"
 		if [ -z "$AUTO" ]; then
+			require_secret_denial
 			k -n "$LAB" patch byohost "$HOST" --type=merge --patch-file "$APPROVAL_PATCH"
 			return
 		fi
@@ -1497,12 +1527,21 @@ print(json.dumps({"metadata": {"uid": sys.argv[1], "resourceVersion": sys.argv[2
 		else
 			raw_owned_grant MachineDeployment "$P_MD" "$P_MD_UID" md
 		fi
-		authorized_scope; authorized_application; raw_current
+		authorized_scope; authorized_application
+		require_secret_denial; raw_current
 		jq --arg run "$AUTH_ID" '.metadata.annotations["inplace.openkubes.org/approval-run"] = $run' "$APPROVAL_PATCH" > "$TMPD/native-approval.json" ||
 			stop "cannot construct the native approval patch"
 		k -n "$LAB" patch byohost "$HOST" --type=merge --patch-file "$TMPD/native-approval.json"
 		return
 	fi
+	require_secret_denial
+	local APPROVAL_AUDIT_HOSTS
+	APPROVAL_AUDIT_HOSTS=$(sealed_audit_hosts) || stop "cannot read sealed host audit scope"
+	local APPROVAL_AUDIT_CLI=$KUBECTL APPROVAL_AUDIT_RESOURCE=byohosts.$INFRA APPROVAL_AUDIT_TMP=$TMPD
+	local APPROVAL_AUDIT_JUDGE=$HRJUDGE APPROVAL_AUDIT_PY=${OKC_PYTHON:-python3} APPROVAL_AUDIT_SCRIPT=$ROOT/lib/byoh_grants.py
+	export APPROVAL_AUDIT_HOSTS APPROVAL_AUDIT_CLI APPROVAL_AUDIT_RESOURCE APPROVAL_AUDIT_TMP
+	export APPROVAL_AUDIT_JUDGE APPROVAL_AUDIT_PY APPROVAL_AUDIT_SCRIPT
+	export -f secret_denial_live
 	# Invoked by the pinned helper in its child Bash.
 	# shellcheck disable=SC2329
 	kubectl() {
@@ -1516,6 +1555,11 @@ print(json.dumps({"metadata": {"uid": sys.argv[1], "resourceVersion": sys.argv[2
 				echo "STOP: the helper's approval does not match the reviewed ByoHost and resourceVersion" >&2
 				return 1
 			fi
+			local out
+			out=$(secret_denial_live "$APPROVAL_AUDIT_HOSTS" "$APPROVAL_AUDIT_CLI" "$APPROVAL_KC" "$APPROVAL_CTX" \
+				"$APPROVAL_NS" "$APPROVAL_AUDIT_RESOURCE" "$APPROVAL_AUDIT_TMP" "$APPROVAL_AUDIT_JUDGE" \
+				"$APPROVAL_AUDIT_PY" "$APPROVAL_AUDIT_SCRIPT" 2>&1) ||
+				{ echo "STOP: host Secret access: $out" >&2; return 1; }
 			command kubectl "${@:1:7}" patch byohost "$APPROVAL_HOST" --type=merge --patch-file "$APPROVAL_PATCH"
 			;;
 		*) command kubectl "$@" ;;
