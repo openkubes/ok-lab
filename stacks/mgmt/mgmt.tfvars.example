@@ -1,5 +1,5 @@
 # Stack A inputs. Copy to $OK_LAB_HOME/mgmt/mgmt.tfvars (default ~/.ok-scaleway-lab, outside Git) and fill in.
-# No secrets belong here: Scaleway and GitLab credentials come from the environment / macOS Keychain (bin/lab).
+# No secrets belong here: Scaleway credentials come from the environment / macOS Keychain (bin/lab).
 project_id = "00000000-0000-0000-0000-000000000000" # Scaleway project UUID (placeholder is rejected)
 zone       = "fr-par-2"                             # zone with DEV1-M (and, for cli-baremetal, the EM offer)
 

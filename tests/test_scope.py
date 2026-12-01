@@ -4,6 +4,7 @@ check that the stacks declare exactly the resource types the scope allowlists pe
 import copy
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -15,6 +16,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 sys.path.insert(0, HERE)
 import scope  # noqa: E402
+import state_backend  # noqa: E402
 import plan_fixtures as fx  # noqa: E402
 
 
@@ -357,14 +359,19 @@ class M1Unprotect(unittest.TestCase):
 
 class H2PlanfileBackend(unittest.TestCase):
     """Codex H2: the plan's backend block is decoded structurally; every field bin/lab's init sets must match."""
-    A = "https://gitlab.com/api/v4/projects/example-group%2Fmanagement/terraform/state/ok-lab-mgmt"
+    A = "https://state.example.invalid/state/mgmt"
+
+    def expected(self):
+        compatible = fx.backend_config(self.A)
+        keys = ("address", "lock_address", "unlock_address", "lock_method", "unlock_method", "skip_cert_verification")
+        return {"type": "http", "config": {key: compatible[key] for key in keys}}
 
     def failed(self, cfg, **kw):
         import planfile
         with tempfile.TemporaryDirectory() as d:
             f = os.path.join(d, "p.tfplan")
             fx.write_planfile(f, cfg, **kw)
-            return [m for ok, m in planfile.check(f, self.A) if not ok]
+            return [m for ok, m in planfile.check(f, self.expected()) if not ok]
 
     def test_exact_backend_passes(self):
         self.assertEqual(self.failed(fx.backend_config(self.A)), [])
@@ -372,25 +379,25 @@ class H2PlanfileBackend(unittest.TestCase):
     def test_each_deviation_fails(self):
         cases = {
             "address": fx.backend_config(self.A + "x"),
-            "lock_address": fx.backend_config(self.A, lock_address="https://gitlab.com/other/lock"),
+            "lock_address": fx.backend_config(self.A, lock_address="https://state.example.invalid/other/lock"),
             "unlock_address": fx.backend_config(self.A, unlock_address=self.A),
             "lock_method": fx.backend_config(self.A, lock_method="PUT"),
             "unlock_method": fx.backend_config(self.A, unlock_method="POST"),
-            "verifies TLS": fx.backend_config(self.A, skip_cert_verification=True),
-            "password": fx.backend_config(self.A, password="secret"),
-            "client_private_key_pem": fx.backend_config(self.A, client_private_key_pem="-----"),
-            "headers": fx.backend_config(self.A, headers={"X-Forward": "evil"}),
+            "skip_cert_verification": fx.backend_config(self.A, skip_cert_verification=True),
+            "unsupported backend setting": fx.backend_config(self.A, password="secret"),
+            "unsupported backend setting (private key)": fx.backend_config(self.A, client_private_key_pem="-----"),
+            "unsupported backend setting (headers)": fx.backend_config(self.A, headers={"X-Forward": "evil"}),
         }
         for what, cfg in cases.items():
-            self.assertTrue(any(what in m for m in self.failed(cfg)), what)
+            self.assertTrue(any(what.split(" (")[0] in m for m in self.failed(cfg)), what)
 
     def test_wrong_type_or_workspace_fails(self):
-        self.assertTrue(any("type is http" in m for m in self.failed(fx.backend_config(self.A), btype="local")))
-        self.assertTrue(any("workspace is default" in m for m in self.failed(fx.backend_config(self.A), workspace="other")))
+        self.assertTrue(any("backend type or configuration differs" in m for m in self.failed(fx.backend_config(self.A), btype="local")))
+        self.assertTrue(any("workspace is not default" in m for m in self.failed(fx.backend_config(self.A), workspace="other")))
 
     def test_address_only_mentioned_elsewhere_is_not_enough(self):
         # the old byte search would have accepted a plan that merely contains the expected URL somewhere
-        cfg = fx.backend_config("https://gitlab.com/api/v4/projects/x/terraform/state/other")
+        cfg = fx.backend_config("https://state.example.invalid/state/other")
         self.assertTrue(self.failed(cfg, salt=self.A.encode()))
 
     def test_undecodable_plan_fails(self):
@@ -399,7 +406,83 @@ class H2PlanfileBackend(unittest.TestCase):
             f = os.path.join(d, "p.tfplan")
             with open(f, "wb") as fh:
                 fh.write(b"not a zip")
-            self.assertFalse(all(ok for ok, _ in planfile.check(f, self.A)))
+            self.assertFalse(all(ok for ok, _ in planfile.check(f, self.expected())))
+
+
+class BackendProfile(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name)
+        self.file = self.home / "backend.json"
+        origin = "https://state.example.invalid"
+
+        def state(name):
+            return {"address": f"{origin}/state/{name}", "lock_address": f"{origin}/locks/{name}",
+                    "unlock_address": f"{origin}/unlock/{name}"}
+
+        self.config = {"mode": "http", "management": state("mgmt"), "workloads": {"ha1": state("ha1")},
+                       "coordination": {"lock_address": f"{origin}/locks/deployment",
+                                        "unlock_address": f"{origin}/unlock/deployment"},
+                       "authorization_url": f"{origin}/authorize", "lock_method": "POST", "unlock_method": "DELETE"}
+
+    def publish(self, configuration=None):
+        self.file.write_text(json.dumps(self.config if configuration is None else configuration))
+        self.file.chmod(0o600)
+        return state_backend.profile(self.file)
+
+    def test_absence_and_explicit_local(self):
+        self.assertEqual(state_backend.profile(self.file), {"mode": "local"})
+        self.assertEqual(self.publish({"mode": "local"}), {"mode": "local"})
+
+    def test_profile_for_one_deployment_and_two_states(self):
+        data = self.publish()
+        self.assertEqual(state_backend.config(data, "workload", "ha1", "")["config"]["lock_method"], "POST")
+        self.assertNotEqual(state_backend.config(data, "mgmt", "", ""), state_backend.config(data, "workload", "ha1", ""))
+        with self.assertRaisesRegex(state_backend.Invalid, "explicit"):
+            state_backend.config(data, "workload", "ha2", "")
+
+    def test_same_state_or_coordination_endpoint_refused(self):
+        self.config["coordination"]["lock_address"] = self.config["management"]["lock_address"]
+        with self.assertRaisesRegex(state_backend.Invalid, "distinct"):
+            self.publish()
+
+    def test_untrusted_or_noncanonical_urls_refused(self):
+        for url in ("http://state.example.invalid/path", "https://state.example.invalid:443/path",
+                    "https://state.example.invalid/a/../path", "https://side.example.invalid/path",
+                    "https://user:secret@state.example.invalid/path", "https://state.example.invalid/path?secret",
+                    "https://state.example.invalid/%70ath"):
+            with self.subTest(url=url), self.assertRaises(state_backend.Invalid):
+                self.config["authorization_url"] = url
+                self.publish()
+
+    def test_nonprivate_and_symlink_profiles_refused(self):
+        self.publish()
+        self.file.chmod(0o644)
+        with self.assertRaisesRegex(state_backend.Invalid, "private"):
+            state_backend.profile(self.file)
+        target = self.file.with_name("profile")
+        self.file.rename(target)
+        target.chmod(0o600)
+        self.file.symlink_to(target)
+        with self.assertRaisesRegex(state_backend.Invalid, "private"):
+            state_backend.profile(self.file)
+
+    def test_duplicate_keys_and_unknown_secrets_refused(self):
+        self.publish()
+        self.file.write_text('{"mode":"local","mode":"local"}')
+        with self.assertRaisesRegex(state_backend.Invalid, "duplicate"):
+            state_backend.profile(self.file)
+        self.config["password"] = "unexpected"
+        with self.assertRaisesRegex(state_backend.Invalid, "unsupported"):
+            self.publish()
+
+    def test_profile_remains_bound_even_without_tofu_metadata(self):
+        data = self.publish()
+        state_backend.deployment(data, self.home, "init")
+        data["management"]["address"] = "https://state.example.invalid/state/changed"
+        with self.assertRaisesRegex(state_backend.Invalid, "refusing implicit"):
+            state_backend.deployment(data, self.home, "init")
 
 
 class H5Replan(unittest.TestCase):
@@ -487,10 +570,10 @@ class StaticScope(unittest.TestCase):
         self.assertIn('data "scaleway_vpc_private_network" "mgmt"', src)
         self.assertNotIn("terraform_remote_state", src)
 
-    def test_backends_are_env_configured_http(self):
+    def test_both_stacks_default_to_local(self):
         for stack in ("mgmt", "workload"):
             src = read(os.path.join(ROOT, "stacks", stack, "versions.tf"))
-            self.assertRegex(src, r'backend "http" \{\}')
+            self.assertRegex(src, r'backend "local" \{\}')
             self.assertNotRegex(src, r"(address|password|username)\s*=")
 
 
