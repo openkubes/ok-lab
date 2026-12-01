@@ -827,6 +827,63 @@ class Deployment:
             else:
                 self.provision_snapshot(scope, inputs, operation)
 
+    def verify_placement_provider(self, scope):
+        lock = self.lockfile("BYOH_LOCK").read_text().splitlines()
+        capability = [line.split()[2:] for line in lock if line.split()[:2] == ["meta", "placement_contract"]]
+        if capability != [["native-v1"]]:
+            raise Stop("explicit placement requires a qualified BYOH_LOCK with placement_contract native-v1")
+        self.byoh_provider()
+        namespace, _, _, _ = self.byoh_pin()
+        resource = f"validatingwebhookconfiguration/{namespace.removesuffix('-system')}-validating-webhook-configuration"
+        installed = self.get(resource)
+        names = {
+            "vbyohost.kb.io": ("/validate-infrastructure-cluster-x-k8s-io-v1beta1-byohost",
+                               BYOHOST.split(".", 1)[1], "v1beta1", {"byohosts", "byohosts/status"}),
+            "vplacementnamespace.byoh.cluster.x-k8s.io": ("/validate-byoh-placement-namespace",
+                               "", "v1", {"namespaces", "namespaces/status", "namespaces/finalize"}),
+        }
+        for name, (path, group, version, resources) in names.items():
+            hooks = [hook for hook in installed.get("webhooks", []) if hook.get("name") == name]
+            if len(hooks) != 1:
+                raise Stop("BYOH placement admission is missing or ambiguous")
+            hook = hooks[0]
+            target = hook.get("clientConfig", {})
+            service = target.get("service", {})
+            rules = hook.get("rules", [])
+            operations = {"CREATE", "UPDATE", "DELETE"} if group else {"CREATE", "UPDATE"}
+            if (installed["metadata"].get("deletionTimestamp") or hook.get("failurePolicy") != "Fail"
+                    or hook.get("namespaceSelector") or hook.get("objectSelector")
+                    or not target.get("caBundle") or target.get("url") or len(rules) != 1
+                    or service.get("namespace") != namespace or service.get("path") != path
+                    or service.get("name") != namespace.removesuffix("-system") + "-webhook-service"
+                    or service.get("port", 443) != 443 or hook.get("matchPolicy", "Equivalent") != "Equivalent"
+                    or rules[0].get("scope", "*") not in {"*", "Namespaced" if group else "Cluster"}
+                    or rules[0].get("apiGroups") != [group] or rules[0].get("apiVersions") != [version]
+                    or set(rules[0].get("resources", [])) != resources
+                    or set(rules[0].get("operations", [])) != operations):
+                raise Stop("live BYOH placement webhook differs from the fail-closed contract")
+            conditions = hook.get("matchConditions", [])
+            marker = "'byoh.infrastructure.cluster.x-k8s.io/placement-required'"
+            expression = (f"(has(object.metadata.labels) && {marker} in object.metadata.labels) || "
+                          f"(oldObject != null && has(oldObject.metadata.labels) && {marker} in oldObject.metadata.labels)")
+            if ((group and conditions) or (not group and (len(conditions) != 1
+                    or conditions[0].get("name") != "placement-mode-present"
+                    or " ".join(conditions[0].get("expression", "").split()) != expression))):
+                raise Stop("live BYOH placement webhook has unexpected request filters")
+        live = self.get(f"namespace/{self.lab}")["metadata"]
+        if (live.get("uid") != scope["namespaceUID"] or live.get("deletionTimestamp")
+                or live.get("labels", {}).get("byoh.infrastructure.cluster.x-k8s.io/placement-required") != "true"):
+            raise Stop("explicit placement requires its original UID-bound, opted-in namespace")
+        self.require_secret_review_permission()
+
+    def require_secret_review_permission(self):
+        try:
+            result = run(*self.k, "auth", "can-i", "create", "subjectaccessreviews.authorization.k8s.io", capture=True)
+        except Stop as exc:
+            raise Stop("management operator requires permission to create SubjectAccessReviews") from exc
+        if result.strip() != "yes":
+            raise Stop("management operator requires permission to create SubjectAccessReviews")
+
     def provision_snapshot(self, scope, inputs, operation="provision"):
         inventory = doc(inputs["OKC_INVENTORY"], "inventory")
         enrolled = host_inventory(inventory, self.pool)
@@ -840,6 +897,9 @@ class Deployment:
         selected, explicit = placement_hosts(inventory, enrolled)
         if explicit and any(scope.get("hosts", {}).get(name) != host for name, host in selected.items()):
             raise Stop("selected hosts differ from verified bootstrap enrollment")
+        if explicit and operation in ("provision", "scale"):
+            self.verify_placement_provider(scope)
+            raise Stop("explicit placement requires the coordinated UID-bound provisioning and reset rollout; do not use legacy placement")
         if not explicit and "hosts" in scope and scope["hosts"] != self.hosts:
             raise Stop("partial inventory requires explicit host selection")
         host_uids = self.enrolled_host_uids(known_hosts, selected) if explicit else self.enrolled_host_uids(known_hosts)

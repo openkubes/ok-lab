@@ -239,6 +239,24 @@ if 'config' in args:
     from pathlib import Path
     print(Path(args[args.index('--kubeconfig')+1]).read_text())
     sys.exit(0)
+if 'proxy' in args:
+    from http.server import BaseHTTPRequestHandler
+    from socketserver import UnixStreamServer
+    class Metadata(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+        def do_GET(self):
+            if (self.path != '/api/v1/namespaces/{LAB}/secrets?limit=500'
+                    or self.headers.get('Accept') != 'application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1'):
+                self.send_error(406)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({{'apiVersion':'meta.k8s.io/v1', 'kind':'PartialObjectMetadataList',
+                                         'metadata':{{'resourceVersion':'1'}}, 'items':[]}}).encode())
+    with UnixStreamServer(args[args.index('--unix-socket') + 1], Metadata) as proxy:
+        proxy.serve_forever()
+    sys.exit(0)
 if 'create' in args and '/apis/authorization.k8s.io/v1/subjectaccessreviews' in args:
     review = json.load(sys.stdin)
     review['status'] = {{'allowed': False}}
@@ -248,8 +266,6 @@ i = args.index('get')
 target = args[i+1]
 if target == '--raw=/readyz':
     print('ok')
-elif target == 'secrets' and args[-2:] == ['-o', 'name']:
-    pass
 else:
     result = {{
         'namespace/kube-system': {{'metadata': {{'uid': 'mgmt-uid'}}}},
@@ -1464,6 +1480,56 @@ day0_scope -
                     flow.provision()
             self.run.assert_not_called()
 
+    def test_explicit_placement_missing_qualified_pin_stops_before_api_or_ssh(self):
+        flow = object.__new__(d.Deployment)
+        lock = self.path / "legacy.lock"
+        lock.write_text("meta source_commit legacy\n")
+        flow.lockfile = Mock(return_value=lock)
+        flow.get = Mock()
+        flow.byoh_provider = Mock()
+        with self.assertRaisesRegex(d.Stop, "qualified BYOH_LOCK"):
+            flow.verify_placement_provider({"namespaceUID": "sealed"})
+        flow.get.assert_not_called()
+        flow.byoh_provider.assert_not_called()
+        flow.k = ["kubectl"]
+        self.run.return_value = "no\n"
+        with self.assertRaisesRegex(d.Stop, "requires permission"):
+            flow.require_secret_review_permission()
+
+    def test_explicit_placement_verifies_live_webhook_and_namespace_contract(self):
+        flow = object.__new__(d.Deployment)
+        lock = self.path / "native.lock"
+        lock.write_text("meta placement_contract native-v1\n")
+        flow.lab = "lab"
+        flow.lockfile = Mock(return_value=lock)
+        flow.byoh_provider = Mock()
+        flow.byoh_pin = Mock(return_value=("byoh-system", "", {}, {}))
+        flow.require_secret_review_permission = Mock()
+        prefix = "byoh.infrastructure.cluster.x-k8s.io/placement-required"
+        def hook(name, path, group, version, resources, operations):
+            return {"name": name, "failurePolicy": "Fail", "rules": [{
+                "apiGroups": [group], "apiVersions": [version], "resources": resources, "operations": operations}],
+                "clientConfig": {"caBundle": "fixture", "service": {
+                    "namespace": "byoh-system", "name": "byoh-webhook-service", "path": path}}}
+        host = hook("vbyohost.kb.io", "/validate-infrastructure-cluster-x-k8s-io-v1beta1-byohost",
+                    d.BYOHOST.split(".", 1)[1], "v1beta1", ["byohosts", "byohosts/status"], ["CREATE", "UPDATE", "DELETE"])
+        ns = hook("vplacementnamespace.byoh.cluster.x-k8s.io", "/validate-byoh-placement-namespace",
+                  "", "v1", ["namespaces", "namespaces/status", "namespaces/finalize"], ["CREATE", "UPDATE"])
+        ns["matchConditions"] = [{"name": "placement-mode-present", "expression":
+            f"(has(object.metadata.labels) && '{prefix}' in object.metadata.labels) || "
+            f"(oldObject != null && has(oldObject.metadata.labels) && '{prefix}' in oldObject.metadata.labels)"}]
+        installed = {"metadata": {}, "webhooks": [host, ns]}
+        namespace = {"metadata": {"uid": "sealed", "labels": {prefix: "true"}}}
+        flow.get = Mock(side_effect=lambda resource: namespace if resource == "namespace/lab" else installed)
+        flow.verify_placement_provider({"namespaceUID": "sealed"})
+        flow.require_secret_review_permission.assert_called_once()
+        ns["rules"][0]["resources"].remove("namespaces/finalize")
+        with self.assertRaisesRegex(d.Stop, "differs from the fail-closed contract"):
+            flow.verify_placement_provider({"namespaceUID": "sealed"})
+        ns["rules"][0]["resources"].append("namespaces/finalize")
+        with self.assertRaisesRegex(d.Stop, "original UID-bound"):
+            flow.verify_placement_provider({"namespaceUID": "replacement"})
+
     def test_day0_selection_uses_bootstrap_enrollment_and_lifecycle_uses_original_cohort(self):
         config = ROOT / "docs/examples/day0-existing.yaml"
         inventory = self.path / "inventory.yaml"
@@ -1490,6 +1556,9 @@ day0_scope -
             def collect(*args, env):
                 scopes.append(json.loads(Path(env["OKC_DAY0_SCOPE"]).read_text()))
             self.run.side_effect = collect
+            with self.assertRaisesRegex(d.Stop, "qualified BYOH_LOCK"):
+                flow.provision("provision", flow.lab)
+            self.assertEqual(scopes, [])
             flow.provision("handoff-check", flow.lab)
             self.assertEqual(scopes[-1]["hostUIDs"], {second: second + "-uid"})
             checkpoints = flow.work / "host-reuse"

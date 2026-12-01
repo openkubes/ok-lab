@@ -266,6 +266,18 @@ def metadata_proxy(socket_path, s):
 
         def do_GET(self):
             url = urlsplit(self.path)
+            if (url.path == "/api/v1/namespaces/ha1/secrets" and parse_qs(url.query) == {"limit": ["500"]}
+                    and self.headers.get("Accept") == "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"):
+                names = ["ha1-kubeconfig", "ha1-ca"] + (["ha1-inplace-drainer"] if s["drainer"] else [])
+                data = {"apiVersion": "meta.k8s.io/v1", "kind": "PartialObjectMetadataList",
+                        "metadata": {"resourceVersion": "1"},
+                        "items": [{"metadata": {"namespace": "ha1", "name": name}} for name in names]}
+                if s["knobs"].get("full_secret_response"):
+                    data.update(apiVersion="v1", kind="SecretList")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode())
+                return
             if (url.path != "/api/v1/namespaces/ha1/secrets" or parse_qs(url.query).get("fieldSelector") != ["metadata.name=ha1-kubeconfig,type=cluster.x-k8s.io/secret"]
                     or self.headers.get("Accept") != "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"):
                 self.send_error(406)
@@ -332,6 +344,21 @@ def kubectl(args):
                 print(int(now().timestamp()) + 28800, file=f)
             save(s)
         return print(json.dumps({"metadata": {"uid": "dns"}, "spec": {"clusterIP": "192.0.2.53"}}))
+    if rest[:3] == ["create", "--raw", "/apis/authorization.k8s.io/v1/subjectaccessreviews"]:
+        review = json.load(sys.stdin)
+        spec = review["spec"]
+        subject = spec["user"].rsplit(":", 1)[-1]
+        attrs = spec["resourceAttributes"]
+        if spec["groups"] != ["byoh:hosts", "system:authenticated"]:
+            fail("wrong certificate groups")
+        if s["knobs"].get("sar_forbidden"):
+            fail("Forbidden: cannot create SubjectAccessReview")
+        review["status"] = {"allowed": (
+            (attrs["verb"] == "get" and bool(attrs.get("name")) and subject in s["knobs"].get("secret_allowed", []))
+            or (attrs["verb"] in ("list", "watch") and subject in s["knobs"].get("secret_broad", [])))}
+        if s["knobs"].get("sar_incomplete"):
+            del review["status"]["allowed"]
+        return print(json.dumps(review))
     if rest[:1] == ["proxy"]:
         return metadata_proxy(opt(rest, "--unix-socket"), s)
     if rest[:2] == ["auth", "whoami"]:

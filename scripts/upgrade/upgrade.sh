@@ -555,25 +555,23 @@ host_access() {   # still audit all managed Roles, including unallocated hosts
 	kjson "$TMPD/roles.json" -n "$LAB" get roles
 	judge hosts "$TMPD/byohosts.json" "$TMPD/roles.json" "$LAB" 2> "$TMPD/jerr"
 }
-# The denial is asked of the API server for every host identity (user and its groups) and every Secret of the
-# namespace, as the reset does it: an answer other than "no" is never taken as a denial.
+# Upgrade grants authorize controller transitions, not host reads of Secrets.
+# Use the same denial contract as provisioning and retirement, including hosts
+# that were in the sealed enrollment but no longer appear in live snapshots.
 secret_denial() {
-	local names h s n=0 audited
-	audited=$(tr ',' ' ' <<< "$P_SEQ")
-	if [ -n "${OKC_DAY0_SCOPE:-}" ] && jq -e '.placementSubset == true' "$OKC_DAY0_SCOPE" >/dev/null; then
-		kjson "$TMPD/upgrade-audit-hosts.json" -n "$LAB" get "byohosts.$INFRA"
-		audited=$(backup_judge host-names "$TMPD/upgrade-audit-hosts.json" "$LAB") || return 1
+	local audited=$P_SEQ original live
+	original=$(sget preview) || return 1
+	[ -z "$original" ] || audited+=",$original"
+	if [ -n "${OKC_DAY0_SCOPE:-}" ]; then
+		original=$(backup_judge day0-audit-hosts "$OKC_DAY0_SCOPE") || return 1
+		audited+=",$original"
 	fi
-	names=$(k -n "$LAB" get secrets -o 'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}' 2> "$TMPD/kerr") || { echo "the Secrets of $LAB could not be listed: $(tail -1 "$TMPD/kerr")"; return 1; }
-	[ -n "$names" ] || { echo "no Secret was listed in $LAB: a denial cannot be shown"; return 1; }
-	for h in $audited; do
-		for s in $names; do
-			[ "$(k auth can-i get "secret/$s" -n "$LAB" --as "byoh:host:$LAB:$h" --as-group byoh:hosts --as-group system:authenticated 2> /dev/null || true)" = no ] || { echo "the host identity of $h is not denied Secret $s"; return 1; }
-			n=$((n + 1))
-		done
-	done
-	echo "no host identity can read a Secret of $LAB ($n denials asked of the API server)"
+	k -n "$LAB" get "byohosts.$INFRA" -o json > "$TMPD/upgrade-audit-hosts.json" || return 1
+	live=$(backup_judge host-names "$TMPD/upgrade-audit-hosts.json" "$LAB") || return 1
+	OK_LAB_KUBECTL="$KUBECTL" "${OKC_PYTHON:-python3}" -I "$ROOT/lib/byoh_grants.py" verify-secret-denials \
+		--kubeconfig "$KC" --context "$KCTX" --namespace "$LAB" --cluster "$LAB" --hosts "$audited,${live// /,}" 2>&1
 }
+
 components() {   # the guard and the extension run exactly the images of the pinned locks
 	kjson "$TMPD/deploys.json" -n "$GUARD_NS" get deployments
 	kjson "$TMPD/gpods.json" -n "$GUARD_NS" get pods
@@ -923,7 +921,8 @@ new_run() {   # the record a run and its preparation are bound to
 cmd_prepare() {
 	lock; start_log; committed; mgmt_identity; gateway; inventory; plan
 	day0_inplace_prerequisites || stop "Day-0 in-place prerequisites are incomplete"
-	local ds
+	local audit ds
+	audit=$(secret_denial) || stop "host Secret access: $audit"; pass "$audit"
 	if open_run; then
 		[ "$(stage)" = prepared ] || stop "a run is open (stage $(stage)): its preparation is done; see make upgrade-status LAB=$LAB"
 		[ "$(sget clusterUID)" = "$P_UID" ] || stop "a preparation of another Cluster UID is recorded: archive it with make upgrade-close LAB=$LAB"
@@ -1939,6 +1938,7 @@ cmd_close_recover() {
 	if [ "$st" = closed ]; then
 		[ -z "$F_SECRET$F_SA$F_NS" ] || stop "unexpected fixture after closure"
 		revoke_run_drainer
+		secret_denial || stop "host Secret access is unclear after closure"
 		echo "ALREADY CLOSED: $id"
 		return
 	fi

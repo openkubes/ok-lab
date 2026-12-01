@@ -280,6 +280,18 @@ def metadata_proxy(socket_path, state):
 
         def do_GET(self):
             url = urlsplit(self.path)
+            if (url.path == "/api/v1/namespaces/ha1/secrets" and parse_qs(url.query) == {"limit": ["500"]}
+                    and self.headers.get("Accept") == "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"):
+                names = state["secrets"]
+                data = {"apiVersion": "meta.k8s.io/v1", "kind": "PartialObjectMetadataList",
+                        "metadata": {"resourceVersion": "1"},
+                        "items": [{"metadata": {"namespace": "ha1", "name": name}} for name in names]}
+                if state["knobs"].get("full_secret_response"):
+                    data.update(apiVersion="v1", kind="SecretList")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode())
+                return
             fields = parse_qs(url.query).get("fieldSelector")
             if (url.path != "/api/v1/namespaces/ha1/secrets"
                     or fields != ["metadata.name=ha1-kubeconfig,type=cluster.x-k8s.io/secret"]

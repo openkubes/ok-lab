@@ -121,7 +121,7 @@ PYFIXTURE
   pins "$d"
   printf '#!/usr/bin/env bash\nexec python3 "%s" remote "$@"\n' "$FAKE" > "$d/scripts/mgmt/remote.sh"
   printf '#!/usr/bin/env bash\nexec python3 "%s" lab "$@"\n' "$FAKE" > "$d/bin/lab"
-  echo '# test stand-in' > "$d/scripts/mgmt/inplace-up.sh"; echo '# test stand-in' > "$d/lib/byoh_grants.py"
+  echo '# test stand-in' > "$d/scripts/mgmt/inplace-up.sh"; cp "$source/lib/byoh_grants.py" "$d/lib/byoh_grants.py"
   chmod +x "$d/scripts/mgmt/remote.sh" "$d/bin/lab" "$d/scripts/upgrade/upgrade.sh"
   "${GIT[@]}" -C "$d" init -q; "${GIT[@]}" -C "$d" add -A; "${GIT[@]}" -C "$d" commit -q -m lab
 }
@@ -140,7 +140,7 @@ sv() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$UD/state.
 ss() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state set "$UD/state.json" "$@"; }
 up() { local c=$1; shift; env "$@" bash "${UPROOT:-$ROOT}/scripts/upgrade/upgrade.sh" ha1 "$c" > "$T/o" 2>&1; }
 calls() { local n; n=$(grep -c -E "$1" "$FAKE_DIR/calls.log" 2> /dev/null); echo "${n:-0}"; }
-writes() { grep -E '^KUBECTL\[[a-z-]*\] (.* )?(create|patch|apply|delete|annotate|label|scale) ' "$FAKE_DIR/calls.log" 2> /dev/null | grep -v -e '--dry-run=server' -e 'create token' | grep -c . || true; }
+writes() { grep -E '^KUBECTL\[[a-z-]*\] (.* )?(create|patch|apply|delete|annotate|label|scale) ' "$FAKE_DIR/calls.log" 2> /dev/null | grep -v -e '--dry-run=server' -e 'create token' -e '/apis/authorization.k8s.io/v1/subjectaccessreviews' | grep -c . || true; }
 mut() { calls '^(TOOL (drainer-credential.sh (apply|revoke)|etcd-snapshot.sh save|host-step.sh approve)|REMOTE inplace ha1 kcp-surge-0)'; }
 ready() { scenario; setk kcp.surge 0; setk cilium '"1.21.0-pre.4"'; setk drainer '"77777777-0000-4000-8000-000000000000"'; setk sa '"88888888-0000-4000-8000-000000000000"'; setk netns '"66666666-0000-4000-8000-000000000000"'; }
 started() { ready; echo "UPGRADE ha1 $V" | up start K8S_VERSION=$V $C; }
@@ -568,9 +568,24 @@ ready; setk policy true; echo "UPGRADE ha1 $V" | up start K8S_VERSION=$V $C; rc=
 ready; setk knobs.kubeconfig_owner '"ffffffff-0000-4000-8000-00000000000f"'; up check K8S_VERSION=$V $C; a=$?; grep -q 'ownership chain to the selected Cluster could not be verified' "$T/o"; a2=$?
 ready; setk knobs.restore_foreign true; echo "UPGRADE ha1 $V" | up start K8S_VERSION=$V $C; b=$?; grep -q 'does not hold the kube-system UID' "$T/o"; b2=$?
 [ "$a:$a2:$b:$b2" = "1:0:1:0" ] && [ "$(st kcp.version)" = v1.36.6 ] && ok "M1: workload access and backup go through the gate of MR 17 (ownership chain, identity in the restored data)" || ko "M1 backup gate"
-ready; setk knobs.secret_allowed '["ha1-cp-3"]'; up check K8S_VERSION=$V $C; a=$?; grep -q 'host identity of ha1-cp-3 is not denied Secret' "$T/o"; a2=$?
+ready; setk knobs.secret_allowed '["ha1-cp-3"]'; up check K8S_VERSION=$V $C; a=$?; grep -q 'byoh:host:ha1:ha1-cp-3 may get secret/' "$T/o"; a2=$?
 verified; setk knobs.drainer_token_survives true; echo "UPGRADE-CLOSE ha1" | up close; b=$?; grep -q 'drainer token is still accepted' "$T/o"; b2=$?
 [ "$a:$a2:$b:$b2" = "2:0:1:0" ] && [ "$(sv stage)" = verified ] && ok "M2: Secret denial is asked of the API server per host and Secret; the drainer token itself must be rejected after the revocation" || ko "M2 denial and revocation"
+ready; setk knobs.secret_broad '["ha1-w-2"]'; up check K8S_VERSION=$V $C; rc=$?
+[ "$rc" = 2 ] && grep -q 'byoh:host:ha1:ha1-w-2 may list secrets' "$T/o" &&
+  ok "upgrade check rejects broad Secret access" || { ko "upgrade broad Secret denial"; tail -25 "$T/o"; }
+for knob in sar_forbidden sar_incomplete full_secret_response; do
+  ready; setk "knobs.$knob" true
+  echo "UPGRADE ha1 $V" | up start K8S_VERSION=$V $C; rc=$?
+  [ "$rc" != 0 ] && [ "$(st kcp.version)" = v1.36.6 ] && grep -q 'host Secret access:' "$T/o" &&
+    ok "upgrade refuses the version write on $knob" || { ko "upgrade fail closed on $knob"; tail -25 "$T/o"; }
+done
+verified; setk knobs.secret_broad '["original-absent"]'
+python3 -I "$R/scripts/host-reuse/host_reuse_judge.py" state set "$OK_LAB_HOME/workload-ha1/upgrade/state.json" 'preview=original-absent'
+echo "UPGRADE-CLOSE ha1" | up close; rc=$?
+[ "$rc" = 1 ] && [ "$(sv stage)" != closed ] && grep -q 'original-absent may list secrets' "$T/o" &&
+  ok "upgrade closure audits the original identity even when absent from the live fleet" ||
+  { ko "upgrade closure original identity"; tail -25 "$T/o"; }
 scenario; echo "UPGRADE-PREPARE ha1 $V" | up prepare K8S_VERSION=$V; echo "UPGRADE-CLOSE ha1" | up close; rc=$?
 [ $rc = 0 ] && [ -z "$(st drainer)$(st sa)$(st netns)" ] && [ "$(sv outcome)" = abandoned-before-any-version-change ] && ok "M2: an abandoned preparation is cleaned up by 'make upgrade-close'" || ko "M2 prepared cleanup"
 started; setk knobs.outcome '{"ha1-cp-1": "stale"}'; host ha1-cp-1; a=$?

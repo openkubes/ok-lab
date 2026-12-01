@@ -933,6 +933,9 @@ print(c["metadata"]["uid"], c["apiVersion"])' "$TMPD/objects.json" "$LAB")"
 	*) stop "the owners of the guard objects are unknown or unreadable ($(judge managers "$TMPD/guard-deploy.json" "$TMPD/guard-cm.json")): not touched" ;;
 	esac
 	ns_read; WAS_PROTECTED=$NS_PROTECTED   # read successfully BEFORE anything is changed; never guessed later
+	if jq -e '.metadata.labels["byoh.infrastructure.cluster.x-k8s.io/placement-required"] == "true"' "$TMPD/ns.json" >/dev/null; then
+		stop "opted-in placement needs the coordinated reset and recovery path; never force finalizers"
+	fi
 	if [ "$phase" = opened ]; then
 		namespace_uid=$(reset_namespace_uid) || stop "the recorded namespace identity cannot be verified"
 	else
@@ -1810,8 +1813,8 @@ cmd_provision() {
 	require_no_old_watch
 	topology_preflight
 	day0_scope
-	if jq -e 'has("placement")' "$TMPD/plan.json" >/dev/null && [ -z "${DAY0_SCOPE:-}" ]; then
-		stop "explicit placement requires verified Day-0 enrollment"
+	if jq -e 'has("placement")' "$TMPD/plan.json" >/dev/null; then
+		stop "explicit placement requires the coordinated UID-bound provisioning and reset rollout"
 	fi
 	reset_phase=$(rget phase) || stop "the reset checkpoint is unreadable"
 	case "$reset_phase" in
@@ -1977,6 +1980,9 @@ cmd_scale() {
 	[ -n "$CL_UID" ] || stop "the provisioning checkpoint has no Cluster UID"
 	require_no_old_watch
 	topology_preflight
+	if jq -e 'has("placement")' "$TMPD/plan.json" >/dev/null; then
+		stop "explicit placement requires the coordinated UID-bound provisioning and reset rollout"
+	fi
 	topology_grant_scope
 	provision_hosts
 	cp "$TMPD/plan.json" "$TMPD/input-plan.json"

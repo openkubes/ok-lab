@@ -50,6 +50,43 @@ def conditions(*names):
 
 
 class TopologyProvision(unittest.TestCase):
+    def test_provider_placement_patch_binds_the_original_generation_and_uids(self):
+        make_patch = judge["provider_placement_patch"]
+        mode, run_label = judge["PROVIDER_PLACEMENT_MODE"], judge["TOPOLOGY_RUN"]
+        generation = "a" * 32
+        plan = {"scope": {"namespace": NS, "name": NAME}, "runId": generation, "placement": "explicit",
+                "eligible": {"h": {"roles": ["worker"]}}}
+        sealed = {"namespaceUID": "ns", "clusterUID": "cluster", "runId": generation,
+                  "placementHostUIDs": {"h": "host"}}
+        namespace = obj("Namespace", NS, "ns")
+        namespace["metadata"]["labels"] = {mode: "true"}
+        cluster = obj("Cluster", NAME, "cluster", spec={"topology": {"version": "v1.36.7"}})
+        cluster["metadata"]["labels"] = {run_label: generation}
+        host = obj("ByoHost", "h", "host", spec={})
+        original = make_patch(plan, sealed, namespace, cluster, host)
+        self.assertEqual(original[:2], [{"op": "test", "path": "/metadata/uid", "value": "host"},
+                                        {"op": "test", "path": "/metadata/resourceVersion", "value": "5"}])
+        authorization = next(iter(original[-1]["value"].values()))
+        self.assertEqual(json.loads(authorization), {"hostUID": "host", "namespaceUID": "ns",
+                         "clusterUID": "cluster", "role": "worker", "generation": generation})
+        self.assertEqual(original, make_patch(plan, sealed, namespace, cluster, host))
+        for index in range(3):
+            changed = copy.deepcopy([namespace, cluster, host])
+            changed[index]["metadata"]["uid"] = "replacement"
+            with self.assertRaisesRegex(ValueError, "original"):
+                make_patch(plan, sealed, *changed)
+        replacement = "b" * 32
+        cluster["metadata"].update(uid="replacement", labels={run_label: replacement})
+        updated = {**sealed, "clusterUID": "replacement", "previousClusterUID": "cluster",
+                   "previousPlacementGeneration": generation, "runId": replacement}
+        new = make_patch({**plan, "runId": replacement}, updated, namespace, cluster, host)
+        self.assertEqual(json.loads(next(iter(new[-1]["value"].values())))["generation"], replacement)
+        with self.assertRaisesRegex(ValueError, "generation"):
+            make_patch(plan, updated, namespace, cluster, host)
+        with self.assertRaisesRegex(ValueError, "generation"):
+            make_patch({**plan, "runId": replacement},
+                       {**updated, "previousPlacementGeneration": replacement}, namespace, cluster, host)
+
     def test_out_of_cohort_selector_is_rejected_before_projection(self):
         kept = obj("ByoHost", "selected")
         spare = obj("ByoHost", "spare")

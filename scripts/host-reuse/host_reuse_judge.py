@@ -27,6 +27,9 @@ import tempfile
 ROLE = "ok-lab.kubernauts.io/role"
 POOL = "ok-lab.kubernauts.io/pool"
 PLACEMENT = "ok-lab.kubernauts.io/placement"
+PROVIDER_PLACEMENT_PREFIX = "byoh.infrastructure.cluster.x-k8s.io/"
+PROVIDER_PLACEMENT_MODE = PROVIDER_PLACEMENT_PREFIX + "placement-required"
+
 ELIGIBILITY = (PLACEMENT, "ok-lab.kubernauts.io/eligible-control-plane", "ok-lab.kubernauts.io/eligible-worker")
 PROTECT = "safety.openkubes.org/in-place-only"
 OURS = "ok-lab-inplace"            # the field manager of scripts/mgmt/inplace-up.sh and of this workflow
@@ -985,6 +988,57 @@ def cmd_topology_placement_patch(plan_file, objects_file, hostmap_file, name):
     print(json.dumps(label_patch(target, {**labels(target), **plan["eligible"][name]["placementLabels"]})))
 
 
+def provider_placement_patch(plan, checkpoint, namespace, cluster, host):
+    """Prepare a same-object authorization patch for an already admitted Cluster."""
+    ns, cm, hm = md(namespace), md(cluster), md(host)
+    scope, run = plan["scope"], plan["runId"]
+    host_uids = checkpoint["placementHostUIDs"]
+    previous = checkpoint.get("previousClusterUID")
+    old_generation = checkpoint.get("previousPlacementGeneration")
+    if (not plan.get("placement") or (previous and (
+                previous == cm["uid"] or not isinstance(old_generation, str)
+                or not re.fullmatch(r"[a-f0-9]{32}", old_generation) or old_generation == run))
+            or namespace.get("kind") != "Namespace" or cluster.get("kind") != "Cluster" or host.get("kind") != "ByoHost"
+            or ns["name"] != scope["namespace"] or cm.get("namespace") != ns["name"]
+            or hm.get("namespace") != ns["name"] or cm["name"] != scope["name"]
+            or labels(namespace).get(PROVIDER_PLACEMENT_MODE) != "true"
+            or any(not meta.get("uid") or meta.get("deletionTimestamp") for meta in (ns, cm, hm))
+            or checkpoint["namespaceUID"] != ns["uid"] or checkpoint["clusterUID"] != cm["uid"]
+            or checkpoint["runId"] != run or not re.fullmatch(r"[a-f0-9]{32}", run)
+            or labels(cluster).get(TOPOLOGY_RUN) != run or not cluster.get("spec", {}).get("topology")):
+        raise ValueError("placement requires the original live namespace, Cluster and generation")
+    name = hm["name"]
+    roles = plan["eligible"][name]["roles"]
+    if (set(host_uids) != set(plan["eligible"]) or host_uids[name] != hm["uid"]
+            or not re.fullmatch(r"[0-9]+", hm.get("resourceVersion", ""))
+            or len(roles) != 1 or roles[0] not in ("control-plane", "worker")):
+        raise ValueError("placement requires the original eligible host UID, resourceVersion and one role")
+    role = roles[0]
+    key = PROVIDER_PLACEMENT_PREFIX + "placement-authorization"
+    raw = json.dumps({"hostUID": hm["uid"], "namespaceUID": ns["uid"], "clusterUID": cm["uid"],
+                      "role": role, "generation": run}, separators=(",", ":"), ensure_ascii=False)
+    desired = {PROVIDER_PLACEMENT_PREFIX + "placement-role": role,
+               PROVIDER_PLACEMENT_PREFIX + "placement-generation": run}
+    annotations = hm.get("annotations") or {}
+    existing = annotations.get(key)
+    previous_labels = {k: labels(host)[k] for k in desired if k in labels(host)}
+    if existing is not None or previous_labels:
+        if existing == raw and previous_labels == desired:
+            return []
+        raise ValueError("host already carries different or incomplete provider placement authorization")
+    if any((host.get("spec") or {}).get(k) for k in
+           ("byoMachineRef", "bootstrapSecret", "installationSecret", "resetRequested", "inPlaceUpgrade")):
+        raise ValueError("a host with active lifecycle state cannot receive a placement authorization")
+    patch = label_patch(host, {**labels(host), **desired})
+    patch.append({"op": "add", "path": "/metadata/annotations", "value": {**annotations, key: raw}})
+    return patch
+
+
+def cmd_provider_placement_patch(plan_file, checkpoint_file, namespace_file, cluster_file, host_file):
+    print(json.dumps(provider_placement_patch(*(load(path) for path in
+          (plan_file, checkpoint_file, namespace_file, cluster_file, host_file))), separators=(",", ":")))
+
+
 def cmd_topology_artifacts(directory, objects_file):
     directory = Path(directory)
     expected = load(directory / "profile.json")["items"] + load(directory / "cni.json")["items"]
@@ -1598,6 +1652,7 @@ def main(a):
              "host-names": (cmd_host_names, 2), "day0-audit-hosts": (cmd_day0_audit_hosts, 1), "day0-lifecycle-objects": (cmd_day0_lifecycle_objects, 3), "handoff-objects": (cmd_handoff_objects, 3),
              "day0-scope": (cmd_day0_scope, 5), "day0-reset-scope": (cmd_day0_reset_scope, 7),
              "topology-management": (cmd_topology_management, 3), "topology-hosts": (cmd_topology_hosts, 3), "topology-placement-patch": (cmd_topology_placement_patch, 4),
+             "provider-placement-patch": (cmd_provider_placement_patch, 5),
              "topology-artifacts": (cmd_topology_artifacts, 2), "topology-intent": (cmd_topology_intent, 2),
              "topology-kubeconfig": (cmd_topology_kubeconfig, 5),
              "topology-observe": (cmd_topology_observe, 4), "topology-ready": (cmd_topology_ready, 7),
