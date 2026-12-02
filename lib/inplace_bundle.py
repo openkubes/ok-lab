@@ -190,6 +190,7 @@ def registry_entries(body):
     if not isinstance(reg, dict) or set(reg) != {"registrations"} or not isinstance(reg["registrations"], list):
         raise Stop("registry must declare its registrations")
     entries = {}
+    uids = set()
     for entry in reg["registrations"]:
         if not isinstance(entry, dict) or set(entry) != {"namespace", "clusterName", "clusterUID"}:
             raise Stop("invalid registry entry")
@@ -201,6 +202,9 @@ def registry_entries(body):
             raise Stop("invalid registry namespace, Cluster name or UID")
         if ns in entries:
             raise Stop(f"duplicate namespace registration {ns}")
+        if uid in uids:
+            raise Stop("duplicate Cluster UID in Guard registry")
+        uids.add(uid)
         entries[ns] = entry
     return entries
 
@@ -217,6 +221,8 @@ def register_in_registry(body, lab, uid):
     selected_registration(entries, lab, uid)
     if not NAME.fullmatch(lab) or len(lab) > 63 or not UUID.fullmatch(uid):
         raise Stop("invalid target registration")
+    if any(ns != lab and entry["clusterUID"] == uid for ns, entry in entries.items()):
+        raise Stop("Cluster UID is registered in another namespace")
     entries[lab] = {"namespace": lab, "clusterName": lab, "clusterUID": uid}
     return {"registrations": list(entries.values())}
 

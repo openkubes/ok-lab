@@ -325,8 +325,8 @@ def main():
         (ok if r5.returncode and "provenance names" in r5.stderr else ko)("an image built from another commit (provenance) is refused", r5.stderr)
         Server.files = files
         case("reg-two", "exactly one registration", "shared registrations cannot use the workload install bundle",
-             reg=json.dumps({"registrations": [{"namespace": ns, "clusterName": ns, "clusterUID": UID}
-                                               for ns in ("ha1", "ha2")]}))
+             reg=json.dumps({"registrations": [{"namespace": "ha1", "clusterName": "ha1", "clusterUID": UID},
+                                               {"namespace": "ha2", "clusterName": "ha2", "clusterUID": sibling["clusterUID"]}]}))
         case("reg-dup", "duplicate namespace registration", "duplicate registrations are refused",
              reg=json.dumps({"registrations": [{"namespace": "ha1", "clusterName": "ha1", "clusterUID": UID}] * 2}))
         case("reg-ns", "must register namespace and cluster ha1", "a registry of another namespace is refused", reg=registry(namespace="other"))

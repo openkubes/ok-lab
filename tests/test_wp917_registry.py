@@ -27,6 +27,13 @@ class GuardRegistryTest(unittest.TestCase):
         with self.assertRaisesRegex(Stop, "outside the selected Cluster scope"):
             register_in_registry(registry(B, A), "workload-a", UID_C)
 
+    def test_rejects_reuse_of_a_cluster_uid_across_namespaces(self):
+        forged = {**B, "clusterUID": UID_A}
+        with self.assertRaisesRegex(Stop, "registered in another namespace"):
+            register_in_registry(registry(forged), "workload-a", UID_A)
+        with self.assertRaisesRegex(Stop, "duplicate Cluster UID"):
+            reset_registry(registry(A, forged), registry(forged), "workload-a", UID_A, "withdraw")
+
     def test_withdraw_resume_and_restore_preserve_sibling_entry(self):
         original, withdrawn = registry(A, B), registry(B)
         for live in (original, withdrawn, registry(B, A)):
