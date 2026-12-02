@@ -229,12 +229,11 @@ lock() {
 }
 
 # ---- the validated tooling, exactly as committed ------------------------------------------------------------------
-# hack/inplace and the manifests it applies come from the commit of the in-place locks: the commit whose guard and
-# extension run on the management cluster. The locks are the files tools.env pins by sha256. Every tooling file is
+# hack/inplace and the manifests it applies come from the locked extension source. The locks are the files tools.env pins by sha256. Every tooling file is
 # compared with that commit's blob before it is used; the digest of that listing identifies the tooling of a run.
 lock_value() { awk -v a="$2" -v b="$3" -v n="$4" '$1 == a && (b == "" || $2 == b) { print $n }' "$1"; }
 tooling() {
-	local name key path commit tree tmp
+	local name key path commit guard_commit tree tmp
 	for key in INPLACE_GUARD_LOCK INPLACE_EXTENSION_LOCK; do
 		name=$(tools_value "$key"); path=$ROOT/scripts/mgmt/$name
 		[[ "$name" =~ ^byoh-[a-z]+-[0-9a-f]{7,40}\.lock$ ]] && [ -f "$path" ] || stop "tools.env $key names no lock file"
@@ -243,7 +242,15 @@ tooling() {
 	GUARD_LOCK=$ROOT/scripts/mgmt/$(tools_value INPLACE_GUARD_LOCK); EXT_LOCK=$ROOT/scripts/mgmt/$(tools_value INPLACE_EXTENSION_LOCK)
 	commit=$(lock_value "$EXT_LOCK" meta source_commit 3)
 	[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || stop "the extension lock names no source commit"
-	[ "$commit" = "$(lock_value "$GUARD_LOCK" meta source_commit 3)" ] || stop "the guard and the extension lock name different commits"
+	guard_commit=$(lock_value "$GUARD_LOCK" meta source_commit 3)
+	if [ "$commit" != "$guard_commit" ]; then
+		[ "$(lock_value "$GUARD_LOCK" meta compatible_extension_sha256 3)" = "$(sha "$EXT_LOCK")" ] ||
+			stop "the mixed Guard lock does not authorize the exact retained extension lock"
+		[[ "$guard_commit" =~ ^[0-9a-f]{40}$ && -n "$BYOH" ]] &&
+			[ "$(git -C "$BYOH" rev-parse "$guard_commit^{tree}")" = "$(lock_value "$GUARD_LOCK" meta source_tree 3)" ] &&
+			git -C "$BYOH" merge-base --is-ancestor "$guard_commit" origin/main ||
+			stop "the mixed Guard source does not match the reviewed origin/main tree"
+	fi
 	[ "$(lock_value "$EXT_LOCK" meta build_provenance 3) $(lock_value "$GUARD_LOCK" meta build_provenance 3)" = "REPRODUCED REPRODUCED" ] || stop "a lock is not REPRODUCED"
 	GUARD_IMAGE=$(lock_value "$GUARD_LOCK" image "" 2); GUARD_IMAGE=${GUARD_IMAGE%%:*}@$(lock_value "$GUARD_LOCK" image "" 4)
 	EXT_IMAGE=$(lock_value "$EXT_LOCK" image "" 2); EXT_IMAGE=${EXT_IMAGE%%:*}@$(lock_value "$EXT_LOCK" image "" 4)

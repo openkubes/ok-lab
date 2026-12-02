@@ -392,13 +392,14 @@ def secret_metadata_pages(socket, path, ns):
         tokens.add(token)
 
 
-def secret_denials(kc, ns, hosts):
+def secret_denials(kc, ns, hosts, target_ns=None):
     """Check namespace-wide, cluster-wide and name-restricted Secret rights."""
-    names = secret_metadata(kc, ns)
+    target_ns = ns if target_ns is None else target_ns
+    names = secret_metadata(kc, target_ns)
     for host in sorted(set(hosts)):
         user = f"byoh:host:{ns}:{host}"
         for verb in ("get", "list", "watch"):
-            for namespace, name in [(None, None), (ns, None), *((ns, name) for name in names)]:
+            for namespace, name in [(None, None), (target_ns, None), *((target_ns, name) for name in names)]:
                 if secret_access_review(kc, user, verb, namespace, name):
                     resource = "secrets" if name is None else f"secret/{name}"
                     scope = "--all-namespaces" if namespace is None else f"-n {namespace}"

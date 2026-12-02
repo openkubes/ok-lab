@@ -765,15 +765,18 @@ cmd_baremetal_verify() {
   [ "$fails" = 0 ] || stop "$fails worker(s) not ready for enrollment"
 }
 
-# In-place bundle: the locks named in tools.env INPLACE_GUARD_LOCK and INPLACE_EXTENSION_LOCK (one source commit) and
+# In-place bundle: the locks named in tools.env INPLACE_GUARD_LOCK and INPLACE_EXTENSION_LOCK (approved source pair) and
 # their bundle for LAB, built on this Mac by lib/inplace_bundle.py under $OK_LAB_HOME/mgmt/artifacts/inplace-<commit>-LAB;
 # sets INPLACE_GUARD_PATH, INPLACE_EXTENSION_PATH, INPLACE_BUNDLE_DIR and INPLACE_REGISTRY
 inplace_locks() {
-  local lab=$1 guard extension rev
+  local lab=$1 guard extension rev extrev
   guard=$(tools_value INPLACE_GUARD_LOCK); extension=$(tools_value INPLACE_EXTENSION_LOCK)
   [[ "$guard" =~ ^byoh-guard-([0-9a-f]{7,40})\.lock$ ]] || stop "tools.env INPLACE_GUARD_LOCK must name scripts/mgmt/byoh-guard-<commit>.lock"
   rev=${BASH_REMATCH[1]}
-  [ "$extension" = "byoh-extension-$rev.lock" ] || stop "tools.env INPLACE_EXTENSION_LOCK must be byoh-extension-$rev.lock (the commit of the guard lock)"
+  [[ "$extension" =~ ^byoh-extension-([0-9a-f]{7,40})\.lock$ ]] ||
+    stop "tools.env INPLACE_EXTENSION_LOCK must name scripts/mgmt/byoh-extension-<commit>.lock"
+  extrev=${BASH_REMATCH[1]}
+  [ "$rev" = "$extrev" ] || rev="$rev-$extrev"
   INPLACE_GUARD_PATH=$ROOT/scripts/mgmt/$guard INPLACE_EXTENSION_PATH=$ROOT/scripts/mgmt/$extension
   INPLACE_BUNDLE_DIR=$OK_LAB_HOME/mgmt/artifacts/inplace-$rev-$lab INPLACE_REGISTRY=$OK_LAB_HOME/mgmt/artifacts/inplace-$rev-$lab.registry.json
   [ "$(shasum -a 256 "$INPLACE_GUARD_PATH" | cut -d' ' -f1)" = "$(tools_value INPLACE_GUARD_LOCK_SHA256)" ] || stop "$guard does not match INPLACE_GUARD_LOCK_SHA256 of tools.env"

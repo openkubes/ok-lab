@@ -510,7 +510,8 @@ guard_locks() {
 }
 guard_render() {   # REGISTRY_FILE OUT_DIR
 	guard_locks
-	run bash "$ROOT/scripts/host-reuse/render-guard-registry.sh" "$GLOCK" "$ELOCK" "$LAB" "$1" "$2" || stop "the guard objects could not be rendered"
+	run bash "$ROOT/scripts/host-reuse/render-guard-registry.sh" "$GLOCK" "$ELOCK" "$LAB" "$1" "$2" "$TMPD/guard-deploy.json" ||
+		stop "the guard objects could not be rendered"
 }
 guard_rollout() {   # bounded: the new pod Ready and the only one
 	run k -n "$GUARD_NS" rollout status deployment/no-replacement-guard "--timeout=${GUARD_WAIT}s" || stop "the guard did not become Ready within $GUARD_WAIT s (the previous pod keeps serving)"

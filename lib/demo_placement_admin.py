@@ -1,5 +1,6 @@
 """Gateway-side Day-0 demo placement handoff. No administrator credential leaves Kind."""
 import base64
+from datetime import datetime, timezone
 import hashlib
 import json
 import re
@@ -82,33 +83,200 @@ def execute(request):
               "created placement namespace")
         return {"uid": uid}
 
-    check(request["operation"] == "host" and request["slot"]["data"]["phase"] == "active"
-          and request["slot"]["data"]["operation"] == "provision", "host placement operation")
-    ns = get(f"namespace/{namespace}")
-    host_name = scope["host"]
-    check(workload["hosts"].get(host_name) == {"asset": scope["asset"], "role": scope["role"]},
-          "approved host, role or physical reservation")
-    check(matches(ns, scope["namespaceUID"]) and ns["metadata"]["labels"][prefix + "placement-required"] == "true",
-          "placement namespace identity")
-    cluster = get(f"clusters.cluster.x-k8s.io/{namespace}", namespace)
-    check(matches(cluster, scope["clusterUID"]) and cluster["spec"].get("topology")
-          and cluster["metadata"]["labels"]["ok-lab.kubernauts.io/provision-run"] == scope["generation"],
-          "live native Cluster generation")
-    for key in (scope["asset"], workload["endpoint"]):
-        record = get(f"configmap/{key}", coordination)
-        check(matches(record, scope["reservationUIDs"][key]) and record.get("immutable") is True
-              and record["data"] == {"namespaceUID": scope["namespaceUID"], "authoritySHA256": catalog["sha256"],
-                                     "authorityUID": catalog["uid"], "managementUID": binding["managementUID"]},
-              "original asset or endpoint reservation")
+    operation = request["operation"]
+    scale_host = operation == "scale-host"
+    scale_phase = operation in ("scale-host", "scale-grant", "scale-close")
+    if operation == "scale-reserve" or scale_phase:
+        plan = scope["plan"]
+        active = request["slot"]["data"]
+        digest = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        asset = plan["assetReservation"]
+        check(active["phase"] == ("closing" if operation == "scale-close" else "active")
+              and active["operation"] == ("protected-scale" if scale_phase else operation)
+              and active["planSHA256"] == digest and workload.get("scaleAddition") == {"planSHA256": digest}
+              and plan["managementUID"] == binding["managementUID"]
+              and plan["originalAuthoritySHA256"] == catalog["sha256"]
+              and plan["lifecycleSlotUID"] == binding["slotUID"], "original scale reservation authority")
+        check(asset == "asset-" + hashlib.sha256(plan["assetID"].encode()).hexdigest()
+              and asset not in plan["originalReservationUIDs"] and plan["host"] not in workload["hosts"]
+              and re.fullmatch(r"[a-f0-9]{32}", plan["assetBinding"]["machineID"])
+              and re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", plan["assetBinding"]["sshFingerprint"]),
+              "new scale asset identity")
+        ns = get(f"namespace/{namespace}")
+        cluster = get(f"clusters.cluster.x-k8s.io/{namespace}", namespace)
+        check(matches(ns, plan["namespaceUID"])
+              and ns["metadata"]["labels"][prefix + "placement-required"] == "true"
+              and ns["metadata"]["labels"]["safety.openkubes.org/in-place-only"] == "true"
+              and matches(cluster, plan["clusterUID"])
+              and cluster["metadata"]["labels"]["ok-lab.kubernauts.io/provision-run"] == plan["placementGeneration"],
+              "original protected scale namespace and Cluster")
+        base = {"namespaceUID": plan["namespaceUID"], "authoritySHA256": catalog["sha256"],
+                "authorityUID": catalog["uid"], "managementUID": binding["managementUID"]}
+        for key, uid in plan["originalReservationUIDs"].items():
+            record = get(f"configmap/{key}", coordination)
+            check(matches(record, uid) and record.get("immutable") is True and record["data"] == base,
+                  "original reservation changed")
+        reservation = get(f"configmap/{asset}", coordination, missing=True)
+        reservation_data = {**base, "clusterUID": plan["clusterUID"], "assetID": plan["assetID"],
+                            "assetBinding": json.dumps(plan["assetBinding"], sort_keys=True)}
+        if not scale_phase:
+            check(reservation is None, "asset already reserved")
+            for record in get("configmaps", coordination)["items"]:
+                if not record["metadata"]["name"].startswith("asset-") or "assetBinding" not in record.get("data", {}):
+                    continue
+                existing = json.loads(record["data"]["assetBinding"])
+                check(all(existing[key] != plan["assetBinding"][key] for key in ("machineID", "sshFingerprint")),
+                      "asset aliases an existing append")
+            data = {**reservation_data, "operationID": active["runID"]}
+            body = {"apiVersion": "v1", "kind": "ConfigMap", "immutable": True, "data": data,
+                    "metadata": {"name": asset, "namespace": coordination}}
+            check_slot()
+            result = json.loads(k("create", "-f", "-", "-o", "json", input=json.dumps(body)))
+            uid = result["metadata"]["uid"]
+            current = get(f"configmap/{asset}", coordination)
+            check(uid and matches(current, uid) and current.get("immutable") is True and current["data"] == data,
+                  "scale asset append readback")
+            return {"uid": uid}
+        keys = {"namespace", "plan", "reservationUID", "reservationRunID", "hostUID", "hostRV"}
+        if operation != "scale-host":
+            keys.add("grant")
+        if operation == "scale-close":
+            keys.add("created")
+        check(set(scope) == keys and scope["reservationUID"] and re.fullmatch(r"[a-f0-9]{32}", scope["reservationRunID"])
+              and reservation is not None and matches(reservation, scope["reservationUID"])
+              and reservation.get("immutable") is True
+              and reservation["data"] == {**reservation_data, "operationID": scope["reservationRunID"]},
+              "original sealed scale reservation")
+        check(plan["endpointReservation"] == workload["endpoint"]
+              and plan["endpointReservation"] in plan["originalReservationUIDs"]
+              and re.fullmatch(r"[a-f0-9]{40}", plan["originalPlacement"]),
+              "original endpoint reservation or native placement cohort")
+        groups = cluster["spec"]["topology"]["workers"]["machineDeployments"]
+        check(len(groups) == 1 and groups[0]["name"] == plan["workerGroup"]
+              and groups[0]["replicas"] == plan["currentReplicas" if operation != "scale-close" else "targetReplicas"],
+              "placement must precede the authorized native replica increase or match its recorded result")
+        host_name = plan["host"]
+        scope = {**scope, "namespaceUID": plan["namespaceUID"], "clusterUID": plan["clusterUID"],
+                 "generation": plan["placementGeneration"], "role": "worker"}
+    else:
+        check(operation == "host" and request["slot"]["data"]["phase"] == "active"
+              and request["slot"]["data"]["operation"] == "provision", "host placement operation")
+        ns = get(f"namespace/{namespace}")
+        host_name = scope["host"]
+        check(workload["hosts"].get(host_name) == {"asset": scope["asset"], "role": scope["role"]},
+              "approved host, role or physical reservation")
+        check(matches(ns, scope["namespaceUID"]) and ns["metadata"]["labels"][prefix + "placement-required"] == "true",
+              "placement namespace identity")
+        cluster = get(f"clusters.cluster.x-k8s.io/{namespace}", namespace)
+        check(matches(cluster, scope["clusterUID"]) and cluster["spec"].get("topology")
+              and cluster["metadata"]["labels"]["ok-lab.kubernauts.io/provision-run"] == scope["generation"],
+              "live native Cluster generation")
+        for key in (scope["asset"], workload["endpoint"]):
+            record = get(f"configmap/{key}", coordination)
+            check(matches(record, scope["reservationUIDs"][key]) and record.get("immutable") is True
+                  and record["data"] == {"namespaceUID": scope["namespaceUID"], "authoritySHA256": catalog["sha256"],
+                                         "authorityUID": catalog["uid"], "managementUID": binding["managementUID"]},
+                  "original asset or endpoint reservation")
     host = get(f"{infra}/{host_name}", namespace)
-    check(matches(host, scope["hostUID"]) and host["metadata"]["resourceVersion"] == scope["hostRV"],
+    check(matches(host, scope["hostUID"]) and (host["metadata"]["namespace"], host["metadata"]["name"]) == (namespace, host_name)
+          and host["metadata"]["resourceVersion"] == scope["hostRV"],
           "original host UID and resourceVersion")
+    if operation in ("scale-grant", "scale-close"):
+        grant = scope["grant"]
+        name = "okx-grant-scale-" + active["runID"]
+        check(re.fullmatch(r"[a-f0-9]{32}", active["runID"]), "scale grant run identity")
+        expected = {key: plan[key] for key in ("managementUID", "namespaceUID", "clusterUID",
+                    "machineDeploymentUID", "machineSetUID", "lifecycleSlotUID", "placementGeneration",
+                    "currentReplicas", "targetReplicas", "baselineMachines")}
+        expected.update(planSHA256=active["planSHA256"], operationID=active["runID"],
+                        reservationUID=scope["reservationUID"], hostName=host_name, hostUID=scope["hostUID"])
+        check(set(grant) == {*expected, "notBefore", "notAfter"}
+              and all(grant[key] == value for key, value in expected.items()), "original scale grant intent")
+        for key in ("notBefore", "notAfter"):
+            check(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", grant[key]),
+                  "bounded UTC grant validity")
+        times = [datetime.fromisoformat(grant[key].replace("Z", "+00:00")) for key in ("notBefore", "notAfter")]
+        check(0 < (times[1] - times[0]).total_seconds() <= 1800, "bounded grant validity")
+        guard_ns = "okx-inplace-system"
+        claim_principal = f"system:serviceaccount:{guard_ns}:no-replacement-guard"
+        cfg = get("deployment/no-replacement-guard", guard_ns)["spec"]["template"]["spec"]
+        env = cfg["containers"][0].get("env", [])
+        check(cfg["serviceAccountName"] == "no-replacement-guard"
+              and [e.get("value") for e in env if e["name"] == "BYOH_SCALE_CLAIM_USER"] == [claim_principal],
+              "exact running Guard claim principal")
+        grant_text = json.dumps(grant, sort_keys=True, separators=(",", ":"))
+        labels = {"safety.openkubes.org/grant": "true"}
+        rule = {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["patch"], "resourceNames": [name]}
+        role_body = {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
+                     "metadata": {"name": name, "namespace": namespace}, "rules": [rule]}
+        binding_body = {"apiVersion": role_body["apiVersion"], "kind": "RoleBinding",
+                        "metadata": role_body["metadata"],
+                        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name},
+                        "subjects": [{"kind": "ServiceAccount", "namespace": guard_ns, "name": "no-replacement-guard"}]}
+        if operation == "scale-grant":
+            check(times[0] <= datetime.now(timezone.utc) < times[1]
+                  and not host.get("spec", {}).get("byoMachineRef"), "grant expired or host is in use")
+            auth = {"hostUID": scope["hostUID"], "namespaceUID": scope["namespaceUID"], "clusterUID": scope["clusterUID"],
+                    "role": "worker", "generation": scope["generation"]}
+            check(json.loads(host["metadata"].get("annotations", {}).get(prefix + "placement-authorization", "{}")) == auth,
+                  "grant host placement differs")
+            for resource in ("configmap", "role", "rolebinding"):
+                check(get(f"{resource}/{name}", namespace, missing=True) is None, "grant intent already attempted")
+            cm = {"apiVersion": "v1", "kind": "ConfigMap",
+                  "metadata": {"name": name, "namespace": namespace, "labels": labels}, "data": {"scaleOut": grant_text}}
+            def create(body, *actor):
+                check_slot()
+                return json.loads(k(*actor, "create", "-f", "-", "-o", "json", input=json.dumps(body)))["metadata"]["uid"]
+            approver = f"system:serviceaccount:{guard_ns}:okx-upgrade-approver"
+            cm_uid = create(cm, "--as", approver, "--as-group=system:serviceaccounts",
+                            f"--as-group=system:serviceaccounts:{guard_ns}", "--as-group=system:authenticated")
+            return {"grantUID": cm_uid, "roleUID": create(role_body), "bindingUID": create(binding_body)}
+        created = scope["created"]
+        cm = get(f"configmap/{name}", namespace)
+        check(set(created) == {"grantUID", "roleUID", "bindingUID"} and all(created.values())
+              and matches(cm, created["grantUID"]) and set(cm["data"]) == {"scaleOut", "claim"}
+              and cm["data"]["scaleOut"] == grant_text, "original consumed grant")
+        claim = json.loads(cm["data"]["claim"])
+        check(host.get("spec", {}).get("byoMachineRef") == {"name": claim["name"], "uid": claim["infrastructureUID"]},
+              "original completed host attachment")
+        for resource, plural, uid_key, fields in (
+            ("rolebinding", "rolebindings", "bindingUID", ("roleRef", "subjects")),
+            ("role", "roles", "roleUID", ("rules",)),
+        ):
+            approved = binding_body if resource == "rolebinding" else role_body
+            current = get(f"{resource}/{name}", namespace)
+            check(matches(current, created[uid_key]) and all(current[key] == approved[key] for key in fields),
+                  "original scale claim permission")
+            options = {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {
+                "uid": created[uid_key], "resourceVersion": current["metadata"]["resourceVersion"]}}
+            check_slot()
+            k("delete", "--raw", f"/apis/rbac.authorization.k8s.io/v1/namespaces/{namespace}/{plural}/{name}",
+              "-f", "-", input=json.dumps(options))
+            check(get(f"{resource}/{name}", namespace, missing=True) is None, "grant permission deletion is unresolved")
+        def claim_denied():
+            args = ["docker", "exec", "-i", container, "kubectl", "--kubeconfig=/etc/kubernetes/super-admin.conf",
+                    "--request-timeout=30s", "auth", "can-i", "patch", f"configmap/{name}", "-n", namespace,
+                    "--as", claim_principal, "--as-group=system:serviceaccounts",
+                    f"--as-group=system:serviceaccounts:{guard_ns}", "--as-group=system:authenticated"]
+            result = subprocess.run(args, text=True, capture_output=True)
+            return result.returncode == 1 and result.stdout.strip() == "no" and not result.stderr.strip()
+        check(claim_denied(), "effective Guard grant patch permission still present or unknown")
+        return {"grantUID": created["grantUID"], "claimWriterDenied": True}
+
     check(not any(host.get("spec", {}).get(key) for key in ("byoMachineRef", "bootstrapSecret",
               "installationSecret", "resetRequested", "inPlaceUpgrade")), "free host")
     auth = {key: scope[key] for key in ("hostUID", "namespaceUID", "clusterUID", "role", "generation")}
     labels = host["metadata"].get("labels") or {}
     annotations = host["metadata"].get("annotations") or {}
     desired = {prefix + "placement-role": scope["role"], prefix + "placement-generation": scope["generation"]}
+    if scale_host:
+        host_pool, = [v["value"] for v in cluster["spec"]["topology"]["variables"] if v["name"] == "hostPool"]
+        check(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", host_pool), "native host pool")
+        desired.update({"ok-lab.kubernauts.io/placement": plan["originalPlacement"],
+                        "ok-lab.kubernauts.io/pool": host_pool,
+                        "ok-lab.kubernauts.io/eligible-worker": "true",
+                        "ok-lab.kubernauts.io/role": "worker"})
+        check("ok-lab.kubernauts.io/eligible-control-plane" not in labels, "worker has control-plane eligibility")
     check(not desired.keys() & labels.keys() and prefix + "placement-authorization" not in annotations,
           "previous placement authorization")
     patch = [{"op": "test", "path": "/metadata/uid", "value": scope["hostUID"]},

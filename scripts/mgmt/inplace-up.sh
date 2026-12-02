@@ -30,8 +30,7 @@
 #                      three handlers is awaited
 #
 # Inputs, all re-checked here before anything is used: $WORK/inplace-guard.lock and $WORK/inplace-extension.lock with the
-# sha256 of TOOLS_ENV (INPLACE_GUARD_LOCK_SHA256, INPLACE_EXTENSION_LOCK_SHA256), both REPRODUCED and of one source
-# commit; $WORK/inplace-bundle built by lib/inplace_bundle.py from exactly these locks for LAB (PROVENANCE.txt), holding
+# sha256 of TOOLS_ENV (INPLACE_GUARD_LOCK_SHA256, INPLACE_EXTENSION_LOCK_SHA256), both REPRODUCED and bound to the approved source pair; $WORK/inplace-bundle built by lib/inplace_bundle.py from exactly these locks for LAB (PROVENANCE.txt), holding
 # exactly the seven step manifests with the sha256 of SHA256SUMS and no other image than the two locked ones by their
 # linux/amd64 digest. Before a step writes, the Cluster UID of the bundle's registry must be the live UID of Cluster LAB.
 # The images are pulled into the kind node by digest (id = locked config) before the Deployments that use them.
@@ -84,7 +83,13 @@ check() {   # check LAB: locks and bundle, without the cluster
   local lab=$1 want found images
   check_lock "$GUARD_LOCK" "${INPLACE_GUARD_LOCK_SHA256:-}" no-replacement-guard
   check_lock "$EXTENSION_LOCK" "${INPLACE_EXTENSION_LOCK_SHA256:-}" inplace-extension
-  [ "$(meta "$GUARD_LOCK" source_commit)" = "$(meta "$EXTENSION_LOCK" source_commit)" ] || stop "the guard and the extension lock name different source commits"
+  if [ "$(meta "$GUARD_LOCK" source_commit)" != "$(meta "$EXTENSION_LOCK" source_commit)" ]; then
+    [ "$(meta "$GUARD_LOCK" compatible_extension_sha256)" = "$INPLACE_EXTENSION_LOCK_SHA256" ] ||
+      stop "locks name different source commits and the Guard lock does not authorize the exact retained extension lock"
+    [ "$(prov SOURCE_COMMIT)" = "$(meta "$GUARD_LOCK" source_commit)" ] &&
+      [ "$(prov EXTENSION_SOURCE_COMMIT)" = "$(meta "$EXTENSION_LOCK" source_commit)" ] ||
+      stop "the mixed bundle does not identify both locked sources"
+  fi
   [ -d "$BUNDLE" ] && [ ! -L "$BUNDLE" ] || stop "in-place bundle $BUNDLE missing: build it (lib/inplace_bundle.py) and push it with remote.sh inplace"
   [ -z "$(find "$BUNDLE" -type l)" ] || stop "in-place bundle contains symlinks"
   want=$( { for s in $STEPS; do echo "manifest/$s.yaml"; done; echo PROVENANCE.txt; echo SHA256SUMS; } | sort)
@@ -199,7 +204,12 @@ guard_available() {
 done_step() { echo "STEP=$1|lab=$2|utc=$(date -u +%Y%m%dT%H%M%SZ)|guard_lock=$INPLACE_GUARD_LOCK_SHA256|extension_lock=$INPLACE_EXTENSION_LOCK_SHA256" >> "$STATE"; chmod 600 "$STATE"; log "step $1 done"; }
 
 step_guard() {
-  local lab=$1 s
+  local lab=$1 s mounted
+  if [ "$(meta "$GUARD_LOCK" source_commit)" != "$(meta "$EXTENSION_LOCK" source_commit)" ]; then
+    mounted=$(k -n "$NS" get deployment no-replacement-guard --ignore-not-found -o name) ||
+      stop "cannot discover the existing Guard before the mixed-pin install"
+    [ -z "$mounted" ] || stop "existing Guard requires a registry-preserving Guard-only rollout"
+  fi
   k get crd certificates.cert-manager.io > /dev/null || stop "cert-manager is not installed: nothing applied"
   for s in 10-namespace 20-identities 30-policies; do apply "$s"; done   # identities before the policies that need them
   preload "$GUARD_LOCK"
