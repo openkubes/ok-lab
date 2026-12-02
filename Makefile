@@ -34,11 +34,11 @@ ifneq ($(makefile_dir),$(working_dir))
 .PHONY: help
 help:
 	@echo 'Prepare a private deployment: make init from the reviewed checkout with WORKSPACE=/absolute/private/path'
-	@echo 'Day-0 deployment: bootstrap enroll provision-plan provision scale protect lifecycle-status'
+	@echo 'Day-0 deployment: bootstrap enroll provision-plan provision scale register-guard protect lifecycle-status'
 	@echo 'Reset and reuse: reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard'
 	@echo 'Upgrade: upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover'
 
-day0_targets := bootstrap enroll provision-plan provision scale protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
+day0_targets := bootstrap enroll provision-plan provision scale register-guard protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
 day0_upgrades := upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover
 .PHONY: $(day0_targets) $(day0_upgrades)
 $(day0_targets) $(day0_upgrades): export OKC_DAY0_CONFIG = $(DAY0_CONFIG)
@@ -110,7 +110,7 @@ UPENV := K8S_VERSION='$(K8S_VERSION)' HOST='$(HOST)' CILIUM_PRERELEASE='$(CILIUM
 .PHONY: help status shims hosts-install-hard-clean hosts-verify-hard-clean reset reset-recover cleanup verify reprovision-check reprovision protect provision-plan provision test
 .PHONY: upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-verify upgrade-close upgrade-monitor
 .PHONY: scale handoff-check upgrade-run native-reset hard-reset verify-clean lifecycle-status
-.PHONY: install-reset-guard
+.PHONY: install-reset-guard register-guard
 
 help:
 	@echo 'make init WORKSPACE=/absolute/private/path [MANAGEMENT_MODE=fresh|existing]   local Day-0 workspace scaffolding'
@@ -197,12 +197,15 @@ provision scale handoff-check: export OKC_MGMT_CA_SHA256 = $(MGMT_CA_SHA256)
 provision scale handoff-check: export OKC_KNOWN_HOSTS = $(KNOWN_HOSTS)
 enroll provision scale handoff-check: export OKC_AGENT_DIR = $(AGENT_DIR)
 .PHONY: bootstrap enroll
-DAY0_LIFECYCLE := protect scale handoff-check lifecycle-status upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-verify upgrade-close upgrade-monitor upgrade-close-recover retire-enrollments
+DAY0_LIFECYCLE := register-guard protect scale handoff-check lifecycle-status upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-verify upgrade-close upgrade-monitor upgrade-close-recover retire-enrollments
 bootstrap enroll provision native-reset hard-reset verify-clean reset-recover install-reset-guard $(DAY0_LIFECYCLE): export OKC_DAY0_CONFIG = $(DAY0_CONFIG)
 $(filter-out scale handoff-check,$(DAY0_LIFECYCLE)): export OKC_INVENTORY = $(INVENTORY)
 $(filter-out scale handoff-check,$(DAY0_LIFECYCLE)): export OKC_PYTHON = $(PYTHON)
 bootstrap enroll:
 	@$(PYTHON) -I lib/day0.py $@
+register-guard: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
+register-guard:
+	@$(PYTHON) -I lib/day0.py $@ "$$OKX_EXPLICIT_LAB"
 install-reset-guard: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 install-reset-guard:
 	@$(PYTHON) -I lib/day0.py $@ "$${OKX_EXPLICIT_LAB:?set LAB explicitly}"

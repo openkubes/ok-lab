@@ -28,6 +28,7 @@ import byoh_grants as grants
 import day0_authn
 from day0_confirm import okay
 from host_reuse_judge import scoped_byohosts, topology_management
+from inplace_bundle import Stop as BundleStop, register_in_registry, registry_entries
 from provision_inputs import (address, cluster_scope, dns_label, host_inventory, object_at,
                               PROFILE, placement_hosts, provision_plan, read_documents, single_object)
 
@@ -693,6 +694,40 @@ class Deployment:
         body = self.get(f"configmap/{registry}", "-n", namespace)
         if body["metadata"].get("deletionTimestamp") or not isinstance(json.loads(body["data"]["registry.json"]).get("registrations"), list):
             raise Stop("the guard registry is unavailable")
+
+        return body
+
+    def register_guard(self, lab):
+        """Verify the administrator's exact target before planning registration."""
+        if lab != self.lab:
+            raise Stop("Guard registration differs from the Day-0 workspace")
+        scope = self.checked_scope(allow_protected=True, allow_inventory_subset=True)
+        state = read_record(self.work / "host-reuse/topology-state.json")
+        resource = f"clusters.cluster.x-k8s.io/{lab}"
+        cluster = self.get(resource, "-n", lab)
+        meta = cluster["metadata"]
+        if (not state or state.get("phase") != "done" or state.get("clusterUID") != meta["uid"]
+                or (meta["namespace"], meta["name"]) != (lab, lab) or meta.get("deletionTimestamp")
+                or not cluster["spec"].get("topology")):
+            raise Stop("Guard registration requires the completed native provisioning checkpoint")
+        record = self.guard_ready()
+        original = record["data"]["registry.json"]
+        try:
+            entries = registry_entries(original)
+            desired = register_in_registry(original, lab, meta["uid"])
+        except BundleStop as exc:
+            raise Stop(str(exc)) from exc
+        if (self.checked_scope(allow_protected=True, allow_inventory_subset=True) != scope
+                or self.get(resource, "-n", lab)["metadata"] != meta):
+            raise Stop("Guard registration scope changed during verification")
+        if desired["registrations"] == list(entries.values()):
+            # Read back the serving registry rather than claiming success from the plan.
+            if self.guard_ready() != record:
+                raise Stop("Guard registry changed during verification")
+            print(f"GUARD REGISTRATION VERIFIED: {lab}")
+            return
+        raise Stop(f"registration plan for {lab} preserves {len(entries)} existing registrations; "
+                   "shared Guard writes require independently verified lifecycle coordination and recovery")
 
     def require_guard_absent(self):
         for resource in ("namespace/okx-inplace-system",
@@ -1570,6 +1605,8 @@ def main():
                     elif action == "run" and mode not in ("", "manual"):
                         raise Stop("APPROVAL_MODE must be manual or automatic")
                     deployment.lifecycle(action, resolved_lab(lab, deployment.lab), upgrade=True)
+                elif operation == "register-guard":
+                    deployment.register_guard(resolved_lab(sys.argv[2], deployment.lab))
                 elif operation == "install-reset-guard":
                     deployment.install_reset_guard(resolved_lab(sys.argv[2], deployment.lab))
                 else:

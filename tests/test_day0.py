@@ -622,6 +622,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
             ("provision", [], ["provision", ""], ["", "", ""]),
             ("status", [], ["lifecycle-status", ""], ["", "", ""]),
             ("protect", [], ["protect", ""], ["", "", ""]),
+            ("register-guard", [], ["register-guard", ""], ["", "", ""]),
             ("scale", [], ["scale", ""], ["", "", ""]),
             ("native-reset", [], ["native-reset", ""], ["", "", ""]),
             ("hard-reset", [], ["hard-reset", ""], ["", "", ""]),
@@ -1750,6 +1751,31 @@ day0_scope -
             with self.assertRaisesRegex(d.Stop, "provisioning checkpoint"):
                 flow.install_reset_guard(LAB)
             self.run.assert_not_called()
+
+    def test_guard_registration_preflights_or_verifies_without_mutation(self):
+        flow = object.__new__(d.Deployment)
+        flow.lab, flow.work = LAB, self.path
+        state = self.path / "host-reuse/topology-state.json"
+        state.parent.mkdir()
+        uid = "00000000-0000-4000-8000-000000000001"
+        d.save_record(state, {"phase": "done", "clusterUID": uid})
+        current = {"metadata": {"name": LAB, "namespace": LAB, "uid": uid},
+                   "spec": {"topology": {"classRef": {"name": "fixture"}}}}
+        flow.get = Mock(return_value=current)
+        flow.checked_scope = Mock(return_value={"managementUID": "fixture", "namespaceUID": "namespace"})
+        sibling = {"namespace": "sibling", "clusterName": "sibling",
+                   "clusterUID": "00000000-0000-4000-8000-000000000002"}
+        target = {"namespace": LAB, "clusterName": LAB, "clusterUID": uid}
+        flow.guard_ready = Mock(return_value={"data": {"registry.json": json.dumps({"registrations": [sibling]})}})
+        with self.assertRaisesRegex(d.Stop, "preserves 1 existing registrations"):
+            flow.register_guard(LAB)
+        flow.guard_ready.return_value["data"]["registry.json"] = json.dumps({"registrations": [sibling, target]})
+        flow.register_guard(LAB)
+        drifted = {**current, "metadata": {**current["metadata"], "uid": sibling["clusterUID"]}}
+        flow.get.side_effect = [current, drifted]
+        with self.assertRaisesRegex(d.Stop, "scope changed"):
+            flow.register_guard(LAB)
+        self.run.assert_not_called()
 
     def test_guard_scope_drift_after_existing_confirmation_prevents_upload(self):
         remote = (d.MGMT / "remote.sh").read_text()
