@@ -228,6 +228,14 @@ what the API server holds. A usable grant of the target that this run did not cr
 4. **Replaced or deleted cluster:** the run is archived locally (`UPGRADE-ARCHIVE <lab>`); no request is sent to the
    present cluster.
 
+For a completed manual FULL run, the close command records the confirmation, verified run identity and full
+verification fingerprints before requesting any deletion. It records each original fixture UID before deleting it.
+After an interruption, rerun `make upgrade-close` in the same workspace. The command rechecks live identity,
+health, guard denials and Secret access, then resumes UID-bound cleanup without rerunning the full network
+matrix against deleted fixtures. It retains the original drainer Secret until the rejected-token observation
+is durable. Closure still waits for all usable grants to expire. Missing fixtures without a recorded cleanup
+intent, replaced fixtures, or changed verification evidence require reconciliation before continuing.
+
 A run whose version patch is applied and that is not verified is never closed: it is finished host by host.
 
 ## Cilium pre-release

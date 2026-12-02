@@ -1,0 +1,13 @@
+# WP9 controller from the reviewed, signed main merge. Manual CSR approval is required.
+meta source_repo openkubes/ok-baremetal-byoh
+meta source_commit a2e4289813cf5392f9383deb246aea7ab608a63a
+meta source_tree 75294493567ab54be44665bd8c675597d1494958
+meta build_provenance REPRODUCED
+meta manual_csr_approval enable
+meta namespace byoh-system
+meta placement_contract native-v1
+base golang docker.io/library/golang:1.26.10 sha256:cfa27959837144bf4649802ba38e59daffd0dd2a7994aa83daaf113285b0f551
+base distroless gcr.io/distroless/static:nonroot sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+image ghcr.io/openkubes/byoh-controller:git-a2e4289813cf sha256:c0d904f9725b312348be37f6573d8482e3d979fa5837e9e0f9c8176af286cad6 sha256:14b3996d29a51fb722e126808f499191b1a74b9c7d1ac68b1cb629e921748473 sha256:861ddd9c43e825dd3522a4a8b46c38814732968de9026a555063e1204d4a47cb reproduced
+binary /manager a326d5bdde4221ceb8856fe0db1f48d6e13d22712da005feb01feb5420583237
+file manifest/byoh-components.yaml 740154c05c28d01c27a35b4e6d693db89da511b537daf534b7113c1f9cf23810

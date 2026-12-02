@@ -11,6 +11,7 @@
 set -uo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d)
+T=$(cd "$T" && pwd -P) # linked Make uses the physical workspace path in its receipts
 API_PIDS=()
 cleanup() {   # the API server first (it does not stop cleanly once its etcd is gone), then etcd; both for certain
   local i p
@@ -64,7 +65,7 @@ hr() { bash "$HRS" ha1 "$@" > "$T/o" 2>&1; }
 st() { python3 "$FAKE" get "$1"; }
 calls() { grep -c -E "$1" "$FAKE_DIR/calls.log" 2> /dev/null || true; }
 changed() { calls '^KUBECTL (.* )?(label|annotate|patch|apply|create|scale|delete) '; }   # every write, dry runs included
-writes() { grep -E '^KUBECTL (.* )?(label|annotate|patch|apply|create|scale|delete) ' "$FAKE_DIR/calls.log" 2> /dev/null | grep -v -c -E -- '--dry-run=(server|client)' || true; }
+writes() { grep -E '^KUBECTL (.* )?(label|annotate|patch|apply|create|scale|delete) ' "$FAKE_DIR/calls.log" 2> /dev/null | grep -v -c -E -- '--dry-run=(server|client)|^KUBECTL create --raw /apis/authorization\.k8s\.io/v1/subjectaccessreviews -f -$' || true; }
 rphase() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json" phase; }
 pphase() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OK_LAB_HOME/workload-ha1/host-reuse/reprovision-state.json" phase; }
 do_reset() { printf 'RESET ha1\nDELETE CLUSTER ha1\n' | hr reset; }
@@ -110,7 +111,7 @@ PYDAY0
 }
 
 native_checkpoint() {
-  python3 - "$R" <<'PYNATIVE'
+  python3 - "$R" "${1:-}" <<'PYNATIVE'
 import contextlib, hashlib, io, json, os, runpy, sys, uuid
 from pathlib import Path
 import yaml
@@ -124,6 +125,18 @@ intent["metadata"].update(name="ha1", namespace="ha1")
 topology = intent["spec"]["topology"]
 topology["variables"][0]["value"] = "ha1"
 topology["variables"][1]["value"]["host"] = "172.16.0.10"
+state = model["load"]()
+if sys.argv[2] == "subset":
+    spare = "ha1-w-2"
+    inventory_path = home / "inventory.yaml"
+    inventory = yaml.safe_load(inventory_path.read_text())
+    for name, entry in inventory.items():
+        entry["selected"] = name != spare
+    inventory_path.write_text(yaml.safe_dump(inventory))
+    topology["workers"]["machineDeployments"][0]["replicas"] = 1
+    state["md"] = {"replicas": 1, "ready": 1}
+    state["machines"] = [m for m in state["machines"] if m["host"] != spare]
+    state["hosts"][spare].update(bm=None, inplace=None)
 intent_file = home / "cluster.yaml"
 intent_file.write_text(yaml.safe_dump(intent))
 state_path = home / "workload-ha1/host-reuse"
@@ -132,27 +145,36 @@ evidence.mkdir(parents=True)
 with contextlib.redirect_stdout(io.StringIO()):
     judge["cmd_topology_inputs"](home / "inventory.yaml", intent_file, evidence)
 plan = json.loads((evidence / "plan.json").read_text())
-state = model["load"]()
 state["cluster"].update(topology=topology, labels={judge["TOPOLOGY_RUN"]: plan["runId"]})
 state["artifacts"] = [obj for name in ("profile", "cni")
                       for obj in json.loads((evidence / f"{name}.json").read_text())["items"]]
 for obj in state["artifacts"]:
     obj["metadata"].update(uid=str(uuid.uuid4()), resourceVersion="42")
 for name, host in state["hosts"].items():
-    host["placement"] = plan["eligible"][name]["placementLabels"]
+    if name in plan["eligible"]:
+        host["placement"] = plan["eligible"][name]["placementLabels"]
 model["save"](state)
 files = ("plan.json", "profile.json", "cni.json")
 (evidence / "SHA256SUMS").write_text("".join(
     hashlib.sha256((evidence / name).read_bytes()).hexdigest() + "  " + name + "\n" for name in files))
-(state_path / "topology-state.json").write_text(json.dumps({
-    "phase": "done", "clusterUID": state["cluster"]["uid"], "runId": plan["runId"],
-    "log": str(evidence), "artifacts": [judge["artifact_record"](obj) for obj in state["artifacts"]]}))
+record = {"phase": "done", "clusterUID": state["cluster"]["uid"], "runId": plan["runId"],
+          "log": str(evidence), "artifacts": [judge["artifact_record"](obj) for obj in state["artifacts"]]}
+if "placement" in plan:
+    record["placementHostUIDs"] = {name: state["hosts"][name]["uid"] for name in plan["eligible"]}
+checkpoint = state_path / "topology-state.json"
+checkpoint.touch(mode=0o600)
+checkpoint.write_text(json.dumps(record))
 PYNATIVE
 }
 
 day0_make() {
   FAKE_DAY0_RESET=1 OK_LAB_BIN="$T/no-infrastructure-resolver" \
     make -C "$R" LAB=ha1 DAY0_CONFIG="$OK_LAB_HOME/day0.yaml" PYTHON="$(command -v python3)" "$@" > "$T/o" 2>&1
+}
+
+day0_linked_reset() {
+  env -u OK_LAB_HOME FAKE_DAY0_RESET=1 OK_LAB_BIN="$T/no-infrastructure-resolver" \
+    make -C "$OK_LAB_HOME" reset > "$T/o" 2>&1
 }
 
 if [ -z "$BYOH" ] || [ ! -x "${OK_LAB_KUSTOMIZE:-$BYOH/bin/kustomize-v5.7.0}" ] || ! git -C "$BYOH" cat-file -e "$(awk '$1 == "meta" && $2 == "source_commit" {print $3}' "$R/scripts/mgmt/$(tv INPLACE_GUARD_LOCK)")" 2> /dev/null; then
@@ -182,6 +204,63 @@ before=$(writes)
 day0_make verify-clean "INVENTORY=$OK_LAB_HOME/inventory.json" HOST=ha1-w-1; rc=$?
 [ "$rc" = 0 ] && [ "$(writes)" = "$before" ] && grep -q 'VERIFY PASS: ha1-w-1' "$T/o" &&
   ok "Day-0 verify-clean accepts an explicit JSON inventory and remains read-only" || { ko "Day-0 verify-clean"; cat "$T/o"; }
+
+scenario; day0_workspace; native_checkpoint; rm "$SNAP" "$SNAP.sha256"
+ln -s "$R/Makefile" "$OK_LAB_HOME/Makefile"
+day0_linked_reset <<< no; rc=$?
+[ "$rc" != 0 ] && [ "$(writes)" = 0 ] && grep -q 'DATA LOSS:' "$T/o" &&
+  grep -q 'RESET FAIL: ha1 (native-reset,' "$T/o" && ! grep -q '^RESET PASS:' "$T/o" &&
+  ok "linked Day-0 reset stops without writes when authorization is declined" || { ko "linked reset authorization"; cat "$T/o"; }
+
+touch "$FAKE_DIR/cleanfail.ha1-w-2"
+printf 'Okay\nOkay\nOkay\n' | day0_linked_reset; rc=$?
+[ "$rc" != 0 ] && [ "$(rphase)" = released ] && [ "$(calls 'delete --raw')" = 1 ] &&
+  grep -q '^RESET PHASE PASS: native-reset$' "$T/o" && grep -q 'RESET FAIL: ha1 (hard-cleanup,' "$T/o" &&
+  ! grep -Eq '^RESET PHASE PASS: verify-clean$|^RESET PASS:' "$T/o" &&
+  [ ! -e "$FAKE_DIR/cleaned.ha1-cp-1" ] &&
+  ok "linked Day-0 reset stops on interrupted cleanup and preserves native release" || { ko "linked reset interruption"; cat "$T/o"; }
+rm "$FAKE_DIR/cleanfail.ha1-w-2"
+
+# A worker cleaned before the failure must be observed and verified on retry.
+worker_receipt=$(cat "$FAKE_DIR/cleaned.ha1-w-1" 2>/dev/null || true)
+worker_clean_calls=$(calls 'OKX_CONFIRM=ha1-w-1')
+day0_linked_reset <<< Okay; rc=$?
+[ "$rc" = 0 ] && [ "$(calls 'OKX_CONFIRM=ha1-w-1')" = "$worker_clean_calls" ] && [ "$(calls 'delete --raw')" = 1 ] &&
+  [ -n "$worker_receipt" ] && [ "$worker_receipt" = "$(cat "$FAKE_DIR/cleaned.ha1-w-1")" ] &&
+  grep -q 'clean is not repeated, verify only' "$T/o" &&
+  [ "$(grep -c '^RESET PHASE PASS:' "$T/o")" = 3 ] && grep -q '^RESET PASS: ha1$' "$T/o" &&
+  ok "linked Day-0 reset resumes without repeating deletion or completed host cleanup" || { ko "linked reset resume"; cat "$T/o"; }
+
+before=$(calls 'OKX_CONFIRM=')
+day0_linked_reset <<< Okay; rc=$?
+[ "$rc" = 0 ] && [ "$(calls 'delete --raw')" = 1 ] && [ "$(calls 'OKX_CONFIRM=')" = "$before" ] &&
+  grep -q '^RESET PASS: ha1$' "$T/o" &&
+  ok "linked Day-0 reset rechecks the completed run without destructive writes" || { ko "linked reset idempotency"; cat "$T/o"; }
+
+scenario; day0_workspace; native_checkpoint subset; rm "$SNAP" "$SNAP.sha256"
+python3 - "$FAKE" <<'PYOUTSCOPE'
+import runpy, sys
+fake = runpy.run_path(sys.argv[1])
+state = fake["load"]()
+for obj in state["artifacts"]:
+    if obj["kind"] == "ByoMachineTemplate":
+        obj["spec"]["template"]["spec"]["selector"] = {}
+fake["save"](state)
+PYOUTSCOPE
+printf 'Okay\nOkay\n' | day0_make native-reset; rc=$?
+[ "$rc" != 0 ] && grep -q 'out-of-cohort reset template' "$T/o" &&
+  [ "$(writes)" = 0 ] && [ "$(calls 'delete --raw')" = 0 ] &&
+  ok "Day-0 reset rejects unclaimed out-of-cohort eligibility before any write" ||
+  { ko "Day-0 reset full selector snapshot"; cat "$T/o"; }
+
+scenario; day0_workspace; native_checkpoint subset; rm "$SNAP" "$SNAP.sha256"
+spare=$(st hosts.ha1-w-2)
+printf 'Okay\nOkay\nOkay\n' | day0_make hard-reset; rc=$?
+[ "$rc" = 0 ] && [ "$(rphase)" = released ] && [ "$(st hosts.ha1-w-2)" = "$spare" ] &&
+  [ "$(calls '^SSH .*root@172\.16\.0\.22')" = 0 ] &&
+  jq -e '.hosts | length == 4 and (has("ha1-w-2") | not)' "$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json" >/dev/null &&
+  ok "Day-0 hard-reset uses the original placement and leaves the unselected host untouched" ||
+  { ko "Day-0 hard-reset scoped placement"; cat "$T/o"; }
 
 scenario; day0_workspace; rm "$SNAP" "$SNAP.sha256"
 day0_make hard-reset <<< no; rc=$?
@@ -666,7 +745,7 @@ hr reset < /dev/null; rc=$?
 
 # ---- H4: the agent's whole identity, bounded calls, a watcher that cannot hang the revocation ------------------------------------
 rep_ready; python3 "$FAKE" set knobs.group_grant true; rp; rc=$?
-[ $rc != 0 ] && grep -q "may still read Secret" "$T/o" && [ "$(calls 'auth can-i get secret/.* --as byoh:host:ha1:\S+ --as-group byoh:hosts --as-group system:authenticated')" -ge 1 ] && ! grep -q "REPROVISION DONE" "$T/o" &&
+[ $rc != 0 ] && grep -q "may get secret/" "$T/o" && [ "$(calls '^SECRET_REVIEW byoh:host:ha1:\S+ byoh:hosts system:authenticated get [^*]')" -ge 1 ] && ! grep -q "REPROVISION DONE" "$T/o" &&
   ok "Secret check: a right bound to the group byoh:hosts is found (the check uses the agent's user and groups)" || { ko "group-based secret access"; cat "$T/o"; }
 [ "$(grep -c 'get secrets' "$REP_HOME/calls.log")" -ge 1 ] && ! grep 'get secrets' "$REP_HOME/calls.log" | grep -v -q -- '-o name' && ok "Secret check: the Secrets are listed by name only (no content is fetched)" || ko "secret contents fetched"
 ! grep '"\$KUBECTL" ' "$HRS" | grep -v -q -- '--request-timeout=30s' && grep -q '"--request-timeout=30s"\]' "$R/lib/byoh_grants.py" &&
@@ -904,12 +983,53 @@ else
   "$ENVT/etcd" --data-dir "$A/etcd" --listen-client-urls "http://127.0.0.1:$EP" --advertise-client-urls "http://127.0.0.1:$EP" --listen-peer-urls "http://127.0.0.1:$((EP + 1))" > "$A/etcd.log" 2>&1 &
   API_PIDS+=($!)
   "$ENVT/kube-apiserver" "--etcd-servers=http://127.0.0.1:$EP" "--cert-dir=$A/certs" "--secure-port=$AP" --bind-address=127.0.0.1 --service-account-issuer=https://t \
-    "--service-account-key-file=$A/sa.key" "--service-account-signing-key-file=$A/sa.key" "--token-auth-file=$A/tokens.csv" --authorization-mode=AlwaysAllow \
+    "--service-account-key-file=$A/sa.key" "--service-account-signing-key-file=$A/sa.key" "--token-auth-file=$A/tokens.csv" --authorization-mode=RBAC \
     --service-cluster-ip-range=10.0.0.0/24 --disable-admission-plugins=ServiceAccount > "$A/api.log" 2>&1 &
   API_PIDS+=($!)
   K=(kubectl --request-timeout=10s "--server=https://127.0.0.1:$AP" --insecure-skip-tls-verify --token=tok)
   n=0; until "${K[@]}" get namespace default > /dev/null 2>&1 || [ $n -gt 60 ]; do sleep 1; n=$((n + 1)); done
   if ! "${K[@]}" create namespace okx-inplace-system > /dev/null 2>&1; then echo "SKIP | field ownership on a real API server: the local API server did not start"; else
+    secret_denial_fixture() {
+      local ns=okx-secret-denial-test kc="$A/secret-audit.kubeconfig" host=original-host verb
+      local -a audit=(python3 -I "$R/lib/byoh_grants.py" verify-secret-denials --kubeconfig "$kc"
+                     --context local-fixture --namespace "$ns" --cluster "$ns" --hosts "$host")
+      cat > "$kc" <<EOF
+apiVersion: v1
+kind: Config
+clusters:
+- name: local-fixture
+  cluster:
+    server: https://127.0.0.1:$AP
+    insecure-skip-tls-verify: true
+contexts:
+- name: local-fixture
+  context: {cluster: local-fixture, user: synthetic}
+users:
+- name: synthetic
+  user: {token: tok}
+EOF
+      chmod 600 "$kc"
+      "${K[@]}" create namespace "$ns" >/dev/null || return 1
+      OK_LAB_KUBECTL=$(command -v kubectl) "${audit[@]}" > "$A/audit.log" 2>&1 || return 1
+      for verb in get list watch; do
+        "${K[@]}" -n "$ns" create role leak --verb "$verb" --resource secrets >/dev/null || return 1
+        "${K[@]}" -n "$ns" create rolebinding leak --role leak --group byoh:hosts >/dev/null || return 1
+        if OK_LAB_KUBECTL=$(command -v kubectl) "${audit[@]}" > "$A/audit.log" 2>&1 ||
+           ! grep -Fq "may $verb secrets -n $ns" "$A/audit.log"; then return 1; fi
+        "${K[@]}" -n "$ns" delete rolebinding leak >/dev/null || return 1
+        "${K[@]}" -n "$ns" delete role leak >/dev/null || return 1
+      done
+      "${K[@]}" -n "$ns" create secret generic metadata-only --from-literal=value=synthetic >/dev/null || return 1
+      "${K[@]}" -n "$ns" create role leak --verb get --resource secrets --resource-name metadata-only >/dev/null || return 1
+      "${K[@]}" -n "$ns" create rolebinding leak --role leak --user "byoh:host:$ns:$host" >/dev/null || return 1
+      if OK_LAB_KUBECTL=$(command -v kubectl) "${audit[@]}" > "$A/audit.log" 2>&1 ||
+         ! grep -Fq "may get secret/metadata-only" "$A/audit.log"; then return 1; fi
+      "${K[@]}" -n "$ns" delete rolebinding leak >/dev/null || return 1
+      OK_LAB_KUBECTL=$(command -v kubectl) "${audit[@]}" --print-secret-names > "$A/audit.log" 2>&1 &&
+        test "$(cat "$A/audit.log")" = secret/metadata-only
+    }
+    secret_denial_fixture && ok "Secret denial audit refuses group and named permissions on the disposable API server" ||
+      { ko "real API server Secret denial audit"; cat "$A/audit.log"; }
     real_label_preconditions() {
       local resource=$1 name=$2 patch=$3 key=$4 expected=$5 stale wrong live
       "${K[@]}" patch "$resource" "$name" --type=json -p "$patch" > "$A/label.out" 2>&1 || return 1

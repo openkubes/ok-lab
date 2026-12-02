@@ -18,7 +18,7 @@ from unittest.mock import patch
 import yaml
 
 import test_provision_inputs as fixture
-from provision_inputs import POOL_LABEL, ROLE_ELIGIBILITY
+from provision_inputs import PLACEMENT_LABEL, POOL_LABEL, ROLE_ELIGIBILITY
 import byoh_grants as grants
 import byoh_enroll as enroll
 from types import SimpleNamespace
@@ -50,6 +50,69 @@ def conditions(*names):
 
 
 class TopologyProvision(unittest.TestCase):
+    def test_provider_placement_patch_binds_the_original_generation_and_uids(self):
+        make_patch = judge["provider_placement_patch"]
+        mode, run_label = judge["PROVIDER_PLACEMENT_MODE"], judge["TOPOLOGY_RUN"]
+        generation = "a" * 32
+        plan = {"scope": {"namespace": NS, "name": NAME}, "runId": generation, "placement": "explicit",
+                "eligible": {"h": {"roles": ["worker"]}}}
+        sealed = {"namespaceUID": "ns", "clusterUID": "cluster", "runId": generation,
+                  "placementHostUIDs": {"h": "host"}}
+        namespace = obj("Namespace", NS, "ns")
+        namespace["metadata"]["labels"] = {mode: "true"}
+        cluster = obj("Cluster", NAME, "cluster", spec={"topology": {"version": "v1.36.7"}})
+        cluster["metadata"]["labels"] = {run_label: generation}
+        host = obj("ByoHost", "h", "host", spec={})
+        original = make_patch(plan, sealed, namespace, cluster, host)
+        self.assertEqual(original[:2], [{"op": "test", "path": "/metadata/uid", "value": "host"},
+                                        {"op": "test", "path": "/metadata/resourceVersion", "value": "5"}])
+        authorization = next(iter(original[-1]["value"].values()))
+        self.assertEqual(json.loads(authorization), {"hostUID": "host", "namespaceUID": "ns",
+                         "clusterUID": "cluster", "role": "worker", "generation": generation})
+        self.assertEqual(original, make_patch(plan, sealed, namespace, cluster, host))
+        for index in range(3):
+            changed = copy.deepcopy([namespace, cluster, host])
+            changed[index]["metadata"]["uid"] = "replacement"
+            with self.assertRaisesRegex(ValueError, "original"):
+                make_patch(plan, sealed, *changed)
+        replacement = "b" * 32
+        cluster["metadata"].update(uid="replacement", labels={run_label: replacement})
+        updated = {**sealed, "clusterUID": "replacement", "previousClusterUID": "cluster",
+                   "previousPlacementGeneration": generation, "runId": replacement}
+        new = make_patch({**plan, "runId": replacement}, updated, namespace, cluster, host)
+        self.assertEqual(json.loads(next(iter(new[-1]["value"].values())))["generation"], replacement)
+        with self.assertRaisesRegex(ValueError, "generation"):
+            make_patch(plan, updated, namespace, cluster, host)
+        with self.assertRaisesRegex(ValueError, "generation"):
+            make_patch({**plan, "runId": replacement},
+                       {**updated, "previousPlacementGeneration": replacement}, namespace, cluster, host)
+
+    def test_out_of_cohort_selector_is_rejected_before_projection(self):
+        kept = obj("ByoHost", "selected")
+        spare = obj("ByoHost", "spare")
+        spare["metadata"]["labels"] = {"role": "worker"}
+        template = obj("ByoMachineTemplate", "template")
+        expected = {"selected": "selected"}
+        contract = {"placementSubset": True, "hostUIDs": expected,
+                    "namespace": NS, "cluster": NAME, "placementClusterUID": "original"}
+        for selector in (None, {}, {"matchLabels": {"role": "worker"}},
+                         {"matchExpressions": [{"key": "role", "operator": "In", "values": ["worker"]}]},
+                         {"matchExpressions": [{"key": "other", "operator": "DoesNotExist"}]}):
+            with self.subTest(selector=selector):
+                template["spec"] = {"template": {"spec": {"selector": selector}}}
+                document = self.save("objects", {"items": [kept, spare, template]})
+                with patch.dict(judge["cmd_day0_lifecycle_objects"].__globals__, {
+                        "day0_contract": lambda _: (contract, None)}):
+                    with self.assertRaisesRegex(ValueError, "out-of-cohort"):
+                        judge["cmd_day0_lifecycle_objects"]("scope", document, "reset")
+        template["spec"] = {"template": {"spec": {"selector": {
+            "matchExpressions": [{"key": "role", "operator": "In", "values": ["control-plane"]}]}}}}
+        document = self.save("objects", {"items": [kept, spare, template]})
+        with patch.dict(judge["cmd_day0_lifecycle_objects"].__globals__, {
+                "day0_contract": lambda _: (contract, None)}), contextlib.redirect_stdout(io.StringIO()) as out:
+            judge["cmd_day0_lifecycle_objects"]("scope", document, "reset")
+        self.assertEqual(json.loads(out.getvalue())["items"], [kept, template])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -79,6 +142,128 @@ class TopologyProvision(unittest.TestCase):
             item["metadata"]["labels"] = host["placementLabels"].copy()
             hosts.append(item)
         return hosts
+
+    def test_repeated_generation_uses_original_scope_and_new_selection(self):
+        # First generation uses part of a smaller fleet, the next uses new members.
+        self.cluster["metadata"]["name"] = NS
+        self.cluster["spec"]["topology"]["workers"]["machineDeployments"] = [{"name": "services", "class": "byoh-worker", "replicas": 1}]
+        chosen = {"cp-1", "worker-4"}
+        for name, host in self.inventory.items():
+            host["selected"] = name in chosen
+        self.intents()
+        original_plan = copy.deepcopy(self.plan)
+        live = []
+        for name, identity in fixture.p.host_inventory(self.inventory, self.plan["scope"]["hostPool"]).items():
+            host = obj("ByoHost", name, spec={})
+            host["metadata"]["labels"] = identity["placementLabels"].copy()
+            live.append(host)
+        map_before = judge["topology_hosts"](self.plan, live, True)
+        self.assertEqual(set(map_before), chosen)
+        originals, namespace = {}, self.save("ns", {"metadata": {"name": NS, "uid": "ns-uid"}})
+        registry = self.save("registry", {"registrations": []})
+        for host in [o for o in live if o["metadata"]["name"] in chosen]:
+            meta = host["metadata"]
+            name = meta["name"]
+            identity = self.plan["eligible"][name]
+            originals[name] = {"uid": meta["uid"], "role": identity["role"], "pool": identity["pool"],
+                               "address": identity["address"], "machineID": identity["machineID"],
+                               "byoMachineUID": "bm-" + name}
+            meta["labels"].update(identity["placementLabels"])
+        scoped = judge["scoped_byohosts"]({"items": live}, {n: h["uid"] for n, h in originals.items()}, NS)
+        self.assertEqual({o["metadata"]["name"] for o in scoped["items"]}, chosen)
+        chosen_uids = {n: h["uid"] for n, h in originals.items()}
+        attached = next(o for o in live if o["metadata"]["name"] == "cp-1")
+        attached["spec"]["byoMachineRef"] = {"name": "capi-machine", "uid": "capi-uid"}
+        upgrade = judge["scoped_byohosts"]({"items": live}, chosen_uids, NS, attached_only=True)
+        self.assertEqual([obj["metadata"]["name"] for obj in upgrade["items"]], ["cp-1"])
+        attached["spec"].clear()
+        self.assertEqual(set(judge["topology_hosts"](self.plan, live, False)), chosen)
+
+        state = {"phase": "released", "cleaned": "verified", "clusterUID": "old-cluster",
+                 "native": {"namespaceUID": "ns-uid", "artifacts": []}, "hosts": originals,
+                 "placement": {n: {k: v for k, v in self.plan["eligible"][n]["placementLabels"].items()
+                                    if k in judge["ELIGIBILITY"]} for n in chosen}}
+        reset = self.save("reset", state)
+        snapshot = self.save("scoped", scoped)
+        patches = io.StringIO()
+        with contextlib.redirect_stdout(patches):
+            judge["cmd_reset_placement"](snapshot, reset, NS, "quarantine")
+        self.assertEqual({row.split()[0] for row in patches.getvalue().splitlines()}, chosen)
+        for row in patches.getvalue().splitlines():
+            name, patch = row.split(" ", 1)
+            host = next(o for o in live if o["metadata"]["name"] == name)
+            ops = json.loads(patch)
+            self.assertEqual([op["path"] for op in ops[:2]], ["/metadata/uid", "/metadata/resourceVersion"])
+            self.assertNotIn(PLACEMENT_LABEL, ops[-1]["value"])
+            host["metadata"]["labels"] = ops[-1]["value"]
+            host["status"] = {"lastReset": {"byoMachineUID": originals[name]["byoMachineUID"]}}
+
+        new = {"cp-2", "worker-5", "worker-6"}
+        self.inventory["worker-6"] = fixture.host(6, "worker")
+        del self.inventory["cp-3"]
+        self.cluster["spec"]["topology"]["workers"]["machineDeployments"][0]["replicas"] = 2
+        for name, host in self.inventory.items():
+            host["selected"] = name in new
+        live.append(obj("ByoHost", "worker-6", spec={}))
+        self.intents()
+        self.assertNotEqual(original_plan["placement"], self.plan["placement"])
+        judge["cmd_handoff_inventory"](reset, self.temp / "plan.json")
+        current = self.save("live", {"items": live})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            judge["cmd_handoff_objects"](reset, current, NS)
+        judge["cmd_handoff_check"](reset, self.save("historical", json.loads(buf.getvalue())),
+                                   namespace, registry, "complete")
+        with contextlib.redirect_stdout(io.StringIO()):
+            judge["cmd_topology_hosts"](self.temp / "plan.json", current, "handoff")
+        candidates = judge["topology_hosts"](self.plan, live, True)
+        self.assertEqual(set(candidates), new)
+        foreign = obj("ByoHost", "unselected")
+        foreign["metadata"]["labels"] = self.plan["eligible"]["cp-2"]["placementLabels"]
+        with self.assertRaisesRegex(ValueError, "match a reserved or foreign host"):
+            judge["topology_hosts"](self.plan, [*live, foreign], True)
+        mapped = self.save("map", candidates)
+        with contextlib.redirect_stdout(buf := io.StringIO()):
+            judge["cmd_topology_placement_patch"](self.temp / "plan.json", current, mapped, "cp-2")
+        self.assertEqual(json.loads(buf.getvalue())[0]["value"], "cp-2")
+        old = next(o for o in live if o["metadata"]["name"] == "cp-1")
+        old["spec"]["byoMachineRef"] = {"name": "unexpected", "uid": "unexpected"}
+        with self.assertRaisesRegex(ValueError, "claim outside the authorized"):
+            judge["topology_hosts"](self.plan, live, True)
+        with self.assertRaisesRegex(ValueError, "out-of-scope host"):
+            judge["scoped_byohosts"]({"items": live}, {n: h["uid"] for n, h in candidates.items()}, NS)
+        old["spec"].clear()
+        old["metadata"]["uid"] = "changed"
+        with self.assertRaisesRegex(ValueError, "scoped ByoHost UID changed"):
+            with contextlib.redirect_stdout(io.StringIO()):
+                judge["cmd_handoff_objects"](reset, self.save("drift", {"items": live}), NS)
+
+    def test_fresh_handoff_checks_cleanliness_of_selected_hosts(self):
+        shell = (ROOT / "scripts/host-reuse/host-reuse.sh").read_text()
+        verify = shell[shell.index("handoff_verify() {"):shell.index("handoff_retire() {")]
+        (self.temp / "hosts").write_text("chosen-cp 192.0.2.3 1\nchosen-worker 192.0.2.4 2\n")
+        harness = r'''set -euo pipefail
+TMPD=$1; RSTATE=$TMPD/no-reset; PSTATE=$TMPD/no-provision; DAY0_SCOPE=sealed
+CLUSTER_NAME=example
+day0_scope() { :; }
+topology_objects() { :; }
+judge() { test "$1" = topology-hosts && test "$4" = prospective; }
+topology_grant_scope() { :; }
+secrets_denied() { : > "$TMPD/secret-names"; }
+provision_hosts() { :; }
+host_ready() { printf 'identity %s\n' "$1"; }
+node() { printf 'clean %s\n' "$1"; test "$1" != "${REJECT:-}"; }
+run() { "$@"; }
+stop() { echo "$*" >&2; exit 1; }
+'''
+        command = ["bash", "-c", harness + verify + "\nhandoff_verify\n", "test", str(self.temp)]
+        result = subprocess.run(command, capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.splitlines(), ["identity chosen-cp", "clean chosen-cp",
+                                                     "identity chosen-worker", "clean chosen-worker"])
+        failed = subprocess.run(command, env={**os.environ, "REJECT": "chosen-cp"}, capture_output=True, text=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("chosen-cp is not clean", failed.stderr)
+        self.assertNotIn("chosen-worker", failed.stdout)
 
     def test_same_profile_and_inventory_support_both_qualification_shapes(self):
         first = self.plan

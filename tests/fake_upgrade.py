@@ -266,6 +266,18 @@ def metadata_proxy(socket_path, s):
 
         def do_GET(self):
             url = urlsplit(self.path)
+            if (url.path == "/api/v1/namespaces/ha1/secrets" and parse_qs(url.query) == {"limit": ["500"]}
+                    and self.headers.get("Accept") == "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"):
+                names = ["ha1-kubeconfig", "ha1-ca"] + (["ha1-inplace-drainer"] if s["drainer"] else [])
+                data = {"apiVersion": "meta.k8s.io/v1", "kind": "PartialObjectMetadataList",
+                        "metadata": {"resourceVersion": "1"},
+                        "items": [{"metadata": {"namespace": "ha1", "name": name}} for name in names]}
+                if s["knobs"].get("full_secret_response"):
+                    data.update(apiVersion="v1", kind="SecretList")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode())
+                return
             if (url.path != "/api/v1/namespaces/ha1/secrets" or parse_qs(url.query).get("fieldSelector") != ["metadata.name=ha1-kubeconfig,type=cluster.x-k8s.io/secret"]
                     or self.headers.get("Accept") != "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"):
                 self.send_error(406)
@@ -332,6 +344,24 @@ def kubectl(args):
                 print(int(now().timestamp()) + 28800, file=f)
             save(s)
         return print(json.dumps({"metadata": {"uid": "dns"}, "spec": {"clusterIP": "192.0.2.53"}}))
+    if rest[:3] == ["create", "--raw", "/apis/authorization.k8s.io/v1/subjectaccessreviews"]:
+        review = json.load(sys.stdin)
+        spec = review["spec"]
+        subject = spec["user"].rsplit(":", 1)[-1]
+        attrs = spec["resourceAttributes"]
+        if spec["groups"] != ["byoh:hosts", "system:authenticated"]:
+            fail("wrong certificate groups")
+        if s["knobs"].get("sar_forbidden"):
+            fail("Forbidden: cannot create SubjectAccessReview")
+        if s["knobs"].get("sar_api_error"):
+            fail("InternalError: authorization API unavailable")
+        review["status"] = {"allowed": (
+            (attrs["verb"] == "get" and bool(attrs.get("name")) and subject in s["knobs"].get("secret_allowed", []))
+            or (attrs["verb"] in ("list", "watch") and subject in s["knobs"].get("secret_broad", []))
+            or (attrs["verb"] == "watch" and subject in s["knobs"].get("secret_watch", [])))}
+        if s["knobs"].get("sar_incomplete"):
+            del review["status"]["allowed"]
+        return print(json.dumps(review))
     if rest[:1] == ["proxy"]:
         return metadata_proxy(opt(rest, "--unix-socket"), s)
     if rest[:2] == ["auth", "whoami"]:
@@ -349,6 +379,14 @@ def kubectl(args):
         if options["preconditions"]["uid"] != s[key]:
             fail("fixture UID conflict")
         s[key] = None
+        if key == "netns":
+            if s["knobs"].get("netns_stuck"):
+                return
+            s["policy"] = False
+            if s["knobs"].get("expire_on_netcheck_cleanup"):
+                for grant in s["grants"]:
+                    grant["data"]["notAfter"] = "2020-01-01T00:00:00Z"
+            s["knobs"].update(s["knobs"].get("closure_secret_drift", {}))
         save(s)
         if after:
             fail("lost fixture delete response")
@@ -518,6 +556,9 @@ def kubectl(args):
             fail("denied the request: a grant is created without a claim")
         if any(x["name"] == g["metadata"]["name"] for x in s["grants"]):
             fail("Error from server (AlreadyExists)")
+        if dry and s["knobs"].get("grant_secret_drift"):
+            s["knobs"].update(s["knobs"]["grant_secret_drift"])
+            save(s)
         if not dry:
             data = dict(g["data"])
             if s["knobs"].get("grant_altered"):
@@ -764,6 +805,9 @@ def tool(name, args):
                 save(s)
             if s["knobs"].get("approval_rv_after_helper_read"):
                 h["rv"] += 1
+                save(s)
+            if s["knobs"].get("approval_secret_drift"):
+                s["knobs"].update(s["knobs"]["approval_secret_drift"])
                 save(s)
             # The pinned shell helper dispatches this call after its own health
             # checks and confirmation. Run it in Bash to exercise the adapter.

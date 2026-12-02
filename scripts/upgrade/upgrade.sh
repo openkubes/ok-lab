@@ -398,7 +398,13 @@ host_ip() { awk -v h="$1" '$1 == h { print $2 }' "$TMPD/hosts"; }
 
 # ---- live objects ---------------------------------------------------------------------------------------------------
 objects() {
-	kjson "$TMPD/objects.json" -n "$LAB" get "clusters.cluster.x-k8s.io,kubeadmcontrolplanes.controlplane.cluster.x-k8s.io,machinedeployments.cluster.x-k8s.io,machinesets.cluster.x-k8s.io,machines.cluster.x-k8s.io,byomachines.$INFRA,byohosts.$INFRA"
+	kjson "$TMPD/objects-full.json" -n "$LAB" get "clusters.cluster.x-k8s.io,kubeadmcontrolplanes.controlplane.cluster.x-k8s.io,machinedeployments.cluster.x-k8s.io,machinesets.cluster.x-k8s.io,machines.cluster.x-k8s.io,byomachines.$INFRA,byohosts.$INFRA"
+	if [ -n "${OKC_DAY0_SCOPE:-}" ]; then
+		backup_judge day0-lifecycle-objects "$OKC_DAY0_SCOPE" "$TMPD/objects-full.json" upgrade > "$TMPD/objects.json" ||
+			stop "live upgrade snapshot exceeds the authorized placement"
+	else
+		mv "$TMPD/objects-full.json" "$TMPD/objects.json"
+	fi
 }
 plan() {   # the live plan; sets P_* from it
 	day0_upgrade_scope
@@ -524,35 +530,65 @@ workload() {
 	WREADY=1
 }
 nodes() { wjson "$TMPD/nodes.json" get nodes; NODES=$(python3 -I -c 'import json, sys; print(",".join(sorted(i["metadata"]["name"] for i in json.load(open(sys.argv[1]))["items"])))' "$TMPD/nodes.json"); [ -n "$NODES" ] || stop "the workload cluster reports no Node"; }
+upgrade_host_snapshot() {
+	local out=$1
+	if [ -n "${OKC_DAY0_SCOPE:-}" ]; then
+		kjson "$TMPD/upgrade-hosts-full.json" -n "$LAB" get "byohosts.$INFRA"
+		backup_judge day0-lifecycle-objects "$OKC_DAY0_SCOPE" "$TMPD/upgrade-hosts-full.json" upgrade > "$out" ||
+			stop "live ByoHosts exceed the authorized upgrade placement"
+	else
+		kjson "$out" -n "$LAB" get "byohosts.$INFRA"
+	fi
+}
 uids_snapshot() {   # OUT: the identities as uids.py reads them
 	kjson "$TMPD/u-machines.json" -n "$LAB" get machines.cluster.x-k8s.io -l "cluster.x-k8s.io/cluster-name=$LAB"
 	kjson "$TMPD/u-byomachines.json" -n "$LAB" get "byomachines.$INFRA"
-	kjson "$TMPD/u-byohosts.json" -n "$LAB" get "byohosts.$INFRA"
+	upgrade_host_snapshot "$TMPD/u-byohosts.json"
 	workload; nodes
 	if [ "$PROFILE" != full ]; then pinned_use hack/inplace/uids.py; fi
 	python3 -I "$HI/uids.py" snapshot "$TMPD/u-machines.json" "$TMPD/u-byomachines.json" "$TMPD/u-byohosts.json" "$TMPD/nodes.json" > "$TMPD/uids.json" && [ -s "$TMPD/uids.json" ] || stop "the identity snapshot could not be built"
 	keep "$TMPD/uids.json" "$1"
 }
 # ---- gates shared by the commands -------------------------------------------------------------------------------------
-host_access() {   # no host needs a Secret during an in-place upgrade, and none may have access
-	kjson "$TMPD/byohosts.json" -n "$LAB" get "byohosts.$INFRA"
+host_access() {   # still audit all managed Roles, including unallocated hosts
+	upgrade_host_snapshot "$TMPD/byohosts.json"
 	kjson "$TMPD/roles.json" -n "$LAB" get roles
 	judge hosts "$TMPD/byohosts.json" "$TMPD/roles.json" "$LAB" 2> "$TMPD/jerr"
 }
-# The denial is asked of the API server for every host identity (user and its groups) and every Secret of the
-# namespace, as the reset does it: an answer other than "no" is never taken as a denial.
-secret_denial() {
-	local names h s n=0
-	names=$(k -n "$LAB" get secrets -o 'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}' 2> "$TMPD/kerr") || { echo "the Secrets of $LAB could not be listed: $(tail -1 "$TMPD/kerr")"; return 1; }
-	[ -n "$names" ] || { echo "no Secret was listed in $LAB: a denial cannot be shown"; return 1; }
-	for h in $(tr ',' ' ' <<< "$P_SEQ"); do
-		for s in $names; do
-			[ "$(k auth can-i get "secret/$s" -n "$LAB" --as "byoh:host:$LAB:$h" --as-group byoh:hosts --as-group system:authenticated 2> /dev/null || true)" = no ] || { echo "the host identity of $h is not denied Secret $s"; return 1; }
-			n=$((n + 1))
-		done
-	done
-	echo "no host identity can read a Secret of $LAB ($n denials asked of the API server)"
+# Upgrade grants authorize controller transitions, not host reads of Secrets.
+# Use the same denial contract as provisioning and retirement, including hosts
+# that were in the sealed enrollment but no longer appear in live snapshots.
+sealed_audit_hosts() {
+	local audited=$P_SEQ original
+	original=$(sget preview) || return 1
+	[ -z "$original" ] || audited+=",$original"
+	if [ -n "${OKC_DAY0_SCOPE:-}" ]; then
+		original=$(backup_judge day0-audit-hosts "$OKC_DAY0_SCOPE") || return 1
+		audited+=",$original"
+	fi
+	printf '%s\n' "$audited"
 }
+
+# Also called in the pinned legacy helper's child shell at the actual approval write.
+secret_denial_live() {
+	local audited=$1 cli=$2 kc=$3 ctx=$4 ns=$5 resource=$6 dir=$7 judge=$8 py=$9 audit=${10} live
+	"$cli" --kubeconfig "$kc" --context "$ctx" --request-timeout=30s -n "$ns" get "$resource" -o json \
+		> "$dir/upgrade-audit-hosts.json" || return 1
+	live=$(python3 -I "$judge" host-names "$dir/upgrade-audit-hosts.json" "$ns") || return 1
+	OK_LAB_KUBECTL="$cli" "$py" -I "$audit" verify-secret-denials \
+		--kubeconfig "$kc" --context "$ctx" --namespace "$ns" --cluster "$ns" --hosts "$audited,${live// /,}"
+}
+secret_denial() {
+	local audited
+	audited=$(sealed_audit_hosts) || return 1
+	secret_denial_live "$audited" "$KUBECTL" "$KC" "$KCTX" "$LAB" "byohosts.$INFRA" "$TMPD" "$HRJUDGE" \
+		"${OKC_PYTHON:-python3}" "$ROOT/lib/byoh_grants.py" 2>&1
+}
+require_secret_denial() {
+	local out
+	out=$(secret_denial) || stop "host Secret access: $out"
+}
+
 components() {   # the guard and the extension run exactly the images of the pinned locks
 	kjson "$TMPD/deploys.json" -n "$GUARD_NS" get deployments
 	kjson "$TMPD/gpods.json" -n "$GUARD_NS" get pods
@@ -902,7 +938,8 @@ new_run() {   # the record a run and its preparation are bound to
 cmd_prepare() {
 	lock; start_log; committed; mgmt_identity; gateway; inventory; plan
 	day0_inplace_prerequisites || stop "Day-0 in-place prerequisites are incomplete"
-	local ds
+	local audit ds
+	audit=$(secret_denial) || stop "host Secret access: $audit"; pass "$audit"
 	if open_run; then
 		[ "$(stage)" = prepared ] || stop "a run is open (stage $(stage)): its preparation is done; see make upgrade-status LAB=$LAB"
 		[ "$(sget clusterUID)" = "$P_UID" ] || stop "a preparation of another Cluster UID is recorded: archive it with make upgrade-close LAB=$LAB"
@@ -1063,8 +1100,10 @@ grant_automatic() {
 	status=$(grant_intent_status "$dir" "$short") || stop "original grant cannot be reconciled"
 	if [ "$status" = absent ]; then
 		[ -z "$(jget "$TMPD/grants.json" usable)" ] || stop "another usable grant exists"
+		require_secret_denial
 		as_identity "$APPROVER"
 		ka "$APPROVER" create --dry-run=server -f "$record" || stop "original grant dry run failed"
+		require_secret_denial
 		raw_current
 		[ "$(grant_intent_status "$dir" "$short")" = absent ] || stop "original grant intent is no longer usable"
 		ka "$APPROVER" create -f "$record" || echo "grant create response uncertain; verifying original intent"
@@ -1086,9 +1125,11 @@ grant_automatic() {
 			sset "${short}ClaimIntentSHA=$(sha "$dir/claim.json")"
 		fi
 		[ "$(grant_intent_status "$dir" "$short")" = unclaimed ] || stop "original claim cannot be replayed"
+		require_secret_denial
 		as_identity "$INITIATOR"
 		ka "$INITIATOR" -n "$LAB" patch configmap "$gname" --type merge --dry-run=server --patch-file "$dir/claim.json" ||
 			stop "original claim dry run failed"
+		require_secret_denial
 		raw_current
 		[ "$(grant_intent_status "$dir" "$short")" = unclaimed ] || stop "original claim intent is no longer usable"
 		ka "$INITIATOR" -n "$LAB" patch configmap "$gname" --type merge --patch-file "$dir/claim.json" ||
@@ -1106,6 +1147,7 @@ grant_automatic() {
 grant() {   # KIND NAME UID SHORT
 	local kind=$1 name=$2 uid=$3 short=$4 gname claimed rv not_after claim dir mine
 	grants_of "$kind" "$name" "$uid" "$FROM" || stop "upgrade grants: $(cat "$TMPD/jerr")"
+	require_secret_denial
 	dir=$RUN/grant-$short; install -d -m 700 "$dir"
 	mine=$(sget "${short}Grant")
 	if [ -n "$RAW" ]; then raw_event grant_begin "$short"; fi
@@ -1119,8 +1161,10 @@ grant() {   # KIND NAME UID SHORT
 		not_after=$(jget "$dir/grant.json" data.notAfter)
 		sset "${short}Grant=$gname" "${short}GrantEnd=$not_after"
 		mine=$gname
+		require_secret_denial
 		as_identity "$APPROVER"
 		ka "$APPROVER" create --dry-run=server -f "$dir/grant.json" > "$TMPD/approver-create.txt" 2>&1 || { cat "$TMPD/approver-create.txt"; stop "the server dry run of the grant was refused"; }
+		require_secret_denial
 		ka "$APPROVER" create -f "$dir/grant.json" >> "$TMPD/approver-create.txt" 2>&1 || echo "the create call returned an error: its effect is read from the API server, not assumed"
 		rm -f "$TMPD/$APPROVER.kubeconfig"
 		keep "$TMPD/approver-create.txt" "$dir/approver-create.txt"
@@ -1135,10 +1179,12 @@ sys.exit(0 if json.load(open(sys.argv[2]))["usable"]["data"] == json.load(open(s
 	[ "$gname" = "$mine" ] || [[ "$claim" == "$INITIATOR/$(sget runId)-$short/"* ]] || stop "a usable grant of $kind $name exists that this run did not create ($gname, until $not_after): it is not used; wait for its end"
 	if [ "$claimed" != True ]; then
 		claim="$INITIATOR/$(sget runId)-$short/$(date -u +%Y%m%dT%H%M%SZ)"
+		require_secret_denial
 		as_identity "$INITIATOR"
 		printf '{"metadata":{"resourceVersion":"%s"},"data":{"claim":"%s"}}' "$rv" "$claim" > "$TMPD/claim.json"
 		keep "$TMPD/claim.json" "$dir/claim.json"
 		ka "$INITIATOR" -n "$LAB" patch configmap "$gname" --type merge --dry-run=server --patch-file "$dir/claim.json" > "$TMPD/initiator-claim.txt" 2>&1 || { cat "$TMPD/initiator-claim.txt"; stop "the server dry run of the claim was refused"; }
+		require_secret_denial
 		ka "$INITIATOR" -n "$LAB" patch configmap "$gname" --type merge --patch-file "$dir/claim.json" >> "$TMPD/initiator-claim.txt" 2>&1 || echo "the claim call returned an error: its effect is read from the API server, not assumed"
 		rm -f "$TMPD/$INITIATOR.kubeconfig"
 		keep "$TMPD/initiator-claim.txt" "$dir/initiator-claim.txt"
@@ -1241,6 +1287,7 @@ topology_patch() {   # PHASE KIND NAME UID of the claimed grant
 		if [ "$short" = kcp ]; then raw_event technical_begin upgrade; else raw_event worker_release_begin upgrade; fi
 	fi
 	day0_upgrade_scope
+	require_secret_denial
 	record_patch_intent "$short" "$uid" "$rv"
 	if ! ( usable_grant "$kind" "$name" "$uid" &&
 		[ "$(jget "$TMPD/grants.json" usable.name)" = "$(sget "${short}Grant")" ] &&
@@ -1281,6 +1328,7 @@ version_patch() {   # RESOURCE NAME UID JSONPATH PATCH-SPEC SHORT
 	printf '{"metadata":{"uid":"%s","resourceVersion":"%s"},"spec":%s}' "$uid" "$rv" "$spec" > "$TMPD/patch.json"
 	keep "$TMPD/patch.json" "$RUN/patch-$short.json"
 	k -n "$LAB" patch "$res" "$name" --type merge --dry-run=server --patch-file "$RUN/patch-$short.json" > "$TMPD/patch.txt" 2>&1 || { cat "$TMPD/patch.txt"; stop "the guard or the API server refused the version patch as a dry run"; }
+	require_secret_denial
 	record_patch_intent "$short" "$uid" "$rv"
 	echo "$(now) patch $(cat "$RUN/patch-$short.json")" >> "$TMPD/patch.txt"
 	if ! k -n "$LAB" patch "$res" "$name" --type merge --patch-file "$RUN/patch-$short.json" --v=4 >> "$TMPD/patch.txt" 2>&1; then
@@ -1316,6 +1364,7 @@ recover() {   # KIND NAME UID SHORT
 	echo "its patch is in the evidence and its claimed grant $(sget "${short}Grant") is on the API server, but the answer of the patch was not recorded."
 	echo "Confirming records the version change as this run's and checks the cluster before any host is approved."
 	confirm "UPGRADE-RECOVER $LAB $TARGET"
+	require_secret_denial
 	approvals "$(sget approved)" > /dev/null || stop "$(cat "$TMPD/jerr")"
 	window_env
 	if [ -z "$RAW" ]; then
@@ -1469,6 +1518,7 @@ print(json.dumps({"metadata": {"uid": sys.argv[1], "resourceVersion": sys.argv[2
 		[ "$P_SELECTED" = "$HOST" ] && [ "$(hval "$HOST" byoHostUID) $(hval "$HOST" byoHostRV)" = "$reviewed_uid $reviewed_rv" ] ||
 			stop "native host selection changed after the gate"
 		if [ -z "$AUTO" ]; then
+			require_secret_denial
 			k -n "$LAB" patch byohost "$HOST" --type=merge --patch-file "$APPROVAL_PATCH"
 			return
 		fi
@@ -1477,12 +1527,21 @@ print(json.dumps({"metadata": {"uid": sys.argv[1], "resourceVersion": sys.argv[2
 		else
 			raw_owned_grant MachineDeployment "$P_MD" "$P_MD_UID" md
 		fi
-		authorized_scope; authorized_application; raw_current
+		authorized_scope; authorized_application
+		require_secret_denial; raw_current
 		jq --arg run "$AUTH_ID" '.metadata.annotations["inplace.openkubes.org/approval-run"] = $run' "$APPROVAL_PATCH" > "$TMPD/native-approval.json" ||
 			stop "cannot construct the native approval patch"
 		k -n "$LAB" patch byohost "$HOST" --type=merge --patch-file "$TMPD/native-approval.json"
 		return
 	fi
+	require_secret_denial
+	local APPROVAL_AUDIT_HOSTS
+	APPROVAL_AUDIT_HOSTS=$(sealed_audit_hosts) || stop "cannot read sealed host audit scope"
+	local APPROVAL_AUDIT_CLI=$KUBECTL APPROVAL_AUDIT_RESOURCE=byohosts.$INFRA APPROVAL_AUDIT_TMP=$TMPD
+	local APPROVAL_AUDIT_JUDGE=$HRJUDGE APPROVAL_AUDIT_PY=${OKC_PYTHON:-python3} APPROVAL_AUDIT_SCRIPT=$ROOT/lib/byoh_grants.py
+	export APPROVAL_AUDIT_HOSTS APPROVAL_AUDIT_CLI APPROVAL_AUDIT_RESOURCE APPROVAL_AUDIT_TMP
+	export APPROVAL_AUDIT_JUDGE APPROVAL_AUDIT_PY APPROVAL_AUDIT_SCRIPT
+	export -f secret_denial_live
 	# Invoked by the pinned helper in its child Bash.
 	# shellcheck disable=SC2329
 	kubectl() {
@@ -1496,6 +1555,11 @@ print(json.dumps({"metadata": {"uid": sys.argv[1], "resourceVersion": sys.argv[2
 				echo "STOP: the helper's approval does not match the reviewed ByoHost and resourceVersion" >&2
 				return 1
 			fi
+			local out
+			out=$(secret_denial_live "$APPROVAL_AUDIT_HOSTS" "$APPROVAL_AUDIT_CLI" "$APPROVAL_KC" "$APPROVAL_CTX" \
+				"$APPROVAL_NS" "$APPROVAL_AUDIT_RESOURCE" "$APPROVAL_AUDIT_TMP" "$APPROVAL_AUDIT_JUDGE" \
+				"$APPROVAL_AUDIT_PY" "$APPROVAL_AUDIT_SCRIPT" 2>&1) ||
+				{ echo "STOP: host Secret access: $out" >&2; return 1; }
 			command kubectl "${@:1:7}" patch byohost "$APPROVAL_HOST" --type=merge --patch-file "$APPROVAL_PATCH"
 			;;
 		*) command kubectl "$@" ;;
@@ -1637,13 +1701,14 @@ cmd_status() {
 	fi
 }
 final_verification() {   # full|light: light leaves out the connectivity check (the netcheck workload is removed)
-	local h out
+	local h out suffix=""
+	[ "$1" != light ] || [ -z "$(sget manualClosureBinding)" ] || suffix=-closure-recheck
 	plan; bind_state; window_env
 	say "identities: before the window and now (uids.py compare --expect-version $TARGET)"
-	uids_snapshot "$RUN/uids-final.json"
-	python3 -I "$HI/uids.py" compare "$UIDS_BASELINE" "$RUN/uids-final.json" --expect-version "$TARGET" > "$TMPD/uids-compare.json" || { cat "$TMPD/uids-compare.json"; stop "a Machine, ByoMachine, ByoHost or Node was added, removed or replaced, or is not at $TARGET"; }
+	uids_snapshot "$RUN/uids-final$suffix.json"
+	python3 -I "$HI/uids.py" compare "$UIDS_BASELINE" "$RUN/uids-final$suffix.json" --expect-version "$TARGET" > "$TMPD/uids-compare.json" || { cat "$TMPD/uids-compare.json"; stop "a Machine, ByoMachine, ByoHost or Node was added, removed or replaced, or is not at $TARGET"; }
 	grep -q '"verdict": "PASS"' "$TMPD/uids-compare.json" || stop "uids.py reported no PASS"
-	keep "$TMPD/uids-compare.json" "$RUN/uids-compare.json"
+	keep "$TMPD/uids-compare.json" "$RUN/uids-compare$suffix.json"
 	pass "every Machine, ByoMachine, ByoHost and Node keeps its UID and reports $TARGET"
 	say "rollout state"
 	judge final "$TMPD/objects.json" "$LAB" "$TARGET" 2> "$TMPD/jerr" || stop "the rollout is not complete: $(cat "$TMPD/jerr")"
@@ -1659,13 +1724,13 @@ final_verification() {   # full|light: light leaves out the connectivity check (
 	say "etcd, Nodes, Cilium, CoreDNS, HAProxy (host-step.sh verify)"
 	h=$(tr ',' '\n' <<< "$P_SEQ" | tail -1)
 	tool host-step.sh verify "$TARGET" "$h" > "$TMPD/verify-final.txt" 2>&1 && grep -q "^VERIFY PASS: $h\$" "$TMPD/verify-final.txt" || { cat "$TMPD/verify-final.txt"; stop "the final health check failed"; }
-	keep "$TMPD/verify-final.txt" "$RUN/verify-final.txt"; grep -E '^(PASS|VERIFY)' "$RUN/verify-final.txt"
+	keep "$TMPD/verify-final.txt" "$RUN/verify-final$suffix.txt"; grep -E '^(PASS|VERIFY)' "$RUN/verify-final$suffix.txt"
 	say "the guard and the extension still run the locked images"
 	out=$(components) || stop "in-place components: $(cat "$TMPD/jerr")"; echo "$out"
 	[ -z "$RAW" ] || return 0
 	[ "$1" != live ] || return 0
 	tool negative-tests.sh > "$TMPD/negative.txt" 2>&1 && grep -q -E '^RESULT: [1-9][0-9]* denied by the guard, 0 not$' "$TMPD/negative.txt" || { cat "$TMPD/negative.txt"; stop "the No-Replacement guard does not deny every case"; }
-	keep "$TMPD/negative.txt" "$RUN/negative-final.txt"; tail -1 "$RUN/negative-final.txt"
+	keep "$TMPD/negative.txt" "$RUN/negative-final$suffix.txt"; tail -1 "$RUN/negative-final$suffix.txt"
 	if [ "$1" = full ]; then
 		say "connectivity"
 		network policy policy-final
@@ -1676,6 +1741,7 @@ cmd_verify() {
 	lock; start_log; committed; mgmt_identity; gateway; inventory; plan
 	open_run || stop "no open run"
 	bind_state; cilium_notice
+	[ -z "$(sget manualClosureBinding)" ] || stop "closure is already authorized: resume with make upgrade-close"
 	local st; st=$(stage)
 	[ "$st" = md-patched ] || [ "$st" = verified ] || stop "stage $st: the upgrade is not complete (make upgrade-status LAB=$LAB)"
 	[ -z "$(remaining "$P_SEQ")" ] || stop "not every host is verified: $(remaining "$P_SEQ")"
@@ -1703,10 +1769,80 @@ prove_drainer_rejection() {
 	rm -f "$TMPD/drainer.kubeconfig"
 }
 
-# AUTOMATIC cleanup and explicit recovery preserve the original credential in its
+# Manual FULL closure can resume only with the original authorization and
+# the full verification evidence recorded before the first cleanup request.
+manual_closure_binding() {
+	local id verified workload_uid proof evidence digest
+	id=$(sget runId); verified=$(sget verifiedAt)
+	[[ "$id" =~ ^[A-Za-z0-9._-]+$ && "$RUN" = "$UPDIR/run-$id" && ! -L "$RUN" ]] &&
+		[[ "$verified" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
+		stop "manual closure has no valid original run or verification checkpoint"
+	workload
+	wjson "$TMPD/closure-workload.json" get namespace kube-system
+	workload_uid=$(jget "$TMPD/closure-workload.json" metadata.uid)
+	[ -n "$workload_uid" ] && [ "$workload_uid" = "$(sget workloadKubeSystemUID)" ] ||
+		stop "workload identity differs from the verified run"
+	for evidence in netcheck-policy-final.txt uids-final.json uids-compare.json verify-final.txt negative-final.txt; do
+		[ -s "$RUN/$evidence" ] && [ ! -L "$RUN/$evidence" ] &&
+			digest=$(sha "$RUN/$evidence") && [[ "$digest" =~ ^[a-f0-9]{64}$ ]] ||
+			stop "original FULL verification evidence is missing or unreadable ($evidence)"
+		if [ "$evidence" = netcheck-policy-final.txt ]; then
+			[ "$digest" = "$(sget net_policy-final)" ] || stop "original FULL network verification evidence changed"
+		fi
+		proof="${proof:-}$digest "
+	done
+	jq -ce --arg proof "$proof" --arg ns "$LAB" '
+		{runId,runDir,clusterUID,kcpUID,mdUID,identity,mgmtServer,mgmtCA,target,verifiedAt,
+		 workloadKubeSystemUID,drainerSecretUID,drainerSAUID,netnsUID}
+		| select((.mdUID | type) == "string" and (del(.mdUID) | all(.[]; type == "string" and length > 0)))
+		| . + {verification:$proof,namespace:$ns,outcome:"completed",mode:"manual/full"}
+	' "$STATE" > "$TMPD/manual-closure.json" || stop "manual closure binding is incomplete"
+	sha "$TMPD/manual-closure.json"
+}
+
+# A missing object is attributable to cleanup only after its UID-bound intent
+# has been persisted. A replacement is refused even when the intent is pending.
+manual_fixture_state() {
+	local field=$1 live=$2 uid=$3 state
+	state=$(sget "$field") || stop "cannot read manual closure fixture state ($field)"
+	case "$state" in
+	"") [ -n "$uid" ] && [ "$live" = "$uid" ] ;;
+	"delete:$uid") [ -n "$uid" ] && { [ -z "$live" ] || [ "$live" = "$uid" ]; } ;;
+	"done:$uid") [ -n "$uid" ] && [ -z "$live" ] ;;
+	*) false ;;
+	esac || stop "manual closure fixture state is inconsistent ($field)"
+}
+manual_cleanup_fixtures() {
+	local sa secret namespace
+	fixture_uids; same_fixtures
+	sa=$(sget manualCloseSA); secret=$(sget manualCloseSecret); namespace=$(sget manualCloseNamespace)
+	[ -z "$secret" ] || { [[ "$sa" == done:* ]] && [ -n "$(sget drainerRevocationProof)" ]; } ||
+		stop "manual closure Secret deletion is ahead of verified credential revocation"
+	[ -z "$namespace" ] || [[ "$secret" == done:* ]] ||
+		stop "manual closure namespace deletion is ahead of drainer cleanup"
+	manual_fixture_state manualCloseSA "$F_SA" "$(sget drainerSAUID)"
+	manual_fixture_state manualCloseSecret "$F_SECRET" "$(sget drainerSecretUID)"
+	manual_fixture_state manualCloseNamespace "$F_NS" "$(sget netnsUID)"
+}
+manual_delete_fixture() {
+	local field=$1 live_var=$2 uid_key=$3 client=$4 uri=$5 uid end
+	manual_cleanup_fixtures
+	uid=$(sget "$uid_key")
+	[ "$(sget "$field")" != "done:$uid" ] || return 0
+	sset "$field=delete:$uid"
+	[ -z "${!live_var}" ] || delete_fixture "$client" "$uri" "$uid"
+	end=$(($(date +%s) + SETTLE))
+	while manual_cleanup_fixtures; [ -n "${!live_var}" ]; do
+		[ "$(date +%s)" -lt "$end" ] || stop "original fixture remains after UID-bound delete ($field)"
+		sleep 3
+	done
+	sset "$field=done:$uid"
+}
+
+# Resumable cleanup preserves the original credential in its
 # existing Secret until the rejected-token observation is durable.
 revoke_run_drainer() {
-	local proof query secret_uid sa_uid
+	local proof query secret_uid sa_uid manual=${1:-}
 	secret_uid=$(sget drainerSecretUID); sa_uid=$(sget drainerSAUID)
 	[ -n "$secret_uid" ] && [ -n "$sa_uid" ] || stop "original drainer fixture identities are missing"
 	proof="$(sget runId):$P_UID:$secret_uid:$sa_uid:Unauthorized"
@@ -1717,23 +1853,32 @@ revoke_run_drainer() {
 		query="go-template={{if eq .metadata.uid \"$F_SECRET\"}}{{.data.value}}{{end}}"
 		k -n "$LAB" get secret "$LAB-inplace-drainer" -o "$query" 2> "$TMPD/kerr" | base64 -d > "$TMPD/drainer.kubeconfig" &&
 			[ -s "$TMPD/drainer.kubeconfig" ] || stop "the original drainer credential could not be read"
-		[ -z "$F_SA" ] || delete_fixture w "/api/v1/namespaces/kube-system/serviceaccounts/$DRAINER_SA" "$F_SA"
+		if [ -n "$manual" ]; then
+			manual_delete_fixture manualCloseSA F_SA drainerSAUID w "/api/v1/namespaces/kube-system/serviceaccounts/$DRAINER_SA"
+		else
+			[ -z "$F_SA" ] || delete_fixture w "/api/v1/namespaces/kube-system/serviceaccounts/$DRAINER_SA" "$F_SA"
+		fi
 		fixture_uids; same_fixtures
 		[ -z "$F_SA" ] || stop "the original drainer ServiceAccount still exists"
 		prove_drainer_rejection
 		sset "drainerRevocationProof=$proof" "drainerRevokedAt=$(now)"
 	fi
-	[ -z "$F_SECRET" ] || delete_fixture k "/api/v1/namespaces/$LAB/secrets/$LAB-inplace-drainer" "$F_SECRET"
+	if [ -n "$manual" ]; then
+		manual_delete_fixture manualCloseSecret F_SECRET drainerSecretUID k "/api/v1/namespaces/$LAB/secrets/$LAB-inplace-drainer"
+	else
+		[ -z "$F_SECRET" ] || delete_fixture k "/api/v1/namespaces/$LAB/secrets/$LAB-inplace-drainer" "$F_SECRET"
+	fi
 	pass "the recorded former drainer token was rejected (Unauthorized)"
 }
 
 # Only the objects this run recorded are removed; replacements are refused.
 cleanup() {
-	local out end
-	fixture_uids; same_fixtures
+	local out end manual
+	manual=$(sget manualClosureBinding)
+	if [ -n "$manual" ]; then manual_cleanup_fixtures; else fixture_uids; same_fixtures; fi
 	say "drainer identity"
-	if [ -n "$AUTO" ] || [ "$CMD" = close-recover ]; then
-		revoke_run_drainer
+	if [ -n "$manual$AUTO" ] || [ "$CMD" = close-recover ]; then
+		revoke_run_drainer "$manual"
 	elif [ -n "$F_SECRET$F_SA" ]; then
 		if [ -n "$F_SECRET" ]; then
 			k -n "$LAB" get secret "$LAB-inplace-drainer" -o 'jsonpath={.data.value}' 2> "$TMPD/kerr" |
@@ -1744,7 +1889,7 @@ cleanup() {
 	fi
 	fixture_uids
 	[ -z "$F_SECRET$F_SA" ] || stop "the drainer Secret or ServiceAccount still exists after the revocation"
-	if [ -z "$AUTO" ] && [ "$CMD" != close-recover ]; then
+	if [ -z "$manual$AUTO" ] && [ "$CMD" != close-recover ]; then
 		if [ -s "$TMPD/drainer.kubeconfig" ]; then
 			prove_drainer_rejection
 			pass "drainer Secret and ServiceAccount are gone, and the workload cluster rejects the drainer token (Unauthorized)"
@@ -1754,7 +1899,9 @@ cleanup() {
 	fi
 	say "netcheck workload"
 	[ -z "$F_NS" ] || [ "$F_NS" = "$(sget netnsUID)" ] || stop "the namespace $NETNS (UID $F_NS) is not the one this run recorded ($(sget netnsUID)): it is not removed"
-	if [ -n "$F_NS" ]; then
+	if [ -n "$manual" ]; then
+		manual_delete_fixture manualCloseNamespace F_NS netnsUID w "/api/v1/namespaces/$NETNS"
+	elif [ -n "$F_NS" ]; then
 		if [ "$CMD" = close-recover ]; then
 			delete_fixture w "/api/v1/namespaces/$NETNS" "$F_NS"
 		else
@@ -1793,7 +1940,10 @@ abandon_gate() {
 cmd_close() {
 	lock; start_log; committed; mgmt_identity; gateway
 	open_run || stop "no open run"
-	local st outcome live pending until
+	local st outcome live pending until manual binding
+	manual=$(sget manualClosureBinding) || stop "cannot read manual closure binding"
+	[ -n "$manual" ] || [ -z "$(sget manualCloseSA)$(sget manualCloseSecret)$(sget manualCloseNamespace)" ] ||
+		stop "manual fixture progress has no original closure binding"
 	st=$(stage); RUN=$(sget runDir); [ -d "$RUN" ] || stop "the evidence directory of the run ($RUN) is gone"
 	kjson "$TMPD/clusters.json" -n "$LAB" get clusters.cluster.x-k8s.io
 	live=$(python3 -I -c 'import json, sys
@@ -1801,7 +1951,7 @@ c = json.load(open(sys.argv[1]))["items"]
 print(c[0]["metadata"]["uid"] if len(c) == 1 else ("" if not c else "ambiguous"))' "$TMPD/clusters.json") || stop "the Clusters of $LAB could not be read"
 	[ "$live" != ambiguous ] || stop "ambiguous Cluster scope: cannot close or archive"
 	if [ "$live" != "$(sget clusterUID)" ]; then
-		if [ -n "$(sget clusterClass)" ]; then
+		if [ -n "$manual$(sget clusterClass)" ]; then
 			stop "recorded native Cluster is missing or replaced: investigate its topology and patch intent before recovery"
 		fi
 		case "$st" in
@@ -1833,7 +1983,14 @@ print(c[0]["metadata"]["uid"] if len(c) == 1 else ("" if not c else "ambiguous")
 		outcome=abandoned-before-any-version-change ;;
 	*) stop "stage $st: a version change is applied and the upgrade is not verified. Finish it host by host (make upgrade-status LAB=$LAB); an unfinished upgrade is never closed" ;;
 	esac
-	if [ "$st" != closure-pending ]; then
+	if [ -n "$manual" ]; then
+		[ -z "$AUTO" ] && [ "$PROFILE" = full ] && [ "$outcome" = completed ] &&
+			[ "$(sget outcome)" = completed ] || stop "manual closure binding cannot be used for this run"
+		binding=$(manual_closure_binding) || stop "cannot verify the authorized manual closure"
+		[ "$binding" = "$manual" ] || stop "original manual closure authorization or verification changed"
+		manual_cleanup_fixtures
+		final_verification light
+	elif [ "$st" != closure-pending ]; then
 		echo "This closes run $(sget runId) of lab $LAB as '$outcome'. $([ "$outcome" = completed ] && echo 'The upgrade is verified again now. ')The drainer identity is revoked and"
 		echo "the netcheck workload is removed (only the objects this run recorded). The upgrade grants cannot be deleted (the guard"
 		echo "denies it): the run is closed when no grant of this Cluster is usable any more; until then the closure stays pending."
@@ -1846,7 +2003,13 @@ print(c[0]["metadata"]["uid"] if len(c) == 1 else ("" if not c else "ambiguous")
 				final_verification full
 			fi
 		fi
-		sset "outcome=$outcome"
+		if [ -z "$AUTO" ] && [ "$PROFILE" = full ] && [ "$outcome" = completed ]; then
+			manual_cleanup_fixtures
+			binding=$(manual_closure_binding) || stop "cannot bind the authorized manual closure"
+			sset "outcome=$outcome" "manualClosureBinding=$binding"
+		else
+			sset "outcome=$outcome"
+		fi
 	else
 		echo "closure of run $(sget runId) ('$outcome') was pending: the cluster and the cleanup are checked again"
 		[ "$outcome" != completed ] || final_verification light
@@ -1858,6 +2021,13 @@ print(c[0]["metadata"]["uid"] if len(c) == 1 else ("" if not c else "ambiguous")
 		[ "$P_TOPO_V" = "$TARGET" ] && [ -z "$P_HOLD" ] || stop "completed topology or worker release changed"
 	fi
 	cleanup
+	if [ -n "$(sget manualClosureBinding)" ]; then
+		plan; bind_state
+		binding=$(manual_closure_binding) || stop "cannot verify the authorized manual closure after cleanup"
+		[ "$binding" = "$(sget manualClosureBinding)" ] || stop "original manual closure changed during cleanup"
+		manual_cleanup_fixtures
+		[ -z "$F_SECRET$F_SA$F_NS" ] || stop "manual closure fixtures remain after cleanup"
+	fi
 	# The full close verification and cleanup succeeded. Retrying a failed seal
 	# cannot re-run probes in the netcheck namespace we just removed.
 	if [ "$st" != closure-pending ]; then
@@ -1918,6 +2088,7 @@ cmd_close_recover() {
 	if [ "$st" = closed ]; then
 		[ -z "$F_SECRET$F_SA$F_NS" ] || stop "unexpected fixture after closure"
 		revoke_run_drainer
+		secret_denial || stop "host Secret access is unclear after closure"
 		echo "ALREADY CLOSED: $id"
 		return
 	fi

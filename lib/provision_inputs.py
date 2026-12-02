@@ -2,6 +2,8 @@
 
 import argparse
 from collections import Counter
+from copy import deepcopy
+import hashlib
 import ipaddress
 import json
 from pathlib import Path
@@ -14,6 +16,7 @@ import yaml
 PROFILE = Path(__file__).resolve().parents[1] / "profiles/byoh-kubeadm/v0.1.0/clusterclass.yaml"
 CAPI = "cluster.x-k8s.io/v1beta2"
 ROLE_LABEL = "ok-lab.kubernauts.io/role"
+PLACEMENT_LABEL = "ok-lab.kubernauts.io/placement"
 POOL_LABEL = "ok-lab.kubernauts.io/pool"
 ROLES = ("control-plane", "worker")
 ROLE_ELIGIBILITY = {role: f"ok-lab.kubernauts.io/eligible-{role}" for role in ROLES}
@@ -225,10 +228,26 @@ def host_inventory(nodes, pool):
     return hosts
 
 
+def placement_hosts(inventory, enrolled):
+    """Resolve operator placement without changing the enrollment identities."""
+    explicit = any("selected" in entry for entry in inventory.values())
+    selected = {}
+    for name, host in sorted(enrolled.items()):
+        value = inventory[name].get("selected", False if explicit else host["eligible"])
+        if type(value) is not bool:
+            raise InputError(f"host {name} selected must be a boolean")
+        if value and not host["eligible"]:
+            raise InputError(f"host {name} is selected but reserved or outside the placement pool")
+        if value:
+            selected[name] = host
+    return selected, explicit
+
+
 def provision_plan(cluster, inventory, templates, *, scaling=False):
     scope = cluster_scope(cluster, templates[0], scaling=scaling)
     hosts = host_inventory(inventory, scope["hostPool"])
-    eligible = [host for host in hosts.values() if host["eligible"]]
+    selected, explicit = placement_hosts(inventory, hosts)
+    eligible = selected.values()
     available = Counter(role for host in eligible for role in host["roles"])
     required = {"control-plane": scope["controlPlaneReplicas"],
                 "worker": sum(group["replicas"] for group in scope["machineDeployments"].values())}
@@ -241,7 +260,20 @@ def provision_plan(cluster, inventory, templates, *, scaling=False):
     if len(eligible) < demand:
         raise InputError(f"insufficient distinct eligible host capacity: need {demand}, have {len(eligible)}")
     rendered = [{**obj, "metadata": {**obj["metadata"], "namespace": scope["namespace"]}} for obj in templates]
-    return {"scope": scope, "hosts": hosts, "capacity": {
+    if explicit:
+        # The same input cohort renders the same selector across replicas,
+        # versions, and inventory order. A new cohort needs a new generation.
+        identity = {name: (host["machineID"], host["address"], sorted(host["roles"]))
+                    for name, host in selected.items()}
+        seed = json.dumps([scope["namespace"], scope["name"], scope["hostPool"], identity], sort_keys=True)
+        placement = hashlib.sha256(seed.encode()).hexdigest()[:40]
+        hosts = {name: {**host, "placementLabels": {**host["placementLabels"], PLACEMENT_LABEL: placement}}
+                 for name, host in selected.items()}
+        rendered = deepcopy(rendered)
+        for obj in rendered:
+            if obj["kind"] == "ByoMachineTemplate":
+                obj["spec"]["template"]["spec"]["selector"]["matchLabels"][PLACEMENT_LABEL] = placement
+    return {"scope": scope, "hosts": hosts, **({"placement": placement} if explicit else {}), "capacity": {
         role: {"required": required[role], "eligible": available[role]} for role in ROLES
     }, "profile": rendered}
 

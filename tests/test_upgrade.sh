@@ -121,7 +121,7 @@ PYFIXTURE
   pins "$d"
   printf '#!/usr/bin/env bash\nexec python3 "%s" remote "$@"\n' "$FAKE" > "$d/scripts/mgmt/remote.sh"
   printf '#!/usr/bin/env bash\nexec python3 "%s" lab "$@"\n' "$FAKE" > "$d/bin/lab"
-  echo '# test stand-in' > "$d/scripts/mgmt/inplace-up.sh"; echo '# test stand-in' > "$d/lib/byoh_grants.py"
+  echo '# test stand-in' > "$d/scripts/mgmt/inplace-up.sh"; cp "$source/lib/byoh_grants.py" "$d/lib/byoh_grants.py"
   chmod +x "$d/scripts/mgmt/remote.sh" "$d/bin/lab" "$d/scripts/upgrade/upgrade.sh"
   "${GIT[@]}" -C "$d" init -q; "${GIT[@]}" -C "$d" add -A; "${GIT[@]}" -C "$d" commit -q -m lab
 }
@@ -140,7 +140,7 @@ sv() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$UD/state.
 ss() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state set "$UD/state.json" "$@"; }
 up() { local c=$1; shift; env "$@" bash "${UPROOT:-$ROOT}/scripts/upgrade/upgrade.sh" ha1 "$c" > "$T/o" 2>&1; }
 calls() { local n; n=$(grep -c -E "$1" "$FAKE_DIR/calls.log" 2> /dev/null); echo "${n:-0}"; }
-writes() { grep -E '^KUBECTL\[[a-z-]*\] (.* )?(create|patch|apply|delete|annotate|label|scale) ' "$FAKE_DIR/calls.log" 2> /dev/null | grep -v -e '--dry-run=server' -e 'create token' | grep -c . || true; }
+writes() { grep -E '^KUBECTL\[[a-z-]*\] (.* )?(create|patch|apply|delete|annotate|label|scale) ' "$FAKE_DIR/calls.log" 2> /dev/null | grep -v -e '--dry-run=server' -e 'create token' -e '/apis/authorization.k8s.io/v1/subjectaccessreviews' | grep -c . || true; }
 mut() { calls '^(TOOL (drainer-credential.sh (apply|revoke)|etcd-snapshot.sh save|host-step.sh approve)|REMOTE inplace ha1 kcp-surge-0)'; }
 ready() { scenario; setk kcp.surge 0; setk cilium '"1.21.0-pre.4"'; setk drainer '"77777777-0000-4000-8000-000000000000"'; setk sa '"88888888-0000-4000-8000-000000000000"'; setk netns '"66666666-0000-4000-8000-000000000000"'; }
 started() { ready; echo "UPGRADE ha1 $V" | up start K8S_VERSION=$V $C; }
@@ -315,6 +315,88 @@ order=$(grep -n -E 'TOOL preflight.sh|TOOL negative-tests.sh|TOOL netcheck.sh po
   ! grep -rqs -e 'tok-okx' -e 'ADMIN-KEY' "$OK_LAB_HOME" && ok "start: every gate, then approver creates, initiator claims, then the version patch; no token or administrator credential stays on disk" || ko "start ($order)"
 verified; a=$?; echo "UPGRADE-CLOSE ha1" | up close; b=$?
 [ "$a$b" = 03 ] && [ "$(sv stage)" = closure-pending ] && [ -z "$(st drainer)$(st sa)$(st netns)" ] && ok "full run: five hosts, verify, close (cleanup done; closure pending while grants are usable)" || ko "full run"
+
+# Complete an actual MANUAL/FULL rollout once, then replay each interruption
+# from its exact verified state and evidence in the disposable harness.
+manual_full_close() {
+  local rc cur before matrix suffix field proof
+  verified || { ko "manual FULL closure setup"; return; }
+  cp -R "$FAKE_DIR" "$T/manual-baseline"
+  manual_restore() {
+    rm -rf "$FAKE_DIR"
+    cp -R "$T/manual-baseline" "$FAKE_DIR"
+  }
+  setk knobs.closure_secret_drift '{"secret_watch":["ha1-cp-1"]}'
+  echo "UPGRADE-CLOSE ha1" | up close; rc=$?
+  [ "$rc" = 1 ] && [ "$(sv stage)" = verified ] && [ -n "$(sv manualClosureBinding)" ] &&
+    [ -z "$(st drainer)$(st sa)$(st netns)" ] &&
+    grep -q 'ha1-cp-1 may watch secrets' "$T/o" &&
+    ok "manual FULL: permission drift during cleanup blocks the closure seal" || ko "manual FULL permission drift"
+  matrix=$(calls '^MATRIX policy')
+  proof=$(sv drainerRevocationProof)
+  setk knobs.secret_watch '[]'
+  up close </dev/null; rc=$?
+  [ "$rc" = 3 ] && [ "$(sv stage)" = closure-pending ] && [ "$(calls '^MATRIX policy')" = "$matrix" ] &&
+    ok "manual FULL: retry after remediation skips removed fixtures and waits for grant expiry" || ko "manual FULL grant wait"
+  expire
+  up close </dev/null; rc=$?
+  [ "$rc" = 0 ] && [ "$(sv stage)" = closed ] && [ "$(calls '^MATRIX policy')" = "$matrix" ] &&
+    [ -n "$proof" ] && [ "$(sv drainerRevocationProof)" = "$proof" ] &&
+    (cd "$(sv runDir)" && shasum -a 256 -c SHA256SUMS >/dev/null) &&
+    ok "manual FULL: expiry permits sealing the same authorized closure with original revocation proof" || ko "manual FULL seal"
+
+  for cur in serviceaccounts secret namespace; do
+    manual_restore
+    case "$cur" in
+      serviceaccounts) suffix='serviceaccounts/okx-inplace-drainer'; field=manualCloseSA ;;
+      secret) suffix='secrets/ha1-inplace-drainer'; field=manualCloseSecret ;;
+      namespace) suffix='namespaces/okx-netcheck'; field=manualCloseNamespace ;;
+    esac
+    setk knobs.fail_after "$(jq -nc --arg regex "delete --raw .*$suffix " '[$regex]')"
+    echo "UPGRADE-CLOSE ha1" | up close; rc=$?
+    [ "$rc" = 1 ] && [[ "$(sv "$field")" = delete:* ]] && [ "$(sv stage)" = verified ] &&
+      ok "manual FULL: lost $cur delete response preserves the original UID-bound intent" || ko "manual FULL lost $cur"
+    before=$(calls "delete --raw .*$suffix ")
+    matrix=$(calls '^MATRIX policy')
+    setk knobs.fail_after '[]'
+    expire
+    up close </dev/null; rc=$?
+    [ "$rc" = 0 ] && [ "$(sv stage)" = closed ] && [[ "$(sv "$field")" = done:* ]] &&
+      [ "$(calls "delete --raw .*$suffix ")" = "$before" ] && [ "$(calls '^MATRIX policy')" = "$matrix" ] &&
+      ok "manual FULL: reconciles $cur absence without repeating deletion or probes" || ko "manual FULL retry $cur"
+  done
+
+  manual_restore
+  setk knobs.fail '["delete --raw .*serviceaccounts/okx-inplace-drainer "]'
+  echo "UPGRADE-CLOSE ha1" | up close; rc=$?
+  [ "$rc" = 1 ] && [ "$(sv manualCloseSA)" = "delete:$(st sa)" ] &&
+    [ -n "$(st drainer)" ] && [ -z "$(sv drainerRevocationProof)" ] &&
+    ok "manual FULL: interruption before ServiceAccount removal keeps evidence and credential" || ko "manual FULL interrupted delete"
+  before=$(writes)
+  cur=$(st sa)
+  setk sa '"replacement-sa"'
+  up close </dev/null; rc=$?
+  [ "$rc" = 1 ] && [ "$(writes)" = "$before" ] && grep -q 'ServiceAccount is not the fixture' "$T/o" &&
+    ok "manual FULL: pending intent rejects a replacement fixture with zero writes" || ko "manual FULL replacement"
+  setk sa "$(jq -nc --arg uid "$cur" '$uid')"
+  cp "$UD/state.json" "$T/manual-state"
+  ss verifiedAt=2099-01-01T00:00:00Z
+  up close </dev/null; rc=$?
+  [ "$rc" = 1 ] && [ "$(writes)" = "$before" ] && grep -q 'original manual closure authorization or verification changed' "$T/o" &&
+    ok "manual FULL: rejects changed verification identity with zero writes" || ko "manual FULL verification drift"
+  cp "$T/manual-state" "$UD/state.json"
+  ss manualClosureBinding=
+  up close </dev/null; rc=$?
+  [ "$rc" = 1 ] && [ "$(writes)" = "$before" ] && grep -q 'fixture progress has no original closure binding' "$T/o" &&
+    ok "manual FULL: rejects orphaned cleanup progress with zero writes" || ko "manual FULL orphaned progress"
+  cp "$T/manual-state" "$UD/state.json"
+  setk knobs.fail '[]'
+  expire
+  up close </dev/null; rc=$?
+  [ "$rc" = 0 ] && [ "$(sv stage)" = closed ] &&
+    ok "manual FULL: an original UID still present is safely retried" || ko "manual FULL interrupted retry"
+}
+manual_full_close
 
 # ---- topology uses one Cluster version write and a grant-bound worker release --------------------------
 DIRECT_V=$V DIRECT_C=$C
@@ -568,9 +650,86 @@ ready; setk policy true; echo "UPGRADE ha1 $V" | up start K8S_VERSION=$V $C; rc=
 ready; setk knobs.kubeconfig_owner '"ffffffff-0000-4000-8000-00000000000f"'; up check K8S_VERSION=$V $C; a=$?; grep -q 'ownership chain to the selected Cluster could not be verified' "$T/o"; a2=$?
 ready; setk knobs.restore_foreign true; echo "UPGRADE ha1 $V" | up start K8S_VERSION=$V $C; b=$?; grep -q 'does not hold the kube-system UID' "$T/o"; b2=$?
 [ "$a:$a2:$b:$b2" = "1:0:1:0" ] && [ "$(st kcp.version)" = v1.36.6 ] && ok "M1: workload access and backup go through the gate of MR 17 (ownership chain, identity in the restored data)" || ko "M1 backup gate"
-ready; setk knobs.secret_allowed '["ha1-cp-3"]'; up check K8S_VERSION=$V $C; a=$?; grep -q 'host identity of ha1-cp-3 is not denied Secret' "$T/o"; a2=$?
+ready; setk knobs.secret_allowed '["ha1-cp-3"]'; up check K8S_VERSION=$V $C; a=$?; grep -q 'byoh:host:ha1:ha1-cp-3 may get secret/' "$T/o"; a2=$?
 verified; setk knobs.drainer_token_survives true; echo "UPGRADE-CLOSE ha1" | up close; b=$?; grep -q 'drainer token is still accepted' "$T/o"; b2=$?
 [ "$a:$a2:$b:$b2" = "2:0:1:0" ] && [ "$(sv stage)" = verified ] && ok "M2: Secret denial is asked of the API server per host and Secret; the drainer token itself must be rejected after the revocation" || ko "M2 denial and revocation"
+ready; setk knobs.secret_broad '["ha1-w-2"]'; up check K8S_VERSION=$V $C; rc=$?
+[ "$rc" = 2 ] && grep -q 'byoh:host:ha1:ha1-w-2 may list secrets' "$T/o" &&
+  ok "upgrade check rejects broad Secret access" || { ko "upgrade broad Secret denial"; tail -25 "$T/o"; }
+for knob in sar_forbidden sar_incomplete full_secret_response; do
+  ready; setk "knobs.$knob" true
+  echo "UPGRADE ha1 $V" | up start K8S_VERSION=$V $C; rc=$?
+  [ "$rc" != 0 ] && [ "$(st kcp.version)" = v1.36.6 ] && grep -q 'host Secret access:' "$T/o" &&
+    ok "upgrade refuses the version write on $knob" || { ko "upgrade fail closed on $knob"; tail -25 "$T/o"; }
+done
+verified; setk knobs.secret_broad '["original-absent"]'
+python3 -I "$R/scripts/host-reuse/host_reuse_judge.py" state set "$OK_LAB_HOME/workload-ha1/upgrade/state.json" 'preview=original-absent'
+echo "UPGRADE-CLOSE ha1" | up close; rc=$?
+[ "$rc" = 1 ] && [ "$(sv stage)" != closed ] && grep -q 'original-absent may list secrets' "$T/o" &&
+  ok "upgrade closure audits the original identity even when absent from the live fleet" ||
+  { ko "upgrade closure original identity"; tail -25 "$T/o"; }
+# Drift after version change must stop forward writes, including the legacy
+# helper's post-confirmation write, even for an original host no longer live.
+secret_continuation() {
+  local phase=$1 next rc before recovery_stage change
+  if [ "$phase" = kcp ]; then
+    started && host ha1-cp-1 || { ko "KCP continuation setup"; return; }
+    next=ha1-cp-2; recovery_stage=kcp-granted
+  else
+    cps_done && echo "UPGRADE-WORKERS ha1 $V" | up start K8S_VERSION=$V &&
+      host ha1-w-1 || { ko "MD continuation setup"; return; }
+    next=ha1-w-2; recovery_stage=md-granted
+  fi
+  ss preview=original-absent
+  before=$(writes)
+  for change in 'secret_allowed:get secret' 'secret_broad:list secrets' 'secret_watch:watch secrets' 'sar_api_error:authorization API unavailable' 'sar_forbidden:Forbidden'; do
+    local knob=${change%%:*} expected=${change#*:} value='["original-absent"]'
+    if [[ "$knob" == sar_* ]]; then value=true; fi
+    setk "knobs.$knob" "$value"
+    host "$next"; rc=$?
+    [ "$rc" = 1 ] && [ "$(writes)" = "$before" ] &&
+      grep -q "host Secret access:.*$expected" "$T/o" &&
+      ok "$phase: $knob stops subsequent host release with zero writes" || ko "$phase: host release $knob"
+    if [[ "$knob" == sar_* ]]; then value=false; else value='[]'; fi
+    setk "knobs.$knob" "$value"
+  done
+  setk knobs.approval_secret_drift '{"secret_watch":["original-absent"]}'
+  host "$next"; rc=$?
+  [ "$rc" = 1 ] && [ "$(writes)" = "$before" ] &&
+    grep -q 'original-absent may watch secrets' "$T/o" &&
+    ok "$phase: drift during confirmation stops the legacy approval write" || ko "$phase: late host drift"
+  setk knobs.approval_secret_drift '{}'
+  ss "stage=$recovery_stage"
+  echo "UPGRADE-RECOVER ha1 $V" | up start K8S_VERSION=$V; rc=$?
+  [ "$rc" = 1 ] && [ "$(writes)" = "$before" ] && [ "$(sv stage)" = "$recovery_stage" ] &&
+    grep -q 'host Secret access:.*original-absent may watch secrets' "$T/o" &&
+    ok "$phase: observed-patch recovery stops before continuing on permission drift" || ko "$phase: observed-patch drift"
+  ss "stage=$phase-patched"
+  expire
+  echo "UPGRADE-RENEW ha1 $V" | up start K8S_VERSION=$V; rc=$?
+  [ "$rc" = 1 ] && [ "$(writes)" = "$before" ] &&
+    grep -q 'host Secret access:.*original-absent may watch secrets' "$T/o" &&
+    ok "$phase: manual grant renewal stops on permission drift with zero writes" || ko "$phase: renewal drift"
+  setk knobs.secret_watch '[]'
+  setk knobs.grant_secret_drift '{"sar_forbidden":true}'
+  echo "UPGRADE-RENEW ha1 $V" | up start K8S_VERSION=$V; rc=$?
+  [ "$rc" = 1 ] && [ "$(writes)" = "$before" ] &&
+    grep -q 'host Secret access:.*Forbidden' "$T/o" &&
+    ok "$phase: drift after grant dry run blocks real issuance" || ko "$phase: late grant drift"
+}
+secret_continuation kcp
+secret_continuation md
+scenario
+echo "UPGRADE-PREPARE ha1 $V" | up prepare K8S_VERSION=$V
+setk knobs.secret_watch '["ha1-cp-1"]'
+echo "UPGRADE-CLOSE ha1" | up close; a=$?
+if grep -q 'ha1-cp-1 may watch secrets' "$T/o" && [ -z "$(st drainer)$(st sa)$(st netns)" ]; then b=0; else b=1; fi
+setk knobs.secret_watch '[]'
+echo "UPGRADE-CLOSE ha1" | up close; rc=$?
+[ "$a:$b:$rc" = 1:0:0 ] && [ "$(sv outcome)" = abandoned-before-any-version-change ] &&
+  [ "$(st kcp.version):$(st md.version)" = 'v1.36.6:v1.36.6' ] &&
+  ok "Secret drift allows revocation and cleanup, then closure after remediation" || ko "Secret drift closure cleanup"
+
 scenario; echo "UPGRADE-PREPARE ha1 $V" | up prepare K8S_VERSION=$V; echo "UPGRADE-CLOSE ha1" | up close; rc=$?
 [ $rc = 0 ] && [ -z "$(st drainer)$(st sa)$(st netns)" ] && [ "$(sv outcome)" = abandoned-before-any-version-change ] && ok "M2: an abandoned preparation is cleaned up by 'make upgrade-close'" || ko "M2 prepared cleanup"
 started; setk knobs.outcome '{"ha1-cp-1": "stale"}'; host ha1-cp-1; a=$?

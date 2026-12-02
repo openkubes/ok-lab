@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(R, "lib"))
@@ -515,6 +516,69 @@ if a[0] == "delete":
     run2("verify")
     check("NO-CONTEXT" not in rd(slog) and "auth can-i" in rd(slog) and "apply" in rd(slog),
           "every kubectl call (get, apply, delete, auth can-i, marker) carries --context mgmt", rd(slog))
+    # Exercise the actual deny-audit path with pinned certificate groups and review responses.
+    for secret_listing, denied_query, result, description in (
+        ("", ("watch", NS, None), {"allowed": True}, "empty namespace broad watch"),
+        ("secret/sample\n", ("list", NS, "sample"), {"allowed": True}, "named list"),
+        ("secret/sample\n", ("get", NS, "sample"), {"allowed": True}, "named get"),
+        ("", ("list", None, None), {"allowed": True}, "cluster-wide list"),
+        ("", ("get", NS, None), {"allowed": False, "evaluationError": "incomplete"}, "failed evaluation"),
+        ("", ("get", NS, None), {"allowed": True, "denied": True}, "contradictory status"),
+        ("", ("get", NS, None), {"allowed": "false"}, "malformed decision"),
+        ("", ("get", NS, None), None, "failed authorization request"),
+    ):
+        def response(args, input=None, **_):
+            if args[6:7] != ["create"]:
+                return subprocess.CompletedProcess(args, 0, secret_listing, "")
+            request = json.loads(input)
+            spec = request["spec"]
+            assert spec["user"] == f"byoh:host:{NS}:original-host"
+            assert spec["groups"] == ["byoh:hosts", "system:authenticated"]
+            attributes = spec["resourceAttributes"]
+            query = (attributes["verb"], attributes.get("namespace"), attributes.get("name"))
+            status = result if query == denied_query else {"allowed": False}
+            if status is None:
+                return subprocess.CompletedProcess(args, 2, "", "request failed")
+            return subprocess.CompletedProcess(args, 0, json.dumps({**request, "status": status}), "")
+
+        with (patch.object(g, "CONTEXT", "fixture"),
+              patch.object(g, "secret_metadata", return_value=[name[7:] for name in secret_listing.splitlines()]),
+              patch.object(g.subprocess, "run", side_effect=response)):
+            try:
+                g.secret_denials("fixture", NS, ["original-host"])
+            except g.Stop:
+                ok("Secret denial audit refuses " + description)
+            else:
+                ko("Secret denial audit accepted " + description)
+
+    def page(items, token="", version="1", kind="PartialObjectMetadataList"):
+        return {"apiVersion": "meta.k8s.io/v1", "kind": kind, "metadata": {"continue": token,
+                "resourceVersion": version}, "items": items}
+
+    def meta(name):
+        return {"metadata": {"name": name, "namespace": NS}}
+
+    for pages, expected, label in (
+        ([page([meta("one")], "page+2"), page([meta("two")])], ["one", "two"], "complete pagination"),
+        ([page([], "page"), page([], "page")], None, "repeated continuation"),
+        ([page([], "page"), page([], version="2")], None, "changed snapshot"),
+        ([page([{"metadata": meta("one")["metadata"], "data": {}}])], None, "Secret payload in response"),
+        ([page([], kind="SecretList")], None, "full Secret response"),
+        ([page(None)], [], "API-server empty list representation"),
+        ([{key: value for key, value in page([]).items() if key != "items"}], None, "missing item inventory"),
+    ):
+        def reply(args, **_):
+            assert "Accept: application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1" in args
+            if label == "complete pagination" and len(pages) == 1:
+                assert "continue=page%2B2" in args[-1]
+            return subprocess.CompletedProcess(args, 0, json.dumps(pages.pop(0)), "")
+        with patch.object(g.subprocess, "run", side_effect=reply):
+            try:
+                result = g.secret_metadata_pages("fixture", "/fixture", NS)
+            except g.Stop:
+                result = None
+        check(result == expected, "Secret metadata audit: " + label)
+
     print(f"RESULT: {PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

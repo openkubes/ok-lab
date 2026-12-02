@@ -54,6 +54,7 @@ WATCH_JOIN=${OKX_WATCH_JOIN:-180}       # seconds for the grants watch and every
 TMPD=$(mktemp -d)
 WATCH_PID=""; WATCH_CONTROL=""; WATCH_UNCLEAR=""; LOCKED=""; ARMED=""; REPRO_ARMED=""; RESTORE_DIR=""; NS_PROTECTED=""
 RESET_LABEL_CONFLICT=""
+HARD_RESET_STEP=""
 stop() { echo "STOP: $*" >&2; exit 1; }
 say() { echo "== $*"; }
 run() { echo "+ $(date -u +%FT%TZ) $*"; "$@"; }
@@ -206,12 +207,23 @@ pget() { judge state get "$PSTATE" "$1"; }
 # a read that must succeed: its JSON goes to a file, a failure stops the run (nothing is decided from a failed read)
 kjson() { local out=$1; shift; k "$@" -o json > "$out" 2> "$TMPD/kerr" || stop "cannot read from the management cluster (kubectl $*): $(tail -1 "$TMPD/kerr")"; }
 ALL_KINDS="clusters.cluster.x-k8s.io,machines.cluster.x-k8s.io,byomachines.$INFRA,byohosts.$INFRA,byomachinetemplates.$INFRA,machinehealthchecks.cluster.x-k8s.io,machinedeployments.cluster.x-k8s.io,kubeadmcontrolplanes.controlplane.cluster.x-k8s.io,namespaces,deployments,jobs,cronjobs"
-objects() { kjson "$TMPD/objects.json" get "$ALL_KINDS" -A; }
+objects() {
+	if [ -n "${DAY0_RESET_SCOPE:-}" ]; then
+		kjson "$TMPD/objects-full.json" get "$ALL_KINDS" -A
+		judge day0-lifecycle-objects "$DAY0_RESET_SCOPE" "$TMPD/objects-full.json" reset > "$TMPD/objects.json" ||
+			stop "live reset snapshot exceeds the authorized placement"
+	else
+		kjson "$TMPD/objects.json" get "$ALL_KINDS" -A
+	fi
+}
 
 on_exit() {
 	local rc=$?
 	trap - EXIT
 	set +e
+	if [ "$rc" -ne 0 ] && [ -n "$HARD_RESET_STEP" ]; then
+		echo "RESET FAIL: $LAB ($HARD_RESET_STEP, exit $rc)" >&2
+	fi
 	[ -z "${LOG_STARTED:-}" ] || echo "TIMING command=$CMD elapsedSeconds=$(($(date +%s) - LOG_STARTED)) exit=$rc"
 	[ -n "$WATCH_UNCLEAR" ] || stop_watch || true
 	if [ -n "$WATCH_UNCLEAR" ]; then
@@ -373,6 +385,9 @@ inventory() {
 	N_CP=$(awk '$3 == "control-plane"' "$TMPD/hosts" | grep -c . || true)
 	N_W=$(awk '$3 == "worker"' "$TMPD/hosts" | grep -c . || true)
 	GRANT_ARGS=(--kubeconfig "$KC" --context "$KCTX" --namespace "$LAB" --cluster "$LAB" --hosts "$(echo "$HOSTS" | xargs | tr ' ' ',')")
+	if [ -n "$DAY0_RESET_SCOPE" ] && jq -e '.placementSubset == true' "$DAY0_RESET_SCOPE" >/dev/null; then
+		GRANT_ARGS+=(--only-hosts)
+	fi
 }
 field() { awk -v h="$1" -v n="$2" '$1 == h { print $n }' "$TMPD/hosts"; }
 ordered_hosts() { awk '$3 == "worker" {print $1}' "$TMPD/hosts"; awk '$3 == "control-plane" {print $1}' "$TMPD/hosts" | sort -r; }
@@ -442,19 +457,16 @@ close_reprovision_grants() {
 	judge state set "$PSTATE" secretAccess= watchPid= watchGroup= watchId= watchHost=
 }
 secrets_denied() {   # read-only
-	local h s names
-	# names only: no Secret content is fetched
-	k -n "$LAB" get secrets -o name > "$TMPD/secret-names" 2> "$TMPD/kerr" || { echo "STOP: the Secrets of $LAB could not be listed: $(tail -1 "$TMPD/kerr")" >&2; return 1; }
-	names=$(sed 's|^secret/||' "$TMPD/secret-names" | tr '\n' ' ')
-	for h in $HOSTS; do
-		for s in $names; do
-			# the identity the agent has: its user AND the groups of its client certificate (as lib/byoh_grants.py verify)
-			if [ "$(k auth can-i get "secret/$s" -n "$LAB" --as "byoh:host:$LAB:$h" --as-group byoh:hosts --as-group system:authenticated 2> /dev/null || true)" != no ]; then
-				echo "STOP: $h may still read Secret $s (or the check failed)" >&2; return 1
-			fi
-		done
-	done
-	[ "${1:-}" = quiet ] || echo "PASS no host identity (user and groups byoh:hosts, system:authenticated) can read a Secret of namespace $LAB ($(echo "$names" | wc -w | tr -d ' ') Secrets x $(echo "$HOSTS" | wc -w | tr -d ' ') hosts denied)"
+	local audited=${HOSTS// /,} live sealed
+	if [ -n "${DAY0_SCOPE:-}${DAY0_RESET_SCOPE:-}" ]; then
+		kjson "$TMPD/audit-hosts.json" -n "$LAB" get "byohosts.$INFRA"
+		live=$(judge host-names "$TMPD/audit-hosts.json" "$LAB") || return 1
+		sealed=$(judge day0-audit-hosts "${DAY0_SCOPE:-$DAY0_RESET_SCOPE}") || return 1
+		audited+=",$sealed,${live// /,}"
+	fi
+	"$PYTHON_CMD" -I "$GRANTS" verify-secret-denials --kubeconfig "$KC" --context "$KCTX" \
+		--namespace "$LAB" --cluster "$LAB" --hosts "$audited" --print-secret-names > "$TMPD/secret-names" || return 1
+	[ "${1:-}" = quiet ] || echo "PASS effective Secret get/list/watch denied in $LAB"
 }
 
 # ---- guard ----------------------------------------------------------------------------------------------------------
@@ -850,6 +862,11 @@ watch_reset() {   # read-only; resumable: everything it needs is in the recorded
 	say "native reset of the hosts (read-only watch, at most $RESET_WAIT s)"
 	while :; do
 		if k get "machines.cluster.x-k8s.io,byomachines.$INFRA,byohosts.$INFRA" -n "$LAB" -o json > "$TMPD/watch.json" 2> "$TMPD/kerr"; then
+			if [ -n "$DAY0_RESET_SCOPE" ]; then
+				judge day0-lifecycle-objects "$DAY0_RESET_SCOPE" "$TMPD/watch.json" reset > "$TMPD/watch-scoped.json" ||
+					stop "reset watch found a change outside the authorized placement"
+				mv "$TMPD/watch-scoped.json" "$TMPD/watch.json"
+			fi
 			rc=0; out=$(judge reset-watch "$TMPD/watch.json" "$RSTATE" "$LAB") || rc=$?
 			[ "$out" = "$last" ] || { date -u +%T; echo "$out"; }
 			last=$out
@@ -916,6 +933,9 @@ print(c["metadata"]["uid"], c["apiVersion"])' "$TMPD/objects.json" "$LAB")"
 	*) stop "the owners of the guard objects are unknown or unreadable ($(judge managers "$TMPD/guard-deploy.json" "$TMPD/guard-cm.json")): not touched" ;;
 	esac
 	ns_read; WAS_PROTECTED=$NS_PROTECTED   # read successfully BEFORE anything is changed; never guessed later
+	if jq -e '.metadata.labels["byoh.infrastructure.cluster.x-k8s.io/placement-required"] == "true"' "$TMPD/ns.json" >/dev/null; then
+		stop "opted-in placement needs the coordinated reset and recovery path; never force finalizers"
+	fi
 	if [ "$phase" = opened ]; then
 		namespace_uid=$(reset_namespace_uid) || stop "the recorded namespace identity cannot be verified"
 	else
@@ -956,6 +976,7 @@ sys.exit(not (re.fullmatch(r"[0-9a-f-]{36}", m.get("uid", "")) and not m.get("de
 	[ "$phase" != opened ] || echo "An interrupted reset of this Cluster is recorded: its steps are repeated (they are idempotent)."
 	confirm "RESET $LAB"
 	day0_reset_scope > /dev/null
+	if [ -n "$DAY0_RESET_SCOPE" ]; then objects; fi
 	if [ "$phase" != opened ]; then
 		placement=$(judge reset-placement "$TMPD/objects.json" "$RSTATE" "$LAB" record) ||
 			stop "cannot record native placement for recovery"
@@ -1044,19 +1065,28 @@ cmd_native_reset() {
 cmd_hard_reset() {
 	lock; start_log
 	local started
+	say "Reset $LAB: delete workload data, release the allocated hosts, clean Kubernetes/runtime/CNI leftovers and verify host cleanliness."
+	echo "Management, BYOH enrollments, host identities and deployment configuration are preserved. Each destructive gate requires separate confirmation."
+	HARD_RESET_STEP="native-reset"
 	started=$(date +%s)
 	cmd_native_reset
+	echo "RESET PHASE PASS: native-reset"
 	echo "TIMING step=native-reset elapsedSeconds=$(($(date +%s) - started))"
+	HARD_RESET_STEP="hard-cleanup"
 	started=$(date +%s)
 	cmd_cleanup
+	echo "RESET PHASE PASS: hard-cleanup"
 	echo "TIMING step=hard-cleanup elapsedSeconds=$(($(date +%s) - started))"
+	HARD_RESET_STEP="verify-clean"
 	started=$(date +%s)
 	cmd_verify
 	if [ -n "$(rget placement)" ] && [ "$(rget placement)" != '{}' ]; then
 		objects; reset_scope released
 		judge state set "$RSTATE" "cleaned=$(date -u +%FT%TZ)" "cleanLog=$LOGD"
 	fi
+	echo "RESET PHASE PASS: verify-clean"
 	echo "TIMING step=verify-clean elapsedSeconds=$(($(date +%s) - started))"
+	echo "RESET PASS: $LAB"
 }
 cmd_lifecycle_status() {
 	start_log
@@ -1557,16 +1587,30 @@ topology_grant_scope() {
 
 handoff_objects() {
 	local kinds="$TOPOLOGY_KINDS,clusterclasses.cluster.x-k8s.io,byoclusters.$INFRA,byoclustertemplates.$INFRA,byomachinetemplates.$INFRA,k8sinstallerconfigtemplates.$INFRA,kubeadmcontrolplanetemplates.controlplane.cluster.x-k8s.io,kubeadmconfigs.bootstrap.cluster.x-k8s.io,kubeadmconfigtemplates.bootstrap.cluster.x-k8s.io,configmaps"
-	kjson "$TMPD/handoff.json" -n "$LAB" get "$kinds"
+	kjson "$TMPD/handoff-live.json" -n "$LAB" get "$kinds"
+	if [ -n "${DAY0_SCOPE:-}" ]; then
+		judge handoff-objects "$RSTATE" "$TMPD/handoff-live.json" "$LAB" > "$TMPD/handoff.json" ||
+			stop "original handoff host identities or release state changed"
+	else
+		cp "$TMPD/handoff-live.json" "$TMPD/handoff.json"
+	fi
 	judge handoff-check "$RSTATE" "$TMPD/handoff.json" "$TMPD/ns.json" "$TMPD/registry.live" "$1" > "$TMPD/retire" ||
 		stop "management handoff proof failed"
 }
 
 handoff_verify() {
 	day0_scope
-	local h _addr identity mode suffix
-	[ -n "$(rget cleaned)" ] || stop "the recorded native reset needs complete hard cleanup and verification"
-	judge handoff-inventory "$RSTATE" "$TMPD/plan.json" || stop "handoff inventory does not match"
+	local h _addr identity mode suffix fresh=""
+	if [ -n "${DAY0_SCOPE:-}" ] && [ ! -e "$RSTATE" ] && [ ! -e "$PSTATE" ]; then
+		fresh=yes
+		topology_objects
+		judge topology-hosts "$TMPD/plan.json" "$TMPD/objects.json" prospective > "$TMPD/hostmap.json" ||
+			stop "fresh namespace or host placement preflight failed"
+		day0_scope "$TMPD/objects.json"
+	else
+		[ -n "$(rget cleaned)" ] || stop "the recorded native reset needs complete hard cleanup and verification"
+		judge handoff-inventory "$RSTATE" "$TMPD/plan.json" || stop "handoff inventory does not match"
+	fi
 	topology_grant_scope
 	secrets_denied || stop "unexpected host Secret access during handoff"
 	for suffix in kubeconfig ca etcd proxy sa inplace-drainer; do
@@ -1578,10 +1622,16 @@ handoff_verify() {
 		host_ready "$h" "$identity"
 		run node "$h" "okx-host-hard-clean verify" || stop "$h is not clean"
 	done < "$TMPD/hosts"
+	[ -z "$fresh" ] || return 0
 	ns_read; guard_read
 	mode=initial
 	case "$(rget handoff)" in retiring) mode=retry ;; retired) mode=complete ;; esac
 	handoff_objects "$mode"
+	if jq -e 'has("placement")' "$TMPD/plan.json" >/dev/null; then
+		judge topology-hosts "$TMPD/plan.json" "$TMPD/handoff-live.json" handoff > "$TMPD/hostmap.json" ||
+			stop "new placement conflicts with the verified handoff"
+		day0_scope "$TMPD/handoff-live.json"
+	fi
 	if [ "$mode" = complete ] && [ -n "$(rget retiredApprovals)" ] && [ "$(rget retiredApprovals)" != null ]; then
 		judge handoff-approvals "$RSTATE" "$TMPD/handoff.json" verify || stop "old approval retirement did not verify"
 	fi
@@ -1756,13 +1806,16 @@ handoff_namespace() {
 }
 
 cmd_provision() {
-	local h rv class run_id approved labels_text entry reset_phase native old previous=""
+	local h rv class run_id approved labels_text entry reset_phase native old placement_uids patch previous=""
 	local -a host_labels
 	lock; start_log
 	if [ -n "$RAW" ]; then raw_topology_begin "$(pget clusterUID)"; fi
 	require_no_old_watch
 	topology_preflight
 	day0_scope
+	if jq -e 'has("placement")' "$TMPD/plan.json" >/dev/null; then
+		stop "explicit placement requires the coordinated UID-bound provisioning and reset rollout"
+	fi
 	reset_phase=$(rget phase) || stop "the reset checkpoint is unreadable"
 	case "$reset_phase" in
 	""|recovered|done) ;;
@@ -1798,7 +1851,7 @@ cmd_provision() {
 	cp "$TMPD/"{plan,intent,profile,cni}.json "$LOGD/"
 	(cd "$LOGD" && shasum -a 256 plan.json intent.json profile.json cni.json > SHA256SUMS)
 	shasum -a 256 "$ROOT/scripts/mgmt/$(tools_value BYOH_LOCK)" "$ROOT/scripts/mgmt/cilium-1.20.5.lock" "$ROOT/lib/provision_inputs.py" "$ROOT/lib/byoh_enroll.py"
-	python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print("Scope:", p["scope"]); print("Eligible capacity:", p["capacity"])' "$TMPD/plan.json"
+	python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print("Scope:", p["scope"]); print("Eligible capacity:", p["capacity"]); print("Eligible hosts:", ", ".join(sorted(p["eligible"])))' "$TMPD/plan.json"
 	say "review authorized intent and host eligibility in $LOGD"
 	if [ -n "${DAY0_SCOPE:-}" ]; then
 		"$PYTHON_CMD" -I "$ROOT/lib/day0_confirm.py" "Provision $LAB/$CLUSTER_NAME using the verified topology and host eligibility shown above." ||
@@ -1814,9 +1867,23 @@ cmd_provision() {
 	cmp -s "$TMPD/hostmap.json" "$TMPD/rechecked-hosts.json" || stop "host identity or resource version changed during approval"
 	day0_scope "$TMPD/objects.json"
 
-	judge state set "$PSTATE" phase=started "previousClusterUID=${previous:-}" "runId=$run_id" "intentSHA256=$approved" "log=$LOGD" seenMachines:=[] secretAccess=
+	local -a placement_state=()
+	if jq -e 'has("placement")' "$TMPD/plan.json" >/dev/null; then
+		placement_uids=$(jq -ce 'map_values(.uid)' "$TMPD/hostmap.json") || stop "cannot seal placement UIDs"
+		placement_state+=("placementHostUIDs:=$placement_uids")
+	fi
+	judge state set "$PSTATE" phase=started "previousClusterUID=${previous:-}" "runId=$run_id" "intentSHA256=$approved" "log=$LOGD" seenMachines:=[] secretAccess= ${placement_state[@]+"${placement_state[@]}"}
 	if [ -n "$RAW" ]; then raw_scope ""; raw_event components_begin profile; fi
 	for h in $HOSTS; do
+		if [ -n "${placement_uids:-}" ]; then
+			patch=$(judge topology-placement-patch "$TMPD/plan.json" "$TMPD/objects.json" "$TMPD/hostmap.json" "$h") ||
+				stop "cannot construct a UID and resourceVersion-bound placement patch"
+			if [ "$patch" != "[]" ]; then
+				run k -n "$LAB" patch "byohosts.$INFRA" "$h" --type=json -p "$patch" ||
+					stop "placement patch failed or its outcome is uncertain; preserve $PSTATE"
+			fi
+			continue
+		fi
 		entry=$(python3 -c '
 import json,sys
 p,m,h=sys.argv[1:]; host=json.load(open(p))["eligible"][h]
@@ -1856,7 +1923,15 @@ sys.exit(ids(sys.argv[1]) != ids(sys.argv[2]))' "$TMPD/hostmap.json" "$TMPD/fina
 	day0_scope -
 	start_watch
 	if [ -n "$RAW" ]; then raw_event technical_begin provision; fi
-	day0_scope
+	# Recheck complete selector coverage after starting grant supervision.
+	if jq -e 'has("placement")' "$TMPD/plan.json" >/dev/null; then
+		topology_objects
+		judge topology-hosts "$TMPD/plan.json" "$TMPD/objects.json" apply > "$TMPD/final-hosts.json" ||
+			stop "effective selectors changed before Cluster creation"
+		day0_scope "$TMPD/objects.json"
+	else
+		day0_scope
+	fi
 	k -n "$LAB" create -f "$TMPD/intent.json" -o json > "$TMPD/cluster-created.json" ||
 		stop "Cluster create failed or its outcome is uncertain"
 	judge topology-intent "$TMPD/intent.json" "$TMPD/cluster-created.json" ||
@@ -1905,6 +1980,9 @@ cmd_scale() {
 	[ -n "$CL_UID" ] || stop "the provisioning checkpoint has no Cluster UID"
 	require_no_old_watch
 	topology_preflight
+	if jq -e 'has("placement")' "$TMPD/plan.json" >/dev/null; then
+		stop "explicit placement requires the coordinated UID-bound provisioning and reset rollout"
+	fi
 	topology_grant_scope
 	provision_hosts
 	cp "$TMPD/plan.json" "$TMPD/input-plan.json"
@@ -2011,7 +2089,10 @@ cmd_scale() {
 
 case "$CMD" in
 provision) cmd_provision ;;
-handoff-check) lock; start_log; topology_preflight; handoff_verify; echo "HANDOFF PASS (read-only): $(rget clusterUID)" ;;
+handoff-check)
+	lock; start_log; topology_preflight; handoff_verify
+	echo "HANDOFF PASS (read-only): $(rget clusterUID)"
+	;;
 scale) cmd_scale ;;
 status) cmd_status ;;
 shims) cmd_shims ;;

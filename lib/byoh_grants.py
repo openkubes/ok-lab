@@ -36,6 +36,8 @@ import json
 import os
 import re
 import subprocess
+import tempfile
+from urllib.parse import urlencode
 import sys
 import time
 
@@ -282,10 +284,126 @@ DENY_NS = ["kube-system", "capi-system", "capi-kubeadm-bootstrap-system", "capi-
 def can_i(kc, user, *query, strict=False):
     r = subprocess.run(base(kc) + ["auth", "can-i", *query, "--as", user,
                                    "--as-group", "byoh:hosts", "--as-group", "system:authenticated"], capture_output=True, text=True)
-    ans = r.stdout.strip().splitlines()[-1:] or [""]
-    if ans[0] not in ("yes", "no") or (strict and (ans[0], r.returncode) not in (("yes", 0), ("no", 1))):
+    answer = r.stdout.strip()
+    if answer not in ("yes", "no") or (strict and (r.stderr.strip() or (answer, r.returncode) not in (("yes", 0), ("no", 1)))):
         raise Stop(f"auth can-i {' '.join(query)}: no answer ({r.stderr.strip()[-200:]})")
-    return ans[0] == "yes"
+    return answer == "yes"
+
+
+def secret_access_review(kc, user, verb, namespace=None, name=None):
+    attributes = {"verb": verb, "resource": "secrets"}
+    if namespace is not None:
+        attributes["namespace"] = namespace
+    if name is not None:
+        attributes["name"] = name
+    review = {"apiVersion": "authorization.k8s.io/v1", "kind": "SubjectAccessReview", "spec": {
+        "user": user, "groups": ["byoh:hosts", "system:authenticated"], "resourceAttributes": attributes}}
+    # Submit the review as the trusted operator. The target's own ability to
+    # create a SelfSubjectAccessReview is irrelevant to its Secret permissions.
+    try:
+        result = json.loads(kubectl(kc, "create", "--raw", "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+                                    "-f", "-", data=json.dumps(review)))
+    except ValueError as exc:
+        raise Stop("invalid Secret authorization review response") from exc
+    if (not isinstance(result, dict) or result.get("spec") != review["spec"]
+            or result.get("kind") != review["kind"] or result.get("apiVersion") != review["apiVersion"]):
+        raise Stop("Secret authorization response differs from the original review")
+    status = result.get("status")
+    if (not isinstance(status, dict) or type(status.get("allowed")) is not bool
+            or type(status.get("denied", False)) is not bool or status.get("evaluationError", "") != ""
+            or (status["allowed"] and status.get("denied"))):
+        raise Stop("Secret authorization review did not return a definitive decision")
+    return status["allowed"]
+
+def secret_metadata(kc, ns):
+    """Read only API-negotiated Secret metadata, without a fallback media type."""
+    path = f"/api/v1/namespaces/{ns}/secrets"
+    with tempfile.TemporaryDirectory(prefix="oklab-secret-", dir="/tmp") as directory:
+        socket = directory + "/api.sock"
+        with open(directory + "/proxy.log", "wb") as log:
+            proxy = subprocess.Popen(base(kc) + [
+                "proxy", "--unix-socket", socket, "--accept-paths", f"^{path}$",
+                "--reject-methods", "^(POST|PUT|PATCH|DELETE|CONNECT|OPTIONS|TRACE)$",
+            ], stdout=log, stderr=log)
+        try:
+            for _ in range(50):
+                if os.path.exists(socket):
+                    break
+                if proxy.poll() is not None:
+                    raise Stop("cannot start the Secret metadata proxy")
+                time.sleep(0.1)
+            else:
+                raise Stop("timed out waiting for the Secret metadata proxy")
+            return secret_metadata_pages(socket, path, ns)
+        finally:
+            proxy.terminate()
+            try:
+                proxy.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proxy.kill()
+                proxy.wait()
+
+
+def secret_metadata_pages(socket, path, ns):
+    names, tokens = set(), set()
+    token, version = "", None
+    while True:
+        params = {"limit": 500}
+        if token:
+            params["continue"] = token
+        response = subprocess.run([
+            "curl", "-q", "--noproxy", "*", "--fail", "--silent", "--show-error", "--max-time", "30",
+            "--unix-socket", socket, "-H", "Accept: application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1",
+            f"http://localhost{path}?{urlencode(params)}",
+        ], capture_output=True, text=True)
+        if response.returncode:
+            raise Stop("cannot list Secret metadata from the management API")
+        try:
+            page = json.loads(response.stdout)
+        except ValueError as exc:
+            raise Stop("invalid Secret metadata response") from exc
+        if (not isinstance(page, dict) or page.get("apiVersion") != "meta.k8s.io/v1"
+                or page.get("kind") != "PartialObjectMetadataList" or "items" not in page
+                or (page["items"] is not None and not isinstance(page["items"], list))
+                or not isinstance(page.get("metadata"), dict)):
+            raise Stop("Secret listing did not return a metadata-only list")
+        meta = page["metadata"]
+        observed = meta.get("resourceVersion")
+        if not isinstance(observed, str) or not observed or (version is not None and observed != version):
+            raise Stop("Secret metadata pages do not belong to one snapshot")
+        version = observed
+        for item in page["items"] or []:
+            if (not isinstance(item, dict) or set(item) - {"apiVersion", "kind", "metadata"}
+                    or not isinstance(item.get("metadata"), dict)
+                    or item.get("kind", "PartialObjectMetadata") != "PartialObjectMetadata"
+                    or item.get("apiVersion", "meta.k8s.io/v1") != "meta.k8s.io/v1"):
+                raise Stop("invalid Secret metadata item")
+            metadata = item["metadata"]
+            name = metadata.get("name")
+            if (metadata.get("namespace") != ns or not isinstance(name, str) or len(name) > 253
+                    or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", name) or name in names):
+                raise Stop("invalid Secret name inventory")
+            names.add(name)
+        token = meta.get("continue", "")
+        if not isinstance(token, str) or (token and token in tokens):
+            raise Stop("invalid Secret metadata continuation")
+        if not token:
+            return sorted(names)
+        tokens.add(token)
+
+
+def secret_denials(kc, ns, hosts):
+    """Check namespace-wide, cluster-wide and name-restricted Secret rights."""
+    names = secret_metadata(kc, ns)
+    for host in sorted(set(hosts)):
+        user = f"byoh:host:{ns}:{host}"
+        for verb in ("get", "list", "watch"):
+            for namespace, name in [(None, None), (ns, None), *((ns, name) for name in names)]:
+                if secret_access_review(kc, user, verb, namespace, name):
+                    resource = "secrets" if name is None else f"secret/{name}"
+                    scope = "--all-namespaces" if namespace is None else f"-n {namespace}"
+                    raise Stop(f"{user} may {verb} {resource} {scope}")
+    return ["secret/" + name for name in names]
 
 
 def verify(kc, ns, cluster, hosts, strict=False):
@@ -430,12 +548,13 @@ def rollback(kc, ns, manifest, want_sha):
 
 def main(argv):
     p = argparse.ArgumentParser(prog="byoh_grants.py")
-    p.add_argument("action", choices=["plan", "apply", "harden", "verify", "watch", "revoke-secrets", "rollback"])
+    p.add_argument("action", choices=["plan", "apply", "harden", "verify", "verify-secret-denials", "watch", "revoke-secrets", "rollback"])
     p.add_argument("--kubeconfig", required=True)
     p.add_argument("--context", required=True, help="the management context (never the kubeconfig's current-context)")
     p.add_argument("--namespace", required=True)
     p.add_argument("--cluster", required=True)
     p.add_argument("--hosts", required=True, help="comma-separated expected host names")
+    p.add_argument("--print-secret-names", action="store_true", help="emit the audited inventory only after a successful denial audit")
     p.add_argument("--only-hosts", action="store_true", help="leave managed Roles and RoleBindings for other hosts alone")
     p.add_argument("--manifest", help="rollback: the pinned BYOH components manifest")
     p.add_argument("--manifest-sha256", help="rollback: its locked sha256")
@@ -454,6 +573,15 @@ def main(argv):
         kc, ns = a.kubeconfig, a.namespace
         if a.only_hosts and a.action in ("harden", "rollback"):
             raise Stop("--only-hosts cannot be used for namespace-wide hardening or rollback")
+        if a.print_secret_names and a.action != "verify-secret-denials":
+            raise Stop("--print-secret-names requires a successful Secret denial audit")
+        if a.action == "verify-secret-denials":
+            names = secret_denials(kc, ns, hosts)
+            if a.print_secret_names:
+                sys.stdout.writelines(name + "\n" for name in names)
+            else:
+                print(f"PASS Secret get/list/watch denied for {len(set(hosts))} host identities in {ns}")
+            return 0
         if a.action == "verify":
             return report_verify(verify(kc, ns, a.cluster, hosts, strict=a.only_hosts))
         if a.action == "rollback":
