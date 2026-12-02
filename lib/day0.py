@@ -184,13 +184,19 @@ def decode_record(data, label):
     return json.loads(data, object_pairs_hook=unique_fields)
 
 
-def save_record(path, value):
+def save_record(path, value, *, durable=False):
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
         json.dump(value, handle, sort_keys=True)
         handle.write("\n")
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(handle.name, path)
+    if durable:
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def plan_digest(plan):
@@ -655,7 +661,7 @@ class Deployment:
         save_record(self.receipt, {"scope": scope, "ready": True})
         print(f"BOOTSTRAP PASS: {self.lab}")
 
-    def guard_ready(self):
+    def guard_ready(self, *, deployment_snapshot=False):
         namespace = "okx-inplace-system"
         deployment = self.get("deployment/no-replacement-guard", "-n", namespace, missing=True)
         webhook = self.get("validatingwebhookconfiguration/okx-no-replacement-guard", missing=True)
@@ -700,7 +706,7 @@ class Deployment:
         if body["metadata"].get("deletionTimestamp") or not isinstance(json.loads(body["data"]["registry.json"]).get("registrations"), list):
             raise Stop("the guard registry is unavailable")
 
-        return body
+        return (deployment, body) if deployment_snapshot else body
 
     def reservation_slot(self, namespace, slot, before, after):
         """Change only the operation record and accept exact readback on response loss."""
@@ -718,7 +724,7 @@ class Deployment:
             raise Stop("lifecycle slot write is unresolved; preserve the reservation checkpoint")
         return live
 
-    def reservation_plan(self, lab, *, acquire=False):
+    def reservation_plan(self, lab, *, acquire=False, require_bound=False):
         if lab != self.lab:
             raise Stop("reservation plan differs from the Day-0 workspace")
         source = os.environ.get("OKX_RESERVATION_AUTHORITY", "")
@@ -734,6 +740,8 @@ class Deployment:
             raise Stop("reservation authority digest differs from the approved digest")
         authority = decode_record(raw.decode("utf-8"), "reservation authority")
         scope = self.checked_scope(allow_protected=True)
+        if not os.environ.get("OKC_CLUSTER"):
+            raise Stop("set CLUSTER or provide cluster.yaml for reservation verification")
         cluster_path = Path(os.environ["OKC_CLUSTER"])
         inventory = doc(self.inventory, "inventory")
         eligible = {name: host for name, host in host_inventory(inventory, self.pool).items() if host["eligible"]}
@@ -752,7 +760,7 @@ class Deployment:
         namespace = "okx-lifecycle-system"
         catalog = self.get("configmap/reservation-authority", "-n", namespace, missing=True)
         if catalog is None:
-            if acquire:
+            if acquire or require_bound:
                 raise Stop("management administrator must establish the immutable reservation authority")
             owner = None
         else:
@@ -792,12 +800,7 @@ class Deployment:
                     raise Stop("new reservations require a namespace without enrollment or workload objects")
 
             def persist():
-                save_record(journal, saved)
-                fd = os.open(journal.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
+                save_record(journal, saved, durable=True)
 
             slot = "configmap/lifecycle-operation"
             live = self.get(slot, "-n", namespace)
@@ -866,6 +869,10 @@ class Deployment:
                 self.reservation_slot(namespace, slot, current, idle)
             saved["phase"] = "done"
             persist()
+        if require_bound:
+            if set(status.values()) != {"bound"}:
+                raise Stop("all authoritative host and listener reservations must be bound before enrollment")
+            return
         print(json.dumps({"managementUID": scope["managementUID"], "namespaceUID": scope["namespaceUID"],
                           "authoritySHA256": expected, "assets": hosts, "endpoint": endpoint,
                           "observedReservations": status}, sort_keys=True))
@@ -883,7 +890,7 @@ class Deployment:
                 or (meta["namespace"], meta["name"]) != (lab, lab) or meta.get("deletionTimestamp")
                 or not cluster["spec"].get("topology")):
             raise Stop("Guard registration requires the completed native provisioning checkpoint")
-        record = self.guard_ready()
+        deployment, record = self.guard_ready(deployment_snapshot=True)
         original = record["data"]["registry.json"]
         try:
             entries = registry_entries(original)
@@ -893,12 +900,23 @@ class Deployment:
         if (self.checked_scope(allow_protected=True, allow_inventory_subset=True) != scope
                 or self.get(resource, "-n", lab)["metadata"] != meta):
             raise Stop("Guard registration scope changed during verification")
+        # This record preserves the original readback. It grants no write authority.
+        path = self.directory / "guard-registration-plan.json"
+        pending = read_record(path)
+        plan = {"managementUID": scope["managementUID"], "namespaceUID": scope["namespaceUID"],
+                "clusterUID": meta["uid"], "deployment": {key: deployment["metadata"][key]
+                                                           for key in ("uid", "resourceVersion")},
+                "registry": {key: record["metadata"][key] for key in ("name", "uid", "resourceVersion")},
+                "originalRegistry": json.loads(original), "desiredRegistry": desired}
+        if pending and pending != plan:
+            raise Stop("Guard registry or scope differs from the original preparation; preserve it for reconciliation")
+        if self.guard_ready(deployment_snapshot=True) != (deployment, record):
+            raise Stop("Guard deployment or registry changed during verification")
         if desired["registrations"] == list(entries.values()):
-            # Read back the serving registry rather than claiming success from the plan.
-            if self.guard_ready() != record:
-                raise Stop("Guard registry changed during verification")
             print(f"GUARD REGISTRATION VERIFIED: {lab}")
             return
+        if not pending:
+            save_record(path, plan, durable=True)
         raise Stop(f"registration plan for {lab} preserves {len(entries)} existing registrations; "
                    "shared Guard writes require independently verified lifecycle coordination and recovery")
 
@@ -951,6 +969,15 @@ class Deployment:
     def enroll_hosts(self):
         with report_progress(f"verify enrollment scope and grants for {self.lab}"):
             scope = self.checked_scope()
+            inventory = doc(self.inventory, "inventory")
+            namespace = self.get(f"namespace/{self.lab}")["metadata"]
+            if namespace.get("uid") != scope["namespaceUID"] or namespace.get("deletionTimestamp"):
+                raise Stop("enrollment namespace identity changed")
+            if (any("selected" in host for host in inventory.values())
+                    or "byoh.infrastructure.cluster.x-k8s.io/placement-required" in namespace.get("labels", {})
+                    or read_record(self.directory / "reservation-operation.json") is not None):
+                self.reservation_plan(self.lab, require_bound=True)
+                raise Stop("shared enrollment requires coordinated authorization and positive host-effect fencing")
             self.grant("verify")
         if self.known != str(self.home / "known_hosts") or not Path(self.known).is_file():
             raise Stop("enrollment requires the pinned workspace known_hosts file")

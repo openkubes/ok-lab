@@ -1802,6 +1802,9 @@ day0_scope -
                 flow.reservation_plan(flow.lab, acquire=True)
             self.run.assert_not_called()
             self.confirm.assert_not_called()
+            with self.assertRaisesRegex(d.Stop, "must be bound before enrollment"):
+                flow.reservation_plan(flow.lab, require_bound=True)
+            self.run.assert_not_called()
             objects[slot_name] = slot
             creates = []
             interrupt = True
@@ -1877,9 +1880,37 @@ day0_scope -
             with self.assertRaisesRegex(ValueError, "no authoritative asset binding"):
                 flow.reservation_plan(flow.lab)
 
+    def test_shared_enrollment_has_reservation_and_host_effect_gates_before_mutation(self):
+        flow = object.__new__(d.Deployment)
+        flow.lab, flow.directory = LAB, self.path
+        flow.inventory = self.path / "inventory.json"
+        flow.checked_scope = Mock(return_value={"namespaceUID": "fixture-ns"})
+        flow.get = Mock(return_value={"metadata": {"uid": "fixture-ns"}})
+        flow.grant = Mock()
+        flow.bundle = Mock()
+        flow.reservation_plan = Mock(side_effect=d.Stop("missing required reservations"))
+        selection = {"fixture-host": {"selected": True}}
+        flow.inventory.write_text(json.dumps(selection))
+        with self.assertRaisesRegex(d.Stop, "missing required reservations"):
+            flow.enroll_hosts()
+        flow.reservation_plan.assert_called_once_with(LAB, require_bound=True)
+        flow.reservation_plan.reset_mock(side_effect=True)
+        # Removing the inventory marker cannot opt an already managed namespace out.
+        flow.inventory.write_text('{"fixture-host": {}}')
+        flow.get.return_value["metadata"]["labels"] = {"byoh.infrastructure.cluster.x-k8s.io/placement-required": "true"}
+        with self.assertRaisesRegex(d.Stop, "positive host-effect fencing"):
+            flow.enroll_hosts()
+        flow.reservation_plan.assert_called_once_with(LAB, require_bound=True)
+        flow.get.return_value["metadata"]["uid"] = "replacement"
+        with self.assertRaisesRegex(d.Stop, "namespace identity changed"):
+            flow.enroll_hosts()
+        flow.grant.assert_not_called()
+        flow.bundle.assert_not_called()
+        self.run.assert_not_called()
+
     def test_guard_registration_preflights_or_verifies_without_mutation(self):
         flow = object.__new__(d.Deployment)
-        flow.lab, flow.work = LAB, self.path
+        flow.lab, flow.work, flow.directory = LAB, self.path, self.path
         state = self.path / "host-reuse/topology-state.json"
         state.parent.mkdir()
         uid = "00000000-0000-4000-8000-000000000001"
@@ -1891,11 +1922,27 @@ day0_scope -
         sibling = {"namespace": "sibling", "clusterName": "sibling",
                    "clusterUID": "00000000-0000-4000-8000-000000000002"}
         target = {"namespace": LAB, "clusterName": LAB, "clusterUID": uid}
-        flow.guard_ready = Mock(return_value={"data": {"registry.json": json.dumps({"registrations": [sibling]})}})
+        existing = {"metadata": {"name": "fixture", "uid": "registry-uid", "resourceVersion": "1"},
+                    "data": {"registry.json": json.dumps({"registrations": [sibling]})}}
+        deployment = {"metadata": {"uid": "guard-uid", "resourceVersion": "2"}}
+        flow.guard_ready = Mock(return_value=(deployment, existing))
+        registered = {**existing, "data": {"registry.json": json.dumps({"registrations": [sibling, target]})}}
+        flow.guard_ready.return_value = (deployment, registered)
+        flow.register_guard(LAB)
+        flow.guard_ready.return_value = (deployment, existing)
         with self.assertRaisesRegex(d.Stop, "preserves 1 existing registrations"):
             flow.register_guard(LAB)
-        flow.guard_ready.return_value["data"]["registry.json"] = json.dumps({"registrations": [sibling, target]})
-        flow.register_guard(LAB)
+        journal = self.path / "guard-registration-plan.json"
+        original = journal.read_bytes()
+        plan = d.read_record(journal)
+        self.assertEqual(plan["desiredRegistry"]["registrations"], [sibling, target])
+        self.assertEqual(plan["deployment"], deployment["metadata"])
+        with self.assertRaisesRegex(d.Stop, "preserves 1 existing registrations"):
+            flow.register_guard(LAB)
+        flow.guard_ready.return_value = (deployment, registered)
+        with self.assertRaisesRegex(d.Stop, "differs from the original preparation"):
+            flow.register_guard(LAB)
+        self.assertEqual(journal.read_bytes(), original)
         drifted = {**current, "metadata": {**current["metadata"], "uid": sibling["clusterUID"]}}
         flow.get.side_effect = [current, drifted]
         with self.assertRaisesRegex(d.Stop, "scope changed"):

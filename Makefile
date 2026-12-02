@@ -80,8 +80,8 @@ define day0_run
 	exec "$$OKC_PYTHON" -I $(call quote_path,$(makefile_dir)/lib/day0.py) $(1)
 endef
 
-reservation-plan reserve: export OKX_RESERVATION_AUTHORITY = $(RESERVATION_AUTHORITY)
-reservation-plan reserve: export OKX_RESERVATION_AUTHORITY_SHA256 = $(RESERVATION_AUTHORITY_SHA256)
+reservation-plan reserve enroll: export OKX_RESERVATION_AUTHORITY = $(RESERVATION_AUTHORITY)
+reservation-plan reserve enroll: export OKX_RESERVATION_AUTHORITY_SHA256 = $(RESERVATION_AUTHORITY_SHA256)
 $(day0_targets):
 	$(call day0_run,$(patsubst status,lifecycle-status,$(patsubst reset,hard-reset,$@)) "$$OKX_EXPLICIT_LAB" $(if $(filter verify-clean retire-enrollments,$@),"$${HOST:-}"))
 
@@ -186,7 +186,7 @@ protect:
 EXPLICIT_PYTHON := $(PYTHON)
 PYTHON ?= python3
 bootstrap enroll provision-plan provision scale handoff-check native-reset hard-reset verify-clean reset-recover install-reset-guard: export OKC_INVENTORY = $(INVENTORY)
-provision-plan reservation-plan reserve provision scale handoff-check: export OKC_CLUSTER = $(CLUSTER)
+enroll provision-plan reservation-plan reserve provision scale handoff-check: export OKC_CLUSTER = $(CLUSTER)
 provision-plan:
 	@test -n "$$OKC_INVENTORY" && test -n "$$OKC_CLUSTER" || { echo "usage: make provision-plan INVENTORY=... CLUSTER=..." >&2; exit 1; }
 	@$(PYTHON) -I lib/provision_inputs.py -- "$$OKC_INVENTORY" "$$OKC_CLUSTER"
@@ -205,8 +205,8 @@ $(filter-out scale handoff-check,$(DAY0_LIFECYCLE)): export OKC_INVENTORY = $(IN
 $(filter-out scale handoff-check,$(DAY0_LIFECYCLE)): export OKC_PYTHON = $(PYTHON)
 bootstrap enroll:
 	@$(PYTHON) -I lib/day0.py $@
-reservation-plan reserve: export OKX_RESERVATION_AUTHORITY = $(RESERVATION_AUTHORITY)
-reservation-plan reserve: export OKX_RESERVATION_AUTHORITY_SHA256 = $(RESERVATION_AUTHORITY_SHA256)
+reservation-plan reserve enroll: export OKX_RESERVATION_AUTHORITY = $(RESERVATION_AUTHORITY)
+reservation-plan reserve enroll: export OKX_RESERVATION_AUTHORITY_SHA256 = $(RESERVATION_AUTHORITY_SHA256)
 reservation-plan reserve register-guard: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 reservation-plan reserve register-guard:
 	@$(PYTHON) -I lib/day0.py $@ "$$OKX_EXPLICIT_LAB"

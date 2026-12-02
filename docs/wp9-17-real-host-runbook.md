@@ -32,17 +32,21 @@ OK_LAB_HOME="$workspace" DAY0_CONFIG="$workspace/day0.yaml" \
 (cd "$DEMO/b" && make provision-plan)
 ```
 
-**After separate approval for reusing the claimed physical pair** and after checking the exact existing generation and retained evidence, the reviewed legacy workspace exposes this teardown sequence. Its destructive actions are outside the current approval. Do not run these commands against the new workspaces.
+For this disposable Scaleway lab, the owner explicitly waived backup, snapshot and migration requirements. The waiver is scoped to the current lab. It leaves normal reset and upgrade recovery policies intact. Preserve qualification evidence and verify the exact active Cluster UID before requesting the separate workload-reset authorization.
+
+**After explicit approval for WP8 workload reset and retirement**, use the reviewed legacy workspace at `266c7520cfc6ecc6dceb7937f1987a6a7d263f10`. Execute one target at a time and stop on failure. The no-backup retirement opt-in still requires the original completed no-backup reset checkpoint and unambiguous upgrade history.
 
 ```bash
 cd "$HOME/.ok-scaleway-lab/wp8-live-1plus1"
 make native-reset
 make hard-reset
 make verify-clean
-make retire-enrollments
+make retire-enrollments RETIRE_WITHOUT_BACKUP=1
 ```
 
-Stop if the deployment uses a different revision or if retirement or data-recovery prerequisites are unresolved. Do not remove old ByoHosts or bootstrap artifacts to force the transition.
+Keep the five VMs, management VM and existing network in place. If the in-place transition cannot complete, request separate explicit authorization for the exact six-VM destruction and recreation scope before invoking infrastructure automation. Do not remove historical registrations manually.
+
+Under separate management authorization, use the existing hardened BYOH installer with the full verified WP9 install bundle. The raw locked manifest contains broad legacy host bindings. The installer filters these on a hardened deployment. Verify the management/gateway identity, prior Deployment UID, CAPI pin, controller bundle provenance and exact WP9 digest. Require manual CSR mode, healthy serving webhook endpoints and CA, and continued broad Secret denial. Keep the Guard, extension and agent pins unchanged. Do not recreate Kind as part of the controller rollout.
 
 **After approval and a reviewed end-to-end fencing path**, bootstrap both scopes and acquire the authoritative reservations before enrollment. In the management coordination namespace `okx-lifecycle-system`, the administrator must protect the immutable `reservation-authority` ConfigMap containing the approved `managementUID` and `authoritySHA256`. The management administrator also establishes the `lifecycle-operation` ConfigMap bound to the same management UID, starting with epoch `0` and phase `idle` for a new management record. Only scoped trusted coordinator writers may patch the existing slot or create reservations. The slot is retained across runs. Its UID and epoch must survive recommissioning, with explicit recovery after a management restore. Never recreate the slot or replace the catalog to unlock an unresolved operation. Prevent deletion and renaming of reserved keys during this phase. Create-only delayed requests are fenced by the continued presence of the exact immutable records. Reservation release and transfer need separate qualification.
 
@@ -59,11 +63,11 @@ AUTHORITY="$DEMO/authority.json"
 
 Require every asset and listener binding to read back as `bound`. Resume an interrupted reservation only in the same workspace and against the original authority and scope. No expiry takeover or manual checkpoint removal. This candidate implements coordination for reservation acquisition only. A complete reservation set does not authorize either workload operation by itself.
 
-The intended workflow is below. The current draft does not grant permission to execute it. In particular `make register-guard` verifies an existing exact registration and blocks a new write. The workflow must validate the original checkpoint and resume interrupted registration without changing sibling entries before this block is executable.
+The intended workflow is below. The current draft does not grant permission to execute it. `make enroll` verifies all immutable reservations for explicitly selected, opted-in or previously reserved scopes before any grants or tooling work. It then stops while cross-channel coordination is unqualified. `make register-guard` verifies an existing exact registration. For a new registration it preserves the original UID/resourceVersion-bound plan and rejects drift on retry. It grants no write authority. The workflow must still integrate the authorized Guard write and recover interrupted registration without changing sibling entries before this block is executable.
 
 ```bash
 cd "$DEMO/a"
-make enroll
+make enroll RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256"
 make handoff-check
 make provision
 make register-guard
@@ -71,7 +75,7 @@ make protect
 make lifecycle-status
 
 cd "$DEMO/b"
-make enroll
+make enroll RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256"
 make handoff-check
 make provision
 make register-guard
