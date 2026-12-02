@@ -243,6 +243,63 @@ def placement_hosts(inventory, enrolled):
     return selected, explicit
 
 
+def reservation_keys(plan, authority, fingerprint):
+    """Resolve planner identities using independently authenticated authority records."""
+    if not isinstance(authority, dict) or set(authority) != {"assets", "listeners"}:
+        raise InputError("reservation authority requires assets and listeners")
+
+    def entries(group):
+        rows = authority[group]
+        if not isinstance(rows, dict) or not rows:
+            raise InputError(f"reservation authority needs {group}")
+        for key, value in rows.items():
+            if not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}", key):
+                raise InputError(f"invalid authority ID in {group}")
+            yield key, value
+
+    assets = {}
+    for key, row in entries("assets"):
+        if (not isinstance(row, dict) or set(row) != {"machineID", "sshFingerprint"}
+                or not isinstance(row["machineID"], str) or not re.fullmatch(r"[0-9a-f]{32}", row["machineID"])
+                or not isinstance(row["sshFingerprint"], str)
+                or not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", row["sshFingerprint"])):
+            raise InputError("invalid asset authority binding")
+        binding = (row["machineID"], row["sshFingerprint"])
+        if binding in assets:
+            raise InputError("ambiguous asset authority binding")
+        assets[binding] = key
+
+    def endpoint(row):
+        if not isinstance(row, dict) or set(row) != {"host", "port"} or not is_port(row["port"]):
+            raise InputError("invalid listener authority binding")
+        return address(row["host"], "authority listener address"), row["port"]
+
+    listeners = {}
+    for key, aliases in entries("listeners"):
+        if not isinstance(aliases, list) or not aliases:
+            raise InputError("listener authority needs at least one endpoint")
+        for alias in aliases:
+            normalized = endpoint(alias)
+            if normalized in listeners:
+                raise InputError("ambiguous listener authority binding")
+            listeners[normalized] = key
+
+    host_keys = {}
+    for name, host in sorted(plan["hosts"].items()):
+        if not host["eligible"]:
+            continue
+        key = assets.get((host["machineID"], fingerprint(host["address"])))
+        if key is None:
+            raise InputError(f"no authoritative asset binding for {name}")
+        host_keys[name] = "asset-" + hashlib.sha256(key.encode()).hexdigest()
+    if len(set(host_keys.values())) != len(host_keys):
+        raise InputError("multiple selected hosts resolve to the same asset")
+    listener = listeners.get(endpoint(plan["scope"]["apiEndpoint"]))
+    if listener is None:
+        raise InputError("no authoritative listener binding for workload endpoint")
+    return host_keys, "endpoint-" + hashlib.sha256(listener.encode()).hexdigest()
+
+
 def provision_plan(cluster, inventory, templates, *, scaling=False):
     scope = cluster_scope(cluster, templates[0], scaling=scaling)
     hosts = host_inventory(inventory, scope["hostPool"])

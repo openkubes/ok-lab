@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,7 @@ from day0_confirm import okay
 from host_reuse_judge import scoped_byohosts, topology_management
 from inplace_bundle import Stop as BundleStop, register_in_registry, registry_entries
 from provision_inputs import (address, cluster_scope, dns_label, host_inventory, object_at,
-                              PROFILE, placement_hosts, provision_plan, read_documents, single_object)
+                              PROFILE, placement_hosts, provision_plan, read_documents, reservation_keys, single_object)
 
 Stop = enroll.Stop
 BYOHOST = f"byohosts.{enroll.INFRA}"
@@ -170,13 +171,17 @@ def read_record(path):
         return None
     if path.is_symlink() or not path.is_file() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
         raise Stop(f"{path} must be an owner-only record")
+    return decode_record(path.read_text(), path.name)
+
+
+def decode_record(data, label):
     def unique_fields(pairs):
         fields = dict(pairs)
         if len(fields) != len(pairs):
-            raise Stop(f"{path.name} contains duplicate record fields")
+            raise Stop(f"{label} contains duplicate record fields")
         return fields
 
-    return json.loads(path.read_text(), object_pairs_hook=unique_fields)
+    return json.loads(data, object_pairs_hook=unique_fields)
 
 
 def save_record(path, value):
@@ -696,6 +701,56 @@ class Deployment:
             raise Stop("the guard registry is unavailable")
 
         return body
+
+    def reservation_plan(self, lab):
+        if lab != self.lab:
+            raise Stop("reservation plan differs from the Day-0 workspace")
+        source = os.environ.get("OKX_RESERVATION_AUTHORITY", "")
+        expected = os.environ.get("OKX_RESERVATION_AUTHORITY_SHA256", "")
+        if not source or not re.fullmatch(r"[a-f0-9]{64}", expected):
+            raise Stop("set RESERVATION_AUTHORITY and its independently verified RESERVATION_AUTHORITY_SHA256")
+        with open(source, "rb", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise Stop("reservation authority must be an owner-only regular file")
+            raw = handle.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024 or digest(raw) != expected:
+            raise Stop("reservation authority digest differs from the approved digest")
+        authority = decode_record(raw.decode("utf-8"), "reservation authority")
+        scope = self.checked_scope(allow_protected=True)
+        cluster_path = Path(os.environ["OKC_CLUSTER"])
+        inventory = doc(self.inventory, "inventory")
+        eligible = {name: host for name, host in host_inventory(inventory, self.pool).items() if host["eligible"]}
+        if eligible != scope["hosts"]:
+            raise Stop("inventory drifted from the authorized enrollment fleet")
+        cluster = doc(cluster_path, "Cluster")
+        plan = provision_plan(cluster, inventory, read_documents(PROFILE))
+        target = plan["scope"]
+        if (target["namespace"], target["name"], target["hostPool"]) != (lab, lab, self.pool):
+            raise Stop("reservation intent is outside the verified Day-0 scope")
+        # Enroll reserves the entire eligible fleet. Provision can pick a
+        # smaller cohort from it, but cannot enroll an unreserved asset.
+        plan["hosts"] = scope["hosts"]
+        hosts, endpoint = reservation_keys(plan, authority, lambda host: enroll.pinned_fingerprint(host, self.known))
+        status = {}
+        for name in sorted([*hosts.values(), endpoint]):
+            record = self.get(f"configmap/{name}", "-n", "okx-lifecycle-system", missing=True)
+            if record is None:
+                status[name] = "absent"
+                continue
+            meta, data = record["metadata"], record["data"]
+            if ((meta["namespace"], meta["name"]) != ("okx-lifecycle-system", name)
+                    or not meta.get("uid") or meta.get("deletionTimestamp")
+                    or data.get("namespaceUID") != scope["namespaceUID"]
+                    or data.get("authoritySHA256") != expected):
+                raise Stop(f"reservation {name} has a different owner or authority; reconcile before proceeding")
+            status[name] = "bound"
+        if (self.checked_scope(allow_protected=True) != scope or doc(self.inventory, "inventory") != inventory
+                or doc(cluster_path, "Cluster") != cluster):
+            raise Stop("reservation scope changed during verification")
+        print(json.dumps({"managementUID": scope["managementUID"], "namespaceUID": scope["namespaceUID"],
+                          "authoritySHA256": expected, "assets": hosts, "endpoint": endpoint,
+                          "observedReservations": status}, sort_keys=True))
 
     def register_guard(self, lab):
         """Verify the administrator's exact target before planning registration."""
@@ -1538,7 +1593,7 @@ def main():
             if not os.environ.get(name):
                 raise Stop(f"set {name.removeprefix('OKC_')}")
         operation = sys.argv[1]
-        if operation in ("provision", "provision-plan", "scale", "handoff-check") and not os.environ.get("OKC_CLUSTER"):
+        if operation in ("provision", "provision-plan", "reservation-plan", "scale", "handoff-check") and not os.environ.get("OKC_CLUSTER"):
             raise Stop("set CLUSTER or provide cluster.yaml in the Day-0 workspace")
         selected_config = Path(os.environ["OKC_DAY0_CONFIG"])
         if (Path.cwd() == home.resolve() and config.exists() and selected_config.resolve() != config.resolve()
@@ -1605,6 +1660,8 @@ def main():
                     elif action == "run" and mode not in ("", "manual"):
                         raise Stop("APPROVAL_MODE must be manual or automatic")
                     deployment.lifecycle(action, resolved_lab(lab, deployment.lab), upgrade=True)
+                elif operation == "reservation-plan":
+                    deployment.reservation_plan(resolved_lab(sys.argv[2], deployment.lab))
                 elif operation == "register-guard":
                     deployment.register_guard(resolved_lab(sys.argv[2], deployment.lab))
                 elif operation == "install-reset-guard":

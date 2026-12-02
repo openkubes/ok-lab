@@ -623,6 +623,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
             ("status", [], ["lifecycle-status", ""], ["", "", ""]),
             ("protect", [], ["protect", ""], ["", "", ""]),
             ("register-guard", [], ["register-guard", ""], ["", "", ""]),
+            ("reservation-plan", [], ["reservation-plan", ""], ["", "", ""]),
             ("scale", [], ["scale", ""], ["", "", ""]),
             ("native-reset", [], ["native-reset", ""], ["", "", ""]),
             ("hard-reset", [], ["hard-reset", ""], ["", "", ""]),
@@ -1751,6 +1752,57 @@ day0_scope -
             with self.assertRaisesRegex(d.Stop, "provisioning checkpoint"):
                 flow.install_reset_guard(LAB)
             self.run.assert_not_called()
+
+    def test_reservation_plan_binds_all_enrollment_hosts_and_listener(self):
+        flow = object.__new__(d.Deployment)
+        flow.lab, flow.pool = "example-ha", "example-pool"
+        examples = ROOT / "docs/examples"
+        flow.inventory, flow.known = examples / "day0-inventory.yaml", self.path / "known_hosts"
+        enrolled = flow.eligible(flow.inventory)
+        scope = {"hosts": enrolled, "namespaceUID": "fixture-ns", "managementUID": "fixture-mgmt"}
+        flow.checked_scope = Mock(return_value=scope)
+        flow.get = Mock(return_value=None)
+        pins = {h["address"]: "SHA256:" + str(i) * 43 for i, h in enumerate(enrolled.values(), 1)}
+        authority = {"assets": {f"fixture/{name}": {"machineID": h["machineID"],
+                     "sshFingerprint": pins[h["address"]]} for name, h in enrolled.items()},
+                     "listeners": {"fixture/listener": [{"host": "192.0.2.10", "port": 6443}]}}
+        path = self.path / "authority.json"
+        def write(value):
+            d.save_record(path, value)
+            return d.digest(path.read_bytes())
+        env = {"OKC_CLUSTER": str(examples / "day0-cluster.yaml"),
+               "OKX_RESERVATION_AUTHORITY": str(path), "OKX_RESERVATION_AUTHORITY_SHA256": write(authority)}
+        with patch.dict(os.environ, env), patch.object(d.enroll, "pinned_fingerprint", side_effect=lambda ip, _: pins[ip]):
+            with patch("builtins.print") as output:
+                flow.reservation_plan(flow.lab)
+            plan = json.loads(output.call_args.args[0])
+            self.assertEqual(set(plan["assets"]), set(enrolled))
+            self.assertEqual(plan["namespaceUID"], "fixture-ns")
+            self.assertEqual(plan["endpoint"], "endpoint-" + d.digest(b"fixture/listener"))
+            self.assertEqual(set(plan["observedReservations"].values()), {"absent"})
+            reservation = plan["endpoint"]
+            record = {"metadata": {"name": reservation, "namespace": "okx-lifecycle-system", "uid": "record-uid"},
+                      "data": {"namespaceUID": "fixture-ns", "authoritySHA256": env["OKX_RESERVATION_AUTHORITY_SHA256"]}}
+            flow.get.side_effect = lambda name, *args, **kwargs: record if name == f"configmap/{reservation}" else None
+            with patch("builtins.print") as output:
+                flow.reservation_plan(flow.lab)
+            self.assertEqual(json.loads(output.call_args.args[0])["observedReservations"][reservation], "bound")
+            record["data"]["namespaceUID"] = "foreign"
+            with self.assertRaisesRegex(d.Stop, "different owner or authority"):
+                flow.reservation_plan(flow.lab)
+            flow.get.side_effect = None
+            write({**authority, "listeners": {}})
+            with self.assertRaisesRegex(d.Stop, "digest differs"):
+                flow.reservation_plan(flow.lab)
+        duplicate = {**authority, "listeners": {**authority["listeners"],
+                     "fixture/other": [{"host": "192.0.2.10", "port": 6443}]}}
+        with patch.dict(os.environ, {**env, "OKX_RESERVATION_AUTHORITY_SHA256": write(duplicate)}):
+            with self.assertRaisesRegex(ValueError, "ambiguous listener"):
+                flow.reservation_plan(flow.lab)
+        with patch.dict(os.environ, {**env, "OKX_RESERVATION_AUTHORITY_SHA256": write(authority)}), patch.object(
+                d.enroll, "pinned_fingerprint", return_value="SHA256:" + "Z" * 43):
+            with self.assertRaisesRegex(ValueError, "no authoritative asset binding"):
+                flow.reservation_plan(flow.lab)
 
     def test_guard_registration_preflights_or_verifies_without_mutation(self):
         flow = object.__new__(d.Deployment)
