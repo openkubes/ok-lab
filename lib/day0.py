@@ -386,6 +386,7 @@ class Deployment:
         self.k = [os.environ.get("OK_LAB_KUBECTL", "kubectl"), "--kubeconfig", self.kubeconfig,
                   "--context", self.context, "--request-timeout=30s"]
         self.remote = MGMT / "remote.sh"
+        self.demo = None
 
     def eligible(self, inventory):
         hosts = host_inventory(doc(inventory, "inventory"), self.pool)
@@ -633,6 +634,14 @@ class Deployment:
         self.identity()
         controllers = self.providers(require_gates=self.mode == "existing" or bool(record and record.get("ready")))
         namespace = self.get(f"namespace/{self.lab}", missing=True)
+        demo = os.environ.get("WP917_DEMO") == "1"
+        marker_key = "byoh.infrastructure.cluster.x-k8s.io/placement-required"
+        if demo:
+            if self.mode != "existing":
+                raise Stop("the shared demo requires an existing management cluster")
+            self.verify_placement_provider(None)
+            if namespace and namespace["metadata"].get("labels", {}).get(marker_key) != "true":
+                raise Stop("demo namespace must have opted in at creation")
         if record and (namespace is None or record["scope"] != self.scope(namespace)):
             raise Stop("Day-0 bootstrap scope changed")
         if record and record.get("ready"):
@@ -673,7 +682,12 @@ class Deployment:
         if self.identity() != management_uid:
             raise Stop("management identity changed during approval")
         if namespace is None:
-            run(*self.k, "create", "namespace", self.lab)
+            if demo:
+                body = {"apiVersion": "v1", "kind": "Namespace",
+                        "metadata": {"name": self.lab, "labels": {marker_key: "true"}}}
+                run(*self.k, "create", "-f", "-", input=json.dumps(body))
+            else:
+                run(*self.k, "create", "namespace", self.lab)
         scope = self.scope()
         if (scope_before and scope_before != scope) or scope["managementUID"] != management_uid:
             raise Stop("bootstrap scope changed before writes")
@@ -813,9 +827,7 @@ class Deployment:
             raise Stop("lifecycle slot write is unresolved; preserve the reservation checkpoint")
         return live
 
-    def reservation_plan(self, lab, *, acquire=False, require_bound=False):
-        if lab != self.lab:
-            raise Stop("reservation plan differs from the Day-0 workspace")
+    def reservation_authority(self):
         source = os.environ.get("OKX_RESERVATION_AUTHORITY", "")
         expected = os.environ.get("OKX_RESERVATION_AUTHORITY_SHA256", "")
         if not source or not re.fullmatch(r"[a-f0-9]{64}", expected):
@@ -827,7 +839,127 @@ class Deployment:
             raw = handle.read(1024 * 1024 + 1)
         if len(raw) > 1024 * 1024 or digest(raw) != expected:
             raise Stop("reservation authority digest differs from the approved digest")
-        authority = decode_record(raw.decode("utf-8"), "reservation authority")
+        return decode_record(raw.decode("utf-8"), "reservation authority"), expected
+
+    def demo_commission(self, lab):
+        if lab != self.lab or self.mode != "existing":
+            raise Stop("demo commissioning requires an existing management workspace")
+        authority, checksum = self.reservation_authority()
+        mgmt = self.identity()
+        self.verify_placement_provider(None)
+        namespace = "okx-lifecycle-system"
+        data = {"managementUID": mgmt, "authoritySHA256": checksum}
+        catalog = {"apiVersion": "v1", "kind": "ConfigMap", "immutable": True, "data": data,
+                   "metadata": {"name": "reservation-authority", "namespace": namespace}}
+        slot = {"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "lifecycle-operation", "namespace": namespace},
+                "data": {"managementUID": mgmt, "epoch": "0", "phase": "idle"}}
+        def absent():
+            return self.get(f"namespace/{namespace}", missing=True) is None
+
+        if not absent():
+            raise Stop("coordination namespace already exists; preserve the original commissioning state")
+        confirm("Commission the approved shared reservation authority and lifecycle slot. "
+                "Confirm exclusive management, workload and host access for the disposable demonstration.")
+        if self.identity() != mgmt or self.reservation_authority() != (authority, checksum) or not absent():
+            raise Stop("commissioning scope changed during authorization")
+        run(*self.k, "create", "namespace", namespace)
+        for obj in (catalog, slot):
+            if self.identity() != mgmt:
+                raise Stop("management identity changed during commissioning")
+            run(*self.k, "create", "-f", "-", input=json.dumps(obj), capture=True)
+            observed = self.get("configmap/" + obj["metadata"]["name"], "-n", namespace)
+            if (not observed["metadata"].get("uid") or observed["metadata"].get("deletionTimestamp")
+                    or observed.get("immutable", False) != obj.get("immutable", False)
+                    or observed["data"] != obj["data"]):
+                raise Stop("coordination object failed exact commissioning readback")
+        print("DEMO COORDINATION COMMISSIONED")
+
+    @contextmanager
+    def demo_operation(self, operation):
+        """One successful operation per slot claim. Any abnormal exit retains authority."""
+        scope = self.checked_scope()
+        self.verify_placement_provider(scope)
+        reservation = self.reservation_plan(self.lab, require_bound=True)
+        namespace, ref = "okx-lifecycle-system", "configmap/lifecycle-operation"
+        before = self.get(ref, "-n", namespace)
+        meta, data = before["metadata"], before["data"]
+        epoch = data.get("epoch", "")
+        if ((meta.get("namespace"), meta.get("name")) != (namespace, "lifecycle-operation")
+                or not meta.get("uid") or meta.get("deletionTimestamp") or before.get("immutable")
+                or not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch)
+                or data != {"managementUID": scope["managementUID"], "epoch": epoch, "phase": "idle"}):
+            raise Stop("demo lifecycle slot is unavailable; stop the demonstration")
+        path = self.directory / f"demo-{operation}.json"
+        if read_record(path) is not None:
+            raise Stop("demo operation already attempted; do not retry or take over")
+        if operation == "enroll":
+            if (self.get(f"{BYOHOST},{BKC},clusters.cluster.x-k8s.io", "-n", self.lab)["items"]
+                    or any(read_record(self.directory / f"host-{name}.json") for name in self.hosts)):
+                raise Stop("demo enrollment needs a fresh scoped cohort")
+        if operation in ("provision", "protect"):
+            previous = "enroll" if operation == "provision" else "provision"
+            receipt = read_record(self.directory / f"demo-{previous}.json")
+            if not receipt or receipt["phase"] != "done" or receipt["evidence"]["reservations"] != reservation[1]:
+                raise Stop(f"demo {operation} requires the original completed {previous} operation")
+        if operation == "provision" and any((self.work / "host-reuse" / state).exists()
+                                           for state in ("topology-state.json", "reset-state.json")):
+            raise Stop("demo provisioning requires a fresh native lifecycle")
+        active = {**data, "phase": "active", "epoch": str(int(epoch) + 1), "runID": uuid.uuid4().hex,
+                  "operation": operation, "planSHA256": plan_digest({
+                      "operation": operation, "scope": scope, "intent": doc(Path(os.environ["OKC_CLUSTER"]), "Cluster"),
+                      "reservation": reservation, "trust": digest(Path(self.known).read_bytes()),
+                  })}
+        if len(active["epoch"]) > 16:
+            raise Stop("demo lifecycle epoch cannot advance")
+        original = {"uid": meta["uid"], "data": active}
+        save_record(path, {"phase": "acquiring", **original}, durable=True)
+        live = self.reservation_slot(namespace, ref, before, active)
+        self.demo = original
+        save_record(path, {"phase": "active", **original}, durable=True)
+        yield
+        self.check_demo_slot()
+        if self.checked_scope(allow_protected=operation == "protect") != scope:
+            raise Stop("demo scope changed at completion")
+        if self.reservation_plan(self.lab, require_bound=True) != reservation:
+            raise Stop("demo reservation or intent changed at completion")
+        self.grant("verify-secret-denials", capture=True)
+        evidence = {"reservations": reservation[1]}
+        if operation == "enroll":
+            if self.get(BKC, "-n", self.lab)["items"]:
+                raise Stop("bootstrap requests remain after demo enrollment")
+            evidence["hosts"] = self.enrolled_host_uids(self.known)
+        else:
+            state = read_record(self.work / "host-reuse/topology-state.json")
+            cluster = self.get(f"clusters.cluster.x-k8s.io/{self.lab}", "-n", self.lab)
+            if (not state or state.get("phase") != "done" or state.get("clusterUID") != cluster["metadata"]["uid"]
+                    or state.get("placementHostUIDs") != self.enrolled_host_uids(self.known)
+                    or cluster["metadata"].get("deletionTimestamp")):
+                raise Stop("demo native topology did not verify at completion")
+            evidence["clusterUID"] = state["clusterUID"]
+            if operation == "protect":
+                ns = self.get(f"namespace/{self.lab}")["metadata"]
+                if (ns["uid"] != scope["namespaceUID"]
+                        or ns.get("labels", {}).get("safety.openkubes.org/in-place-only") != "true"):
+                    raise Stop("demo protection did not verify at completion")
+        self.check_demo_slot()
+        save_record(path, {"phase": "verified", **original, "evidence": evidence}, durable=True)
+        self.reservation_slot(namespace, ref, live, {**data, "epoch": active["epoch"]})
+        save_record(path, {"phase": "done", **original, "evidence": evidence}, durable=True)
+        self.demo = None
+        print(f"DEMO {operation.upper()} QUIESCENT: {self.lab}")
+
+    def check_demo_slot(self):
+        if self.demo:
+            live = self.get("configmap/lifecycle-operation", "-n", "okx-lifecycle-system")
+            if (live["metadata"].get("uid") != self.demo["uid"] or live["metadata"].get("deletionTimestamp")
+                    or live["data"] != self.demo["data"]):
+                raise Stop("demo lifecycle authority changed; stop the demonstration")
+
+    def reservation_plan(self, lab, *, acquire=False, require_bound=False):
+        if lab != self.lab:
+            raise Stop("reservation plan differs from the Day-0 workspace")
+        authority, expected = self.reservation_authority()
         scope = self.checked_scope(allow_protected=True)
         if not os.environ.get("OKC_CLUSTER"):
             raise Stop("set CLUSTER or provide cluster.yaml for reservation verification")
@@ -985,7 +1117,7 @@ class Deployment:
                 raise Stop("all authoritative host and listener reservations must be bound before enrollment")
             if not saved or saved.get("phase") != "done" or recorded_uids != observed_uids:
                 raise Stop("enrollment requires the completed original UID-bound reservation record")
-            return
+            return plan, recorded_uids
         print(json.dumps({"managementUID": scope["managementUID"], "namespaceUID": scope["namespaceUID"],
                           "authoritySHA256": expected, "assets": hosts, "endpoint": endpoint,
                           "observedReservations": status}, sort_keys=True))
@@ -1330,7 +1462,8 @@ class Deployment:
                     or "byoh.infrastructure.cluster.x-k8s.io/placement-required" in namespace.get("labels", {})
                     or read_record(self.directory / "reservation-operation.json") is not None):
                 self.reservation_plan(self.lab, require_bound=True)
-                raise Stop("shared enrollment requires coordinated authorization and positive host-effect fencing")
+                if not getattr(self, "demo", None):
+                    raise Stop("shared enrollment requires coordinated authorization and positive host-effect fencing")
             self.grant("verify")
         if self.known != str(self.home / "known_hosts") or not Path(self.known).is_file():
             raise Stop("enrollment requires the pinned workspace known_hosts file")
@@ -1377,6 +1510,8 @@ class Deployment:
         authorization_digest = plan_digest(authorization) if pending else None
 
         def authorized():
+            if getattr(self, "demo", None):
+                self.check_demo_slot()
             failures = []
             enroll.check_host(enroll.host_facts(), failures)
             if failures:
@@ -1458,8 +1593,8 @@ class Deployment:
                     or conditions[0].get("name") != "placement-mode-present"
                     or " ".join(conditions[0].get("expression", "").split()) != expression))):
                 raise Stop("live BYOH placement webhook has unexpected request filters")
-        live = self.get(f"namespace/{self.lab}")["metadata"]
-        if (live.get("uid") != scope["namespaceUID"] or live.get("deletionTimestamp")
+        live = self.get(f"namespace/{self.lab}")["metadata"] if scope is not None else None
+        if live is not None and (live.get("uid") != scope["namespaceUID"] or live.get("deletionTimestamp")
                 or live.get("labels", {}).get("byoh.infrastructure.cluster.x-k8s.io/placement-required") != "true"):
             raise Stop("explicit placement requires its original UID-bound, opted-in namespace")
         self.require_secret_review_permission()
@@ -1487,7 +1622,8 @@ class Deployment:
             raise Stop("selected hosts differ from verified bootstrap enrollment")
         if explicit and operation in ("provision", "scale"):
             self.verify_placement_provider(scope)
-            raise Stop("explicit placement requires the coordinated UID-bound provisioning and reset rollout; do not use legacy placement")
+            if operation != "provision" or not getattr(self, "demo", None) or selected != scope["hosts"]:
+                raise Stop("explicit placement requires the coordinated UID-bound provisioning and reset rollout; do not use legacy placement")
         if not explicit and "hosts" in scope and scope["hosts"] != self.hosts:
             raise Stop("partial inventory requires explicit host selection")
         host_uids = self.enrolled_host_uids(known_hosts, selected) if explicit else self.enrolled_host_uids(known_hosts)
@@ -1737,6 +1873,9 @@ class Deployment:
                 data["gateway"] = {"path": gateway, "sha256": digest(Path(gateway).read_bytes()),
                                    "route": os.environ.get("OK_LAB_GW_VIA", "")}
             args = (self.lab, operation)
+        if getattr(self, "demo", None):
+            self.check_demo_slot()
+            data["demoAuthority"] = self.demo
         save_record(contract, data)
         run(engine, *args, env={**os.environ, **inputs, "OKC_DAY0_SCOPE": str(contract),
                                  "OKC_DAY0_SCOPE_SHA256": digest(contract.read_bytes())})
@@ -2149,7 +2288,9 @@ def main():
                         env={**os.environ, "OKC_DAY0_RETIRE": "1", "OKC_PYTHON": sys.executable,
                              "OKC_DAY0_RETIRE_EVIDENCE": str(deployment.directory / "retirement")})
                 elif operation in ("protect", "lifecycle-status"):
-                    deployment.lifecycle(operation, resolved_lab(sys.argv[2], deployment.lab))
+                    with (deployment.demo_operation(operation)
+                          if operation == "protect" and os.environ.get("WP917_DEMO") == "1" else nullcontext()):
+                        deployment.lifecycle(operation, resolved_lab(sys.argv[2], deployment.lab))
                 elif operation == "upgrade":
                     lab, action = sys.argv[2:]
                     mode = os.environ.get("OKX_APPROVAL_MODE", "")
@@ -2158,6 +2299,8 @@ def main():
                     elif action == "run" and mode not in ("", "manual"):
                         raise Stop("APPROVAL_MODE must be manual or automatic")
                     deployment.lifecycle(action, resolved_lab(lab, deployment.lab), upgrade=True)
+                elif operation == "demo-commission":
+                    deployment.demo_commission(resolved_lab(sys.argv[2], deployment.lab))
                 elif operation in ("reservation-plan", "reserve"):
                     deployment.reservation_plan(resolved_lab(sys.argv[2], deployment.lab), acquire=operation == "reserve")
                 elif operation == "register-guard":
@@ -2165,8 +2308,11 @@ def main():
                 elif operation == "install-reset-guard":
                     deployment.install_reset_guard(resolved_lab(sys.argv[2], deployment.lab))
                 else:
-                    {"bootstrap": deployment.bootstrap, "enroll": deployment.enroll_hosts,
-                     "provision": deployment.provision}[operation]()
+                    with (deployment.demo_operation(operation)
+                          if operation in ("enroll", "provision") and os.environ.get("WP917_DEMO") == "1"
+                          else nullcontext()):
+                        {"bootstrap": deployment.bootstrap, "enroll": deployment.enroll_hosts,
+                         "provision": deployment.provision}[operation]()
             finally:
                 print(f"TIMING day0={operation} elapsedSeconds={monotonic() - started:.2f}", file=sys.stderr)
         return 0

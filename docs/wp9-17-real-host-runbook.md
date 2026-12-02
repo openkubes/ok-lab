@@ -1,6 +1,6 @@
 # WP9.17 real-host development demonstration
 
-**Status: NO-GO for execution.** This plan is for operator approval after the outstanding coordination and registration gates close. The disposable fixture established management-side reconciliation and a sampled Guard rollout. It supplied synthetic hosts and endpoint intents and created no workload nodes.
+**Status: ready for a separately authorized disposable demonstration after the focused checks.** Use a single authorized operator and an exclusive execution window. Stop the entire run on any failure, lost or ambiguous response, or unexplained lifecycle effect. Keep the existing slot and journals. Do not retry a failed lifecycle operation, clear a slot or grant takeover authority.
 
 ## Existing Scaleway environment
 
@@ -48,47 +48,28 @@ Keep the five VMs, management VM and existing network in place. If the in-place 
 
 The completed management rollout used the existing hardened BYOH installer with the lock-verified WP9 install bundle. A future rollout requires separate management authorization. The raw locked manifest contains broad legacy host bindings. The installer filters these on a hardened deployment. Verify the management/gateway identity, prior Deployment UID, CAPI pin, controller bundle provenance and exact WP9 digest. Require manual CSR mode, healthy serving webhook endpoints and CA, and continued broad Secret denial. Keep the Guard, extension and agent pins unchanged. Do not recreate Kind as part of the controller rollout.
 
-**After approval and a reviewed end-to-end fencing path**, bootstrap both scopes and acquire the authoritative reservations before enrollment. In the management coordination namespace `okx-lifecycle-system`, the administrator must protect the immutable `reservation-authority` ConfigMap containing the approved `managementUID` and `authoritySHA256`. The management administrator also establishes the `lifecycle-operation` ConfigMap bound to the same management UID, starting with epoch `0` and phase `idle` for a new management record. Only scoped trusted coordinator writers may patch the existing slot or create reservations. The slot is retained across runs. Its UID and epoch must survive recommissioning, with explicit recovery after a management restore. Never recreate the slot or replace the catalog to unlock an unresolved operation. Prevent deletion and renaming of reserved keys during this phase. Create-only delayed requests are fenced by the continued presence of the exact immutable records. Reservation release and transfer need separate qualification.
+## Authorized demonstration
+
+Before approval, independently authenticate all four VM asset bindings and both API listeners. The prepared Scaleway example uses one direct singleton control-plane address per workload. The pinned control-plane host must own the address and TCP 6443 must refuse connections before provisioning. The existing native readiness path verifies the enrolled workload API with TLS once it starts. Other endpoint topologies remain outside this demonstration.
+
+The operator confirms exclusive control of management writes, SSH mutations and endpoint assignments for the entire window. Preserve steady-state CAPI reconciliation. Establish the initial immutable catalog and slot once with `make demo-commission`. The catalog hash comes from independently verified asset and listener evidence. Never recreate these objects to unlock an aborted run. Use the existing qualified BYOH source checkout only for the already pinned registry renderer and reuse the qualified agent bundle.
 
 ```bash
-AUTHORITY="$DEMO/authority.json"
-# Set AUTHORITY_SHA256 from the independent administrator approval.
-(cd "$DEMO/a" && make bootstrap)
-(cd "$DEMO/b" && make bootstrap)
-(cd "$DEMO/a" && make reserve RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256")
-(cd "$DEMO/b" && make reserve RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256")
-(cd "$DEMO/a" && make reservation-plan RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256")
-(cd "$DEMO/b" && make reservation-plan RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256")
+# Set DEMO, AUTHORITY, AUTHORITY_SHA256, AGENT and BYOH from the approved private inputs.
+run_cluster() (
+  cd "$DEMO/$1" &&
+  WP917_DEMO=1 make bootstrap &&
+  make reserve RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256" &&
+  WP917_DEMO=1 make enroll AGENT_DIR="$AGENT" RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256" &&
+  WP917_DEMO=1 make provision AGENT_DIR="$AGENT" RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256" &&
+  OK_LAB_BYOH_REPO="$BYOH" make register-guard &&
+  WP917_DEMO=1 make protect RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256" &&
+  make lifecycle-status
+)
+(cd "$DEMO/a" && make demo-commission RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256") &&
+run_cluster a && run_cluster b
 ```
 
-Require every asset and listener binding to read back as `bound`. The workspace records the first verified reservation UIDs and requires the same objects on resume and before enrollment. An exact payload on a replacement ConfigMap is insufficient. Resume an interrupted reservation only in the same workspace and against the original authority and scope. No expiry takeover or manual checkpoint removal. This candidate implements coordination for reservation acquisition only. A complete reservation set does not authorize either workload operation by itself.
+The commissioning command must succeed before starting the function. At each `Okay` prompt, authorize only the displayed scope. Registration and protection remain distinct administrator and operator actions. Require all three `DEMO ... QUIESCENT` results and `GUARD REGISTRATION VERIFIED` for A before starting B. Enrollment requires the original completed host receipts, absent bootstrap requests and a passing Secret denial audit. Provisioning requires terminal native topology, workload readiness and exact claims after the grant watcher stops and temporary grants are revoked. Protection requires a UID-bound namespace label write and verified Guard denial. Guard registration must preserve sibling entries and protection during B's rollout.
 
-The sequence below remains **NO-GO** after the reservation checks. Shared enrollment still stops before issuing bootstrap credentials or dispatching host changes. Explicit provisioning still stops before submitting a Cluster or authorizing BYOH claims. Protection also retains its shared-management gate. The missing lifecycle handoffs must prove the original API writes are fenced, operation-triggered CAPI effects have settled, and enrolled hosts cannot receive or finish stale dispatches. Steady-state CAPI reconciliation remains enabled.
-
-For an already provisioned, unprotected target, a management administrator can use `make register-guard` with the qualified BYOH source checkout and pinned Kustomize used by the existing registry renderer. This Make path takes the shared slot after an `Okay` confirmation, records the original plan, stages an immutable ConfigMap, and submits one UID/resourceVersion-bound Deployment pointer patch. It releases the slot only after exact pointer readback, the ready pinned serving endpoints, and continued sibling Machine-delete denial. Guard registration does not authorize or activate workload protection.
-
-On a lost response or interrupted rollout, rerun `make register-guard` in the same workspace. If the switch was observed exactly and the checks pass, the rerun closes the original operation. An unchanged pointer with the original resourceVersion is unresolved. A changed resourceVersion with the old pointer fences the patch but still stops automation. If a failure cannot be reconciled, terminate this disposable run and preserve both the journal and slot. The flow never rebases a pending patch or takes over an occupied slot. During the demonstration, the designated administrator must be the sole writer to the Guard Deployment, registry ConfigMaps and lifecycle slot. Kubernetes does not offer a transaction spanning those objects, the target namespace and Cluster. The Guard-only closure does not establish quiescence for enrollment, provisioning or reset.
-
-```bash
-cd "$DEMO/a"
-make enroll RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256"
-make handoff-check
-make provision
-make register-guard
-make protect
-make lifecycle-status
-
-cd "$DEMO/b"
-make enroll RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256"
-make handoff-check
-make provision
-make register-guard
-make protect
-make lifecycle-status
-```
-
-Run sequentially and stop on the first failure. Check both workloads' verified TLS APIs, both nodes Ready in each, native owner and provider IDs, exact claims, Cilium and DNS. Keep A's observer active during B registration and test expected Machine-delete denials on both scopes after protection. Do not approve a successor on expired lease alone. Require effective API revocation/fencing, terminal proof for the operation's CAPI descendants and host dispatch denial plus verified completion of dispatched effects. Preserve unresolved intents. Reset or optional scaling requires its own separate approval.
-
-## Approval checklist
-
-Bind approval to the isolated management kube-system UID and CA, private workspaces, exact candidate commit and component pins, four authoritative VM IDs and both listeners, separate namespace UIDs and both intent hashes. No shared forward writes before durable Guard switch recovery, reservation acquisition, and all three lifecycle effect gates pass in the integrated environment. Retain issue #3 for combined GA qualification. No production activation, final signing, extension upgrade or paid cloud allocation is authorized by this plan.
+If the command fails, preserve the original receipts and any occupied slot. This successful-path demonstration never uses timeout or administrator override to take over, and it does not qualify interrupted-operation recovery. Operation fencing across interrupted API, CAPI and remote-host effects, and management disaster recovery with original reservation and coordination identities, remain mandatory GA follow-ups under OKLab issue #3. Production activation and final signing remain gated.

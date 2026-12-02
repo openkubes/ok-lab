@@ -1417,7 +1417,7 @@ class Day0(unittest.TestCase):
 
     def test_scope_reads_reuse_the_post_confirmation_host_snapshot(self):
         script = (ROOT / "scripts/host-reuse/host-reuse.sh").read_text()
-        helper = script[script.index("day0_scope() {"):script.index("topology_secret() {")]
+        helper = script[script.index("demo_authority() {"):script.index("topology_secret() {")]
         bash = r'''
 set -euo pipefail
 DAY0_SCOPE=/fixture-contract
@@ -1890,6 +1890,64 @@ day0_scope -
                 d.enroll, "pinned_fingerprint", return_value="SHA256:" + "Z" * 43):
             with self.assertRaisesRegex(ValueError, "no authoritative asset binding"):
                 flow.reservation_plan(flow.lab)
+
+    def test_demo_slot_closes_only_after_terminal_enrollment_and_audit(self):
+        for fault in ("none", "ssh-response", "leftover-bootstrap", "denial-audit", "slot-drift"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory(dir=self.path) as directory:
+                flow = object.__new__(d.Deployment)
+                flow.lab = LAB
+                flow.directory = flow.work = Path(directory)
+                flow.known = flow.directory / "known_hosts"
+                flow.known.write_text("fixture")
+                flow.demo = None
+                flow.hosts = {HOST: IDENTITY}
+                scope = {"managementUID": "management", "namespaceUID": "namespace"}
+                flow.checked_scope = Mock(return_value=scope)
+                flow.verify_placement_provider = Mock()
+                flow.reservation_plan = Mock(return_value=("plan", {"asset": "assetUID"}))
+                flow.grant = Mock(side_effect=d.Stop("permission drift") if fault == "denial-audit" else None)
+                flow.enrolled_host_uids = Mock(return_value={HOST: "hostUID"})
+                slot = {"metadata": {"namespace": "okx-lifecycle-system", "name": "lifecycle-operation",
+                                     "uid": "slotUID", "resourceVersion": "1"},
+                        "data": {"managementUID": "management", "phase": "idle", "epoch": "0"}}
+
+                def get(resource, *unused):
+                    if resource == "configmap/lifecycle-operation":
+                        return copy.deepcopy(slot)
+                    return {"items": [{}] if resource == d.BKC and fault == "leftover-bootstrap" else []}
+
+                def patch_slot(namespace, resource, before, after):
+                    self.assertEqual(slot, before)
+                    slot["data"] = after.copy()
+                    slot["metadata"]["resourceVersion"] = str(int(before["metadata"]["resourceVersion"]) + 1)
+                    return copy.deepcopy(slot)
+
+                flow.get = Mock(side_effect=get)
+                flow.reservation_slot = Mock(side_effect=patch_slot)
+                intent = flow.directory / "cluster.yaml"
+                intent.write_text("{kind: Cluster}")
+                with patch.dict(os.environ, {"OKC_CLUSTER": str(intent)}):
+                    def execute():
+                        with flow.demo_operation("enroll"):
+                            self.assertEqual(slot["data"]["phase"], "active")
+                            self.assertEqual(d.read_record(flow.directory / "demo-enroll.json")["phase"], "active")
+                            if fault == "ssh-response":
+                                raise d.Stop("uncertain SSH response")
+                            if fault == "slot-drift":
+                                slot["data"]["runID"] = "bad"
+
+                    if fault == "none":
+                        execute()
+                        self.assertEqual(slot["data"]["phase"], "idle")
+                        self.assertEqual(d.read_record(flow.directory / "demo-enroll.json")["phase"], "done")
+                        self.assertEqual(flow.reservation_slot.call_count, 2)
+                    else:
+                        with self.assertRaises(d.Stop):
+                            execute()
+                        self.assertEqual(slot["data"]["phase"], "active")
+                        self.assertEqual(flow.reservation_slot.call_count, 1)
+                    with self.assertRaises(d.Stop):
+                        execute()
 
     def test_shared_enrollment_has_reservation_and_host_effect_gates_before_mutation(self):
         flow = object.__new__(d.Deployment)

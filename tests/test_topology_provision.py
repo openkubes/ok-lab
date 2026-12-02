@@ -50,6 +50,50 @@ def conditions(*names):
 
 
 class TopologyProvision(unittest.TestCase):
+    def test_demo_direct_endpoint_requires_singleton_and_refused_port(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan_path = Path(directory) / "plan.json"
+            plan = {"providerPlacement": True,
+                    "scope": {"apiEndpoint": {"host": "192.0.2.12", "port": 6443}, "controlPlaneReplicas": 1},
+                    "eligible": {"cp": {"roles": ["control-plane"], "address": "192.0.2.12"}}}
+            plan_path.write_text(json.dumps(plan))
+            with patch.dict(judge["cmd_topology_target"].__globals__, {"topology_config": lambda *_: None}):
+                with patch("socket.create_connection", side_effect=ConnectionRefusedError):
+                    judge["cmd_topology_target"](plan_path, "fixture", "api", "CA")
+                with patch("socket.create_connection", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+                    judge["cmd_topology_target"](plan_path, "fixture", "api", "CA")
+                with patch("socket.create_connection"), self.assertRaisesRegex(ValueError, "already serving"):
+                    judge["cmd_topology_target"](plan_path, "fixture", "api", "CA")
+                plan["scope"]["apiEndpoint"]["host"] = "192.0.2.13"
+                plan_path.write_text(json.dumps(plan))
+                with patch("socket.create_connection") as connect, self.assertRaisesRegex(ValueError, "singleton"):
+                    judge["cmd_topology_target"](plan_path, "fixture", "api", "CA")
+                connect.assert_not_called()
+
+    def test_demo_native_selector_cannot_project_existing_or_foreign_authority(self):
+        plan = copy.deepcopy(self.plan)
+        prefix = judge["PROVIDER_PLACEMENT_PREFIX"]
+        plan["providerPlacement"] = True
+        for template in plan["profile"]:
+            if template["kind"] == "ByoMachineTemplate":
+                match = template["spec"]["template"]["spec"]["selector"]["matchLabels"]
+                [role] = [role for role in ("control-plane", "worker") if f"ok-lab.kubernauts.io/eligible-{role}" in match]
+                match.update({prefix + "placement-role": role, prefix + "placement-generation": plan["runId"]})
+        hosts = [obj("ByoHost", name) for name in plan["eligible"]]
+        for host in hosts:
+            host["metadata"]["labels"] = plan["eligible"][host["metadata"]["name"]]["placementLabels"].copy()
+        observe = judge["topology_hosts"]
+        self.assertEqual(set(observe(plan, hosts, False, before_authorization=True)), set(plan["eligible"]))
+        with self.assertRaisesRegex(ValueError, "miss an authorized host"):
+            observe(plan, hosts, False)
+        foreign = obj("ByoHost", "foreign")
+        for host in (foreign, hosts[0]):
+            original = host["metadata"].get("labels", {}).copy()
+            host["metadata"]["labels"] = {**original, prefix + "placement-generation": plan["runId"]}
+            with self.assertRaisesRegex(ValueError, "unexpected placement authorization"):
+                observe(plan, hosts + ([foreign] if host is foreign else []), False, before_authorization=True)
+            host["metadata"]["labels"] = original
+
     def test_day0_reset_check_scopes_workloads_but_keeps_global_job_guard(self):
         target = obj("Namespace", NS, "namespace-uid")
         target["metadata"].pop("namespace")

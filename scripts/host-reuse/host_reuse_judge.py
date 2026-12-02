@@ -701,6 +701,19 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
     for obj in (configmap, crs):
         obj["metadata"] = {"name": resource_name, "namespace": scope["namespace"]}
     crs["spec"]["resources"] = [{"kind": "ConfigMap", "name": resource_name}]
+    if mode == "provision" and os.environ.get("OKC_DAY0_SCOPE"):
+        contract, _ = day0_contract(os.environ["OKC_DAY0_SCOPE"])
+        if contract.get("demoAuthority"):
+            if not plan.get("placement"):
+                raise ValueError("the shared demo requires explicit host placement")
+            plan["providerPlacement"] = True
+            for obj in plan["profile"]:
+                if obj["kind"] == "ByoMachineTemplate":
+                    selector = obj["spec"]["template"]["spec"]["selector"]["matchLabels"]
+                    [role] = [role for role in ("control-plane", "worker")
+                              if selector.get(f"ok-lab.kubernauts.io/eligible-{role}") == "true"]
+                    selector[PROVIDER_PLACEMENT_PREFIX + "placement-role"] = role
+                    selector[PROVIDER_PLACEMENT_PREFIX + "placement-generation"] = run_id
     plan["runId"], plan["cni"] = run_id, resource_name
     plan["ciliumImages"] = [row[1] for row in lock if row[:1] == ["image"]]
     plan["containerd"] = next(obj["spec"]["template"]["spec"]["containerdVersion"] for obj in plan["profile"]
@@ -734,8 +747,20 @@ def cmd_topology_target(plan_file, config_file, api, ca_sha):
     import socket
 
     topology_config(config_file, api, ca_sha)
-    ep = load(plan_file)["scope"]["apiEndpoint"]
-    # The external frontend must be listening. TLS/readyz is checked once a backend initializes.
+    plan = load(plan_file)
+    ep = plan["scope"]["apiEndpoint"]
+    if plan.get("providerPlacement"):
+        # The disposable demo uses a reserved direct singleton endpoint on the selected CP.
+        control_planes = [host for host in plan["eligible"].values() if host["roles"] == ["control-plane"]]
+        if (len(control_planes) != 1 or plan["scope"]["controlPlaneReplicas"] != 1
+                or ep != {"host": control_planes[0]["address"], "port": 6443}):
+            raise ValueError("the demo endpoint must be the selected singleton control-plane address on TCP 6443")
+        try:
+            with socket.create_connection((ep["host"], ep["port"]), timeout=5):
+                raise ValueError("the reserved direct endpoint is already serving")
+        except ConnectionRefusedError:
+            return
+    # The legacy external frontend must be listening. Both paths verify TLS and readyz after admission.
     with socket.create_connection((ep["host"], ep["port"]), timeout=5):
         pass
 
@@ -760,6 +785,18 @@ def day0_contract(contract_file):
     if scope["pins"] != pins:
         raise ValueError("Day-0 management or SSH pins differ from the contract")
     return scope, pins
+
+
+def cmd_day0_demo_slot(contract_file, slot_file):
+    contract, _ = day0_contract(contract_file)
+    authority, slot = contract["demoAuthority"], load(slot_file)
+    meta = md(slot)
+    if (meta["uid"] != authority["uid"] or meta.get("deletionTimestamp")
+            or meta["name"] != "lifecycle-operation" or meta["namespace"] != "okx-lifecycle-system"
+            or slot.get("immutable") or slot["data"] != authority["data"]
+            or slot["data"]["managementUID"] != contract["managementUID"]
+            or slot["data"]["operation"] != contract["operation"] or slot["data"]["phase"] != "active"):
+        raise ValueError("original shared lifecycle authority is unavailable")
 
 
 def cmd_day0_scope(contract_file, plan_file, config_file, namespaces_file, objects_file):
@@ -938,7 +975,7 @@ def topology_management(objects, byoh_ns, byoh_image, *, require_gates=True):
     return topology_controllers
 
 
-def topology_hosts(plan, items, prospective, *, claimed=()):
+def topology_hosts(plan, items, prospective, *, claimed=(), before_authorization=False):
     expected = plan["eligible"]
     profile = plan["profile"]
     spec = profile[0]["spec"]
@@ -958,6 +995,14 @@ def topology_hosts(plan, items, prospective, *, claimed=()):
         placement = labels(item).copy()
         if desired and prospective:
             placement.update(desired["placementLabels"])
+        if plan.get("providerPlacement") and before_authorization:
+            reserved = {PROVIDER_PLACEMENT_PREFIX + field for field in ("placement-role", "placement-generation")}
+            if reserved & labels(item).keys() or PROVIDER_PLACEMENT_PREFIX + "placement-authorization" in (md(item).get("annotations") or {}):
+                raise ValueError(f"{name}: unexpected placement authorization before Cluster creation")
+            if desired:
+                [role] = desired["roles"]
+                placement.update({PROVIDER_PLACEMENT_PREFIX + "placement-role": role,
+                                  PROVIDER_PLACEMENT_PREFIX + "placement-generation": plan["runId"]})
         matches = {role for role, selector in selectors.items()
                    if all(placement.get(key) == value for key, value in selector.items())}
         if matches != set(desired["roles"] if desired else []):
@@ -991,7 +1036,8 @@ def cmd_topology_hosts(plan_file, objects_file, mode):
             or any(md(item)["namespace"] != plan["scope"]["namespace"] for item in items)):
         raise ValueError("dedicated workload namespace contains a Cluster, lifecycle object or competing add-on")
     hosts = [item for item in items if item["kind"] == "ByoHost"]
-    print(json.dumps(topology_hosts(plan, hosts, mode in ("prospective", "handoff")), sort_keys=True))
+    print(json.dumps(topology_hosts(plan, hosts, mode in ("prospective", "handoff"),
+                                   before_authorization=mode in ("prospective", "apply")), sort_keys=True))
 
 
 def cmd_topology_placement_patch(plan_file, objects_file, hostmap_file, name):
@@ -1284,6 +1330,14 @@ def cmd_topology_ready(plan_file, objects_file, hosts_file, uid, nodes_file, cni
             group, role = f"worker/{parents[0]}", "worker"
         if group not in roles or plan["eligible"][name]["roles"] != [role]:
             raise ValueError("host claim does not match authorized role or worker group")
+        if plan.get("providerPlacement"):
+            expected = {"hostUID": md(host)["uid"], "namespaceUID": load(state_file)["namespaceUID"],
+                        "clusterUID": uid, "role": role, "generation": plan["runId"]}
+            actual = (md(host).get("annotations") or {}).get(PROVIDER_PLACEMENT_PREFIX + "placement-authorization")
+            if (not actual or json.loads(actual) != expected
+                    or labels(host).get(PROVIDER_PLACEMENT_PREFIX + "placement-role") != role
+                    or labels(host).get(PROVIDER_PLACEMENT_PREFIX + "placement-generation") != plan["runId"]):
+                raise ValueError("ready host claim differs from the native placement authorization")
         infra = machine["spec"]["infrastructureRef"]
         if infra.get("kind") != "ByoMachine" or infra.get("name") != md(bm)["name"]:
             raise ValueError("Machine and ByoMachine references disagree")
@@ -1666,7 +1720,7 @@ def main(a):
              "topology-scale-resume": (cmd_topology_scale_resume, 4),
              "topology-provision-resume": (cmd_topology_provision_resume, 5), "topology-target": (cmd_topology_target, 4),
              "host-names": (cmd_host_names, 2), "day0-audit-hosts": (cmd_day0_audit_hosts, 1), "day0-lifecycle-objects": (cmd_day0_lifecycle_objects, 3), "handoff-objects": (cmd_handoff_objects, 3),
-             "day0-scope": (cmd_day0_scope, 5), "day0-reset-scope": (cmd_day0_reset_scope, 7),
+             "day0-demo-slot": (cmd_day0_demo_slot, 2), "day0-scope": (cmd_day0_scope, 5), "day0-reset-scope": (cmd_day0_reset_scope, 7),
              "topology-management": (cmd_topology_management, 3), "topology-hosts": (cmd_topology_hosts, 3), "topology-placement-patch": (cmd_topology_placement_patch, 4),
              "provider-placement-patch": (cmd_provider_placement_patch, 5),
              "topology-artifacts": (cmd_topology_artifacts, 2), "topology-intent": (cmd_topology_intent, 2),
