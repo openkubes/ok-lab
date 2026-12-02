@@ -1077,6 +1077,7 @@ class Deployment:
             if reservation is None:
                 raise Stop("scale requires the completed original worker reservation")
             receipt = self.protected_scale_reservation(plan, reservation)
+            self.protected_scale_permissions(plan, slot)
             return plan, slot, receipt, addition, state, registry
         if reservation is not None:
             receipt = self.protected_scale_reservation(plan, reservation)
@@ -1084,8 +1085,42 @@ class Deployment:
         print(json.dumps(plan, sort_keys=True))
 
 
+    def protected_scale_permissions(self, plan, slot):
+        target = plan["host"]
+        namespace = ("-n", self.lab)
+        csr = f"{CSR}/byoh-csr-{self.lab}.{target}"
+        checks = [
+            ("patch", "configmap/lifecycle-operation", "-n", "okx-lifecycle-system"),
+            ("patch", f"clusters.cluster.x-k8s.io/{self.lab}", *namespace),
+            ("create", "subjectaccessreviews.authorization.k8s.io"),
+            ("create", BKC, *namespace),
+            ("delete", f"{BKC}/ok-lab-enroll-{target}", *namespace),
+            ("get", csr),
+            ("patch", csr, "--subresource=approval"),
+            ("approve", f"signers.certificates.k8s.io/{enroll.SIGNER}"),
+            ("get", "secrets", "-n", "kube-system"),
+        ]
+        for kind in ("roles", "rolebindings"):
+            checks.extend((("create", f"{kind}.rbac.authorization.k8s.io", *namespace),
+                           ("patch", f"{kind}.rbac.authorization.k8s.io/byoh-host-{target}", *namespace)))
+        for check in checks:
+            self.require_scale_permission(self.k, check, "management operator")
+        authority = {"uid": slot["metadata"]["uid"], "rv": slot["metadata"]["resourceVersion"], "data": slot["data"]}
+        if self.demo_admin_request("scale-permissions", {"namespace": self.lab, "plan": plan},
+                                   authority) != {"permissions": "verified"}:
+            raise Stop("gateway administrator and scoped approver permissions are not verified")
+
+    @staticmethod
+    def require_scale_permission(kube, check, identity):
+        try:
+            allowed = run(*kube, "auth", "can-i", *check, capture=True).strip()
+        except subprocess.CalledProcessError:
+            allowed = None
+        if allowed != "yes":
+            raise Stop(f"{identity} lacks verified protected-scale permission: {' '.join(check)}")
+
     def protected_scale_closure_preflight(self, lab):
-        plan, _, _, _, provision, registry = self.protected_scale_preflight(lab, execute=True)
+        plan, slot, reservation, addition, provision, registry = self.protected_scale_preflight(lab, execute=True)
         if read_record(self.directory / "protected-scale.json"):
             raise Stop("protected scale has an original journal; preserve it for reconciliation")
         if self.demo_admin_binding()["workloads"][lab].get("scaleAddition") != {"planSHA256": plan_digest(plan)}:
@@ -1099,9 +1134,13 @@ class Deployment:
                 if exc.code != 2:
                     raise
                 raise Stop("protected scale requires a healthy original workload") from None
-        self.protected_scale_siblings(registry, lab, self.hosts)
-        self.grant("verify-secret-denials", hosts=self.hosts)
-        print("PROTECTED SCALE CLOSURE PREFLIGHT PASS: pinned Guard and worker SSH identity, reservation, original workloads and token revocation access")
+        retained = self.protected_scale_existing_worker(plan, reservation, addition, slot)
+        audit_hosts = [*self.hosts, plan["host"]] if retained else self.hosts
+        self.protected_scale_siblings(registry, lab, audit_hosts)
+        self.grant("verify-secret-denials", hosts=audit_hosts)
+        if retained:
+            print("PROTECTED SCALE ENROLLMENT REUSE VERIFIED: original enrolled worker is unclaimed and bootstrap access is closed")
+        print("PROTECTED SCALE CLOSURE PREFLIGHT PASS: pinned Guard and worker SSH identity, reservation, original workloads and management/workload permission checks")
 
     def protected_scale_enrollment_scope(self):
         record = read_record(self.directory / "protected-scale.json")
@@ -1135,6 +1174,91 @@ class Deployment:
             raise Stop("protected worker SSH identity differs from its reserved asset")
         return worker
 
+    def protected_scale_existing_worker(self, plan, reservation, addition, before):
+        target = plan["host"]
+        resource = f"{BYOHOST}/{target}"
+        path = self.directory / f"host-{target}.json"
+        record = read_record(path)
+        host = self.get(resource, "-n", self.lab, missing=True)
+        if record is None and host is None:
+            return None
+        check_enrolled_host(host, record or {})
+        scope = self.checked_scope(allow_protected=True)
+        if (scope["managementUID"], scope["namespaceUID"]) != (plan["managementUID"], plan["namespaceUID"]):
+            raise Stop("preserved worker management or namespace changed")
+        worker = self.protected_scale_worker(plan, addition, scope)
+        proof = record.get("tokenProof") or {}
+        if (record.get("complete") is not True or record.get("agentPersistent") is not True
+                or record.get("identity") != worker
+                or record.get("sshFingerprint") != plan["assetBinding"]["sshFingerprint"]
+                or not record.get("requestUID") or proof.get("requestUID") != record["requestUID"]
+                or not 0 < proof.get("authenticatedAt", 0) <= proof.get("deniedAt", 0) < proof.get("expires", 0)
+                or not re.fullmatch(r"[a-f0-9]{64}", record.get("certSHA256", ""))):
+            raise Stop("preserved worker lacks matching, complete enrollment and pre-expiry revocation evidence")
+        enrollment = {"hostUID": record["hostUID"], "requestUID": record["requestUID"],
+                      "certSHA256": record["certSHA256"], "bootstrapDeniedAt": proof["deniedAt"]}
+        epoch = before["data"].get("epoch", "")
+        if not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch):
+            raise Stop("invalid original lifecycle epoch for enrollment reuse")
+        archive = self.directory / f"protected-scale-epoch-{epoch}.reconciled-before-grant.json"
+        previous = read_record(archive)
+        if (not previous or set(previous) != {"additionSHA256", "baseline", "enrollment", "grantIntent",
+                "phase", "placementIntent", "plan", "reservation", "secretAccess", "siblings", "slot"}
+                or previous["phase"] != "INDETERMINATE" or previous["secretAccess"] != "DENIED"
+                or previous["plan"] != plan or previous["reservation"] != reservation
+                or previous["additionSHA256"] != plan_digest(addition) or previous["enrollment"] != enrollment):
+            raise Stop("worker enrollment is outside the reconciled pre-grant operation")
+        prior, placement, intent = previous["slot"], previous["placementIntent"], previous["grantIntent"]
+        old_run = prior["data"].get("runID", "")
+        if (prior["uid"] != before["metadata"]["uid"] or prior["uid"] != plan["lifecycleSlotUID"]
+                or not re.fullmatch(r"[a-f0-9]{32}", old_run)
+                or prior["data"] != {**before["data"], "phase": "active", "operation": "protected-scale",
+                                     "runID": old_run, "planSHA256": plan_digest(plan)}
+                or placement.get("plan") != plan or placement.get("namespace") != self.lab
+                or placement.get("hostUID") != enrollment["hostUID"]
+                or placement.get("reservationUID") != reservation["reservationUID"]
+                or placement.get("reservationRunID") != reservation["slot"]["data"]["runID"]
+                or intent.get("operationID") != old_run or intent.get("hostUID") != enrollment["hostUID"]
+                or intent.get("planSHA256") != plan_digest(plan)):
+            raise Stop("archived enrollment, placement or grant intent does not bind the original reservation")
+        if self.protected_scale_reservation(plan) != reservation:
+            raise Stop("preserved worker reservation changed")
+        for kind in ("configmap", "role", "rolebinding"):
+            if self.get(f"{kind}/okx-grant-scale-{old_run}", "-n", self.lab, missing=True) is not None:
+                raise Stop("previous operation still has a scale grant or temporary permission")
+
+        def verify_placement(current):
+            check_enrolled_host(current, record)
+            meta, spec = current["metadata"], current.get("spec") or {}
+            prefix = "byoh.infrastructure.cluster.x-k8s.io/"
+            expected = {"hostUID": enrollment["hostUID"], "namespaceUID": plan["namespaceUID"],
+                        "clusterUID": plan["clusterUID"], "role": "worker", "generation": plan["placementGeneration"]}
+            if ((meta.get("namespace"), meta.get("name")) != (self.lab, target)
+                    or any(spec.get(key) for key in ("byoMachineRef", "bootstrapSecret", "installationSecret",
+                                                     "resetRequested", "inPlaceUpgrade"))
+                    or decode_record(meta.get("annotations", {}).get(prefix + "placement-authorization", "{}"),
+                                     "preserved worker placement") != expected
+                    or meta.get("labels", {}).get(prefix + "placement-generation") != plan["placementGeneration"]
+                    or meta.get("labels", {}).get(prefix + "placement-role") != "worker"):
+                raise Stop("preserved worker placement changed or the host is no longer unclaimed")
+
+        verify_placement(host)
+        if self.get(f"{BKC}/ok-lab-enroll-{target}", "-n", self.lab, missing=True) is not None:
+            raise Stop("preserved worker still has a bootstrap enrollment request")
+        # These helpers observe the running agent and authenticate with its existing key in place.
+        self.select_enrollment_host(target, worker, self.enrollment_agent_hashes())
+        enroll.verify_registered()
+        if enroll.token_meta(enroll.token_id(record["requestUID"])):
+            raise Stop("preserved worker still has a bootstrap token")
+        day0_authn.host_certificate(scope, record["certSHA256"])
+        enroll.ssh(f"test ! -e {enroll.TMPKEY} && test ! -L {enroll.TMPKEY}")
+        enroll.verify_boot_link()
+        self.grant("verify-secret-denials", hosts=(target,))
+        if self.checked_scope(allow_protected=True) != scope or read_record(path) != record or read_record(archive) != previous:
+            raise Stop("preserved enrollment evidence changed during verification")
+        verify_placement(self.get(resource, "-n", self.lab, missing=True))
+        return {"worker": worker, "enrollment": enrollment, "archiveSHA256": digest(archive.read_bytes())}
+
     def protected_scale_slot(self, expected):
         slot = self.get("configmap/lifecycle-operation", "-n", "okx-lifecycle-system")
         if (slot["metadata"]["uid"] != expected["uid"] or slot["metadata"].get("deletionTimestamp")
@@ -1155,8 +1279,8 @@ class Deployment:
         target = plan["host"]
         if self.demo_admin_binding()["workloads"][lab].get("scaleAddition") != {"planSHA256": plan_digest(plan)}:
             raise Stop("the pinned administrator binding must authorize the entire protected scale plan")
-        if self.get(f"{BYOHOST}/{target}", "-n", lab, missing=True) or read_record(self.directory / f"host-{target}.json"):
-            raise Stop("protected scale requires a fresh, reserved worker enrollment")
+        retained = self.protected_scale_existing_worker(plan, reservation, addition, before)
+        audit_hosts = [*self.hosts, target] if retained else self.hosts
         if int(epoch) == 10**16 - 1:
             raise Stop("protected scale lifecycle epoch cannot advance")
         active = {**before["data"], "phase": "active", "operation": "protected-scale",
@@ -1182,45 +1306,59 @@ class Deployment:
                 if exc.code != 2:
                     raise
                 raise Stop("protected scale requires a healthy original workload") from None
-            sibling_identities = self.protected_scale_siblings(registry, lab, self.hosts)
-            self.grant("verify-secret-denials", hosts=self.hosts)
+            sibling_identities = self.protected_scale_siblings(registry, lab, audit_hosts)
+            self.grant("verify-secret-denials", hosts=audit_hosts)
+            worker_action = "Reuse the verified enrollment of" if retained else "Enroll and authorize only"
             confirm(f"Scale protected Cluster {lab} from {plan['currentReplicas']} to {plan['targetReplicas']} workers. "
-                    f"Enroll and authorize only {target}. Retain the original Machines and sibling protection.")
-            if self.protected_scale_preflight(lab, execute=True) != (plan, before, reservation, addition, provision, registry):
+                    f"{worker_action} {target}. Retain the original Machines and sibling protection.")
+            if (self.protected_scale_preflight(lab, execute=True) != (plan, before, reservation, addition, provision, registry)
+                    or self.protected_scale_existing_worker(plan, reservation, addition, before) != retained):
                 raise Stop("protected scale inputs changed after confirmation")
             record.update(baseline=baseline, siblings=sibling_identities)
             persist("ACQUIRING")
             may_have_secret_grants = False
             try:
                 self.reservation_slot(system, slot_ref, before, active)
-                persist("ENROLLING")
-                scope = self.protected_scale_enrollment_scope()
-                fleet = {**self.hosts, **scope["hosts"]}
-                may_have_secret_grants = True
-                self.grant("apply", hosts=(target,))
-                self.grant("verify", hosts=fleet)
-                self.enroll_fleet(scope, self.protected_scale_enrollment_scope,
-                                  self.directory / "protected-scale-enrollment.json", fleet)
-                [host_uid] = self.enrolled_host_uids(self.known, hosts=scope["hosts"]).values()
-                enrollment = read_record(self.directory / f"host-{target}.json")
-                proof = enrollment["tokenProof"]
-                if (proof["requestUID"] != enrollment["requestUID"] or
-                        not proof["authenticatedAt"] <= proof["deniedAt"] < proof["expires"] or
-                        not enrollment.get("agentPersistent")):
-                    raise Stop("the worker lacks original pre-expiry credential denial and persisted certificate evidence")
-                record["enrollment"] = {"hostUID": host_uid, "requestUID": enrollment["requestUID"],
-                                        "certSHA256": enrollment["certSHA256"], "bootstrapDeniedAt": proof["deniedAt"]}
+                if retained:
+                    scope_current()
+                    if self.protected_scale_existing_worker(plan, reservation, addition, before) != retained:
+                        raise Stop("preserved worker enrollment changed before scale")
+                    worker = retained["worker"]
+                    fleet = {**self.hosts, target: worker}
+                    record["enrollment"] = retained["enrollment"]
+                    record["enrollmentReuseSHA256"] = retained["archiveSHA256"]
+                    host_uid = retained["enrollment"]["hostUID"]
+                else:
+                    persist("ENROLLING")
+                    scope = self.protected_scale_enrollment_scope()
+                    worker = scope["hosts"][target]
+                    fleet = {**self.hosts, **scope["hosts"]}
+                    may_have_secret_grants = True
+                    self.grant("apply", hosts=(target,))
+                    self.grant("verify", hosts=fleet)
+                    self.enroll_fleet(scope, self.protected_scale_enrollment_scope,
+                                      self.directory / "protected-scale-enrollment.json", fleet)
+                    [host_uid] = self.enrolled_host_uids(self.known, hosts=scope["hosts"]).values()
+                    enrollment = read_record(self.directory / f"host-{target}.json")
+                    proof = enrollment["tokenProof"]
+                    if (proof["requestUID"] != enrollment["requestUID"] or
+                            not proof["authenticatedAt"] <= proof["deniedAt"] < proof["expires"] or
+                            not enrollment.get("agentPersistent")):
+                        raise Stop("the worker lacks original pre-expiry credential denial and persisted certificate evidence")
+                    record["enrollment"] = {"hostUID": host_uid, "requestUID": enrollment["requestUID"],
+                                            "certSHA256": enrollment["certSHA256"], "bootstrapDeniedAt": proof["deniedAt"]}
                 scope_current()
                 host = self.get(f"{BYOHOST}/{target}", "-n", lab)
                 if host["metadata"]["uid"] != host_uid:
                     raise Stop("the enrolled worker identity changed before placement")
                 request = {"namespace": lab, "plan": plan, "hostUID": host_uid, "hostRV": host["metadata"]["resourceVersion"],
                            "reservationUID": reservation["reservationUID"], "reservationRunID": reservation["slot"]["data"]["runID"]}
-                record["placementIntent"] = request
-                persist("PLACING")
-                if self.demo_admin_request("scale-host", request, authority) != {"uid": host_uid, "generation": plan["placementGeneration"]}:
-                    raise Stop("original worker placement is unresolved")
-                self.protected_scale_render(directory, plan, scope["hosts"][target], host_uid)
+                if not retained:
+                    record["placementIntent"] = request
+                    persist("PLACING")
+                    if self.demo_admin_request("scale-host", request, authority) != {"uid": host_uid, "generation": plan["placementGeneration"]}:
+                        raise Stop("original worker placement is unresolved")
+                self.protected_scale_render(directory, plan, worker, host_uid)
                 scope_current()
                 start = datetime.now(timezone.utc).replace(microsecond=0)
                 valid_until = start + timedelta(seconds=1500)
@@ -1397,9 +1535,11 @@ class Deployment:
         if run(*workload, "get", "--raw=/readyz", capture=True).strip() != "ok":
             raise Stop("workload API readiness could not be verified using its bound TLS identity")
         if phase == "baseline":
-            for verb in ("get", "delete"):
-                if run(*workload, "auth", "can-i", verb, "secrets", "-n", "kube-system", capture=True).strip() != "yes":
-                    raise Stop("verified workload identity lacks scoped bootstrap token revocation access")
+            for verb in ("get", "create", "update", "delete"):
+                self.require_scale_permission(workload, (verb, "secrets", "-n", "kube-system"),
+                                              "verified workload bootstrap identity")
+            self.require_scale_permission(workload, ("get", "configmap/cluster-info", "-n", "kube-public"),
+                                          "verified workload bootstrap identity")
         for file, query in (("nodes.json", ("get", "nodes")), ("addons.json", ("-n", "kube-system", "get", "daemonsets,deployments"))):
             value = run(*workload, *query, "-o", "json", capture=True)
             save_record(directory / file, decode_record(value, file))
@@ -2235,23 +2375,28 @@ class Deployment:
 
         self.enroll_fleet(scope, scope_check, self.directory / "enroll-authorization.json", self.hosts)
 
+    def enrollment_agent_hashes(self):
+        rows = [line.split() for line in self.lockfile("BYOH_AGENT_LOCK").read_text().splitlines()]
+        [agent] = [row[2] for row in rows if row and row[0] == "binary"]
+        [unit] = [row[2] for row in rows if row and row[0] == "file"]
+        return agent, unit
+
+    def select_enrollment_host(self, name, host, hashes, bundle=None):
+        agent, unit = hashes
+        enroll.A = SimpleNamespace(kubeconfig=self.kubeconfig, context=self.context, namespace=self.lab,
+                                   host=name, address=host["address"], machine_id=host["machineID"],
+                                   known_hosts=self.known, api=self.api, agent_dir=bundle,
+                                   agent_sha256=agent, unit_sha256=unit, day0=True,
+                                   csr_audit=self.directory / f"csr-{name}.log")
+
     def enroll_fleet(self, scope, scope_check, path, allowed_hosts):
         if self.known != str(self.home / "known_hosts") or not Path(self.known).is_file():
             raise Stop("enrollment requires the pinned workspace known_hosts file")
         bundle = self.bundle("byoh_agent", "BYOH_AGENT_LOCK", os.environ.get("OKC_AGENT_DIR") or None)
-        rows = [line.split() for line in self.lockfile("BYOH_AGENT_LOCK").read_text().splitlines()]
-        [agent] = [row[2] for row in rows if row and row[0] == "binary"]
-        [unit] = [row[2] for row in rows if row and row[0] == "file"]
+        agent, unit = self.enrollment_agent_hashes()
         existing = self.get(BYOHOST, "-n", self.lab)["items"]
         if {obj["metadata"]["name"] for obj in existing} - allowed_hosts.keys():
             raise Stop("the Day-0 namespace contains foreign or excluded ByoHosts")
-
-        def select(name, host):
-            enroll.A = SimpleNamespace(kubeconfig=self.kubeconfig, context=self.context, namespace=self.lab,
-                                       host=name, address=host["address"], machine_id=host["machineID"],
-                                       known_hosts=self.known, api=self.api, agent_dir=bundle,
-                                       agent_sha256=agent, unit_sha256=unit, day0=True,
-                                       csr_audit=self.directory / f"csr-{name}.log")
 
         def current_plan():
             if scope_check() != scope:
@@ -2263,7 +2408,7 @@ class Deployment:
         plan = current_plan()
         pending = False
         for name, host in fleet:
-            select(name, host)
+            self.select_enrollment_host(name, host, (agent, unit), bundle)
             with report_progress(f"preflight {name} ({', '.join(host['roles'])})"):
                 record = read_record(self.directory / f"host-{name}.json")
                 if record:
@@ -2293,7 +2438,7 @@ class Deployment:
             return receipt["expires"]
 
         for name, host in fleet:
-            select(name, host)
+            self.select_enrollment_host(name, host, (agent, unit), bundle)
             with report_progress(f"verify or enroll {name} ({', '.join(host['roles'])})"):
                 enroll_one(self, name, host, authorized=authorized, authorization_digest=authorization_digest, scope_check=scope_check)
         with report_progress(f"verify final scoped grants for {self.lab}"):

@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import os
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -15,12 +16,67 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
 import byoh_grants as grants
 from day0 import Deployment, Stop as Day0Stop, plan_digest, read_record, save_record
-from demo_placement_admin import execute
+from demo_placement_admin import APPROVER, execute, scale_approver_boundary
 from inplace_bundle import (SCALE_ACTORS, Stop, compare_guard_delta, parse_locks, pinned,
                             preserve_scale_actors, scale_guard_manifest)
 
 
 class ProtectedScale(unittest.TestCase):
+    def test_scale_approver_has_only_a_guarded_create_role_in_original_namespace(self):
+        policy, binding, role, rolebinding = scale_approver_boundary("target", "original-uid", "cluster-uid")
+        self.assertEqual(role["metadata"]["namespace"], "target")
+        self.assertEqual(role["rules"], [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["create"]}])
+        self.assertEqual(rolebinding["subjects"], [{"kind": "ServiceAccount", "name": "okx-upgrade-approver",
+                                                    "namespace": "okx-inplace-system"}])
+        self.assertEqual(binding["spec"], {"policyName": policy["metadata"]["name"], "validationActions": ["Deny"]})
+        self.assertEqual(policy["spec"]["failurePolicy"], "Fail")
+        self.assertIn(APPROVER, policy["spec"]["matchConditions"][0]["expression"])
+        self.assertIn("request.namespace == 'target'", policy["spec"]["matchConditions"][0]["expression"])
+        expression = policy["spec"]["validations"][0]["expression"]
+        for required in ('"namespaceUID":"original-uid"', '"clusterUID":"cluster-uid"', "okx-grant-scale-",
+                         "safety.openkubes.org/grant", "'scaleOut' in object.data", "size(object.data) == 1"):
+            self.assertIn(required, expression)
+
+    def test_scale_permission_preflight_fails_closed_before_admin_or_slot_writes(self):
+        plan = {"host": "spare"}
+        slot = {"metadata": {"uid": "slot", "resourceVersion": "91"}, "data": {"phase": "idle"}}
+        deploy = Deployment.__new__(Deployment)
+        deploy.lab, deploy.k = "target", ("kubectl",)
+        for missing in ("management-denied", "management-unavailable", "gateway-unverified", None):
+            with self.subTest(missing=missing):
+                def authorization(*args, **kwargs):
+                    self.assertEqual(args[1:3], ("auth", "can-i"))
+                    if missing == "management-denied" and args[3:5] == ("patch", "configmap/lifecycle-operation"):
+                        return "no"
+                    if missing == "management-unavailable" and "secrets" in args:
+                        raise subprocess.CalledProcessError(1, args)
+                    return "yes"
+                with patch("day0.run", side_effect=authorization), patch.object(deploy, "reservation_slot") as write, \
+                     patch.object(deploy, "demo_admin_request", return_value={"permissions": "wrong" if
+                                  missing == "gateway-unverified" else "verified"}) as gateway:
+                    if missing:
+                        with self.assertRaises(Day0Stop):
+                            deploy.protected_scale_permissions(plan, slot)
+                    else:
+                        deploy.protected_scale_permissions(plan, slot)
+                    if missing and missing.startswith("management"):
+                        gateway.assert_not_called()
+                    else:
+                        gateway.assert_called_once_with("scale-permissions", {"namespace": "target", "plan": plan},
+                                                        {"uid": "slot", "rv": "91", "data": slot["data"]})
+                    write.assert_not_called()
+
+    def test_scale_workload_permission_rejects_missing_or_ambiguous_authorization(self):
+        query = ("delete", "secrets", "-n", "kube-system")
+        for answer in ("no", "unknown", "yes\nno", "yes"):
+            with self.subTest(answer=answer), patch("day0.run", return_value=answer) as probe:
+                if answer == "yes":
+                    Deployment.require_scale_permission(["workload"], query, "workload identity")
+                else:
+                    with self.assertRaisesRegex(Day0Stop, "workload identity lacks verified"):
+                        Deployment.require_scale_permission(["workload"], query, "workload identity")
+                probe.assert_called_once_with("workload", "auth", "can-i", *query, capture=True)
+
     def test_cross_namespace_secret_audit_preserves_host_identity_and_fails_closed(self):
         for verb in (None, "get", "list", "watch", "review-error"):
             with self.subTest(verb=verb):
@@ -77,6 +133,101 @@ class ProtectedScale(unittest.TestCase):
                             confirm.assert_not_called()
                             slot.assert_not_called()
                         self.assertFalse((Path(work) / "protected-scale.json").exists())
+
+    def test_preserved_worker_reuse_binds_receipt_archive_placement_and_live_identity(self):
+        scenarios = {"valid": "", "record": "UID changed", "host": "UID changed",
+                     "archive": "outside the reconciled", "namespace": "namespace changed",
+                     "reservation": "reservation changed", "generation": "placement changed",
+                     "claim": "no longer unclaimed", "old-grant": "still has a scale grant",
+                     "proof": "pre-expiry", "bootstrap-request": "bootstrap enrollment request",
+                     "bootstrap-token": "bootstrap token", "certificate": "different certificate",
+                     "temp-key": "stale key", "permissions": "temporary Secret rights", "late-host": "UID changed"}
+        for fault, message in scenarios.items():
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                deploy = Deployment.__new__(Deployment)
+                deploy.directory, deploy.lab = root, "lab"
+                scope = {"managementUID": "management", "namespaceUID": "namespace"}
+                deploy.checked_scope = lambda **kwargs: scope
+                worker = {"address": "192.0.2.10", "machineID": "machine", "roles": ["worker"]}
+                plan = dict(host="spare", namespaceUID="namespace", managementUID="management",
+                            clusterUID="cluster", lifecycleSlotUID="slot", placementGeneration="generation",
+                            assetBinding={"sshFingerprint": "pin"})
+                addition = {"inventory": {}}
+                idle = {"phase": "idle", "epoch": "14", "managementUID": "management"}
+                slot = {"metadata": {"uid": "slot"}, "data": idle}
+                original_run = "b" * 32
+                reservation = {"reservationUID": "asset", "slot": {"data": {"runID": "a" * 32}}}
+                enrolled = {"hostUID": "original-host", "requestUID": "request", "certSHA256": "c" * 64,
+                            "bootstrapDeniedAt": 3}
+                record = {**enrolled, "complete": True, "agentPersistent": True, "identity": worker,
+                          "sshFingerprint": "pin", "tokenProof":
+                              {"requestUID": "request", "authenticatedAt": 2, "deniedAt": 3, "expires": 4}}
+                expected = {"hostUID": "original-host", "role": "worker", "namespaceUID": "namespace",
+                            "clusterUID": "cluster", "generation": "generation"}
+                prefix = "byoh.infrastructure.cluster.x-k8s.io/"
+                host = {"metadata": {"uid": "original-host", "name": "spare", "namespace": "lab",
+                                     "annotations": {prefix + "placement-authorization": json.dumps(expected)},
+                                     "labels": {prefix + "placement-role": "worker",
+                                                prefix + "placement-generation": "generation"}}, "spec": {}}
+                history = {"additionSHA256": plan_digest(addition), "baseline": {}, "enrollment": enrolled,
+                           "phase": "INDETERMINATE", "plan": plan, "reservation": reservation, "siblings": {},
+                           "secretAccess": "DENIED", "slot": {"uid": "slot", "data": {**idle, "phase": "active",
+                           "operation": "protected-scale", "runID": original_run, "planSHA256": plan_digest(plan)}},
+                           "placementIntent": {"namespace": "lab", "plan": plan, "hostUID": "original-host",
+                                               "reservationUID": "asset", "reservationRunID": "a" * 32},
+                           "grantIntent": {"operationID": original_run, "hostUID": "original-host",
+                                           "planSHA256": plan_digest(plan)}}
+                if fault == "proof":
+                    record["tokenProof"]["deniedAt"] = 4
+                if fault != "record":
+                    save_record(root / "host-spare.json", record)
+                if fault != "archive":
+                    save_record(root / "protected-scale-epoch-14.reconciled-before-grant.json", history)
+                if fault == "namespace":
+                    scope["namespaceUID"] = "foreign"
+                if fault == "generation":
+                    host["metadata"]["labels"][prefix + "placement-generation"] = "other"
+                if fault == "claim":
+                    host["spec"]["byoMachineRef"] = {"uid": "claimed"}
+                if fault == "host":
+                    host["metadata"]["uid"] = "replacement"
+                host_reads = []
+                def get(resource, *args, **kwargs):
+                    if resource.startswith("byohosts."):
+                        host_reads.append(resource)
+                        return copy.deepcopy(host) if fault != "late-host" or len(host_reads) == 1 else None
+                    if fault == "old-grant" and resource.startswith("rolebinding/"):
+                        return {}
+                    if fault == "bootstrap-request" and resource.startswith("bootstrapkubeconfigs."):
+                        return {}
+                    return None
+                deploy.get = get
+                deploy.protected_scale_worker = lambda *args: worker
+                deploy.protected_scale_reservation = lambda *args: {} if fault == "reservation" else reservation
+                deploy.enrollment_agent_hashes = lambda: ("binary", "unit")
+                with patch.object(deploy, "select_enrollment_host") as select, \
+                     patch.object(deploy, "enroll_fleet") as enroll_fleet, patch.object(deploy, "grant",
+                        side_effect=Day0Stop("temporary Secret rights") if fault == "permissions" else None) as audit, \
+                     patch("day0.enroll.verify_registered") as registered, patch("day0.enroll.verify_boot_link") as boot, \
+                     patch("day0.enroll.token_meta", return_value={"exists": True} if fault == "bootstrap-token" else None), \
+                     patch("day0.enroll.ssh", side_effect=Day0Stop("stale key") if fault == "temp-key" else None), \
+                     patch("day0.day0_authn.host_certificate", side_effect=Day0Stop("different certificate") if
+                           fault == "certificate" else None) as certificate:
+                    if fault == "valid":
+                        received = deploy.protected_scale_existing_worker(plan, reservation, addition, slot)
+                        self.assertEqual(received["enrollment"], enrolled)
+                        self.assertEqual(received["worker"], worker)
+                        registered.assert_called_once_with()
+                        certificate.assert_called_once_with(scope, enrolled["certSHA256"])
+                        select.assert_called_once_with("spare", worker, ("binary", "unit"))
+                        audit.assert_called_once_with("verify-secret-denials", hosts=("spare",))
+                        boot.assert_called_once_with()
+                    else:
+                        with self.assertRaisesRegex(Day0Stop, message):
+                            deploy.protected_scale_existing_worker(plan, reservation, addition, slot)
+                    enroll_fleet.assert_not_called()
+                    self.assertFalse((root / "protected-scale.json").exists())
 
     def test_completed_provision_manifest_includes_and_verifies_outcome(self):
         self.addCleanup(os.umask, os.umask(0o077))
@@ -360,10 +511,11 @@ class ProtectedScale(unittest.TestCase):
                     deployment.protected_scale_reservation(plan, asset)
 
     def test_protected_make_operation_closes_once_or_holds_indeterminate(self):
-        for fault in ("none", "enrollment-grant", "placement", "topology", "closure"):
+        for fault in ("none", "reuse", "reuse-drift", "enrollment-grant", "placement", "topology", "closure"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
                 lab = "example-a"
                 deploy = object.__new__(Deployment)
+                deploy.lab = lab
                 deploy.directory, deploy.hosts = Path(directory), {"original": {}}
                 deploy.k, deploy.known = ["kubectl"], "sealed"
                 plan = dict(host="spare", managementUID="management", namespaceUID="namespace", clusterUID="cluster",
@@ -376,7 +528,7 @@ class ProtectedScale(unittest.TestCase):
                 save_record(Path(directory) / "host-spare.json",
                             {"requestUID": "request", "tokenProof": proof, "agentPersistent": True, "certSHA256": "cert"})
                 live = copy.deepcopy(slot)
-                slot_calls, admin_calls, provision_writes, grant_calls = [], [], [], []
+                slot_calls, admin_calls, provision_writes, grant_calls, enroll_calls = [], [], [], [], []
                 issued = {}
 
                 def read_state(path):
@@ -430,6 +582,14 @@ class ProtectedScale(unittest.TestCase):
                         raise Day0Stop("topology response lost")
 
                 deploy.protected_scale_preflight = lambda *a, **k: config
+                retained = {"worker": {}, "archiveSHA256": "archive", "enrollment": {
+                    "hostUID": "worker", "requestUID": "request", "certSHA256": "cert", "bootstrapDeniedAt": 4}}
+                if fault.startswith("reuse"):
+                    def verify_reuse(*args):
+                        if fault == "reuse-drift" and slot_calls:
+                            raise Day0Stop("preserved worker changed after slot acquisition")
+                        return retained
+                    deploy.protected_scale_existing_worker = verify_reuse
                 deploy.demo_admin_binding = lambda: {"workloads": {lab: {"scaleAddition": {"planSHA256": plan_digest(plan)}}}}
                 deploy.protected_scale_enrollment_scope = lambda: {"hosts": {"spare": {}}}
                 deploy.checked_scope = lambda **kwargs: {"namespaceUID": "namespace"}
@@ -447,26 +607,34 @@ class ProtectedScale(unittest.TestCase):
                         raise Day0Stop("initial scoped Secret grant response lost")
                 deploy.grant = grant
                 deploy.enrolled_host_uids = lambda *a, **k: {"spare": "worker"}
-                deploy.enroll_fleet = lambda scope, check, path, fleet: self.assertEqual(set(scope["hosts"]), {"spare"})
+                deploy.enroll_fleet = lambda scope, check, path, fleet: enroll_calls.append(tuple(scope["hosts"]))
                 with patch("day0.confirm"), patch("day0.run", side_effect=command), \
                      patch("day0.read_record", side_effect=read_state), patch("day0.cmd_topology_scale_admission"):
-                    if fault == "none":
+                    if fault in ("none", "reuse"):
                         deploy.protected_scale(lab)
                     else:
-                        with self.assertRaisesRegex(Day0Stop, "response lost"):
+                        with self.assertRaisesRegex(Day0Stop, "changed after slot" if fault == "reuse-drift" else "response lost"):
                             deploy.protected_scale(lab)
                     with self.assertRaisesRegex(Day0Stop, "already attempted"):
                         deploy.protected_scale(lab)
                 state = read_record(Path(directory) / "protected-scale.json")
-                self.assertEqual(state["phase"], "DONE" if fault == "none" else "INDETERMINATE")
-                self.assertEqual(slot_calls, ["active", "closing", "idle"] if fault == "none" else
+                self.assertEqual(state["phase"], "DONE" if fault in ("none", "reuse") else "INDETERMINATE")
+                self.assertEqual(slot_calls, ["active", "closing", "idle"] if fault in ("none", "reuse") else
                                  ["active", "closing"] if fault == "closure" else ["active"])
-                self.assertEqual(admin_calls.count("scale-grant"), 0 if fault in ("enrollment-grant", "placement") else 1)
-                self.assertEqual(len(provision_writes), 0 if fault in ("enrollment-grant", "placement") else 1)
+                self.assertEqual(admin_calls.count("scale-grant"), 0 if fault in ("enrollment-grant", "placement", "reuse-drift") else 1)
+                self.assertEqual(len(provision_writes), 0 if fault in ("enrollment-grant", "placement", "reuse-drift") else 1)
+                if fault.startswith("reuse"):
+                    self.assertEqual(enroll_calls, [])
+                    self.assertNotIn("scale-host", admin_calls)
+                    self.assertNotIn(("verify", ("original", "spare")), grant_calls[:2])
+                    if fault == "reuse":
+                        self.assertEqual(state["enrollmentReuseSHA256"], "archive")
+                    else:
+                        self.assertNotIn("grantIntent", state)
                 if fault == "enrollment-grant":
                     self.assertIn(("revoke-secrets", ("spare",)), grant_calls)
                     self.assertEqual(state["secretAccess"], "DENIED")
-                if fault == "none":
+                if fault in ("none", "reuse"):
                     self.assertIn(("revoke-secrets", ("spare",)), grant_calls)
                     self.assertEqual(state["enrollment"]["bootstrapDeniedAt"], 4)
                     self.assertEqual(state["closure"], {"grantUID": "grant", "claimWriterDenied": True})

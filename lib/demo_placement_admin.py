@@ -8,6 +8,45 @@ import subprocess
 import sys
 
 
+APPROVER = "system:serviceaccount:okx-inplace-system:okx-upgrade-approver"
+APPROVER_AS = ("--as", APPROVER, "--as-group=system:serviceaccounts",
+               "--as-group=system:serviceaccounts:okx-inplace-system", "--as-group=system:authenticated")
+
+
+def scale_approver_boundary(namespace, namespace_uid, cluster_uid):
+    """RBAC cannot name-restrict CREATE. Fail closed on all other ConfigMap shapes."""
+    name = "okx-scale-approver-" + namespace
+    admission = "admissionregistration.k8s.io/v1"
+    rbac = "rbac.authorization.k8s.io/v1"
+    policy = {"apiVersion": admission, "kind": "ValidatingAdmissionPolicy", "metadata": {"name": name}, "spec": {
+        "failurePolicy": "Fail",
+        "matchConstraints": {"matchPolicy": "Equivalent", "namespaceSelector": {}, "objectSelector": {}, "resourceRules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"],
+                                               "resources": ["configmaps"], "scope": "Namespaced"}]},
+        "matchConditions": [{"name": "dedicated-approver", "expression":
+                             f"request.namespace == '{namespace}' && request.userInfo.username == '{APPROVER}'"}],
+        "validations": [{"expression":
+            "object.metadata.name.matches('^okx-grant-scale-[a-f0-9]{32}$') && "
+            "has(object.metadata.labels) && size(object.metadata.labels) == 1 && "
+            "object.metadata.labels['safety.openkubes.org/grant'] == 'true' && "
+            "has(object.data) && size(object.data) == 1 && 'scaleOut' in object.data && "
+            f"object.data['scaleOut'].contains('{json.dumps('namespaceUID')}:{json.dumps(namespace_uid)}') && "
+            f"object.data['scaleOut'].contains('{json.dumps('clusterUID')}:{json.dumps(cluster_uid)}') && "
+            "(!has(object.binaryData) || size(object.binaryData) == 0) && "
+            "(!has(object.metadata.annotations) || size(object.metadata.annotations) == 0) && "
+            "(!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) && "
+            "(!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0)",
+            "message": "dedicated approver may create only Guard-validated scale grants in the original namespace"}]}}
+    binding = {"apiVersion": admission, "kind": "ValidatingAdmissionPolicyBinding",
+               "metadata": {"name": name}, "spec": {"policyName": name, "validationActions": ["Deny"]}}
+    meta = {"name": name, "namespace": namespace}
+    role = {"apiVersion": rbac, "kind": "Role", "metadata": meta,
+            "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["create"]}]}
+    role_binding = {"apiVersion": rbac, "kind": "RoleBinding", "metadata": meta,
+                    "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name},
+                    "subjects": [{"kind": "ServiceAccount", "name": "okx-upgrade-approver", "namespace": "okx-inplace-system"}]}
+    return policy, binding, role, role_binding
+
+
 def execute(request):
     binding, scope = request["binding"], request["scope"]
     container, endpoint = binding["container"], binding["endpoint"]
@@ -84,6 +123,41 @@ def execute(request):
         return {"uid": uid}
 
     operation = request["operation"]
+    if operation == "scale-permissions":
+        plan = scope["plan"]
+        namespace_uid = plan["namespaceUID"]
+        check(request["slot"]["data"]["phase"] == "idle"
+              and workload.get("scaleAddition") == {"planSHA256": hashlib.sha256(
+                  json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
+              and matches(get(f"namespace/{namespace}"), namespace_uid)
+              and matches(get(f"clusters.cluster.x-k8s.io/{namespace}", namespace), plan["clusterUID"]),
+              "protected scale permission scope")
+        for expected in scale_approver_boundary(namespace, namespace_uid, plan['clusterUID']):
+            actual = get(f'{expected["kind"].lower()}/{expected["metadata"]["name"]}',
+                         expected["metadata"].get("namespace", ""), missing=True)
+            check(actual and not actual["metadata"].get("deletionTimestamp")
+                  and all(actual.get(key) == value for key, value in expected.items() if key != "metadata"),
+                  "exact approver admission and RBAC boundary")
+        for verb, resource in (("patch", f'{infra}/{plan["host"]}'), ("create", "roles.rbac.authorization.k8s.io"),
+                               ("create", "rolebindings.rbac.authorization.k8s.io"),
+                               ("delete", "roles.rbac.authorization.k8s.io"),
+                               ("delete", "rolebindings.rbac.authorization.k8s.io")):
+            check(k("auth", "can-i", verb, resource, "-n", namespace).strip() == "yes",
+                  f"gateway administrator {verb} {resource}")
+        check(k(*APPROVER_AS, "auth", "can-i", "create", "configmaps", "-n", namespace).strip() == "yes",
+              "dedicated approver create ConfigMaps")
+        # A non-grant probe must be denied by the named constraint, rather than merely by RBAC.
+        probe = {"apiVersion": "v1", "kind": "ConfigMap",
+                 "metadata": {"name": "okx-scale-permissions-probe", "namespace": namespace}}
+        try:
+            k(*APPROVER_AS, "create", "--dry-run=server", "-f", "-", input=json.dumps(probe))
+        except subprocess.CalledProcessError as error:
+            check("dedicated approver may create only Guard-validated scale grants" in (error.stderr or ""),
+                  "approver admission proof failed or returned an unrelated denial")
+        else:
+            check(False, "dedicated approver is permitted to create an unrelated ConfigMap")
+        return {"permissions": "verified"}
+
     scale_host = operation == "scale-host"
     scale_phase = operation in ("scale-host", "scale-grant", "scale-close")
     if operation == "scale-reserve" or scale_phase:
@@ -215,7 +289,8 @@ def execute(request):
                         "subjects": [{"kind": "ServiceAccount", "namespace": guard_ns, "name": "no-replacement-guard"}]}
         if operation == "scale-grant":
             check(times[0] <= datetime.now(timezone.utc) < times[1]
-                  and not host.get("spec", {}).get("byoMachineRef"), "grant expired or host is in use")
+                  and not any(host.get("spec", {}).get(key) for key in ("byoMachineRef", "bootstrapSecret",
+                              "installationSecret", "resetRequested", "inPlaceUpgrade")), "grant expired or host is in use")
             auth = {"hostUID": scope["hostUID"], "namespaceUID": scope["namespaceUID"], "clusterUID": scope["clusterUID"],
                     "role": "worker", "generation": scope["generation"]}
             check(json.loads(host["metadata"].get("annotations", {}).get(prefix + "placement-authorization", "{}")) == auth,
@@ -227,9 +302,7 @@ def execute(request):
             def create(body, *actor):
                 check_slot()
                 return json.loads(k(*actor, "create", "-f", "-", "-o", "json", input=json.dumps(body)))["metadata"]["uid"]
-            approver = f"system:serviceaccount:{guard_ns}:okx-upgrade-approver"
-            cm_uid = create(cm, "--as", approver, "--as-group=system:serviceaccounts",
-                            f"--as-group=system:serviceaccounts:{guard_ns}", "--as-group=system:authenticated")
+            cm_uid = create(cm, *APPROVER_AS)
             return {"grantUID": cm_uid, "roleUID": create(role_body), "bindingUID": create(binding_body)}
         created = scope["created"]
         cm = get(f"configmap/{name}", namespace)
