@@ -2,20 +2,13 @@
 
 **Status: NO-GO for execution.** This plan is for operator approval after the outstanding coordination and registration gates close. The disposable fixture established management-side reconciliation and a sampled Guard rollout. It supplied synthetic hosts and endpoint intents and created no workload nodes.
 
-## Smallest isolated environment
+## Existing Scaleway environment
 
-Use one available native AMD64 machine with Linux virtualization or a dedicated existing AMD64 lab. Prefer Multipass on an AMD64 system where the approved Ubuntu image boots natively. The inspected Apple Silicon Multipass guest is ARM64. The approved agent and installer locks are AMD64; the previously observed AMD64 BYOH controller crash under ARM emulation makes this Mac an unsuitable basis for the exact-pin real-host demo. Do not repurpose that existing guest, change pins, or buy infrastructure for this run.
+Reuse the established private network, gateway and single management cluster. Use four existing Ubuntu AMD64 hosts, split into two one-control-plane, one-worker cohorts. Keep the fifth host outside both enrollment inventories. No new VM, public IP, gateway or load balancer is part of this plan. The operator must independently verify two distinct, stable workload API listeners. Test reachability from the operator, management plane and the appropriate BYOH hosts before admission. The prototype uses distinct control-plane private addresses on TCP 6443, subject to routing and TLS verification. The two workload networks must be distinct from each other and the infrastructure networks.
 
-| Role | Count | Proposed per-VM budget |
-| --- | ---: | --- |
-| Shared management running isolated Kind | 1 | 4 vCPU, 8 GiB RAM, 40 GiB disk |
-| Workload control plane | 2 | 2 vCPU, 4 GiB RAM, 32 GiB disk |
-| Workload worker | 2 | 2 vCPU, 3 GiB RAM, 24 GiB disk |
-| Optional spare worker, assigned to A only after separate scale approval | 0–1 | 2 vCPU, 3 GiB RAM, 24 GiB disk |
+The read-only Scaleway check found one existing 1+1 workload with both hosts claimed, both agents active and both enrollment files present. The other three hosts matched their pinned SSH keys and machine IDs and had no active agent unit or enrollment file. Five historical unclaimed ByoHost objects remain in the former namespace. An unclaimed object does not establish reusable physical capacity. Verify original retirement receipts, effective management permissions and clean-state evidence before permitting new enrollment. Do not remove historical objects by hand.
 
-Base budget is 12 vCPU, 22 GiB RAM and 152 GiB guest disk, plus hypervisor headroom. These are starting allocations for qualification. Run Ubuntu 24.04 AMD64 on the BYOH hosts. Require unshared VM asset identifiers from the hypervisor, console-pinned ED25519 keys, distinct machine IDs, synchronized clocks, strict root SSH and clean-host checks. Keep management and both workload API endpoints stable and independently TLS-pinned. Each singleton endpoint is that workload's only control plane reachable on TCP 6443. This demonstration makes no HA or endpoint failover claim. Use direct routes for operator SSH, host-to-management HTTPS and each workload’s control-plane, kubelet and CNI traffic. Verify IPv4 pod and Service CIDRs are separate from one another and from the management, host and endpoint networks. Keep DNS, NTP, and the locked package and registry sources reachable. Verify the pinned Cilium profile before any enrollment. A dedicated gateway, VPN or HAProxy is unnecessary for this existing-management profile.
-
-The shared management administrator must establish CAPI v1.14.4 with topology enabled, the reviewed BYOH controller `a2e4289813cf`, cert-manager, manual CSR mode, global BYOH RBAC hardening and the existing Guard with an empty registry. Use the previously verified installable manifests, unchanged agent and installer locks, and strict kubeconfig verification. Keep the extension pin unchanged and deploy it only if a later upgrade is separately authorized. Management installation on a directly reachable Kind host is an administrator step in the current Day-0 existing-management workflow. See [Day-0 deployment prerequisites](day0-deployment.md).
+The existing management TLS pin and API readiness passed. CAPI and KCP are v1.14.4 with ClusterTopology enabled. Manual BYOH CSR mode and the approved Guard image are present. The controller does not match the reviewed WP9 pin and the lifecycle coordination namespace is absent. The Guard registry is empty and the existing workload is unprotected. Reuse the qualified controller manifest and verified agent bundle. Updating the controller in place requires a separate administrator decision and verification of existing workload and enrollment compatibility. Keep the old 1+1 running until the operator explicitly authorizes its controlled reset and retirement or a reviewed identity-preserving adoption path exists. The five-host lab cannot provide four fresh workload hosts while that pair remains allocated.
 
 ## Operator command sequence
 
@@ -39,16 +32,32 @@ OK_LAB_HOME="$workspace" DAY0_CONFIG="$workspace/day0.yaml" \
 (cd "$DEMO/b" && make provision-plan)
 ```
 
-**After approval and a reviewed end-to-end fencing path**, bootstrap both scopes and preflight the authoritative reservation set before starting enrollment. `reservation-plan` is read-only and reports `absent` or `bound` for the expected keys. Treat `absent` as a stop. A gated workflow must create those bindings before enrollment. An operator must not create records directly to satisfy the check.
+**After separate approval for reusing the claimed physical pair** and after checking the exact existing generation and retained evidence, the reviewed legacy workspace exposes this teardown sequence. Its destructive actions are outside the current approval. Do not run these commands against the new workspaces.
+
+```bash
+cd "$HOME/.ok-scaleway-lab/wp8-live-1plus1"
+make native-reset
+make hard-reset
+make verify-clean
+make retire-enrollments
+```
+
+Stop if the deployment uses a different revision or if retirement or data-recovery prerequisites are unresolved. Do not remove old ByoHosts or bootstrap artifacts to force the transition.
+
+**After approval and a reviewed end-to-end fencing path**, bootstrap both scopes and acquire the authoritative reservations before enrollment. In the management coordination namespace `okx-lifecycle-system`, the administrator must protect the immutable `reservation-authority` ConfigMap containing the approved `managementUID` and `authoritySHA256`. The management administrator also establishes the `lifecycle-operation` ConfigMap bound to the same management UID, starting with epoch `0` and phase `idle` for a new management record. Only scoped trusted coordinator writers may patch the existing slot or create reservations. The slot is retained across runs. Its UID and epoch must survive recommissioning, with explicit recovery after a management restore. Never recreate the slot or replace the catalog to unlock an unresolved operation. Prevent deletion and renaming of reserved keys during this phase. Create-only delayed requests are fenced by the continued presence of the exact immutable records. Reservation release and transfer need separate qualification.
 
 ```bash
 AUTHORITY="$DEMO/authority.json"
 # Set AUTHORITY_SHA256 from the independent administrator approval.
 (cd "$DEMO/a" && make bootstrap)
 (cd "$DEMO/b" && make bootstrap)
+(cd "$DEMO/a" && make reserve RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256")
+(cd "$DEMO/b" && make reserve RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256")
 (cd "$DEMO/a" && make reservation-plan RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256")
 (cd "$DEMO/b" && make reservation-plan RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256")
 ```
+
+Require every asset and listener binding to read back as `bound`. Resume an interrupted reservation only in the same workspace and against the original authority and scope. No expiry takeover or manual checkpoint removal. This candidate implements coordination for reservation acquisition only. A complete reservation set does not authorize either workload operation by itself.
 
 The intended workflow is below. The current draft does not grant permission to execute it. In particular `make register-guard` verifies an existing exact registration and blocks a new write. The workflow must validate the original checkpoint and resume interrupted registration without changing sibling entries before this block is executable.
 

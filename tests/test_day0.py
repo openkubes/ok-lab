@@ -624,6 +624,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
             ("protect", [], ["protect", ""], ["", "", ""]),
             ("register-guard", [], ["register-guard", ""], ["", "", ""]),
             ("reservation-plan", [], ["reservation-plan", ""], ["", "", ""]),
+            ("reserve", [], ["reserve", ""], ["", "", ""]),
             ("scale", [], ["scale", ""], ["", "", ""]),
             ("native-reset", [], ["native-reset", ""], ["", "", ""]),
             ("hard-reset", [], ["hard-reset", ""], ["", "", ""]),
@@ -1755,9 +1756,10 @@ day0_scope -
 
     def test_reservation_plan_binds_all_enrollment_hosts_and_listener(self):
         flow = object.__new__(d.Deployment)
-        flow.lab, flow.pool = "example-ha", "example-pool"
+        flow.lab, flow.pool, flow.k = "example-ha", "example-pool", ("fixture-kubectl",)
         examples = ROOT / "docs/examples"
         flow.inventory, flow.known = examples / "day0-inventory.yaml", self.path / "known_hosts"
+        flow.directory = self.path
         enrolled = flow.eligible(flow.inventory)
         scope = {"hosts": enrolled, "namespaceUID": "fixture-ns", "managementUID": "fixture-mgmt"}
         flow.checked_scope = Mock(return_value=scope)
@@ -1780,23 +1782,94 @@ day0_scope -
             self.assertEqual(plan["namespaceUID"], "fixture-ns")
             self.assertEqual(plan["endpoint"], "endpoint-" + d.digest(b"fixture/listener"))
             self.assertEqual(set(plan["observedReservations"].values()), {"absent"})
+            with self.assertRaisesRegex(d.Stop, "establish the immutable reservation authority"):
+                flow.reservation_plan(flow.lab, acquire=True)
+            self.run.assert_not_called()
+            self.confirm.assert_not_called()
             reservation = plan["endpoint"]
-            record = {"metadata": {"name": reservation, "namespace": "okx-lifecycle-system", "uid": "record-uid"},
-                      "data": {"namespaceUID": "fixture-ns", "authoritySHA256": env["OKX_RESERVATION_AUTHORITY_SHA256"]}}
-            flow.get.side_effect = lambda name, *args, **kwargs: record if name == f"configmap/{reservation}" else None
+            owner = {"namespaceUID": "fixture-ns", "authoritySHA256": env["OKX_RESERVATION_AUTHORITY_SHA256"],
+                     "authorityUID": "authority-uid", "managementUID": "fixture-mgmt"}
+            catalog = {"metadata": {"name": "reservation-authority", "namespace": "okx-lifecycle-system",
+                                    "uid": "authority-uid"}, "immutable": True,
+                       "data": {key: owner[key] for key in ("authoritySHA256", "managementUID")}}
+            idle = {"managementUID": "fixture-mgmt", "epoch": "0", "phase": "idle"}
+            slot_name = "configmap/lifecycle-operation"
+            slot = {"metadata": {"name": "lifecycle-operation", "namespace": "okx-lifecycle-system",
+                                 "uid": "slot-uid", "resourceVersion": "1"}, "data": idle}
+            objects = {"configmap/reservation-authority": catalog, slot_name: {**slot, "data": {**idle, "phase": "active"}}}
+            flow.get.side_effect = lambda name, *args, **kwargs: ({"items": []} if "," in name else objects.get(name))
+            with self.assertRaisesRegex(d.Stop, "another lifecycle operation holds the slot"):
+                flow.reservation_plan(flow.lab, acquire=True)
+            self.run.assert_not_called()
+            self.confirm.assert_not_called()
+            objects[slot_name] = slot
+            creates = []
+            interrupt = True
+            def write_api(*args, **kwargs):
+                if "patch" in args:
+                    patch = json.loads(args[-1])
+                    current = objects[slot_name]
+                    self.assertEqual(patch[:2], [{"op": "test", "path": f"/metadata/{key}",
+                                                  "value": current["metadata"][key]}
+                                                 for key in ("uid", "resourceVersion")])
+                    next_rv = str(int(current["metadata"]["resourceVersion"]) + 1)
+                    objects[slot_name] = {"metadata": {**current["metadata"], "resourceVersion": next_rv},
+                                          "data": patch[2]["value"]}
+                    if patch[2]["value"]["phase"] == "idle":
+                        raise KeyboardInterrupt  # closure landed, local completion was not written
+                    return
+                body = json.loads(kwargs["input"])
+                self.assertEqual(args[-3:], ("create", "-f", "-"))
+                self.assertEqual(body["data"], owner)
+                self.assertIs(body["immutable"], True)
+                self.assertEqual(objects[slot_name]["data"]["phase"], "active")
+                name = "configmap/" + body["metadata"]["name"]
+                if len(creates) == 1 and interrupt:
+                    raise subprocess.CalledProcessError(1, args)  # second operation did not commit
+                self.assertNotIn(name, creates)
+                creates.append(name)
+                body["metadata"]["uid"] = "reservation-uid"
+                objects[name] = body
+                if len(creates) == 1:
+                    raise subprocess.CalledProcessError(1, args)  # committed before losing the response
+            self.run.side_effect = write_api
+            with self.assertRaisesRegex(d.Stop, "creation is unconfirmed"):
+                flow.reservation_plan(flow.lab, acquire=True)
+            held = objects[slot_name]["data"]
+            self.assertEqual((held["phase"], held["epoch"]), ("active", "1"))
+            self.assertEqual(d.read_record(self.path / "reservation-operation.json")["active"], held)
+            interrupt = False
+            with self.assertRaises(KeyboardInterrupt):
+                flow.reservation_plan(flow.lab, acquire=True)
+            self.assertEqual(d.read_record(self.path / "reservation-operation.json")["phase"], "closing")
+            closure_attempts = self.run.call_count
             with patch("builtins.print") as output:
-                flow.reservation_plan(flow.lab)
-            self.assertEqual(json.loads(output.call_args.args[0])["observedReservations"][reservation], "bound")
-            record["data"]["namespaceUID"] = "foreign"
+                flow.reservation_plan(flow.lab, acquire=True)
+            self.assertEqual(self.run.call_count, closure_attempts)
+            self.assertEqual(set(json.loads(output.call_args.args[0])["observedReservations"].values()), {"bound"})
+            self.assertEqual(len(creates), len(enrolled) + 1)
+            self.assertEqual(objects[slot_name]["data"], {**idle, "epoch": "1"})
+            self.assertEqual(d.read_record(self.path / "reservation-operation.json")["phase"], "done")
+            self.confirm.assert_called_once()
+            self.run.reset_mock()
+            self.confirm.reset_mock()
+            with patch("builtins.print"):
+                flow.reservation_plan(flow.lab, acquire=True)
+            self.run.assert_not_called()
+            self.confirm.assert_not_called()
+            objects[f"configmap/{reservation}"]["data"] = {**owner, "namespaceUID": "foreign"}
             with self.assertRaisesRegex(d.Stop, "different owner or authority"):
-                flow.reservation_plan(flow.lab)
+                flow.reservation_plan(flow.lab, acquire=True)
+            self.run.assert_not_called()
+            self.confirm.assert_not_called()
             flow.get.side_effect = None
             write({**authority, "listeners": {}})
             with self.assertRaisesRegex(d.Stop, "digest differs"):
                 flow.reservation_plan(flow.lab)
         duplicate = {**authority, "listeners": {**authority["listeners"],
                      "fixture/other": [{"host": "192.0.2.10", "port": 6443}]}}
-        with patch.dict(os.environ, {**env, "OKX_RESERVATION_AUTHORITY_SHA256": write(duplicate)}):
+        with patch.dict(os.environ, {**env, "OKX_RESERVATION_AUTHORITY_SHA256": write(duplicate)}), patch.object(
+                d.enroll, "pinned_fingerprint", side_effect=lambda ip, _: pins[ip]):
             with self.assertRaisesRegex(ValueError, "ambiguous listener"):
                 flow.reservation_plan(flow.lab)
         with patch.dict(os.environ, {**env, "OKX_RESERVATION_AUTHORITY_SHA256": write(authority)}), patch.object(

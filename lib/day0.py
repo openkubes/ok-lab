@@ -702,7 +702,23 @@ class Deployment:
 
         return body
 
-    def reservation_plan(self, lab):
+    def reservation_slot(self, namespace, slot, before, after):
+        """Change only the operation record and accept exact readback on response loss."""
+        meta = before["metadata"]
+        patch = [{"op": "test", "path": f"/metadata/{key}", "value": meta[key]}
+                 for key in ("uid", "resourceVersion")]
+        patch.append({"op": "replace", "path": "/data", "value": after})
+        try:
+            run(*self.k, "-n", namespace, "patch", slot, "--type=json", "-p", json.dumps(patch), capture=True)
+        except subprocess.CalledProcessError:
+            pass
+        live = self.get(slot, "-n", namespace)
+        if (live["metadata"].get("uid") != meta["uid"] or live["metadata"].get("deletionTimestamp")
+                or live["data"] != after):
+            raise Stop("lifecycle slot write is unresolved; preserve the reservation checkpoint")
+        return live
+
+    def reservation_plan(self, lab, *, acquire=False):
         if lab != self.lab:
             raise Stop("reservation plan differs from the Day-0 workspace")
         source = os.environ.get("OKX_RESERVATION_AUTHORITY", "")
@@ -731,23 +747,125 @@ class Deployment:
         # Enroll reserves the entire eligible fleet. Provision can pick a
         # smaller cohort from it, but cannot enroll an unreserved asset.
         plan["hosts"] = scope["hosts"]
-        hosts, endpoint = reservation_keys(plan, authority, lambda host: enroll.pinned_fingerprint(host, self.known))
-        status = {}
-        for name in sorted([*hosts.values(), endpoint]):
-            record = self.get(f"configmap/{name}", "-n", "okx-lifecycle-system", missing=True)
+        pins = {host["address"]: enroll.pinned_fingerprint(host["address"], self.known) for host in eligible.values()}
+        hosts, endpoint = reservation_keys(plan, authority, pins.__getitem__)
+        namespace = "okx-lifecycle-system"
+        catalog = self.get("configmap/reservation-authority", "-n", namespace, missing=True)
+        if catalog is None:
+            if acquire:
+                raise Stop("management administrator must establish the immutable reservation authority")
+            owner = None
+        else:
+            meta = catalog["metadata"]
+            if ((meta["namespace"], meta["name"]) != (namespace, "reservation-authority")
+                    or not meta.get("uid") or meta.get("deletionTimestamp") or catalog.get("immutable") is not True
+                    or catalog.get("data") != {"authoritySHA256": expected, "managementUID": scope["managementUID"]}):
+                raise Stop("live reservation authority differs from the approved management and catalog")
+            owner = {"namespaceUID": scope["namespaceUID"], "authoritySHA256": expected,
+                     "authorityUID": meta["uid"], "managementUID": scope["managementUID"]}
+
+        def observe(name):
+            record = self.get(f"configmap/{name}", "-n", namespace, missing=True)
             if record is None:
-                status[name] = "absent"
-                continue
+                return "absent"
             meta, data = record["metadata"], record["data"]
-            if ((meta["namespace"], meta["name"]) != ("okx-lifecycle-system", name)
-                    or not meta.get("uid") or meta.get("deletionTimestamp")
-                    or data.get("namespaceUID") != scope["namespaceUID"]
-                    or data.get("authoritySHA256") != expected):
+            if (owner is None or (meta["namespace"], meta["name"]) != (namespace, name)
+                    or not meta.get("uid") or meta.get("deletionTimestamp") or data != owner
+                    or record.get("immutable") is not True):
                 raise Stop(f"reservation {name} has a different owner or authority; reconcile before proceeding")
-            status[name] = "bound"
-        if (self.checked_scope(allow_protected=True) != scope or doc(self.inventory, "inventory") != inventory
-                or doc(cluster_path, "Cluster") != cluster):
-            raise Stop("reservation scope changed during verification")
+            return "bound"
+
+        def recheck():
+            if (self.checked_scope(allow_protected=True) != scope or doc(self.inventory, "inventory") != inventory
+                    or doc(cluster_path, "Cluster") != cluster
+                    or self.get("configmap/reservation-authority", "-n", namespace, missing=True) != catalog
+                    or any(enroll.pinned_fingerprint(host, self.known) != pin for host, pin in pins.items())):
+                raise Stop("reservation scope changed during verification")
+
+        status = {name: observe(name) for name in sorted([*hosts.values(), endpoint])}
+        recheck()
+        journal = self.directory / "reservation-operation.json"
+        saved = read_record(journal) if acquire else None
+        if acquire and ("absent" in status.values() or saved and saved["phase"] != "done"):
+            def check_empty():
+                if self.get(f"{BYOHOST},{BKC},clusters.cluster.x-k8s.io", "-n", lab)["items"]:
+                    raise Stop("new reservations require a namespace without enrollment or workload objects")
+
+            def persist():
+                save_record(journal, saved)
+                fd = os.open(journal.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+
+            slot = "configmap/lifecycle-operation"
+            live = self.get(slot, "-n", namespace)
+            m = live["metadata"]
+            data = live["data"]
+            if ((m["namespace"], m["name"]) != (namespace, "lifecycle-operation")
+                    or not m.get("uid") or m.get("deletionTimestamp") or live.get("immutable")
+                    or data.get("managementUID") != scope["managementUID"]
+                    or not re.fullmatch(r"0|[1-9][0-9]{0,15}", data.get("epoch", ""))):
+                raise Stop("invalid management-wide lifecycle slot")
+            plan = plan_digest({"owner": owner, "keys": sorted(status), "intent": cluster})
+            if not saved:
+                check_empty()
+                if data != {"managementUID": scope["managementUID"], "epoch": data["epoch"], "phase": "idle"}:
+                    raise Stop("another lifecycle operation holds the slot; resolve it explicitly")
+                confirm(f"Reserve {len(hosts)} physical assets and one API listener for {lab} under the verified authority.")
+                recheck()
+                next_epoch = str(int(data["epoch"]) + 1)
+                if len(next_epoch) > 16:
+                    raise Stop("lifecycle epoch cannot advance; administrator reconciliation required")
+                active = {**data, "epoch": next_epoch, "phase": "active",
+                          "runID": uuid.uuid4().hex, "planSHA256": plan, "operation": "reserve"}
+                saved = {"phase": "acquiring", "plan": plan, "before": live, "active": active}
+                persist()
+            if (saved["plan"] != plan or saved["before"]["metadata"]["uid"] != m["uid"]
+                    or saved["phase"] not in ("acquiring", "closing")):
+                raise Stop("reservation differs from the original durable operation; reconcile it explicitly")
+            active = saved["active"]
+            idle = {"managementUID": scope["managementUID"], "epoch": active["epoch"], "phase": "idle"}
+            if saved["phase"] == "acquiring":
+                check_empty()
+                recheck()
+                if data != active:
+                    original = saved["before"]
+                    if data != original["data"] or m["resourceVersion"] != original["metadata"]["resourceVersion"]:
+                        raise Stop("original lifecycle slot claim is not reconciled; do not take over")
+                    live = self.reservation_slot(namespace, slot, original, active)
+                for name in status:
+                    if self.get(slot, "-n", namespace) != live:
+                        raise Stop("lifecycle authority changed; reservation operation is unresolved")
+                    check_empty()
+                    recheck()
+                    if observe(name) == "absent":
+                        body = {"apiVersion": "v1", "kind": "ConfigMap", "immutable": True, "data": owner,
+                                "metadata": {"name": name, "namespace": namespace}}
+                        try:
+                            run(*self.k, "create", "-f", "-", input=json.dumps(body), capture=True)
+                        except subprocess.CalledProcessError:
+                            if observe(name) != "bound":
+                                raise Stop("reservation creation is unconfirmed; retry the same verified scope")
+                    if observe(name) != "bound":
+                        raise Stop("reservation readback failed; retry the same verified scope")
+                saved.update(phase="closing", closeFrom=live)
+                persist()
+            status = {name: observe(name) for name in status}
+            if set(status.values()) != {"bound"}:
+                raise Stop("reservation batch is incomplete; retry the same verified scope")
+            check_empty()
+            recheck()
+            current = self.get(slot, "-n", namespace)
+            if current != saved["closeFrom"]:
+                if (current["metadata"].get("uid") != m["uid"] or current["metadata"].get("deletionTimestamp")
+                        or current["data"] != idle):
+                    raise Stop("reservation closure is unresolved; preserve the checkpoint")
+            else:
+                self.reservation_slot(namespace, slot, current, idle)
+            saved["phase"] = "done"
+            persist()
         print(json.dumps({"managementUID": scope["managementUID"], "namespaceUID": scope["namespaceUID"],
                           "authoritySHA256": expected, "assets": hosts, "endpoint": endpoint,
                           "observedReservations": status}, sort_keys=True))
@@ -1593,7 +1711,7 @@ def main():
             if not os.environ.get(name):
                 raise Stop(f"set {name.removeprefix('OKC_')}")
         operation = sys.argv[1]
-        if operation in ("provision", "provision-plan", "reservation-plan", "scale", "handoff-check") and not os.environ.get("OKC_CLUSTER"):
+        if operation in ("provision", "provision-plan", "reservation-plan", "reserve", "scale", "handoff-check") and not os.environ.get("OKC_CLUSTER"):
             raise Stop("set CLUSTER or provide cluster.yaml in the Day-0 workspace")
         selected_config = Path(os.environ["OKC_DAY0_CONFIG"])
         if (Path.cwd() == home.resolve() and config.exists() and selected_config.resolve() != config.resolve()
@@ -1660,8 +1778,8 @@ def main():
                     elif action == "run" and mode not in ("", "manual"):
                         raise Stop("APPROVAL_MODE must be manual or automatic")
                     deployment.lifecycle(action, resolved_lab(lab, deployment.lab), upgrade=True)
-                elif operation == "reservation-plan":
-                    deployment.reservation_plan(resolved_lab(sys.argv[2], deployment.lab))
+                elif operation in ("reservation-plan", "reserve"):
+                    deployment.reservation_plan(resolved_lab(sys.argv[2], deployment.lab), acquire=operation == "reserve")
                 elif operation == "register-guard":
                     deployment.register_guard(resolved_lab(sys.argv[2], deployment.lab))
                 elif operation == "install-reset-guard":
