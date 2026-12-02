@@ -1011,6 +1011,8 @@ class Deployment:
         plan = protected_scale_plan(doc(os.environ["OKC_CLUSTER"], "Cluster"),
                                     doc(os.environ["OKX_SCALE_CLUSTER"], "scaled Cluster"),
                                     doc(self.inventory, "inventory"), authority, addition, read_documents(PROFILE))
+        if execute:
+            self.protected_scale_worker(plan, addition, scope)
         sysname = "okx-lifecycle-system"
         if plan["endpointReservation"] not in reserved:
             raise Stop("workload endpoint differs from the original reservation")
@@ -1099,7 +1101,7 @@ class Deployment:
                 raise Stop("protected scale requires a healthy original workload") from None
         self.protected_scale_siblings(registry, lab, self.hosts)
         self.grant("verify-secret-denials", hosts=self.hosts)
-        print("PROTECTED SCALE CLOSURE PREFLIGHT PASS: pinned Guard, reservation, original workloads and token revocation access")
+        print("PROTECTED SCALE CLOSURE PREFLIGHT PASS: pinned Guard and worker SSH identity, reservation, original workloads and token revocation access")
 
     def protected_scale_enrollment_scope(self):
         record = read_record(self.directory / "protected-scale.json")
@@ -1116,18 +1118,22 @@ class Deployment:
         if (not addition or plan_digest(addition) != record["additionSHA256"]
                 or record["additionSHA256"] != os.environ["OKX_SCALE_ADDITION_SHA256"]):
             raise Stop("protected worker input changed")
-        [worker] = host_inventory({plan["host"]: addition["inventory"]}, self.pool).values()
-        if (plan["host"] in scope["hosts"] or worker["roles"] != ["worker"] or not worker["eligible"]
-                or worker["machineID"] != plan["assetBinding"]["machineID"]):
-            raise Stop("protected worker identity differs from the original reserved asset")
-        if enroll.pinned_fingerprint(worker["address"], self.known) != plan["assetBinding"]["sshFingerprint"]:
-            raise Stop("protected worker SSH identity differs from its reserved asset")
+        worker = self.protected_scale_worker(plan, addition, scope)
         self.protected_scale_reservation(plan)
         cluster = self.get(f"clusters.cluster.x-k8s.io/{self.lab}", "-n", self.lab)
         if (cluster["metadata"]["uid"] != plan["clusterUID"] or cluster["metadata"].get("deletionTimestamp")
                 or cluster["metadata"].get("labels", {}).get("ok-lab.kubernauts.io/provision-run") != plan["placementGeneration"]):
             raise Stop("protected worker enrollment Cluster changed")
         return {**scope, "hosts": {plan["host"]: worker}}
+
+    def protected_scale_worker(self, plan, addition, scope):
+        [worker] = host_inventory({plan["host"]: addition["inventory"]}, self.pool).values()
+        if (plan["host"] in scope["hosts"] or worker["roles"] != ["worker"] or not worker["eligible"]
+                or worker["machineID"] != plan["assetBinding"]["machineID"]):
+            raise Stop("protected worker identity differs from the original reserved asset")
+        if enroll.pinned_fingerprint(worker["address"], self.known) != plan["assetBinding"]["sshFingerprint"]:
+            raise Stop("protected worker SSH identity differs from its reserved asset")
+        return worker
 
     def protected_scale_slot(self, expected):
         slot = self.get("configmap/lifecycle-operation", "-n", "okx-lifecycle-system")

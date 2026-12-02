@@ -40,6 +40,44 @@ class ProtectedScale(unittest.TestCase):
                             grants.secret_denials("bound", "source", ["worker"], target_ns="sibling")
                     metadata.assert_called_once_with("bound", "sibling")
 
+    def test_closure_preflight_and_scale_reject_untrusted_worker_before_slot(self):
+        plan = {"host": "spare", "assetBinding": {"machineID": "machine", "sshFingerprint": "sealed"}}
+        addition = {"inventory": {}}
+        worker = {"roles": ["worker"], "eligible": True, "machineID": "machine", "address": "192.0.2.10"}
+        with tempfile.TemporaryDirectory() as work:
+            for operation in (Deployment.protected_scale_closure_preflight, Deployment.protected_scale):
+                for observed in (None, "foreign", "sealed"):
+                    with self.subTest(operation=operation.__name__, observed=observed):
+                        d = Deployment.__new__(Deployment)
+                        d.directory, d.lab, d.inventory, d.pool = Path(work), "fixture", "inventory", "pool"
+                        d.known = "scope-known-hosts"
+                        d.checked_scope = lambda **kwargs: {"hosts": {}}
+                        d.verify_placement_provider = lambda scope: None
+                        d.reservation_authority = lambda: ({}, "catalog")
+                        d.reservation_plan = lambda *a, **k: (None, {})
+                        with patch.dict(os.environ, {"OKX_SCALE_ADDITION": "addition",
+                                                      "OKX_SCALE_ADDITION_SHA256": plan_digest(addition),
+                                                      "OKX_SCALE_CLUSTER": "intent", "OKC_CLUSTER": "baseline"}), \
+                             patch("day0.doc"), patch("day0.read_documents"), \
+                             patch("day0.read_record", side_effect=lambda path: addition if path == Path("addition") else None), \
+                             patch("day0.protected_scale_plan", return_value={**plan, "endpointReservation": "later-read"}), \
+                             patch("day0.host_inventory", return_value={"spare": worker}), \
+                             patch("day0.confirm") as confirm, \
+                             patch.object(d, "reservation_slot") as slot, \
+                             patch("day0.enroll.pinned_fingerprint") as fingerprint:
+                            if observed is None:
+                                fingerprint.side_effect = Day0Stop("no single pinned ED25519")
+                                message = "no single pinned ED25519"
+                            else:
+                                fingerprint.return_value = observed
+                                message = "SSH identity differs" if observed != "sealed" else "endpoint differs"
+                            with self.assertRaisesRegex(Day0Stop, message):
+                                operation(d, d.lab)
+                            fingerprint.assert_called_once_with(worker["address"], d.known)
+                            confirm.assert_not_called()
+                            slot.assert_not_called()
+                        self.assertFalse((Path(work) / "protected-scale.json").exists())
+
     def test_completed_provision_manifest_includes_and_verifies_outcome(self):
         self.addCleanup(os.umask, os.umask(0o077))
         for fault in ("none", "missing", "altered", "foreign", "unlisted"):
