@@ -1919,6 +1919,52 @@ day0_scope -
         flow.bundle.assert_not_called()
         self.run.assert_not_called()
 
+    def test_guard_registration_waits_for_exact_serving_endpoints(self):
+        flow = object.__new__(d.Deployment)
+        system = "okx-inplace-system"
+        service = "no-replacement-guard-webhook-service"
+        image = "sha256:" + "1" * 64
+        lock = self.path / "guard.lock"
+        lock.write_text(f"image example/guard:test ignored {image} ignored ignored\n")
+        flow.lockfile = Mock(return_value=lock)
+        labels = {"app": "guard"}
+        repo = "example/guard@" + image
+        deployment = {"metadata": {"generation": 2},
+                      "spec": {"replicas": 1, "selector": {"matchLabels": labels}, "template": {"spec": {
+                          "containers": [{"image": repo}], "volumes": [
+                              {"name": "registry", "configMap": {"name": "registry"}}]}}},
+                      "status": {"observedGeneration": 2, **{k: 1 for k in (
+                          "replicas", "updatedReplicas", "readyReplicas", "availableReplicas")}}}
+        webhook = {"metadata": {}, "webhooks": [
+            {"name": f"v{kind}.no-replacement.openkubes.org", "failurePolicy": "Fail",
+             "clientConfig": {"caBundle": "injected", "service": {"name": service, "namespace": system}}}
+            for kind in ("machine", "machineset", "byomachine", "grantconfigmap", "intent", "namespace")]}
+        pods = {"items": [{"metadata": {"name": "guard", "uid": "pod-uid"},
+                            "status": {"containerStatuses": [{"ready": True, "imageID": repo}]}}]}
+        owner = {"uid": "service-uid", "name": service, "apiVersion": "v1", "kind": "Service", "controller": True}
+        endpoint = {"targetRef": {"kind": "Pod", "namespace": system, "name": "guard", "uid": "pod-uid"},
+                    "conditions": {"ready": True, "serving": True, "terminating": False}}
+        endpoints = {"items": [{"metadata": {"ownerReferences": [owner]},
+                               "ports": [{"port": 9443, "protocol": "TCP"}], "endpoints": [endpoint]}]}
+        objects = {"deployment/no-replacement-guard": deployment,
+                   "validatingwebhookconfiguration/okx-no-replacement-guard": webhook,
+                   "pods": pods, "endpointslices.discovery.k8s.io": endpoints,
+                   f"service/{service}": {"metadata": {"uid": "service-uid"},
+                                          "spec": {"selector": labels, "ports": [
+                                              {"port": 443, "targetPort": 9443, "protocol": "TCP"}]}},
+                   "configmap/registry": {"metadata": {}, "data": {"registry.json": '{"registrations":[]}'}}}
+        flow.get = Mock(side_effect=lambda resource, *unused, **kwargs: objects[resource])
+        self.assertEqual(flow.guard_ready(verify_serving=True), objects["configmap/registry"])
+        endpoint["targetRef"]["uid"] = "stale-pod"
+        with self.assertRaisesRegex(d.Stop, "unverified or terminating"):
+            flow.guard_ready(verify_serving=True)
+        endpoint["conditions"] = {"ready": False, "serving": False}
+        with self.assertRaisesRegex(d.Stop, "do not cover"):
+            flow.guard_ready(verify_serving=True)
+        owner["uid"] = "old-service"
+        with self.assertRaisesRegex(d.Stop, "outside the verified Service"):
+            flow.guard_ready(verify_serving=True)
+
     def test_guard_registration_preflights_or_verifies_without_mutation(self):
         flow = object.__new__(d.Deployment)
         flow.lab, flow.work, flow.directory = LAB, self.path, self.path
@@ -1928,7 +1974,8 @@ day0_scope -
         d.save_record(state, {"phase": "done", "clusterUID": uid})
         current = {"metadata": {"name": LAB, "namespace": LAB, "uid": uid},
                    "spec": {"topology": {"classRef": {"name": "fixture"}}}}
-        flow.get = Mock(return_value=current)
+        flow.get = Mock(side_effect=lambda resource, *unused: (
+            {"metadata": {"uid": "namespace"}} if resource.startswith("namespace/") else current))
         flow.checked_scope = Mock(return_value={"managementUID": "fixture", "namespaceUID": "namespace"})
         sibling = {"namespace": "sibling", "clusterName": "sibling",
                    "clusterUID": "00000000-0000-4000-8000-000000000002"}
@@ -1941,14 +1988,14 @@ day0_scope -
         flow.guard_ready.return_value = (deployment, registered)
         flow.register_guard(LAB)
         flow.guard_ready.return_value = (deployment, existing)
-        with self.assertRaisesRegex(d.Stop, "preserves 1 existing registrations"):
+        with self.assertRaisesRegex(d.Stop, "Guard rollout must retain"):
             flow.register_guard(LAB)
         journal = self.path / "guard-registration-plan.json"
         original = journal.read_bytes()
         plan = d.read_record(journal)
         self.assertEqual(plan["desiredRegistry"]["registrations"], [sibling, target])
         self.assertEqual(plan["deployment"], deployment["metadata"])
-        with self.assertRaisesRegex(d.Stop, "preserves 1 existing registrations"):
+        with self.assertRaisesRegex(d.Stop, "Guard rollout must retain"):
             flow.register_guard(LAB)
         flow.guard_ready.return_value = (deployment, registered)
         with self.assertRaisesRegex(d.Stop, "differs from the original preparation"):
@@ -1986,8 +2033,9 @@ day0_scope -
                             "resourceVersion": "8"},
                "spec": {"template": {"spec": {"volumes": [{"name": "registry", "configMap": {"name": old_name}}]}}}}
         flow.guard_ready = Mock(return_value=(dep, old))
-        flow.get = Mock(return_value=cluster)
-        with self.assertRaisesRegex(d.Stop, "preserves 1 existing registrations"):
+        flow.get = Mock(side_effect=lambda resource, *unused: (
+            {"metadata": {"uid": scope["namespaceUID"]}} if resource.startswith("namespace/") else cluster))
+        with self.assertRaisesRegex(d.Stop, "Guard rollout must retain"):
             flow.register_guard(LAB)
         path = self.path / "guard-registration-plan.json"
         frozen = d.read_record(path)
@@ -2046,6 +2094,176 @@ day0_scope -
             flow.register_guard(LAB)
         self.assertEqual(path.read_bytes(), original)
         self.run.assert_not_called()
+
+    def test_guard_registration_submission_and_bounded_recovery(self):
+        for fault in ("none", "claim-response", "stage-response", "patch-response", "delayed-patch",
+                      "interrupted-rollout", "closure-response", "declined", "slot-occupied",
+                      "stage-replaced", "scope-drift", "sibling-drift"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory(dir=self.path) as directory:
+                self.confirm.reset_mock(side_effect=True)
+                self.run.reset_mock(side_effect=True)
+                flow = object.__new__(d.Deployment)
+                flow.lab, flow.work, flow.directory, flow.k = LAB, Path(directory), Path(directory), ("kubectl",)
+                uid, sibling_uid = ("00000000-0000-4000-8000-000000000001",
+                                    "00000000-0000-4000-8000-000000000002")
+                state = flow.work / "host-reuse/topology-state.json"
+                state.parent.mkdir()
+                d.save_record(state, {"phase": "done", "clusterUID": uid})
+                sibling = {"namespace": "sibling", "clusterName": "sibling", "clusterUID": sibling_uid}
+                target = {"namespace": LAB, "clusterName": LAB, "clusterUID": uid}
+                old_name, new_name = "okx-no-replacement-registry-old", "okx-no-replacement-registry-next"
+                system = "okx-inplace-system"
+
+                def metadata(name, namespace, object_uid):
+                    return {"name": name, "namespace": namespace, "uid": object_uid, "resourceVersion": "1"}
+
+                def payload(registrations):
+                    return {"registry.json": json.dumps({"registrations": registrations})}
+
+                scope = {"managementUID": "management", "namespaceUID": "namespace"}
+                flow.checked_scope = Mock(return_value=scope)
+                flow.lockfile = Mock(side_effect=lambda name: name)
+                guard = {"metadata": metadata("no-replacement-guard", system, "guard"),
+                         "spec": {"replicas": 1, "strategy": {"type": "RollingUpdate",
+                                                              "rollingUpdate": {"maxUnavailable": 0}},
+                                  "template": {"spec": {"volumes": [
+                                      {"name": "registry", "configMap": {"name": old_name}}]}}}}
+                objects = {
+                    "configmap/lifecycle-operation": {
+                        "metadata": metadata("lifecycle-operation", "okx-lifecycle-system", "slot"),
+                        "data": {"managementUID": "management", "phase": "idle", "epoch": "0"}},
+                    "deployment/no-replacement-guard": guard,
+                    f"configmap/{old_name}": {"metadata": metadata(old_name, system, "old"),
+                                             "immutable": True, "data": payload([sibling])},
+                    f"namespace/{LAB}": {"metadata": metadata(LAB, "", "namespace")},
+                    "namespace/sibling": {"metadata": {**metadata("sibling", "", "sibling-ns"),
+                                                        "labels": {"safety.openkubes.org/in-place-only": "true"}}},
+                    f"clusters.cluster.x-k8s.io/{LAB}": {"metadata": metadata(LAB, LAB, uid),
+                                                        "spec": {"topology": {"replicas": 1}}},
+                    "clusters.cluster.x-k8s.io/sibling": {"metadata": metadata("sibling", "sibling", sibling_uid)},
+                    "machines.cluster.x-k8s.io": {"items": [{"metadata": metadata("sibling-cp", "sibling", "machine")}]},
+                }
+                flow.get = Mock(side_effect=lambda resource, *args, **kwargs: copy.deepcopy(objects.get(resource)))
+
+                def mounted():
+                    return guard["spec"]["template"]["spec"]["volumes"][0]["configMap"]
+
+                rollout = True
+
+                def guard_ready(**unused):
+                    if not rollout:
+                        raise d.Stop("the pinned No-Replacement Guard deployment is not ready")
+                    return copy.deepcopy((guard, objects[f'configmap/{mounted()["name"]}']))
+
+                flow.guard_ready = Mock(side_effect=guard_ready)
+                journal = flow.directory / "guard-registration-plan.json"
+                writes = []
+                dry_runs = []
+                lost = False
+                late = None
+
+                def apply_pointer(patch):
+                    self.assertEqual(patch[0]["value"], guard["metadata"]["uid"])
+                    self.assertEqual(patch[1]["value"], guard["metadata"]["resourceVersion"])
+                    self.assertEqual(patch[2]["value"], mounted()["name"])
+                    mounted()["name"] = patch[3]["value"]
+                    guard["metadata"]["resourceVersion"] = "2"
+
+                def execute(*args, **kwargs):
+                    nonlocal lost, rollout, late
+                    error = subprocess.CalledProcessError(1, args)
+                    if args[0] == "bash":
+                        output = Path(args[-1])
+                        output.mkdir()
+                        (output / "guard-registry.yaml").write_text(json.dumps({
+                            "kind": "ConfigMap", "metadata": {"name": new_name, "namespace": system},
+                            "data": payload([sibling, target])}))
+                    elif "delete" in args:
+                        self.assertIn("--dry-run=server", args)
+                        dry_runs.append(mounted()["name"])
+                        error.stderr = 'admission webhook "vmachine.no-replacement.openkubes.org" denied the request'
+                        raise error
+                    elif "create" in args:
+                        writes.append("create")
+                        body = json.loads(kwargs["input"])
+                        self.assertEqual(d.read_record(journal)["submission"]["phase"], "staging")
+                        objects[f"configmap/{new_name}"] = {**body, "metadata": metadata(new_name, system, "new")}
+                        if fault == "stage-replaced":
+                            objects[f"configmap/{new_name}"]["data"] = payload([target])
+                        if fault == "stage-response":
+                            raise error
+                    elif "patch" in args:
+                        patch = json.loads(args[-1])
+                        if "configmap/lifecycle-operation" in args:
+                            slot = objects["configmap/lifecycle-operation"]
+                            self.assertEqual(patch[0]["value"], slot["metadata"]["uid"])
+                            self.assertEqual(patch[1]["value"], slot["metadata"]["resourceVersion"])
+                            phase = patch[-1]["value"]["phase"]
+                            writes.append(phase)
+                            slot["data"] = patch[-1]["value"]
+                            slot["metadata"]["resourceVersion"] = str(int(slot["metadata"]["resourceVersion"]) + 1)
+                            if ((phase == "active" and fault == "claim-response")
+                                    or (phase == "idle" and fault == "closure-response")) and not lost:
+                                lost = True
+                                raise error
+                        else:
+                            writes.append("switch")
+                            self.assertEqual(d.read_record(journal)["submission"]["phase"], "submitting")
+                            if fault == "delayed-patch":
+                                late = patch
+                                raise error
+                            apply_pointer(patch)
+                            if fault == "sibling-drift":
+                                objects["namespace/sibling"]["metadata"]["labels"].clear()
+                            if fault == "patch-response":
+                                raise error
+                    elif "rollout" in args and fault == "interrupted-rollout":
+                        rollout = False
+                        raise error
+
+                self.run.side_effect = execute
+                if fault == "declined":
+                    self.confirm.side_effect = d.Stop("authorization declined")
+                if fault == "slot-occupied":
+                    objects["configmap/lifecycle-operation"]["data"]["phase"] = "active"
+                if fault == "scope-drift":
+                    self.confirm.side_effect = lambda plan: objects[f"namespace/{LAB}"]["metadata"].update(uid="replacement")
+                if fault in ("declined", "slot-occupied", "stage-replaced", "scope-drift"):
+                    with self.assertRaises(d.Stop):
+                        flow.register_guard(LAB)
+                    self.assertEqual(writes, ["active", "create"] if fault == "stage-replaced" else [])
+                    continue
+                if fault == "sibling-drift":
+                    with self.assertRaisesRegex(d.Stop, "sibling protection changed"):
+                        flow.register_guard(LAB)
+                    self.assertEqual(writes, ["active", "create", "switch"])
+                    self.assertEqual(d.read_record(journal)["submission"]["phase"], "submitting")
+                    continue
+                if fault in ("patch-response", "delayed-patch", "interrupted-rollout"):
+                    with self.assertRaises((d.Stop, subprocess.CalledProcessError)):
+                        flow.register_guard(LAB)
+                    self.assertEqual(writes, ["active", "create", "switch"])
+                    if fault == "delayed-patch":
+                        original = journal.read_bytes()
+                        for _ in range(2):
+                            with self.assertRaisesRegex(d.Stop, "switch is unresolved"):
+                                flow.register_guard(LAB)
+                        self.assertEqual(journal.read_bytes(), original)
+                        self.assertEqual(writes, ["active", "create", "switch"])
+                        apply_pointer(late)
+                    if fault == "interrupted-rollout":
+                        with self.assertRaisesRegex(d.Stop, "deployment is not ready"):
+                            flow.register_guard(LAB)
+                        rollout = True
+                flow.register_guard(LAB)
+                flow.register_guard(LAB)
+                self.assertEqual(writes, ["active", "create", "switch", "idle"])
+                self.assertEqual(d.read_record(journal)["submission"]["phase"], "done")
+                self.assertEqual(mounted()["name"], new_name)
+                self.assertEqual(objects[f"configmap/{new_name}"]["data"], payload([sibling, target]))
+                self.assertIn(old_name, dry_runs)
+                self.assertIn(new_name, dry_runs)
+                self.confirm.assert_called_once()
 
     def test_guard_scope_drift_after_existing_confirmation_prevents_upload(self):
         remote = (d.MGMT / "remote.sh").read_text()

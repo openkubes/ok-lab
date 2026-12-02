@@ -204,6 +204,16 @@ def plan_digest(plan):
     return digest(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode())
 
 
+def guard_pointer_patch(spec, plan, target):
+    volumes = spec["template"]["spec"]["volumes"]
+    [index] = [i for i, volume in enumerate(volumes) if volume["name"] == "registry"]
+    path = f"/spec/template/spec/volumes/{index}/configMap/name"
+    return ([{"op": "test", "path": f"/metadata/{key}", "value": plan["deployment"][key]}
+             for key in ("uid", "resourceVersion")]
+            + [{"op": "test", "path": path, "value": plan["registry"]["name"]},
+               {"op": "replace", "path": path, "value": target}])
+
+
 def guard_switch_readback(plan, deployment, registry, original, lab):
     """Classify a recorded Guard pointer write without replaying or releasing it."""
     intent = plan["switchIntent"]
@@ -224,15 +234,10 @@ def guard_switch_readback(plan, deployment, registry, original, lab):
         raise Stop("original Guard Deployment identity changed")
     spec = deepcopy(deployment["spec"])
     volumes = spec["template"]["spec"]["volumes"]
-    [index] = [i for i, volume in enumerate(volumes) if volume["name"] == "registry"]
-    mount = volumes[index]["configMap"]
+    [mount] = [volume["configMap"] for volume in volumes if volume["name"] == "registry"]
     mounted = mount["name"]
     mount["name"] = old["name"]
-    path = f"/spec/template/spec/volumes/{index}/configMap/name"
-    expected_patch = ([{"op": "test", "path": f"/metadata/{key}", "value": plan["deployment"][key]}
-                       for key in ("uid", "resourceVersion")]
-                      + [{"op": "test", "path": path, "value": old["name"]},
-                         {"op": "replace", "path": path, "value": target["name"]}])
+    expected_patch = guard_pointer_patch(spec, plan, target["name"])
     if intent["patch"] != expected_patch or plan_digest(spec) != plan["deploymentSpecSHA256"]:
         raise Stop("Guard switch differs from the original pointer-only write")
     current = registry["metadata"]
@@ -708,7 +713,7 @@ class Deployment:
         save_record(self.receipt, {"scope": scope, "ready": True})
         print(f"BOOTSTRAP PASS: {self.lab}")
 
-    def guard_ready(self, *, deployment_snapshot=False):
+    def guard_ready(self, *, deployment_snapshot=False, verify_serving=False):
         namespace = "okx-inplace-system"
         deployment = self.get("deployment/no-replacement-guard", "-n", namespace, missing=True)
         webhook = self.get("validatingwebhookconfiguration/okx-no-replacement-guard", missing=True)
@@ -748,6 +753,43 @@ class Deployment:
                 or hook["clientConfig"].get("service", {}).get("name") != "no-replacement-guard-webhook-service"
                 for hook in webhook["webhooks"])):
             raise Stop("the guard must have six fail-closed webhooks with injected CA")
+        if verify_serving:
+            service_name = "no-replacement-guard-webhook-service"
+            slices = self.get("endpointslices.discovery.k8s.io", "-n", namespace, "-l",
+                              f"kubernetes.io/service-name={service_name}")["items"]
+            service = self.get(f"service/{service_name}", "-n", namespace)
+            service_meta, service_spec = service["metadata"], service["spec"]
+            service_uid = service_meta["uid"]
+            if (not service_uid or service_meta.get("deletionTimestamp")
+                    or service_spec.get("selector") != labels or service_spec.get("publishNotReadyAddresses")
+                    or [(p["port"], p.get("targetPort"), p.get("protocol")) for p in service_spec["ports"]]
+                    != [(443, 9443, "TCP")]
+                    or any(hook["clientConfig"]["service"].get("port", 443) != 443 for hook in webhook["webhooks"])):
+                raise Stop("the Guard webhook Service does not match the pinned routing")
+            pod_uids = {(pod["metadata"]["name"], pod["metadata"]["uid"]) for pod in pods}
+            serving = set()
+            for item in slices:
+                meta = item["metadata"]
+                if meta.get("deletionTimestamp") or not any(
+                        owner.get("uid") == service_uid and owner.get("name") == service_name
+                        and owner.get("apiVersion") == "v1" and owner.get("kind") == "Service"
+                        and owner.get("controller") is True for owner in meta.get("ownerReferences", [])):
+                    raise Stop("Guard webhook EndpointSlice is outside the verified Service")
+                if item["endpoints"] and [(p["port"], p.get("protocol")) for p in item["ports"]] != [(9443, "TCP")]:
+                    raise Stop("Guard webhook EndpointSlice uses an unexpected target port")
+                for endpoint in item["endpoints"]:
+                    conditions = endpoint.get("conditions", {})
+                    if conditions.get("ready") is False and conditions.get("serving") is not True:
+                        continue
+                    target = endpoint.get("targetRef", {})
+                    identity = (target.get("name"), target.get("uid"))
+                    if (target.get("kind") != "Pod" or target.get("namespace") != namespace
+                            or identity not in pod_uids or conditions.get("ready") is not True
+                            or conditions.get("terminating") is True):
+                        raise Stop("Guard webhook still routes to an unverified or terminating pod")
+                    serving.add(identity)
+            if serving != pod_uids:
+                raise Stop("Guard webhook endpoints do not cover the verified rollout")
         [registry] = [v["configMap"]["name"] for v in spec["template"]["spec"]["volumes"] if v["name"] == "registry"]
         body = self.get(f"configmap/{registry}", "-n", namespace)
         if body["metadata"].get("deletionTimestamp") or not isinstance(json.loads(body["data"]["registry.json"]).get("registrations"), list):
@@ -961,17 +1003,26 @@ class Deployment:
                 or (meta["namespace"], meta["name"]) != (lab, lab) or meta.get("deletionTimestamp")
                 or not cluster["spec"].get("topology")):
             raise Stop("Guard registration requires the completed native provisioning checkpoint")
-        deployment, record = self.guard_ready(deployment_snapshot=True)
+        deployment, record = self.guard_ready(deployment_snapshot=True, verify_serving=True)
         original = record["data"]["registry.json"]
         try:
             entries = registry_entries(original)
             desired = register_in_registry(original, lab, meta["uid"])
         except BundleStop as exc:
             raise Stop(str(exc)) from exc
+
+        def guard_scope():
+            namespace = self.get(f"namespace/{lab}")["metadata"]
+            if (self.checked_scope(allow_protected=True, allow_inventory_subset=True) != scope
+                    or self.get(resource, "-n", lab)["metadata"] != meta
+                    or namespace.get("uid") != scope["namespaceUID"] or namespace.get("deletionTimestamp")):
+                raise Stop("Guard registration scope changed during verification")
+            if "safety.openkubes.org/in-place-only" in namespace.get("labels", {}):
+                raise Stop("cannot change the Guard registry for an already protected target")
+
         if (self.checked_scope(allow_protected=True, allow_inventory_subset=True) != scope
                 or self.get(resource, "-n", lab)["metadata"] != meta):
             raise Stop("Guard registration scope changed during verification")
-        # This record preserves the original readback. It grants no write authority.
         path = self.directory / "guard-registration-plan.json"
         pending = read_record(path)
         plan = {"managementUID": scope["managementUID"], "namespaceUID": scope["namespaceUID"],
@@ -980,6 +1031,11 @@ class Deployment:
                 "registry": {key: record["metadata"][key] for key in ("name", "uid", "resourceVersion")},
                 "originalRegistry": json.loads(original), "desiredRegistry": desired}
         plan["deploymentSpecSHA256"] = plan_digest(deployment["spec"])
+        if pending and "submission" in pending:
+            if any(plan[key] != pending[key] for key in ("managementUID", "namespaceUID", "clusterUID")):
+                raise Stop("Guard switch differs from its original management or workload identity")
+            self.submit_guard_registration(lab, path, pending, plan, deployment, record, guard_scope)
+            return
         if pending and "switchIntent" in pending:
             if any(plan[key] != pending[key] for key in ("managementUID", "namespaceUID", "clusterUID")):
                 raise Stop("Guard switch differs from its original management or workload identity")
@@ -1008,21 +1064,214 @@ class Deployment:
                 verdict = guard_switch_readback(pending, deployment, record, original_record, lab)
             except BundleStop as exc:
                 raise Stop(str(exc)) from exc
-            if (self.guard_ready(deployment_snapshot=True) != (deployment, record)
+            if (self.guard_ready(deployment_snapshot=True, verify_serving=True) != (deployment, record)
                     or self.get(slot_ref, "-n", slot_namespace) != slot):
                 raise Stop("Guard deployment, registry or authority changed during recovery verification")
             raise Stop(f"recorded Guard switch is {verdict}; preserve the intent pending lifecycle reconciliation")
         if pending and pending != plan:
             raise Stop("Guard registry or scope differs from the original preparation; preserve it for reconciliation")
-        if self.guard_ready(deployment_snapshot=True) != (deployment, record):
+        if self.guard_ready(deployment_snapshot=True, verify_serving=True) != (deployment, record):
             raise Stop("Guard deployment or registry changed during verification")
         if desired["registrations"] == list(entries.values()):
             print(f"GUARD REGISTRATION VERIFIED: {lab}")
             return
         if not pending:
             save_record(path, plan, durable=True)
-        raise Stop(f"registration plan for {lab} preserves {len(entries)} existing registrations; "
-                   "shared Guard writes require independently verified lifecycle coordination and recovery")
+        guard_scope()
+        strategy = deployment["spec"].get("strategy", {})
+        if (strategy.get("type") != "RollingUpdate"
+                or strategy.get("rollingUpdate", {}).get("maxUnavailable") not in (0, "0", "0%")
+                and not (strategy.get("rollingUpdate", {}).get("maxUnavailable") == "25%"
+                         and deployment["spec"]["replicas"] < 4)):
+            raise Stop("Guard rollout must retain all available webhook replicas")
+        siblings = self.guard_sibling_protection(entries, lab)
+        with tempfile.TemporaryDirectory(prefix="guard-registration-", dir=self.directory) as directory:
+            directory = Path(directory)
+            source = directory / "registry.json"
+            source.write_text(json.dumps(desired))
+            run("bash", ROOT / "scripts/host-reuse/render-guard-registry.sh",
+                self.lockfile("INPLACE_GUARD_LOCK"), self.lockfile("INPLACE_EXTENSION_LOCK"),
+                lab, source, directory / "rendered")
+            [body] = [obj for obj in read_documents(directory / "rendered/guard-registry.yaml")
+                      if obj["kind"] == "ConfigMap"]
+        guard_namespace = "okx-inplace-system"
+        name = body["metadata"]["name"]
+        if (body["metadata"].get("namespace") != guard_namespace
+                or not re.fullmatch(r"okx-no-replacement-registry-[a-z0-9]+", name)
+                or name == plan["registry"]["name"] or body.get("binaryData")
+                or set(body["data"]) != {"registry.json"}
+                or registry_entries(body["data"]["registry.json"]) != registry_entries(json.dumps(desired))):
+            raise Stop("rendered Guard registry differs from the verified plan")
+        body = {"apiVersion": "v1", "kind": "ConfigMap", "immutable": True, "data": body["data"],
+                "metadata": {"name": name, "namespace": guard_namespace}}
+        if self.get(f"configmap/{name}", "-n", guard_namespace, missing=True):
+            raise Stop("rendered Guard registry exists without the original create intent")
+        before = self.get("configmap/lifecycle-operation", "-n", "okx-lifecycle-system")
+        epoch = before["data"].get("epoch", "")
+        if (not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch)
+                or before["data"] != {"phase": "idle", "epoch": epoch, "managementUID": plan["managementUID"]}):
+            raise Stop("another lifecycle operation holds the slot or the management identity differs")
+        next_epoch = str(int(epoch) + 1)
+        if len(next_epoch) > 16:
+            raise Stop("lifecycle epoch cannot advance")
+        patch = guard_pointer_patch(deployment["spec"], plan, name)
+        confirm(f"Management administrator: register {lab} with the installed Guard. "
+                f"Preserve {len(entries)} existing registrations. Workload protection is a separate operation.")
+        guard_scope()
+        if self.guard_ready(deployment_snapshot=True, verify_serving=True) != (deployment, record):
+            raise Stop("Guard deployment or registry changed during confirmation")
+        active = {"phase": "active", "epoch": next_epoch, "managementUID": plan["managementUID"],
+                  "operation": "register-guard", "runID": uuid.uuid4().hex,
+                  "planSHA256": plan_digest({"guardPlan": plan, "body": body, "patch": patch, "siblings": siblings})}
+        pending = {**plan, "submission": {"phase": "acquiring", "before": before, "active": active,
+                                         "body": body, "patch": patch, "siblings": siblings}}
+        save_record(path, pending, durable=True)
+        self.submit_guard_registration(lab, path, pending, plan, deployment, record, guard_scope)
+
+    def guard_sibling_protection(self, entries, lab):
+        observed = {}
+        for namespace, entry in entries.items():
+            if namespace == lab:
+                continue
+            meta = self.get(f"namespace/{namespace}")["metadata"]
+            if not meta.get("uid") or meta.get("name") != namespace or meta.get("deletionTimestamp"):
+                raise Stop("a registered sibling namespace is unavailable")
+            labels = meta.get("labels", {})
+            protected = "safety.openkubes.org/in-place-only" in labels
+            observed[namespace] = {"uid": meta["uid"], "protected": protected,
+                                   "label": labels.get("safety.openkubes.org/in-place-only")}
+            if not protected:
+                continue
+            cluster = self.get(f'clusters.cluster.x-k8s.io/{entry["clusterName"]}', "-n", namespace)["metadata"]
+            if (cluster["uid"] != entry["clusterUID"] or cluster.get("deletionTimestamp")
+                    or (cluster.get("namespace"), cluster.get("name")) != (namespace, entry["clusterName"])):
+                raise Stop("a protected sibling no longer matches its Guard registration")
+            machines = self.get("machines.cluster.x-k8s.io", "-n", namespace, "-l",
+                                f'cluster.x-k8s.io/cluster-name={entry["clusterName"]}')["items"]
+            candidates = sorted(m["metadata"]["name"] for m in machines if not m["metadata"].get("deletionTimestamp"))
+            if not candidates:
+                raise Stop("no live Machine can prove sibling Guard protection")
+            try:
+                run(*self.k, "-n", namespace, "delete", "machines.cluster.x-k8s.io", candidates[0],
+                    "--dry-run=server", capture=True, stderr=subprocess.PIPE)
+            except subprocess.CalledProcessError as exc:
+                if 'admission webhook "vmachine.no-replacement.openkubes.org" denied the request' in (exc.stderr or ""):
+                    continue
+            raise Stop("the Guard did not prove denial of a protected sibling's Machine deletion")
+        return observed
+
+    def submit_guard_registration(self, lab, path, pending, plan, deployment, record, guard_scope):
+        """Resume only the original slot, create-only stage and pointer CAS."""
+        slot_namespace, slot_ref = "okx-lifecycle-system", "configmap/lifecycle-operation"
+        guard_namespace = "okx-inplace-system"
+        submission = pending["submission"]
+        body, patch, before, active, siblings = (submission[key] for key in ("body", "patch", "before", "active", "siblings"))
+        frozen = {key: value for key, value in pending.items() if key not in ("submission", "switchIntent")}
+        name = body["metadata"]["name"]
+        slot_uid = before["metadata"]["uid"]
+        idle = {"managementUID": plan["managementUID"], "epoch": active["epoch"], "phase": "idle"}
+        if (not slot_uid or active != {**idle, "phase": "active", "operation": "register-guard",
+                                       "runID": active["runID"],
+                                       "planSHA256": plan_digest({"guardPlan": frozen, "body": body, "patch": patch,
+                                                                  "siblings": siblings})}
+                or not re.fullmatch(r"[a-f0-9]{32}", active["runID"])
+                or not re.fullmatch(r"[1-9][0-9]{0,15}", active["epoch"])
+                or before["data"] != {**idle, "epoch": str(int(active["epoch"]) - 1)}):
+            raise Stop("invalid original Guard registration authority")
+
+        def read_slot():
+            slot = self.get(slot_ref, "-n", slot_namespace)
+            meta = slot["metadata"]
+            if ((meta.get("namespace"), meta.get("name")) != (slot_namespace, "lifecycle-operation")
+                    or meta.get("deletionTimestamp") or meta.get("uid") != slot_uid or slot.get("immutable")):
+                raise Stop("original Guard lifecycle slot identity changed")
+            return slot
+
+        def persist(phase):
+            submission["phase"] = phase
+            save_record(path, pending, durable=True)
+
+        phase = submission["phase"]
+        slot = read_slot()
+        if phase == "done":
+            if registry_entries(record["data"]["registry.json"]).get(lab) != {
+                    "namespace": lab, "clusterName": lab, "clusterUID": plan["clusterUID"]}:
+                raise Stop("current Guard registry lost the original registration")
+            print(f"GUARD REGISTRATION VERIFIED: {lab}")
+            return
+
+        guard_scope()
+        if phase == "acquiring":
+            if plan != frozen or self.guard_ready(deployment_snapshot=True, verify_serving=True) != (deployment, record):
+                raise Stop("original Guard registry or deployment changed before staging")
+            if slot["data"] != active:
+                if slot != before:
+                    raise Stop("original Guard slot acquisition is unresolved; do not take over")
+                slot = self.reservation_slot(slot_namespace, slot_ref, before, active)
+            persist("staging")
+            phase = "staging"
+        if phase not in ("staging", "submitting", "closing"):
+            raise Stop("unknown Guard registration phase")
+        if slot["data"] != active and not (phase == "closing" and slot["data"] == idle):
+            raise Stop("original Guard lifecycle authority is unresolved; do not take over")
+
+        if phase == "staging":
+            if (plan != frozen or self.guard_ready(deployment_snapshot=True, verify_serving=True) != (deployment, record)
+                    or read_slot() != slot or patch != guard_pointer_patch(deployment["spec"], frozen, name)):
+                raise Stop("original Guard deploy or slot changed before registry stage")
+            staged = self.get(f"configmap/{name}", "-n", guard_namespace, missing=True)
+            if staged is None:
+                try:
+                    run(*self.k, "create", "--field-manager=ok-lab-inplace", "-f", "-",
+                        input=json.dumps(body), capture=True)
+                except subprocess.CalledProcessError:
+                    pass
+                staged = self.get(f"configmap/{name}", "-n", guard_namespace, missing=True)
+            if (not staged or staged.get("immutable") is not True or staged.get("binaryData")
+                    or staged["data"] != body["data"] or staged["metadata"].get("deletionTimestamp")
+                    or not staged["metadata"].get("uid")
+                    or any(staged["metadata"].get(key) != value for key, value in body["metadata"].items())):
+                raise Stop("original immutable Guard stage is unresolved")
+            pending["switchIntent"] = {"registry": {"uid": staged["metadata"]["uid"], "name": name},
+                                       "patch": patch, "authority": {"uid": slot_uid, "epoch": active["epoch"],
+                                                                    "runID": active["runID"]}}
+            guard_scope()
+            if self.guard_sibling_protection(registry_entries(record["data"]["registry.json"]), lab) != siblings:
+                raise Stop("sibling protection changed before the Guard switch")
+            if (read_slot() != slot or self.guard_ready(deployment_snapshot=True, verify_serving=True) != (deployment, record)
+                    or self.get(f"configmap/{name}", "-n", guard_namespace) != staged):
+                raise Stop("Guard authority, deployment or stage changed before submission")
+            persist("submitting")
+            guard_scope()
+            if (read_slot() != slot or self.get("deployment/no-replacement-guard", "-n", guard_namespace) != deployment
+                    or self.get(f"configmap/{name}", "-n", guard_namespace) != staged):
+                raise Stop("Guard authority, deployment or stage changed at submission; preserve the intent")
+            try:
+                run(*self.k, "-n", guard_namespace, "patch", "deployment/no-replacement-guard",
+                    "--field-manager=ok-lab-inplace", "--type=json", "-p", json.dumps(patch), capture=True)
+            except subprocess.CalledProcessError as exc:
+                raise Stop("Guard switch response is unresolved; retry registration in the original workspace") from exc
+            run(*self.k, "-n", guard_namespace, "rollout", "status", "deployment/no-replacement-guard", "--timeout=300s")
+            deployment, record = self.guard_ready(deployment_snapshot=True, verify_serving=True)
+
+        intent = pending["switchIntent"]
+        if (intent["patch"] != patch or intent["registry"]["name"] != name
+                or intent["authority"] != {"uid": slot_uid, "epoch": active["epoch"], "runID": active["runID"]}):
+            raise Stop("Guard switch differs from the original submission")
+        original = self.get(f'configmap/{frozen["registry"]["name"]}', "-n", guard_namespace)
+        outcome = guard_switch_readback(pending, deployment, record, original, lab)
+        if outcome != "observed":
+            raise Stop(f"recorded Guard switch is {outcome}; keep the original intent and lifecycle slot")
+        if self.guard_sibling_protection(registry_entries(original["data"]["registry.json"]), lab) != siblings:
+            raise Stop("sibling protection changed during the Guard switch")
+        guard_scope()
+        if (self.guard_ready(deployment_snapshot=True, verify_serving=True) != (deployment, record) or read_slot() != slot):
+            raise Stop("Guard or lifecycle authority changed before closure")
+        persist("closing")
+        if slot["data"] == active:
+            self.reservation_slot(slot_namespace, slot_ref, slot, idle)
+        persist("done")
+        print(f"GUARD REGISTRATION VERIFIED: {lab}")
 
     def require_guard_absent(self):
         for resource in ("namespace/okx-inplace-system",
@@ -1921,7 +2170,7 @@ def main():
             finally:
                 print(f"TIMING day0={operation} elapsedSeconds={monotonic() - started:.2f}", file=sys.stderr)
         return 0
-    except (Stop, ValueError, TypeError, KeyError, OSError, EOFError, subprocess.CalledProcessError) as error:
+    except (Stop, BundleStop, ValueError, TypeError, KeyError, OSError, EOFError, subprocess.CalledProcessError) as error:
         # Keep command arguments and captured output out of failure reports.
         if isinstance(error, subprocess.CalledProcessError):
             error = f"{Path(error.cmd[0]).name} failed (exit {error.returncode})"
