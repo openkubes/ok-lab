@@ -1831,7 +1831,7 @@ day0_scope -
                     raise subprocess.CalledProcessError(1, args)  # second operation did not commit
                 self.assertNotIn(name, creates)
                 creates.append(name)
-                body["metadata"]["uid"] = "reservation-uid"
+                body["metadata"]["uid"] = "fixture-" + body["metadata"]["name"]
                 objects[name] = body
                 if len(creates) == 1:
                     raise subprocess.CalledProcessError(1, args)  # committed before losing the response
@@ -1858,6 +1858,17 @@ day0_scope -
             self.confirm.reset_mock()
             with patch("builtins.print"):
                 flow.reservation_plan(flow.lab, acquire=True)
+            self.run.assert_not_called()
+            self.confirm.assert_not_called()
+            with patch("builtins.print"):
+                flow.reservation_plan(flow.lab, require_bound=True)
+            record = objects[f"configmap/{reservation}"]
+            uid = record["metadata"]["uid"]
+            record["metadata"]["uid"] = "same-name-replacement"
+            for flags in ({"acquire": True}, {"require_bound": True}):
+                with self.assertRaisesRegex(d.Stop, "recorded reservation UID changed"):
+                    flow.reservation_plan(flow.lab, **flags)
+            record["metadata"]["uid"] = uid
             self.run.assert_not_called()
             self.confirm.assert_not_called()
             objects[f"configmap/{reservation}"]["data"] = {**owner, "namespaceUID": "foreign"}

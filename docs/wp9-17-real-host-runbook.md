@@ -61,7 +61,7 @@ AUTHORITY="$DEMO/authority.json"
 (cd "$DEMO/b" && make reservation-plan RESERVATION_AUTHORITY="$AUTHORITY" RESERVATION_AUTHORITY_SHA256="$AUTHORITY_SHA256")
 ```
 
-Require every asset and listener binding to read back as `bound`. Resume an interrupted reservation only in the same workspace and against the original authority and scope. No expiry takeover or manual checkpoint removal. This candidate implements coordination for reservation acquisition only. A complete reservation set does not authorize either workload operation by itself.
+Require every asset and listener binding to read back as `bound`. The workspace records the first verified reservation UIDs and requires the same objects on resume and before enrollment. An exact payload on a replacement ConfigMap is insufficient. Resume an interrupted reservation only in the same workspace and against the original authority and scope. No expiry takeover or manual checkpoint removal. This candidate implements coordination for reservation acquisition only. A complete reservation set does not authorize either workload operation by itself.
 
 The intended workflow is below. The current draft does not grant permission to execute it. `make enroll` verifies all immutable reservations for explicitly selected, opted-in or previously reserved scopes before any grants or tooling work. It then stops while cross-channel coordination is unqualified. `make register-guard` verifies an existing exact registration. For a new registration it preserves the original UID/resourceVersion-bound plan and rejects drift on retry. It grants no write authority. The workflow must still integrate the authorized Guard write and recover interrupted registration without changing sibling entries before this block is executable.
 

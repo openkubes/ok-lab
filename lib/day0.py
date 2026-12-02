@@ -772,15 +772,19 @@ class Deployment:
             owner = {"namespaceUID": scope["namespaceUID"], "authoritySHA256": expected,
                      "authorityUID": meta["uid"], "managementUID": scope["managementUID"]}
 
+        observed_uids = {}
+
         def observe(name):
             record = self.get(f"configmap/{name}", "-n", namespace, missing=True)
             if record is None:
+                observed_uids.pop(name, None)
                 return "absent"
             meta, data = record["metadata"], record["data"]
             if (owner is None or (meta["namespace"], meta["name"]) != (namespace, name)
                     or not meta.get("uid") or meta.get("deletionTimestamp") or data != owner
                     or record.get("immutable") is not True):
                 raise Stop(f"reservation {name} has a different owner or authority; reconcile before proceeding")
+            observed_uids[name] = meta["uid"]
             return "bound"
 
         def recheck():
@@ -793,7 +797,20 @@ class Deployment:
         status = {name: observe(name) for name in sorted([*hosts.values(), endpoint])}
         recheck()
         journal = self.directory / "reservation-operation.json"
-        saved = read_record(journal) if acquire else None
+        saved = read_record(journal)
+        plan = plan_digest({"owner": owner, "keys": sorted(status), "intent": cluster})
+        if saved and saved.get("plan") != plan:
+            raise Stop("reservation differs from the original durable operation; reconcile it explicitly")
+        recorded_uids = saved.get("reservationUIDs", {}) if saved else {}
+
+        def check_recorded_uids():
+            if (not isinstance(recorded_uids, dict) or set(recorded_uids) - status.keys()
+                    or any(not uid or observed_uids.get(name) != uid for name, uid in recorded_uids.items())):
+                raise Stop("recorded reservation UID changed; reconcile the original reservation")
+
+        check_recorded_uids()
+        if acquire and not saved and observed_uids:
+            raise Stop("existing reservations have no original operation record; reconciliation is required")
         if acquire and ("absent" in status.values() or saved and saved["phase"] != "done"):
             def check_empty():
                 if self.get(f"{BYOHOST},{BKC},clusters.cluster.x-k8s.io", "-n", lab)["items"]:
@@ -811,7 +828,6 @@ class Deployment:
                     or data.get("managementUID") != scope["managementUID"]
                     or not re.fullmatch(r"0|[1-9][0-9]{0,15}", data.get("epoch", ""))):
                 raise Stop("invalid management-wide lifecycle slot")
-            plan = plan_digest({"owner": owner, "keys": sorted(status), "intent": cluster})
             if not saved:
                 check_empty()
                 if data != {"managementUID": scope["managementUID"], "epoch": data["epoch"], "phase": "idle"}:
@@ -823,7 +839,8 @@ class Deployment:
                     raise Stop("lifecycle epoch cannot advance; administrator reconciliation required")
                 active = {**data, "epoch": next_epoch, "phase": "active",
                           "runID": uuid.uuid4().hex, "planSHA256": plan, "operation": "reserve"}
-                saved = {"phase": "acquiring", "plan": plan, "before": live, "active": active}
+                saved = {"phase": "acquiring", "plan": plan, "before": live, "active": active,
+                         "reservationUIDs": recorded_uids}
                 persist()
             if (saved["plan"] != plan or saved["before"]["metadata"]["uid"] != m["uid"]
                     or saved["phase"] not in ("acquiring", "closing")):
@@ -853,10 +870,15 @@ class Deployment:
                                 raise Stop("reservation creation is unconfirmed; retry the same verified scope")
                     if observe(name) != "bound":
                         raise Stop("reservation readback failed; retry the same verified scope")
+                    check_recorded_uids()
+                    if name not in recorded_uids:
+                        recorded_uids[name] = observed_uids[name]
+                        persist()
                 saved.update(phase="closing", closeFrom=live)
                 persist()
             status = {name: observe(name) for name in status}
-            if set(status.values()) != {"bound"}:
+            check_recorded_uids()
+            if set(status.values()) != {"bound"} or recorded_uids != observed_uids:
                 raise Stop("reservation batch is incomplete; retry the same verified scope")
             check_empty()
             recheck()
@@ -872,6 +894,8 @@ class Deployment:
         if require_bound:
             if set(status.values()) != {"bound"}:
                 raise Stop("all authoritative host and listener reservations must be bound before enrollment")
+            if not saved or saved.get("phase") != "done" or recorded_uids != observed_uids:
+                raise Stop("enrollment requires the completed original UID-bound reservation record")
             return
         print(json.dumps({"managementUID": scope["managementUID"], "namespaceUID": scope["namespaceUID"],
                           "authoritySHA256": expected, "assets": hosts, "endpoint": endpoint,
