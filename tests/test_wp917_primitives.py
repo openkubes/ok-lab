@@ -1,7 +1,7 @@
 """Bounded native-API experiment. No production lifecycle entry point.
 
-The fixture uses synthetic asset identities and an isolated API with AlwaysAllow.
-This tests server atomicity and its limits, not enrollment or operator authorization.
+The fixture uses synthetic asset identities and isolated API credentials.
+It exercises storage and RBAC, not enrollment or production authorization.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -46,13 +46,14 @@ def run(home, bin_path):
                     "-subj", "/CN=wp917-fixture", "-addext", "subjectAltName=IP:127.0.0.1",
                     "-keyout", key, "-out", cert], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     tokens = home / "tokens.csv"
-    tokens.write_text('fixture-token,test,1,"system:masters"\n')
+    tokens.write_text('fixture-token,test,1,"system:masters"\n'
+                      'predecessor-token,predecessor,2\nsuccessor-token,successor,3\n')
     base = f"https://127.0.0.1:{api}"
     context = ssl.create_default_context(cafile=str(cert))
 
-    def request(method, path, body=None, kind="application/json"):
+    def request(method, path, body=None, kind="application/json", token="fixture-token"):
         req = Request(base + path, json.dumps(body).encode() if body is not None else None,
-                      {"Content-Type": kind, "Authorization": "Bearer fixture-token"}, method=method)
+                      {"Content-Type": kind, "Authorization": f"Bearer {token}"}, method=method)
         opener = build_opener(ProxyHandler({}), HTTPSHandler(context=context))
         try:
             with opener.open(req, timeout=5) as response:
@@ -81,7 +82,7 @@ def run(home, bin_path):
                         "--bind-address=127.0.0.1", f"--tls-cert-file={cert}", f"--tls-private-key-file={key}",
                         "--service-account-issuer=https://wp917.invalid", f"--service-account-key-file={key}",
                         f"--service-account-signing-key-file={key}", f"--token-auth-file={tokens}",
-                        "--authorization-mode=AlwaysAllow", "--service-cluster-ip-range=10.63.0.0/24",
+                        "--authorization-mode=RBAC", "--service-cluster-ip-range=10.63.0.0/24",
                         "--disable-admission-plugins=ServiceAccount"], home)
         until = time.monotonic() + 40
         while True:
@@ -103,19 +104,41 @@ def run(home, bin_path):
         configmaps = namespaces + "/coordination/configmaps"
 
         def reservation(kind, key, uid):
-            digest = hashlib.sha256(key.encode()).hexdigest()[:48]
-            return obj("ConfigMap", "v1", f"{kind}-{digest}", data={"namespaceUID": uid})
+            digest = hashlib.sha256(key.encode()).hexdigest()
+            return obj("ConfigMap", "v1", f"{kind}-{digest}", data={"namespaceUID": uid, "key": key})
+
+        # A fixture for administrator-attested aliases. Inventory values select
+        # an entry, but do not get to assert or manufacture its authority ID.
+        assets = {"ssh-binding-a": "issuer/asset-001", "ssh-binding-b": "issuer/asset-001"}
+        endpoints = {"listener-a": "network-001/[2001:db8::1]:6443",
+                     "listener-b": "network-001/[2001:db8::1]:6443"}
+        for kind, authority, aliases in (("asset", assets, ("ssh-binding-a", "ssh-binding-b")),
+                                          ("endpoint", endpoints, ("listener-a", "listener-b"))):
+            assert authority.get("unverified") is None
+            values = [reservation(kind, authority[alias], uid) for alias, uid in zip(aliases, owner_uids[1:])]
+            assert race(configmaps, values) == [201, 409]
+            item = configmaps + "/" + values[0]["metadata"]["name"]
+            status, winner = request("GET", item)
+            assert status == 200 and winner["data"]["namespaceUID"] in owner_uids[1:]
+            assert winner["data"]["key"] == authority[aliases[0]]
+            other_uid = next(uid for uid in owner_uids[1:] if uid != winner["data"]["namespaceUID"])
+            revision = {key: winner["metadata"][key] for key in ("uid", "resourceVersion")}
+            # Callers must prove detach before changing ownership. This tests
+            # the storage primitive after that decision, never the detach itself.
+            update = {"metadata": revision, "data": {"namespaceUID": other_uid}}
+            mime = "application/merge-patch+json"
+            assert request("PATCH", item, update, mime)[0] == 200
+            assert request("PATCH", item, update, mime)[0] == 409
+            assert request("DELETE", item, {"preconditions": revision})[0] == 409
+            assert request("GET", item)[1]["data"]["namespaceUID"] == other_uid
+            print(f"PASS {kind} aliases resolve to one reservation, and stale ownership transfer and release fail")
 
         def endpoint(address):
             return f"[{ipaddress.ip_address(address).compressed}]:6443"
 
-        for kind, a, b in (("asset", "synthetic-authoritative-asset-001", "synthetic-authoritative-asset-001"),
-                           ("endpoint", endpoint("2001:db8::1"), endpoint("2001:0db8:0:0:0:0:0:1"))):
-            values = [reservation(kind, key, uid) for key, uid in zip((a, b), owner_uids[1:])]
-            assert race(configmaps, values) == [201, 409]
-            status, winner = request("GET", configmaps + "/" + values[0]["metadata"]["name"])
-            assert status == 200 and winner["data"]["namespaceUID"] in owner_uids[1:]
-            print(f"PASS {kind} reservation: two namespaces raced for the same key, exactly one won")
+        a, b = endpoint("2001:db8::1"), endpoint("2001:0db8:0:0:0:0:0:1")
+        assert a == b
+        print("PASS equivalent IPv6 spellings map to the same endpoint key")
 
         leases = "/apis/coordination.k8s.io/v1/namespaces/coordination/leases"
         expired = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="microseconds")
@@ -162,6 +185,56 @@ def run(home, bin_path):
         unrelated = namespaces + "/workload-b/configmaps"
         assert request("POST", unrelated, obj("ConfigMap", "v1", "ordinary-object"))[0] == 201
         print("PASS unrelated namespace API writes remain possible with the Lease held. Controller reconciliation is untested.")
+
+        rbac = "/apis/rbac.authorization.k8s.io/v1/namespaces/coordination"
+        role = obj("Role", "rbac.authorization.k8s.io/v1", "fixture-writer", rules=[
+            {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["target"],
+             "verbs": ["get", "patch"]}])
+        assert request("POST", rbac + "/roles", role)[0] == 201
+
+        def authorize(subject):
+            return obj("RoleBinding", "rbac.authorization.k8s.io/v1", subject,
+                       roleRef={"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "fixture-writer"},
+                       subjects=[{"apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": subject}])
+
+        def wait_status(path, token, want):
+            until = time.monotonic() + 10
+            while True:
+                status, result = request("GET", path, token=token)
+                if status == want:
+                    return result
+                if time.monotonic() >= until:
+                    raise AssertionError((status, want, result))
+                time.sleep(.1)
+
+        predecessor, successor = "predecessor-token", "successor-token"
+        status, binding = request("POST", rbac + "/rolebindings", authorize("predecessor"))
+        assert status == 201, binding
+        old = wait_status(target, predecessor, 200)
+        assert request("GET", target, token=successor)[0] == 403
+        assert request("POST", configmaps, reservation("asset", "unexpected", owner_uids[1]), token=predecessor)[0] == 403
+        assert request("POST", rbac + "/rolebindings", authorize("successor"), token=predecessor)[0] == 403
+        metadata = {k: old["metadata"][k] for k in ("uid", "resourceVersion")}
+        bound = {"metadata": metadata, "data": {"epoch": "predecessor"}}
+        assert request("PATCH", target, bound, mime, token=predecessor)[0] == 200
+        old = wait_status(target, predecessor, 200)
+        preconditions = {key: binding["metadata"][key] for key in ("uid", "resourceVersion")}
+        assert request("DELETE", rbac + "/rolebindings/predecessor", {"preconditions": preconditions})[0] == 200
+        wait_status(target, predecessor, 403)
+        fresh_bound = {"metadata": {k: old["metadata"][k] for k in ("uid", "resourceVersion")},
+                       "data": {"epoch": "predecessor"}}
+        assert request("PATCH", target, fresh_bound, mime, token=predecessor)[0] == 403
+        fence = {"metadata": fresh_bound["metadata"], "data": {"epoch": "fenced"}}
+        assert request("PATCH", target, fence, mime)[0] == 200
+        # A privileged replay stands in for a PATCH that passed authorization before revocation.
+        assert request("PATCH", target, fresh_bound, mime)[0] == 409
+        assert request("POST", rbac + "/rolebindings", authorize("successor"))[0] == 201
+        new = wait_status(target, successor, 200)
+        assert request("PATCH", target, {"metadata": {"resourceVersion": new["metadata"]["resourceVersion"]},
+                                         "data": {"epoch": "successor"}}, mime, token=successor)[0] == 200
+        assert request("PATCH", target, fresh_bound, mime, token=predecessor)[0] == 403
+        print("PASS scoped RBAC revocation denies the predecessor, target CAS fences its recorded patch, and successor proceeds")
+
 
 
 if __name__ == "__main__":
