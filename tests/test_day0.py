@@ -1935,7 +1935,7 @@ day0_scope -
         target = {"namespace": LAB, "clusterName": LAB, "clusterUID": uid}
         existing = {"metadata": {"name": "fixture", "uid": "registry-uid", "resourceVersion": "1"},
                     "data": {"registry.json": json.dumps({"registrations": [sibling]})}}
-        deployment = {"metadata": {"uid": "guard-uid", "resourceVersion": "2"}}
+        deployment = {"metadata": {"uid": "guard-uid", "resourceVersion": "2"}, "spec": {}}
         flow.guard_ready = Mock(return_value=(deployment, existing))
         registered = {**existing, "data": {"registry.json": json.dumps({"registrations": [sibling, target]})}}
         flow.guard_ready.return_value = (deployment, registered)
@@ -1958,6 +1958,93 @@ day0_scope -
         flow.get.side_effect = [current, drifted]
         with self.assertRaisesRegex(d.Stop, "scope changed"):
             flow.register_guard(LAB)
+        self.run.assert_not_called()
+
+    def test_guard_switch_readback_preserves_original_authority_and_intent(self):
+        flow = object.__new__(d.Deployment)
+        flow.lab, flow.work, flow.directory = LAB, self.path, self.path
+        uid = "00000000-0000-4000-8000-000000000001"
+        sibling = {"namespace": "sibling", "clusterName": "sibling",
+                   "clusterUID": "00000000-0000-4000-8000-000000000002"}
+        target = {"namespace": LAB, "clusterName": LAB, "clusterUID": uid}
+        state = self.path / "host-reuse/topology-state.json"
+        state.parent.mkdir()
+        d.save_record(state, {"phase": "done", "clusterUID": uid})
+        cluster = {"metadata": {"name": LAB, "namespace": LAB, "uid": uid}, "spec": {"topology": {"replicas": 1}}}
+        scope = {"managementUID": "fixture-mgmt", "namespaceUID": "fixture-namespace"}
+        flow.checked_scope = Mock(return_value=scope)
+        old_name, new_name = "okx-no-replacement-registry-old", "okx-no-replacement-registry-next"
+        system = "okx-inplace-system"
+
+        def registry(name, uid, registrations):
+            return {"metadata": {"name": name, "uid": uid, "resourceVersion": "4", "namespace": system},
+                    "immutable": True, "data": {"registry.json": json.dumps({"registrations": registrations})}}
+
+        old = registry(old_name, "old-uid", [sibling])
+        new = registry(new_name, "new-uid", [sibling, target])
+        dep = {"metadata": {"name": "no-replacement-guard", "namespace": system, "uid": "guard-uid",
+                            "resourceVersion": "8"},
+               "spec": {"template": {"spec": {"volumes": [{"name": "registry", "configMap": {"name": old_name}}]}}}}
+        flow.guard_ready = Mock(return_value=(dep, old))
+        flow.get = Mock(return_value=cluster)
+        with self.assertRaisesRegex(d.Stop, "preserves 1 existing registrations"):
+            flow.register_guard(LAB)
+        path = self.path / "guard-registration-plan.json"
+        frozen = d.read_record(path)
+        pointer = "/spec/template/spec/volumes/0/configMap/name"
+        patch_body = [{"op": "test", "path": "/metadata/uid", "value": "guard-uid"},
+                      {"op": "test", "path": "/metadata/resourceVersion", "value": "8"},
+                      {"op": "test", "path": pointer, "value": old_name},
+                      {"op": "replace", "path": pointer, "value": new_name}]
+        intent = {"registry": {"name": new_name, "uid": "new-uid"}, "patch": patch_body,
+                  "authority": {"uid": "slot-uid", "epoch": "7", "runID": "1" * 32}}
+        d.save_record(path, {**frozen, "switchIntent": intent})
+        original = path.read_bytes()
+        slot = {"metadata": {"name": "lifecycle-operation", "namespace": "okx-lifecycle-system", "uid": "slot-uid"},
+                "data": {"managementUID": scope["managementUID"], "phase": "active", "operation": "register-guard",
+                         "epoch": "7", "runID": "1" * 32,
+                         "planSHA256": d.plan_digest({"guardPlan": frozen, "registry": intent["registry"], "patch": patch_body})}}
+        objects = {"configmap/" + old_name: old, "configmap/lifecycle-operation": slot}
+        flow.get.side_effect = lambda resource, *unused: objects.get(resource, cluster)
+
+        def observed(rv, mount):
+            current = copy.deepcopy(dep)
+            current["metadata"]["resourceVersion"] = rv
+            current["spec"]["template"]["spec"]["volumes"][0]["configMap"]["name"] = mount
+            return current
+
+        for rv, name, mount, outcome in (("8", old_name, old, "unresolved"),
+                                         ("9", old_name, old, "fenced"),
+                                         ("10", new_name, new, "observed")):
+            flow.guard_ready.return_value = (observed(rv, name), mount)
+            with self.subTest(outcome=outcome), self.assertRaisesRegex(d.Stop, f"switch is {outcome}"):
+                flow.register_guard(LAB)
+            self.assertEqual(path.read_bytes(), original)
+        replaced = registry(new_name, "replacement-uid", [sibling, target])
+        flow.guard_ready.return_value = (observed("10", new_name), replaced)
+        with self.assertRaisesRegex(d.Stop, "differs from both exact"):
+            flow.register_guard(LAB)
+        flow.guard_ready.return_value = (observed("10", new_name), registry(new_name, "new-uid", [target]))
+        with self.assertRaisesRegex(d.Stop, "differs from both exact"):
+            flow.register_guard(LAB)
+        drift = observed("10", new_name)
+        drift["spec"]["replicas"] = 2
+        flow.guard_ready.return_value = (drift, new)
+        with self.assertRaisesRegex(d.Stop, "differs from the original pointer-only write"):
+            flow.register_guard(LAB)
+        flow.guard_ready.return_value = (observed("10", new_name), new)
+        later = copy.deepcopy(slot)
+        later["data"]["epoch"] = "8"
+        reads = iter((slot, later))
+        flow.get.side_effect = lambda resource, *unused: (
+            next(reads) if resource == "configmap/lifecycle-operation" else objects.get(resource, cluster))
+        with self.assertRaisesRegex(d.Stop, "changed during recovery verification"):
+            flow.register_guard(LAB)
+        flow.get.side_effect = lambda resource, *unused: objects.get(resource, cluster)
+        objects["configmap/lifecycle-operation"]["data"]["epoch"] = "8"
+        with self.assertRaisesRegex(d.Stop, "authority is unresolved"):
+            flow.register_guard(LAB)
+        self.assertEqual(path.read_bytes(), original)
         self.run.assert_not_called()
 
     def test_guard_scope_drift_after_existing_confirmation_prevents_upload(self):

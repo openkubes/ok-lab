@@ -2,6 +2,7 @@
 """Day-zero entry points over the existing management, enrollment and topology helpers."""
 import base64
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -201,6 +202,52 @@ def save_record(path, value, *, durable=False):
 
 def plan_digest(plan):
     return digest(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode())
+
+
+def guard_switch_readback(plan, deployment, registry, original, lab):
+    """Classify a recorded Guard pointer write without replaying or releasing it."""
+    intent = plan["switchIntent"]
+    old, target = plan["registry"], intent["registry"]
+    if (set(intent) != {"registry", "patch", "authority"} or set(target) != {"name", "uid"}
+            or target["name"] == old["name"] or not target["uid"] or target["uid"] == old["uid"]
+            or not re.fullmatch(r"okx-no-replacement-registry-[a-z0-9]+", target["name"])):
+        raise Stop("invalid original Guard switch intent")
+    actual = original["metadata"]
+    if (actual.get("deletionTimestamp") or actual.get("namespace") != "okx-inplace-system"
+            or any(actual[key] != old[key] for key in ("name", "uid", "resourceVersion"))
+            or registry_entries(original["data"]["registry.json"]) != registry_entries(json.dumps(plan["originalRegistry"]))
+            or register_in_registry(original["data"]["registry.json"], lab, plan["clusterUID"]) != plan["desiredRegistry"]):
+        raise Stop("original Guard registry identity or contents changed")
+    meta = deployment["metadata"]
+    if (meta["uid"] != plan["deployment"]["uid"] or meta.get("deletionTimestamp")
+            or (meta.get("namespace"), meta.get("name")) != ("okx-inplace-system", "no-replacement-guard")):
+        raise Stop("original Guard Deployment identity changed")
+    spec = deepcopy(deployment["spec"])
+    volumes = spec["template"]["spec"]["volumes"]
+    [index] = [i for i, volume in enumerate(volumes) if volume["name"] == "registry"]
+    mount = volumes[index]["configMap"]
+    mounted = mount["name"]
+    mount["name"] = old["name"]
+    path = f"/spec/template/spec/volumes/{index}/configMap/name"
+    expected_patch = ([{"op": "test", "path": f"/metadata/{key}", "value": plan["deployment"][key]}
+                       for key in ("uid", "resourceVersion")]
+                      + [{"op": "test", "path": path, "value": old["name"]},
+                         {"op": "replace", "path": path, "value": target["name"]}])
+    if intent["patch"] != expected_patch or plan_digest(spec) != plan["deploymentSpecSHA256"]:
+        raise Stop("Guard switch differs from the original pointer-only write")
+    current = registry["metadata"]
+    if (current.get("deletionTimestamp") or current["name"] != mounted
+            or current.get("namespace") != "okx-inplace-system"):
+        raise Stop("mounted Guard registry changed during readback")
+    unchanged_rv = meta["resourceVersion"] == plan["deployment"]["resourceVersion"]
+    if mounted == old["name"] and registry == original:
+        return "unresolved" if unchanged_rv else "fenced"
+    if (mounted == target["name"] and not unchanged_rv and current["uid"] == target["uid"]
+            and registry.get("immutable") is True and not registry.get("binaryData")
+            and set(registry["data"]) == {"registry.json"}
+            and registry_entries(registry["data"]["registry.json"]) == registry_entries(json.dumps(plan["desiredRegistry"]))):
+        return "observed"
+    raise Stop("Guard registry differs from both exact recorded boundaries")
 
 
 def sealed_enrollment_authorization(receipt, plan):
@@ -932,6 +979,39 @@ class Deployment:
                                                            for key in ("uid", "resourceVersion")},
                 "registry": {key: record["metadata"][key] for key in ("name", "uid", "resourceVersion")},
                 "originalRegistry": json.loads(original), "desiredRegistry": desired}
+        plan["deploymentSpecSHA256"] = plan_digest(deployment["spec"])
+        if pending and "switchIntent" in pending:
+            if any(plan[key] != pending[key] for key in ("managementUID", "namespaceUID", "clusterUID")):
+                raise Stop("Guard switch differs from its original management or workload identity")
+            intent = pending["switchIntent"]
+            authority = intent["authority"]
+            if (not isinstance(authority, dict) or set(authority) != {"uid", "epoch", "runID"}
+                    or not isinstance(authority["uid"], str) or not authority["uid"]):
+                raise Stop("invalid original Guard lifecycle authority")
+            slot_ref = "configmap/lifecycle-operation"
+            slot_namespace = "okx-lifecycle-system"
+            slot = self.get(slot_ref, "-n", slot_namespace)
+            frozen_plan = {key: value for key, value in pending.items() if key != "switchIntent"}
+            expected_slot = {"managementUID": plan["managementUID"], "phase": "active",
+                             "epoch": authority["epoch"], "runID": authority["runID"],
+                             "operation": "register-guard",
+                             "planSHA256": plan_digest({"guardPlan": frozen_plan,
+                                                       "registry": intent["registry"], "patch": intent["patch"]})}
+            slot_meta = slot["metadata"]
+            if ((slot_meta.get("namespace"), slot_meta.get("name")) != (slot_namespace, "lifecycle-operation")
+                    or slot_meta.get("deletionTimestamp") or slot_meta.get("uid") != authority["uid"]
+                    or not re.fullmatch(r"[1-9][0-9]{0,15}", authority["epoch"])
+                    or not re.fullmatch(r"[a-f0-9]{32}", authority["runID"]) or slot["data"] != expected_slot):
+                raise Stop("original Guard lifecycle authority is unresolved; do not take over")
+            original_record = self.get(f'configmap/{pending["registry"]["name"]}', "-n", "okx-inplace-system")
+            try:
+                verdict = guard_switch_readback(pending, deployment, record, original_record, lab)
+            except BundleStop as exc:
+                raise Stop(str(exc)) from exc
+            if (self.guard_ready(deployment_snapshot=True) != (deployment, record)
+                    or self.get(slot_ref, "-n", slot_namespace) != slot):
+                raise Stop("Guard deployment, registry or authority changed during recovery verification")
+            raise Stop(f"recorded Guard switch is {verdict}; preserve the intent pending lifecycle reconciliation")
         if pending and pending != plan:
             raise Stop("Guard registry or scope differs from the original preparation; preserve it for reconciliation")
         if self.guard_ready(deployment_snapshot=True) != (deployment, record):
