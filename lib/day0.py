@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -29,7 +30,7 @@ import byoh_enroll as enroll
 import byoh_grants as grants
 import day0_authn
 from day0_confirm import okay
-from host_reuse_judge import scoped_byohosts, topology_management
+from host_reuse_judge import day0_contract, provider_placement_patch, scoped_byohosts, topology_management
 from inplace_bundle import Stop as BundleStop, register_in_registry, registry_entries
 from provision_inputs import (address, cluster_scope, dns_label, host_inventory, object_at,
                               PROFILE, placement_hosts, provision_plan, read_documents, reservation_keys, single_object)
@@ -598,6 +599,81 @@ class Deployment:
             raise Stop("management, namespace or inventory differs from the completed bootstrap")
         return original
 
+    def demo_admin_request(self, operation, scope, slot):
+        path = Path(os.environ["WP917_ADMIN_BINDING"])
+        binding = read_record(path)
+        if (not binding or plan_digest(binding) != os.environ["WP917_ADMIN_BINDING_SHA256"]
+                or self.mode != "existing" or self.api != "https://" + binding["endpoint"]
+                or self.ca != binding["ca"] or self.identity() != binding["managementUID"]
+                or self.lab != scope["namespace"]):
+            raise Stop("administrator handoff differs from its approved management identity")
+        workload = binding["workloads"][self.lab]
+        if (digest(self.inventory.read_bytes()) != workload["inventorySHA256"]
+                or digest(Path(os.environ["OKC_CLUSTER"]).read_bytes()) != workload["intentSHA256"]):
+            raise Stop("administrator handoff differs from its approved inventory or Cluster intent")
+        known, gateway = binding["knownHosts"], binding["gateway"]
+        address(gateway, "administrator gateway address")
+        if digest(Path(known).read_bytes()) != binding["knownHostsSHA256"]:
+            raise Stop("administrator gateway trust changed")
+        enroll.pinned_fingerprint(gateway, known)
+        command = shlex.join(["python3", "-I", "-c", (ROOT / "lib/demo_placement_admin.py").read_text()])
+        try:
+            result = run("ssh", "-F", "/dev/null", "-o", f"UserKnownHostsFile={known}",
+                         "-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=yes",
+                         "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "UpdateHostKeys=no", "-o", "ControlMaster=no",
+                         "-o", "ControlPath=none", "-o", "KnownHostsCommand=none", "-o", "VerifyHostKeyDNS=no",
+                         "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", f"root@{gateway}", command,
+                         input=json.dumps({"operation": operation, "scope": scope, "slot": slot, "binding": binding}),
+                         capture=True)
+        except subprocess.CalledProcessError as exc:
+            raise Stop("gateway administrator request did not complete; stop the demonstration") from exc
+        return json.loads(result)
+
+    def demo_authorize_host(self, plan_path, checkpoint_path, host_name):
+        scope, _ = day0_contract(os.environ["OKC_DAY0_SCOPE"])
+        journal = read_record(self.directory / "demo-provision.json")
+        authority = scope["demoAuthority"]
+        if (os.environ.get("WP917_DEMO") != "1" or not journal or journal["phase"] != "active"
+                or any(journal[key] != authority[key] for key in ("uid", "data"))
+                or scope["operation"] != "provision" or scope["namespace"] != self.lab
+                or scope["hashes"] != {key: digest(Path(path).read_bytes()) for key, path in (
+                    ("inventory", self.inventory), ("intent", os.environ["OKC_CLUSTER"]), ("knownHosts", self.known))}
+                or Path(checkpoint_path) != self.work / "host-reuse/topology-state.json"):
+            raise Stop("host placement handoff has no original active provisioning authority")
+        self.demo = authority
+        self.check_demo_slot()
+        _, reservation_uids = self.reservation_plan(self.lab, require_bound=True)
+        plan = decode_record(Path(plan_path).read_text(), "native provisioning plan")
+        checkpoint = read_record(Path(checkpoint_path))
+        if (not checkpoint or checkpoint["phase"] != "applied" or not plan.get("providerPlacement")
+                or checkpoint["placementHostUIDs"] != scope["hostUIDs"]):
+            raise Stop("host placement handoff differs from the original native checkpoint")
+        namespace = self.get(f"namespace/{self.lab}")
+        cluster = self.get(f"clusters.cluster.x-k8s.io/{self.lab}", "-n", self.lab)
+        host = self.get(f"{BYOHOST}/{host_name}", "-n", self.lab)
+        if (namespace["metadata"]["uid"] != scope["namespaceUID"]
+                or provider_placement_patch(plan, checkpoint, namespace, cluster, host) == []):
+            raise Stop("host placement is outside its original namespace or is already authorized")
+        original, _ = self.reservation_authority()
+        keys, endpoint = reservation_keys({"hosts": self.hosts, "scope": plan["scope"]}, original,
+                                          lambda name: enroll.pinned_fingerprint(name, self.known))
+        if set(reservation_uids) != {*keys.values(), endpoint}:
+            raise Stop("administrator host placement lacks its original asset and endpoint reservation")
+        [role] = self.hosts[host_name]["roles"]
+        request = {"namespace": self.lab, "namespaceUID": scope["namespaceUID"],
+                   "clusterUID": checkpoint["clusterUID"], "hostUID": scope["hostUIDs"][host_name],
+                   "hostRV": host["metadata"]["resourceVersion"], "host": host_name, "role": role,
+                   "generation": checkpoint["runId"], "asset": keys[host_name], "reservationUIDs": reservation_uids}
+        path = self.directory / f"demo-placement-{host_name}.json"
+        if read_record(path):
+            raise Stop("original host placement was already attempted; no retry")
+        save_record(path, {"phase": "submitting", "scope": request, "slot": authority}, durable=True)
+        result = self.demo_admin_request("host", request, authority)
+        if result != {"uid": request["hostUID"], "generation": request["generation"]}:
+            raise Stop("gateway administrator placement readback differs from the original intent")
+        self.check_demo_slot()
+        save_record(path, {"phase": "done", "scope": request, "slot": authority}, durable=True)
+
     def bootstrap(self):
         print(f"== Check management and bootstrap scope for {self.lab}", flush=True)
         record = read_record(self.receipt)
@@ -681,14 +757,27 @@ class Deployment:
             raise Stop("fresh bootstrap scope changed after gateway confirmation")
         if self.identity() != management_uid:
             raise Stop("management identity changed during approval")
+        created_uid = None
         if namespace is None:
             if demo:
-                body = {"apiVersion": "v1", "kind": "Namespace",
-                        "metadata": {"name": self.lab, "labels": {marker_key: "true"}}}
-                run(*self.k, "create", "-f", "-", input=json.dumps(body))
+                slot = self.get("configmap/lifecycle-operation", "-n", "okx-lifecycle-system")
+                meta, data = slot["metadata"], slot["data"]
+                if (meta.get("deletionTimestamp") or slot.get("immutable")
+                        or data != {"managementUID": management_uid, "phase": "idle", "epoch": data.get("epoch")}
+                        or not re.fullmatch(r"0|[1-9][0-9]{0,15}", data["epoch"])):
+                    raise Stop("namespace creation requires the original idle lifecycle slot")
+                intent = self.directory / "demo-namespace.json"
+                if read_record(intent):
+                    raise Stop("original administrator namespace creation was already attempted")
+                authority = {"uid": meta["uid"], "rv": meta["resourceVersion"], "data": data}
+                save_record(intent, {"phase": "submitting", "slot": authority}, durable=True)
+                created_uid = self.demo_admin_request("namespace", {"namespace": self.lab}, authority)["uid"]
+                save_record(intent, {"phase": "done", "slot": authority, "namespaceUID": created_uid}, durable=True)
             else:
                 run(*self.k, "create", "namespace", self.lab)
         scope = self.scope()
+        if created_uid is not None and (not created_uid or scope["namespaceUID"] != created_uid):
+            raise Stop("ordinary management readback differs from the administrator's namespace")
         if (scope_before and scope_before != scope) or scope["managementUID"] != management_uid:
             raise Stop("bootstrap scope changed before writes")
         checkpoint = {"scope": scope, "ready": False}
@@ -2250,6 +2339,9 @@ def main():
             print(json.dumps(plan, indent=2, sort_keys=True))
             return 0
         deployment = Deployment()
+        if operation == "demo-authorize-host":
+            deployment.demo_authorize_host(*sys.argv[2:])
+            return 0
         if operation == "check-retirement-scope":
             lab, selection = sys.argv[2:]
             print(json.dumps(deployment.retirement_plan(lab or deployment.lab, selection), sort_keys=True))

@@ -2014,16 +2014,7 @@ sys.exit(ids(sys.argv[1]) != ids(sys.argv[2]))' "$TMPD/hostmap.json" "$TMPD/fina
 	if demo_authority; then
 		for h in $HOSTS; do
 			day0_scope
-			kjson "$TMPD/demo-namespace.json" get "namespace/$LAB"
-			kjson "$TMPD/demo-cluster.json" -n "$LAB" get "clusters.cluster.x-k8s.io/$CLUSTER_NAME"
-			kjson "$TMPD/demo-host.json" -n "$LAB" get "byohosts.$INFRA/$h"
-			patch=$(judge provider-placement-patch "$TMPD/plan.json" "$PSTATE" "$TMPD/demo-namespace.json" \
-				"$TMPD/demo-cluster.json" "$TMPD/demo-host.json") || stop "cannot bind initial BYOH authorization"
-			[ "$patch" != '[]' ] || stop "unexpected existing native host authorization"
-			printf '%s
-' "$patch" > "$LOGD/placement-$h.json"
-			demo_slot
-			run k -n "$LAB" patch "byohosts.$INFRA" "$h" --type=json --patch-file "$LOGD/placement-$h.json" ||
+			"$PYTHON_CMD" -I "$ROOT/lib/day0.py" demo-authorize-host "$TMPD/plan.json" "$PSTATE" "$h" ||
 				stop "native host authorization is unresolved; abort the demo"
 		done
 	fi
