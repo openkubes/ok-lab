@@ -1556,8 +1556,11 @@ day0_scope -
             def collect(*args, env):
                 scopes.append(json.loads(Path(env["OKC_DAY0_SCOPE"]).read_text()))
             self.run.side_effect = collect
-            with self.assertRaisesRegex(d.Stop, "qualified BYOH_LOCK"):
+            flow.verify_placement_provider = Mock()
+            with self.assertRaisesRegex(d.Stop, "coordinated UID-bound provisioning and reset"):
                 flow.provision("provision", flow.lab)
+            flow.verify_placement_provider.assert_called_once()
+            self.assertEqual(flow.verify_placement_provider.call_args.args[0]["namespaceUID"], "ns-uid")
             self.assertEqual(scopes, [])
             flow.provision("handoff-check", flow.lab)
             self.assertEqual(scopes[-1]["hostUIDs"], {second: second + "-uid"})
