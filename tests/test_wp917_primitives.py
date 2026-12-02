@@ -23,6 +23,72 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+from byoh_enroll import pinned_fingerprint
+from provision_inputs import PROFILE, provision_plan, read_documents
+
+
+def verified_fixture_keys(home, names=("workload-a", "workload-b"),
+                          endpoints=("api-a.example.invalid", "api-b.example.invalid")):
+    """Use Day-0's planner and SSH pin parser with an administrator-owned fixture ledger."""
+    keygen = ["ssh-keygen", "-q", "-t", "ed25519", "-N", ""]
+    ledger, hosts = {}, {}
+    pins = home / "known_hosts"
+    entries = []
+    for ordinal in range(1, 5):
+        key = home / f"host-{ordinal}"
+        subprocess.run(keygen + ["-f", str(key)], check=True)
+        ip = f"192.0.2.{10 + ordinal}"
+        entries.append(f"{ip} {key.with_suffix('.pub').read_text()}")
+        hosts[ordinal] = {"private_ip": ip, "machine_id": f"{ordinal:032x}",
+                          "role": "control-plane" if ordinal % 2 else "worker", "selected": True}
+    pins.write_text("".join(entries))
+    for ordinal, host in hosts.items():
+        ip = host["private_ip"]
+        ledger[(ip, host["machine_id"], pinned_fingerprint(ip, pins))] = f"fixture-issuer/asset-{ordinal}"
+    configuration = read_documents(ROOT / "docs/examples/day0-cluster.yaml")[0]
+    templates = read_documents(PROFILE)
+    listeners = {endpoints[0]: "fixture-network/listener-a",
+                 "alias-a.example.invalid": "fixture-network/listener-a",
+                 endpoints[1]: "fixture-network/listener-b"}
+
+    def verify(name, cohort, listener):
+        cluster = json.loads(json.dumps(configuration))
+        cluster["metadata"].update(namespace=name, name=name)
+        topology = cluster["spec"]["topology"]
+        topology["controlPlane"]["replicas"] = 1
+        topology["workers"]["machineDeployments"][0]["replicas"] = 1
+        next(v for v in topology["variables"] if v["name"] == "apiEndpoint")["value"] = {
+            "host": listener, "port": 6443}
+        plan = provision_plan(cluster, cohort, templates)
+        # The planner and host pin only bind the current installation. The
+        # administrator ledger is what maps those bindings to stable assets.
+        keys = set()
+        for host in plan["hosts"].values():
+            ip = host["address"]
+            keys.add(ledger[(ip, host["machineID"], pinned_fingerprint(ip, pins))])
+        assert len(keys) == len(cohort)
+        return keys, listeners[plan["scope"]["apiEndpoint"]["host"]]
+
+    a = {"cp-a": hosts[1], "worker-a": hosts[2]}
+    b = {"cp-b": hosts[3], "worker-b": hosts[4]}
+    keys_a, endpoint_a = verify(names[0], a, endpoints[0])
+    keys_b, endpoint_b = verify(names[1], b, endpoints[1])
+    assert keys_a.isdisjoint(keys_b) and endpoint_a != endpoint_b
+    # Relabeling the same installation in another namespace does not change its keys.
+    assert verify(names[1], {"cp-alias": hosts[1], "worker-alias": hosts[2]},
+                  "alias-a.example.invalid") == (keys_a, endpoint_a)
+    try:
+        verify(names[0], {**a, "cp-a": {**hosts[1], "machine_id": "f" * 32}}, endpoints[0])
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("a changed machine identity acquired a fixture authority key")
+    print("PASS verified Day-0 cohorts bind to disjoint asset/endpoint keys; renamed and changed identities checked")
+    return keys_a, keys_b, endpoint_a, endpoint_b
+
+
 def ports():
     with ExitStack() as stack:
         sockets = [stack.enter_context(socket.socket()) for _ in range(3)]
@@ -107,20 +173,20 @@ def run(home, bin_path):
             digest = hashlib.sha256(key.encode()).hexdigest()
             return obj("ConfigMap", "v1", f"{kind}-{digest}", data={"namespaceUID": uid, "key": key})
 
-        # A fixture for administrator-attested aliases. Inventory values select
-        # an entry, but do not get to assert or manufacture its authority ID.
-        assets = {"ssh-binding-a": "issuer/asset-001", "ssh-binding-b": "issuer/asset-001"}
-        endpoints = {"listener-a": "network-001/[2001:db8::1]:6443",
-                     "listener-b": "network-001/[2001:db8::1]:6443"}
-        for kind, authority, aliases in (("asset", assets, ("ssh-binding-a", "ssh-binding-b")),
-                                          ("endpoint", endpoints, ("listener-a", "listener-b"))):
-            assert authority.get("unverified") is None
-            values = [reservation(kind, authority[alias], uid) for alias, uid in zip(aliases, owner_uids[1:])]
-            assert race(configmaps, values) == [201, 409]
+        keys_a, keys_b, endpoint_a, endpoint_b = verified_fixture_keys(home)
+        for uid, assets, endpoint_key in zip(owner_uids[1:], (keys_a, keys_b), (endpoint_a, endpoint_b)):
+            for kind, key in [("asset", key) for key in sorted(assets)] + [("endpoint", endpoint_key)]:
+                assert request("POST", configmaps, reservation(kind, key, uid))[0] == 201
+        print("PASS both disjoint Day-0 plans reserved their complete cohorts and listeners on the same API")
+        for kind, key in (("asset", sorted(keys_a)[0]), ("endpoint", endpoint_a)):
+            fresh = [reservation(kind, f"contention-proof/{key}", uid) for uid in owner_uids[1:]]
+            assert race(configmaps, fresh) == [201, 409]
+            values = [reservation(kind, key, uid) for uid in owner_uids[1:]]
+            assert race(configmaps, values) == [409, 409]
             item = configmaps + "/" + values[0]["metadata"]["name"]
             status, winner = request("GET", item)
             assert status == 200 and winner["data"]["namespaceUID"] in owner_uids[1:]
-            assert winner["data"]["key"] == authority[aliases[0]]
+            assert winner["data"]["key"] == key
             other_uid = next(uid for uid in owner_uids[1:] if uid != winner["data"]["namespaceUID"])
             revision = {key: winner["metadata"][key] for key in ("uid", "resourceVersion")}
             # Callers must prove detach before changing ownership. This tests
