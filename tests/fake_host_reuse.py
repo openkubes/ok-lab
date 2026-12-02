@@ -179,6 +179,8 @@ def mgmt_objects(s):
     else:
         out.append(obj("ByoMachineTemplate", "ha1-md-0", "t-1", INFRA, spec={"template": {"spec": {"selector": {"matchLabels": {ROLE: "worker"}}}}}))
         out.append(obj("ByoMachineTemplate", "ha1-control-plane", "t-2", INFRA, spec={"template": {"spec": {"selector": {"matchLabels": {ROLE: "control-plane"}}}}}))
+    if s["knobs"].get("sibling_cluster"):
+        out.append(obj("Cluster", LAB, "sibling-cluster-uid", "cluster.x-k8s.io/v1beta2", ns="sibling", spec={}))
     for i in range(11):
         out.append(obj("Deployment", f"controller-{i}", f"dep-{i}", "apps/v1", ns="system"))
     return out

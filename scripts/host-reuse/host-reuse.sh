@@ -217,6 +217,23 @@ objects() {
 	fi
 }
 
+reset_check() {
+	if [ -n "$DAY0_RESET_SCOPE" ]; then
+		judge check-day0 "$1" "$TMPD/objects.json" "$TMPD/hosts" "$LAB" "$DAY0_RESET_SCOPE"
+	else
+		judge check "$1" "$TMPD/objects.json" "$TMPD/hosts" "$LAB"
+	fi
+}
+
+shared_workload_gate() {
+	# This uses the complete snapshot. The Day-0 checker evaluates the target;
+	# shared reset stays blocked until management-wide fencing is qualified.
+	jq -e --arg lab "$LAB" '
+		all(.items[]; .kind != "Cluster" or .metadata.namespace == $lab)
+	' "$TMPD/objects.json" >/dev/null || stop "shared-management $1 requires verified lifecycle coordination"
+}
+
+
 on_exit() {
 	local rc=$?
 	trap - EXIT
@@ -612,12 +629,20 @@ reset_guard_apply() {
 		.metadata.uid == $staged[0].metadata.uid and .data == $staged[0].data
 	' "$TMPD/guard-cm.json" >/dev/null || reset_label_stop "the mounted registry differs from the staged object"
 }
-guard_reset_registry() {
-	jq -e --arg lab "$LAB" --arg uid "$2" '
-		. == {registrations:[]} or
-		. == {registrations:[{namespace:$lab,clusterName:$lab,clusterUID:$uid}]}' "$1" >/dev/null ||
-		stop "guard registry is outside the selected reset Cluster scope"
+guard_registration() {
+	"$PYTHON_CMD" -I "$ROOT/lib/inplace_bundle.py" check-registration "$1" "$LAB" "$2"
 }
+guard_reset_registry() {
+	guard_registration "$@" >/dev/null || stop "guard registry is outside the selected reset Cluster scope"
+}
+guard_reset_transition() {
+	local action=$1 output=$2
+	rget registry > "$TMPD/registry.sealed"
+	"$PYTHON_CMD" -I "$ROOT/lib/inplace_bundle.py" reset-registry \
+		"$TMPD/registry.sealed" "$TMPD/registry.live" "$LAB" "$(rget clusterUID)" "$action" > "$output" ||
+		reset_label_stop "Guard registry differs from the sealed lifecycle transition"
+}
+
 ns_read() {   # sets NS_PROTECTED=yes|no from a read that succeeded. Never call it in a subshell or a substitution.
 	kjson "$TMPD/ns.json" get namespace "$LAB"
 	NS_PROTECTED=$(python3 -c 'import json, sys
@@ -777,6 +802,7 @@ recover_protection() {   # before the delete only: registry, namespace label and
 	cluster_state "$cuid"
 	[ "$CL_STATE" = present ] || stop "the Cluster recorded at the reset is $CL_STATE: there is nothing to protect; run 'make reset LAB=$LAB' to resume the observation"
 	reset_scope opened
+	shared_workload_gate reset
 	prot=$(rget wasProtected)
 	[ "$prot" = yes ] || [ "$prot" = no ] || stop "the recorded reset does not say whether $LAB was protected: inspect $RSTATE"
 	namespace_uid=$(reset_namespace_uid) || stop "the recorded namespace identity cannot be verified"
@@ -784,6 +810,7 @@ recover_protection() {   # before the delete only: registry, namespace label and
 	reset_namespace_plan "$namespace_uid" check
 	guard_read
 	reset_guard_identity
+	guard_reset_transition restore /dev/null
 	reset_label_reconcile
 	reset_scope opened
 	if [ "$prot" = yes ]; then reset_namespace_plan "$namespace_uid" restore
@@ -791,10 +818,10 @@ recover_protection() {   # before the delete only: registry, namespace label and
 	rget registry > "$TMPD/registry.recorded"
 	guard_reset_registry "$TMPD/registry.recorded" "$cuid"
 	guard_read
-	guard_reset_registry "$TMPD/registry.live" "$cuid"
+	guard_reset_transition restore /dev/null
 	if [ "$prot" = yes ] || ! cmp -s "$TMPD/registry.live" "$TMPD/registry.recorded"; then
 		guard_adopt
-		guard_reset_registry "$TMPD/registry.live" "$cuid"
+		guard_reset_transition restore /dev/null
 		cmp -s "$TMPD/registry.live" "$TMPD/registry.recorded" || reset_guard_apply "$TMPD/registry.recorded" recover
 	fi
 	# A successful read of the stored pointer is insufficient after a lost
@@ -916,7 +943,8 @@ cmd_reset() {
 	fi
 	say "1/8 read-only checks (nothing is changed before the first phrase)"
 	hosts_match
-	judge check reset-pre "$TMPD/objects.json" "$TMPD/hosts" "$LAB" || stop "the management state is not ready for a reset"
+	reset_check reset-pre || stop "the management state is not ready for a reset"
+	shared_workload_gate reset
 	read -r cuid api <<< "$(python3 -c 'import json, sys
 c = [i for i in json.load(open(sys.argv[1]))["items"] if i["kind"] == "Cluster" and i["metadata"].get("namespace") == sys.argv[2]][0]
 print(c["metadata"]["uid"], c["apiVersion"])' "$TMPD/objects.json" "$LAB")"
@@ -976,7 +1004,10 @@ sys.exit(not (re.fullmatch(r"[0-9a-f-]{36}", m.get("uid", "")) and not m.get("de
 	[ "$phase" != opened ] || echo "An interrupted reset of this Cluster is recorded: its steps are repeated (they are idempotent)."
 	confirm "RESET $LAB"
 	day0_reset_scope > /dev/null
-	if [ -n "$DAY0_RESET_SCOPE" ]; then objects; fi
+	if [ -n "$DAY0_RESET_SCOPE" ]; then
+		objects
+		shared_workload_gate reset
+	fi
 	if [ "$phase" != opened ]; then
 		placement=$(judge reset-placement "$TMPD/objects.json" "$RSTATE" "$LAB" record) ||
 			stop "cannot record native placement for recovery"
@@ -994,13 +1025,17 @@ sys.exit(not (re.fullmatch(r"[0-9a-f-]{36}", m.get("uid", "")) and not m.get("de
 	ARMED=1   # from here until the delete is sent, every stop puts the protection back
 	say "2/8 quarantine: no template can select a released host"
 	reset_placement quarantine
-	say "3/8 guard opened (registry empty, then the namespace label)"
+	say "3/8 guard opened (target registration withdrawn, then the namespace label)"
+	guard_read
+	guard_reset_transition withdraw "$TMPD/registry.withdrawn"
 	guard_adopt
-	guard_reset_registry "$TMPD/registry.live" "$cuid"
-	if jq -e '.registrations | length > 0' "$TMPD/registry.live" >/dev/null; then
-		printf '{"registrations": []}\n' > "$TMPD/registry.empty"
-		reset_guard_apply "$TMPD/registry.empty" empty
+	guard_reset_transition withdraw "$TMPD/registry.withdrawn"
+	if [ "$(guard_registration "$TMPD/registry.live" "$cuid")" = registered ]; then
+		reset_guard_apply "$TMPD/registry.withdrawn" empty
 	fi
+	guard_read
+	reset_guard_identity
+	guard_reset_transition verify "$TMPD/registry.withdrawn"
 	guard_rollout
 	[ "$NS_PROTECTED" != yes ] || reset_namespace_write
 	run k -n "$LAB" delete machines.cluster.x-k8s.io "$(first_machine)" --dry-run=server > /dev/null || stop "a Machine delete is still not admitted (dry run)"
@@ -1015,7 +1050,7 @@ for i in json.load(open(sys.argv[1]))["items"]:
 	say "5/8 final check"
 	sleep "${OKX_SETTLE:-30}"
 	objects
-	judge check reset-final "$TMPD/objects.json" "$TMPD/hosts" "$LAB" || stop "the final check failed: the Cluster was NOT deleted"
+	reset_check reset-final || stop "the final check failed: the Cluster was NOT deleted"
 	judge hosts "$TMPD/objects.json" "$TMPD/hosts" "$LAB" > "$TMPD/hostmap2.json"
 	cmp -s "$TMPD/hostmap.json" "$TMPD/hostmap2.json" || stop "the attachment of the hosts changed during the preparation: the Cluster was NOT deleted"
 	reset_scope opened
@@ -1026,12 +1061,13 @@ for i in json.load(open(sys.argv[1]))["items"]:
 	objects
 	[ "$(judge reset-namespace-uid "$TMPD/objects.json" "$LAB")" = "$namespace_uid" ] ||
 		reset_label_stop "namespace $LAB changed before Cluster deletion"
-	judge check reset-final "$TMPD/objects.json" "$TMPD/hosts" "$LAB" || stop "quarantine changed during confirmation"
+	reset_check reset-final || stop "quarantine changed during confirmation"
+	shared_workload_gate reset
 	reset_scope opened
 	guard_read
 	reset_guard_identity
-	jq -e '. == {registrations:[]}' "$TMPD/registry.live" >/dev/null &&
-		[ "$(rget resetLabelIntent)" = null ] || reset_label_stop "guard registry is not empty or has an unresolved write"
+	guard_reset_transition verify "$TMPD/registry.withdrawn"
+	[ "$(rget resetLabelIntent)" = null ] || reset_label_stop "guard registry has an unresolved write"
 	say "6/8 cluster delete"
 	judge state set "$RSTATE" phase=deleting "deleteSent=$(date -u +%FT%TZ)"
 	ARMED=""
@@ -1359,7 +1395,8 @@ day0_protect() {
 	jq -e --arg key "$PROTECT_LABEL" '(.metadata.labels[$key] // "true") == "true"' "$TMPD/ns.json" >/dev/null ||
 		stop "namespace has an unexpected protection label value"
 	before=$(shasum -a 256 "$TMPD/registry.live" "$TMPD/ns.json")
-	jq -n --arg lab "$LAB" --arg uid "$uid" 		'{registrations:[{namespace:$lab,clusterName:$lab,clusterUID:$uid}]}' > "$TMPD/protect-registry"
+	"$PYTHON_CMD" -I "$ROOT/lib/inplace_bundle.py" register-registry "$TMPD/registry.live" "$LAB" "$uid" > "$TMPD/protect-registry" ||
+		stop "cannot render a target-bound Guard registration"
 	mode=$(jq -er '.managementMode' "$DAY0_RESET_SCOPE")
 	if [ "$mode" = existing ] && ! jq -e --slurpfile want "$TMPD/protect-registry" '. == $want[0]' "$TMPD/registry.live" >/dev/null; then
 		stop "have the management administrator register this exact Cluster UID in the guard first"
@@ -1368,6 +1405,7 @@ day0_protect() {
 	confirm "PROTECT $LAB"
 	day0_reset_scope >/dev/null
 	cluster_state "$uid"
+	shared_workload_gate protect
 	[ "$CL_STATE" = present ] && [ "$(first_machine)" = "$machine" ] &&
 		[ "$(jq -er --arg n "$machine" '.items[] | select(.kind=="Machine" and .metadata.name==$n) | .metadata.uid' "$TMPD/objects.json")" = "$machine_uid" ] ||
 		stop "live Cluster or Machine identity changed"
@@ -1404,6 +1442,11 @@ c = [i for i in json.load(open(sys.argv[1]))["items"] if i["kind"] == "Cluster" 
 print(c[0]["metadata"]["uid"] if len(c) == 1 else "")' "$TMPD/objects.json" "$LAB")
 	[ -n "$uid" ] || stop "no Cluster $LAB to protect"
 	m=$(first_machine); [ -n "$m" ] || stop "Cluster $LAB has no Machine"
+	shared_workload_gate protect
+	guard_read
+	guard_reset_registry "$TMPD/registry.live" "$uid"
+	jq -e --arg lab "$LAB" 'all(.registrations[]; .namespace == $lab)' "$TMPD/registry.live" >/dev/null ||
+		stop "workload protection cannot change a shared Guard registry"
 	if [ -n "$DAY0_RESET_SCOPE" ]; then day0_protect "$uid" "$m"; return; fi
 	[[ "$(tools_value INPLACE_GUARD_LOCK)" =~ ^byoh-guard-([0-9a-f]{7,40})\.lock$ ]] || stop "tools.env INPLACE_GUARD_LOCK is not a guard lock"
 	dir=$OK_LAB_HOME/mgmt/artifacts/inplace-${BASH_REMATCH[1]}-$LAB; reg=$dir.registry.json

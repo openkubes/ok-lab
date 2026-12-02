@@ -175,25 +175,79 @@ def reproduce(lock, src, work, results):
                    f"(golang {golang}, build host {build_host} vs CI amd64, go.sum-verified modules, offline go build)")
 
 
-def check_registry(body, lab, *, bootstrap=False):
-    """the reviewed registry: exactly one registration, of the lab's namespace and cluster, with a Cluster UID"""
+def registry_entries(body):
+    """Validate the retained Guard registry contract before selecting or changing an entry."""
+    def unique_fields(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError("duplicate JSON field")
+        return values
+
     try:
-        reg = json.loads(body)
-    except ValueError as e:
-        raise Stop(f"registry is not JSON: {e}")
+        reg = json.loads(body, object_pairs_hook=unique_fields)
+    except ValueError as exc:
+        raise Stop(f"registry is not valid JSON: {exc}") from exc
+    if not isinstance(reg, dict) or set(reg) != {"registrations"} or not isinstance(reg["registrations"], list):
+        raise Stop("registry must declare its registrations")
+    entries = {}
+    for entry in reg["registrations"]:
+        if not isinstance(entry, dict) or set(entry) != {"namespace", "clusterName", "clusterUID"}:
+            raise Stop("invalid registry entry")
+        ns, name, uid = (entry[key] for key in ("namespace", "clusterName", "clusterUID"))
+        if (not isinstance(ns, str) or not NAME.fullmatch(ns) or len(ns) > 63
+                or not isinstance(name, str) or len(name) > 253
+                or not all(NAME.fullmatch(label) and len(label) <= 63 for label in name.split("."))
+                or not isinstance(uid, str) or not UUID.fullmatch(uid)):
+            raise Stop("invalid registry namespace, Cluster name or UID")
+        if ns in entries:
+            raise Stop(f"duplicate namespace registration {ns}")
+        entries[ns] = entry
+    return entries
+
+
+def selected_registration(entries, lab, uid):
+    selected = entries.get(lab)
+    if selected is not None and selected != {"namespace": lab, "clusterName": lab, "clusterUID": uid}:
+        raise Stop("guard registry is outside the selected Cluster scope")
+    return selected
+
+
+def register_in_registry(body, lab, uid):
+    entries = registry_entries(body)
+    selected_registration(entries, lab, uid)
+    if not NAME.fullmatch(lab) or len(lab) > 63 or not UUID.fullmatch(uid):
+        raise Stop("invalid target registration")
+    entries[lab] = {"namespace": lab, "clusterName": lab, "clusterUID": uid}
+    return {"registrations": list(entries.values())}
+
+
+def reset_registry(original, current, lab, uid, action):
+    """Allow only the sealed registry or its exact target-only withdrawal on retry."""
+    sealed, live = registry_entries(original), registry_entries(current)
+    selected_registration(sealed, lab, uid)
+    withdrawn = {ns: entry for ns, entry in sealed.items() if ns != lab}
+    if live != sealed and live != withdrawn:
+        raise Stop("guard registry changed outside the recorded withdrawal")
+    if action == "verify" and live != withdrawn:
+        raise Stop("selected Guard registration was not withdrawn")
+    if action not in ("verify", "withdraw", "restore"):
+        raise Stop("invalid Guard reset action")
+    return {"registrations": list((sealed if action == "restore" else withdrawn).values())}
+
+
+def check_registry(body, lab, *, bootstrap=False):
+    """Shared component installation retains its empty/single-registration gate."""
+    entries = registry_entries(body)
     if bootstrap:
-        if reg != {"registrations": []}:
+        if entries:
             raise Stop("bootstrap guard requires an empty registry")
         return "bootstrap-empty"
-    regs = reg.get("registrations") if isinstance(reg, dict) else None
-    if set(reg) != {"registrations"} or not isinstance(regs, list) or len(regs) != 1 or not isinstance(regs[0], dict):
+    if len(entries) != 1:
         raise Stop("registry must hold exactly one registration")
-    r = regs[0]
-    if set(r) != {"namespace", "clusterName", "clusterUID"} or r["namespace"] != lab or r["clusterName"] != lab:
+    entry = entries.get(lab)
+    if entry is None or entry["clusterName"] != lab:
         raise Stop(f"registry must register namespace and cluster {lab} with its clusterUID, nothing else")
-    if not isinstance(r["clusterUID"], str) or not UUID.match(r["clusterUID"]):
-        raise Stop("registry clusterUID is not a UID (render it from the live Cluster: hack/inplace/render-registry.sh)")
-    return r["clusterUID"]
+    return entry["clusterUID"]
 
 
 def overlay_path(src, lab):
@@ -443,6 +497,16 @@ def main(argv):
         elif len(argv) == 7 and argv[0] == "render-registry":
             _, guard, extension, lab, registry, src, kustomize = argv
             sys.stdout.write(render(src, lab, read(registry), parse_locks(guard, extension), kustomize))
+        elif len(argv) == 4 and argv[0] == "check-registration":
+            _, path, lab, uid = argv
+            selected = selected_registration(registry_entries(read(path)), lab, uid)
+            print("registered" if selected else "absent")
+        elif len(argv) == 4 and argv[0] == "register-registry":
+            _, path, lab, uid = argv
+            print(json.dumps(register_in_registry(read(path), lab, uid), separators=(",", ":")))
+        elif len(argv) == 6 and argv[0] == "reset-registry":
+            _, original, current, lab, uid, action = argv
+            print(json.dumps(reset_registry(read(original), read(current), lab, uid, action)))
         else:
             print("\n".join(__doc__.strip().splitlines()[3:11]), file=sys.stderr)
             return 2

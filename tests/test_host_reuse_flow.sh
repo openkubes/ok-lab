@@ -9,6 +9,11 @@
 # Prints "RESULT: N passed, M failed".
 # shellcheck disable=SC2015,SC2016
 set -uo pipefail
+case "${1:-}" in
+  '') [ "$#" = 0 ] || exit 2 ;;
+  --reset-guard) [ "$#" = 1 ] || exit 2 ;;
+  *) exit 2 ;;
+esac
 R=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d)
 T=$(cd "$T" && pwd -P) # linked Make uses the physical workspace path in its receipts
@@ -416,6 +421,15 @@ day0_make native-reset <<< 'Okay'; rc=$?
   ok "Day-0 refuses a foreign guard registration before any reset write" ||
   { ko "Day-0 foreign guard registration"; cat "$T/o"; }
 
+scenario; day0_workspace; native_checkpoint
+python3 "$FAKE" set knobs.sibling_cluster true
+printf 'Okay\nOkay\n' | day0_make native-reset; rc=$?
+[ "$rc" != 0 ] && [ "$(writes)" = 0 ] && [ -z "$(rphase)" ] &&
+  grep -q 'ByoHosts match the sealed cohort UIDs' "$T/o" &&
+  grep -q 'shared-management reset requires verified lifecycle coordination' "$T/o" &&
+  ok "Day-0 scopes the reset check to the target, and a sibling blocks writes until coordination is qualified" ||
+  { ko "Day-0 shared reset gate"; cat "$T/o"; }
+
 # Exercise delayed registry application on both sides of the same reset checkpoint.
 scenario; day0_workspace; native_checkpoint
 python3 "$FAKE" set knobs.delayed_guard '"empty"'
@@ -471,6 +485,12 @@ if [ "$rc" != 0 ] && python3 "$FAKE" complete-late-guard > "$T/late" 2>&1; then
     { ko "late guard restoration"; cat "$T/o" "$T/late"; }
 else
   ko "delayed guard withdrawal did not land before recovery"; cat "$T/o" "$T/late"
+fi
+
+if [ "${1:-}" = --reset-guard ]; then
+  echo "RESULT: $PASS passed, $FAIL failed (focused reset/Guard cases)"
+  [ "$PASS" -gt 0 ] && [ "$FAIL" = 0 ]
+  exit $?
 fi
 
 # ---- H3 reset: nothing before the first phrase, recovery before the delete, UID-bound delete, resumable watch ---------

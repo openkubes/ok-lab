@@ -129,7 +129,7 @@ for suite in remote gw node kindup inplace_up verify; do
 done
 
 step "verified bundles, enrollment and blueprint"
-for suite in capi_bundle byoh_bundle inplace_bundle byoh_grants byoh_agent byoh_enroll workload_ha1 cilium_upgrade; do
+for suite in capi_bundle byoh_bundle inplace_bundle wp917_registry byoh_grants byoh_agent byoh_enroll workload_ha1 cilium_upgrade; do
   run_test "$suite" python3 -W error::ResourceWarning "$R/tests/test_$suite.py"
 done
 run_test clusterctl_real bash "$R/tests/test_clusterctl_real.sh"

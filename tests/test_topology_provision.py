@@ -50,6 +50,46 @@ def conditions(*names):
 
 
 class TopologyProvision(unittest.TestCase):
+    def test_day0_reset_check_scopes_workloads_but_keeps_global_job_guard(self):
+        target = obj("Namespace", NS, "namespace-uid")
+        target["metadata"].pop("namespace")
+        cluster = obj("Cluster", NS, "target-uid", spec={})
+        machine = obj("Machine", "m", "machine-uid", status={"phase": "Running"})
+        byo_machine = obj("ByoMachine", "bm", "byomachine-uid", spec={"providerID": "byoh://fixture"})
+        host = obj("ByoHost", "host-a", "host-uid", spec={"byoMachineRef": {"uid": "byomachine-uid"}})
+        host["metadata"]["labels"] = {judge["ROLE"]: "control-plane"}
+        sibling = obj("Cluster", NS, "other-uid", spec={})
+        health = obj("MachineHealthCheck", "health", "health-uid")
+        for item in (sibling, health):
+            item["metadata"]["namespace"] = "sibling"
+        scope = {"namespaceUID": "namespace-uid", "hostUIDs": {"host-a": "host-uid"}}
+        with tempfile.TemporaryDirectory() as root:
+            snapshot, inventory = Path(root) / "snapshot.json", Path(root) / "hosts"
+            inventory.write_text("host-a 192.0.2.1 control-plane synthetic\n")
+            items = [target, cluster, machine, byo_machine, host, sibling, health]
+            before = copy.deepcopy(items)
+            snapshot.write_text(json.dumps({"items": items}))
+            with contextlib.redirect_stdout(io.StringIO()):
+                judge["cmd_check"]("reset-pre", snapshot, inventory, NS, scope)
+                with self.assertRaises(SystemExit):
+                    judge["cmd_check"]("reset-pre", snapshot, inventory, NS)
+            for item, replacement in ((health, {"namespace": NS}),
+                                      (host, {"uid": "replacement"}),
+                                      (target, {"uid": "replacement"})):
+                with self.subTest(kind=item["kind"]):
+                    saved = dict(item["metadata"])
+                    item["metadata"].update(replacement)
+                    snapshot.write_text(json.dumps({"items": items}))
+                    with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                        judge["cmd_check"]("reset-pre", snapshot, inventory, NS, scope)
+                    item["metadata"] = saved
+            self.assertEqual(items, before)
+            job = obj("Job", "external-job")
+            job["metadata"]["namespace"] = "sibling"
+            snapshot.write_text(json.dumps({"items": items + [job]}))
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                judge["cmd_check"]("reset-pre", snapshot, inventory, NS, scope)
+
     def test_provider_placement_patch_binds_the_original_generation_and_uids(self):
         make_patch = judge["provider_placement_patch"]
         mode, run_label = judge["PROVIDER_PLACEMENT_MODE"], judge["TOPOLOGY_RUN"]

@@ -159,15 +159,23 @@ def cmd_state(args):
                 os.unlink(tmp)
 
 
-def cmd_check(mode, objects, hosts_file, lab):
+def cmd_check(mode, objects, hosts_file, lab, scope=None):
     v, c, inventory = View(objects, lab), Checks(), inv(hosts_file)
     hosts, ns = v.kind("ByoHost"), v.namespace()
     c.chk(ns is not None, f"namespace {lab} exists")
     c.chk({md(h)["name"] for h in hosts} == {i[0] for i in inventory}, "the ByoHosts are the hosts of the inventory")
-    c.chk(not v.kind("MachineHealthCheck", True), "no MachineHealthCheck (nothing remediates by replacement)")
+    if scope is None:
+        c.chk(not v.kind("MachineHealthCheck", True), "no MachineHealthCheck (nothing remediates by replacement)")
+        others = [f"{md(x).get('namespace')}/{md(x)['name']}" for x in v.kind("Cluster", True) if md(x).get("namespace") != lab]
+        c.chk(not others, f"no other Cluster (found: {others or 'none'})")
+    else:
+        expected = scope["hostUIDs"]
+        c.chk(ns is not None and md(ns).get("uid") == scope["namespaceUID"]
+              and not md(ns).get("deletionTimestamp"), "namespace matches the sealed Day-0 UID")
+        c.chk(len(hosts) == len(expected) and {md(h)["name"]: md(h).get("uid") for h in hosts} == expected
+              and not any(md(h).get("deletionTimestamp") for h in hosts), "ByoHosts match the sealed cohort UIDs")
+        c.chk(not v.kind("MachineHealthCheck"), "no MachineHealthCheck in the target namespace")
     c.chk(not v.kind("Job", True) and not v.kind("CronJob", True), "no Job or CronJob in the management cluster")
-    others = [f"{md(x).get('namespace')}/{md(x)['name']}" for x in v.kind("Cluster", True) if md(x).get("namespace") != lab]
-    c.chk(not others, f"no other Cluster (found: {others or 'none'})")
     clusters, machines, bms = v.kind("Cluster"), v.kind("Machine"), v.kind("ByoMachine")
     if mode in ("reset-pre", "reset-final"):
         c.chk(len(clusters) == 1 and md(clusters[0])["name"] == lab and "deletionTimestamp" not in md(clusters[0]),
@@ -208,6 +216,14 @@ def cmd_check(mode, objects, hosts_file, lab):
               "every ByoHost is released (no ByoMachine, no reset or upgrade request)")
         c.chk(ns is not None and PROTECT not in labels(ns), f"namespace {lab} is open (the guard does not decide the creates)")
     c.end(mode)
+
+
+def cmd_check_day0(mode, objects, hosts_file, lab, contract_file):
+    scope, _ = day0_contract(contract_file)
+    if (mode not in ("reset-pre", "reset-final") or scope["namespace"] != lab or scope["cluster"] != lab
+            or scope["operation"] not in ("reset", "native-reset", "hard-reset")):
+        raise ValueError("reset check differs from the sealed Day-0 scope")
+    cmd_check(mode, objects, hosts_file, lab, scope)
 
 
 CP_GROUP = "controlplane.cluster.x-k8s.io"
@@ -1634,7 +1650,7 @@ def cmd_handoff_inventory(reset_file, plan_file):
 
 def main(a):
     cmd = a[0] if a else ""
-    table = {"inventory": (cmd_inventory, 1), "check": (cmd_check, 4), "hosts": (cmd_hosts, 3), "reset-watch": (cmd_reset_watch, 3),
+    table = {"inventory": (cmd_inventory, 1), "check": (cmd_check, 4), "check-day0": (cmd_check_day0, 5), "hosts": (cmd_hosts, 3), "reset-watch": (cmd_reset_watch, 3),
              "reset-placement": (cmd_reset_placement, 4), "reset-scope": (cmd_reset_scope, 5),
              "reset-namespace-uid": (cmd_reset_namespace_uid, 2), "reset-namespace": (cmd_reset_namespace, 4),
              "reset-label-fence": (cmd_reset_label_fence, 3),
