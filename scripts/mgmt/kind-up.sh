@@ -51,6 +51,8 @@ WORK=${OK_LAB_WORK:-/root/ok-lab}
 BIN_DIR=${OK_LAB_BIN_DIR:-/usr/local/bin}
 STATE=$WORK/bootstrap.state
 KUBECONFIG_FILE=$WORK/mgmt.kubeconfig
+AUDIT_POLICY=$WORK/api-audit-policy.yaml
+AUDIT_LOG_DIR=$WORK/api-audit
 GW_TOOL=${OK_LAB_GW_TOOL:-/usr/local/sbin/ok-lab-gw}
 CAPI_BUNDLE=${OK_LAB_CAPI_BUNDLE:-$WORK/capi-bundle}
 CAPI_LOCK_FILE=${OK_LAB_CAPI_LOCK:-$WORK/capi.lock}
@@ -336,7 +338,7 @@ print(system["uid"])
 }
 
 day0_discover() {
-  local name=$1 api=$2 kubesum=$3 capisum=$4 byohsum=$5 containers step live
+  local name=$1 api=$2 kubesum=$3 capisum=$4 byohsum=$5 audit=${6:-} containers step live
   containers=$(docker ps -a --filter label=io.x-k8s.kind.cluster --format '{{.Names}} {{.Label "io.x-k8s.kind.cluster"}}') ||
     stop "Day-0 cannot enumerate gateway kind containers"
   if [ -z "$containers" ]; then
@@ -345,6 +347,15 @@ day0_discover() {
     [ -z "$listening" ] || stop "Day-0 found an unowned management API listener"
     [ ! -e "$STATE" ] && [ ! -e "$KUBECONFIG_FILE" ] && [ ! -L "$STATE" ] && [ ! -L "$KUBECONFIG_FILE" ] ||
       stop "Day-0 found orphaned management state on the gateway"
+    if [ -n "$audit" ]; then
+      [ ! -L "$AUDIT_LOG_DIR" ] || stop "management API audit log path is a symlink"
+      if [ -e "$AUDIT_LOG_DIR" ]; then
+        local prior_logs
+        [ -d "$AUDIT_LOG_DIR" ] || stop "invalid management API audit log directory"
+        prior_logs=$(find "$AUDIT_LOG_DIR" -mindepth 1 -maxdepth 1 -print -quit) || stop "cannot inspect old management API audit logs"
+        [ -z "$prior_logs" ] || stop "archive existing management API audit logs before a new bootstrap"
+      fi
+    fi
     echo fresh
     return
   fi
@@ -358,6 +369,12 @@ day0_discover() {
   [ "$(docker port "$name-control-plane" 6443/tcp)" = "${api#https://}" ] ||
     stop "Day-0 management API publishing differs from the gateway contract"
   step=$(state_get STEP)
+  [ "$(state_get DAY0_API_AUDIT_SHA256)" = "$audit" ] || stop "Day-0 API audit mode changed on resume"
+  if [ -n "$audit" ]; then
+    [ -f "$AUDIT_POLICY" ] && [ ! -L "$AUDIT_POLICY" ] &&
+      [ "$(sha256sum "$AUDIT_POLICY" | cut -d' ' -f1)" = "$audit" ] &&
+      [ -d "$AUDIT_LOG_DIR" ] && [ ! -L "$AUDIT_LOG_DIR" ] || stop "Day-0 API audit evidence or policy changed"
+  fi
   [ "$(state_get CLUSTER)" = "$name" ] && [ "$(state_get DAY0_IDENTITY)" = "$live" ] ||
     stop "existing cluster lacks a matching Day-0 identity checkpoint; verify it separately in existing-management mode"
   case "$step" in
@@ -374,7 +391,7 @@ day0_discover() {
 }
 
 up() {   # MODE=up (kind + CAPI [+ BYOH]) or MODE=kind (kind only)
-  local tools_env=${1:?usage: kind-up.sh up|kind TOOLS_ENV [...]} byoh=0 step exc="" exc_sha="" exc_exp="" pos=() installed day0="" live
+  local tools_env=${1:?usage: kind-up.sh up|kind TOOLS_ENV [...]} byoh=0 step exc="" exc_sha="" exc_exp="" pos=() installed day0="" live audit=""
   shift
   [ -z "${OK_LAB_CLUSTERCTL_EXCEPTION:-}" ] || stop "OK_LAB_CLUSTERCTL_EXCEPTION is not used: exceptions are explicit arguments only"
   while [ $# -gt 0 ]; do
@@ -383,6 +400,8 @@ up() {   # MODE=up (kind + CAPI [+ BYOH]) or MODE=kind (kind only)
         [ -z "$exc" ] || stop "--clusterctl-exception given twice"; exc=$2 exc_sha=$3 exc_exp=$4; shift 4 ;;
       --day0-scope) [ "$#" -ge 2 ] && [ -z "$day0" ] || stop "invalid Day-0 bootstrap scope"
         day0=$2; shift 2 ;;
+      --api-audit) [ "$#" -ge 2 ] && [ -z "$audit" ] && [[ "$2" =~ ^[a-f0-9]{64}$ ]] || stop "invalid API audit policy digest"
+        audit=$2; shift 2 ;;
       --byoh) [ "$byoh" = 0 ] || stop "--byoh given twice"; byoh=1; shift ;;
       -*) stop "unknown option $1" ;;
       *) pos+=("$1"); shift ;;
@@ -390,6 +409,7 @@ up() {   # MODE=up (kind + CAPI [+ BYOH]) or MODE=kind (kind only)
   done
   [ "${#pos[@]}" = 0 ] || stop "BYOH components come only from the verified BYOH bundle: use --byoh (usage: kind-up.sh up TOOLS_ENV [--clusterctl-exception REF SHA256 EXPIRES] [--byoh])"
   [ "$MODE" = up ] || [ "$byoh" = 0 ] || stop "kind only takes no --byoh"
+  [ -z "$audit" ] || [ -n "$day0" ] || stop "API auditing requires Day-0 bootstrap"
   load_env "$tools_env"; load_env "$GW_ENV"
   if [ "$MODE" = up ]; then
     [ "${CLUSTERCTL_PROVENANCE:-}" != VERIFIED ] ||
@@ -422,8 +442,12 @@ up() {   # MODE=up (kind + CAPI [+ BYOH]) or MODE=kind (kind only)
     [ "$MODE" = up ] && [ "$byoh" = 1 ] && [ "$CLUSTERCTL_SOURCE" = bundle ] ||
       stop "Day-0 requires the verified CAPI and BYOH bootstrap"
     live=$(day0_discover "$KIND_CLUSTER_NAME" "https://$GATEWAY_PRIVATE_IP:$KIND_API_PORT" \
-      "$KUBECTL_SHA256" "$CAPI_LOCK_SHA256" "$BYOH_LOCK_SHA256")
+      "$KUBECTL_SHA256" "$CAPI_LOCK_SHA256" "$BYOH_LOCK_SHA256" "$audit")
     [ "$live" = "$day0" ] || stop "Day-0 gateway scope changed before tool installation"
+    if [ -n "$audit" ]; then
+      [ -f "$AUDIT_POLICY" ] && [ ! -L "$AUDIT_POLICY" ] &&
+        [ "$(sha256sum "$AUDIT_POLICY" | cut -d' ' -f1)" = "$audit" ] || stop "API audit policy differs from the authorized digest"
+    fi
   fi
   install_tool kind "https://github.com/kubernetes-sigs/kind/releases/download/$KIND_VERSION/kind-linux-amd64" "$KIND_SHA256"
   install_tool kubectl "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl" "$KUBECTL_SHA256"
@@ -468,6 +492,36 @@ nodes:
         apiServer:
           certSANs: ["$GATEWAY_PRIVATE_IP", "$WG_GATEWAY_IP"]
 EOF
+    if [ -n "$audit" ]; then
+      chmod 600 "$AUDIT_POLICY"
+      install -d -m 700 "$AUDIT_LOG_DIR"
+      cat >> "$WORK/kind.yaml" <<EOF
+          extraArgs:
+            - {name: audit-policy-file, value: /etc/kubernetes/audit/policy.yaml}
+            - {name: audit-log-path, value: /var/log/openkubes/audit/api.ndjson}
+            - {name: audit-log-mode, value: blocking-strict}
+            - {name: audit-log-maxage, value: "30"}
+            - {name: audit-log-maxbackup, value: "16"}
+            - {name: audit-log-maxsize, value: "50"}
+          extraVolumes:
+            - name: audit-policy
+              hostPath: /etc/kubernetes/audit/policy.yaml
+              mountPath: /etc/kubernetes/audit/policy.yaml
+              readOnly: true
+              pathType: File
+            - name: audit-log
+              hostPath: /var/log/openkubes/audit
+              mountPath: /var/log/openkubes/audit
+              pathType: Directory
+    extraMounts:
+      - hostPath: "$AUDIT_POLICY"
+        containerPath: /etc/kubernetes/audit/policy.yaml
+        readOnly: true
+      - hostPath: "$AUDIT_LOG_DIR"
+        containerPath: /var/log/openkubes/audit
+EOF
+      state_set DAY0_API_AUDIT_SHA256 "$audit"
+    fi
     log "creating kind $KIND_CLUSTER_NAME ($KIND_NODE_IMAGE) on https://$GATEWAY_PRIVATE_IP:$KIND_API_PORT"
     state_set CLUSTER "$KIND_CLUSTER_NAME"   # recorded before creation: a half-created cluster is still ours to reset
     kind create cluster --name "$KIND_CLUSTER_NAME" --image "$KIND_NODE_IMAGE" --config "$WORK/kind.yaml" \
@@ -564,7 +618,7 @@ case "${1:-}" in
   clusterctl-config) [ $# = 2 ] || stop "usage: kind-up.sh clusterctl-config TOOLS_ENV"; load_env "$2"
     [ "${CLUSTERCTL_SOURCE:-}" = bundle ] || stop "clusterctl-config needs CLUSTERCTL_SOURCE=bundle"
     bundle_gate; bundle_check; clusterctl_config; echo "$CC_HOME/clusterctl.yaml" ;;
-  day0-discover) shift; [ "$#" = 5 ] || stop "invalid Day-0 discovery arguments"; day0_discover "$@" ;;
+  day0-discover) shift; [[ "$#" = 5 || ( "$#" = 6 && "$6" =~ ^[a-f0-9]{64}$ ) ]] || stop "invalid Day-0 discovery arguments"; day0_discover "$@" ;;
   status) status ;;
   reset) shift; reset "$@" ;;
   *) sed -n '2,26p' "$0"; exit 2 ;;
