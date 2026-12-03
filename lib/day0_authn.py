@@ -39,22 +39,31 @@ def bootstrap_status(config, scope, request_uid):
         ca = base64.b64decode(target["certificate-authority-data"], validate=True)
         if hashlib.sha256(ca).hexdigest() != scope["caSHA256"]:
             raise ValueError
-        tls = ssl.create_default_context(cadata=ca.decode("ascii"))
-        opener = build_opener(ProxyHandler({}), NoRedirects(), HTTPSHandler(context=tls))
-        req = Request(scope["api"] + PATH, headers={"Authorization": "Bearer " + principal["token"],
-                      "Content-Type": "application/json"}, data=REVIEW)
-        try:
-            with opener.open(req, timeout=5) as response:
-                user_info = json.load(response)["status"]["userInfo"]
-                if (response.status == 201 and user_info["username"] == "system:bootstrap:" + tid
-                        and enroll.TOKEN_GROUP in user_info["groups"]):
-                    return 201
-        except HTTPError as error:
-            if error.code == 401:
-                return 401
+        return bootstrap_review(scope["api"], ca, principal["token"], enroll.TOKEN_GROUP)
     except (ValueError, KeyError, TypeError, OSError, yaml.YAMLError):
         pass
     raise enroll.Stop("bootstrap authentication returned an unexpected result") from None
+
+
+def bootstrap_review(endpoint, ca, token, group):
+    """Probe the exact token against a caller-verified endpoint and CA."""
+    if not re.fullmatch(r"[a-z0-9]{6}\.[a-z0-9]{16}", token) or not endpoint.startswith("https://"):
+        raise enroll.Stop("invalid bootstrap authentication probe")
+    tid = token.partition(".")[0]
+    tls = ssl.create_default_context(cadata=ca.decode("ascii"))
+    opener = build_opener(ProxyHandler({}), NoRedirects(), HTTPSHandler(context=tls))
+    req = Request(endpoint + PATH, headers={"Authorization": "Bearer " + token,
+                  "Content-Type": "application/json"}, data=REVIEW)
+    try:
+        with opener.open(req, timeout=5) as response:
+            user_info = json.load(response)["status"]["userInfo"]
+            if (response.status == 201 and user_info["username"] == "system:bootstrap:" + tid
+                    and group in user_info["groups"]):
+                return 201
+    except HTTPError as error:
+        if error.code == 401:
+            return 401
+    raise enroll.Stop("bootstrap authentication returned an unexpected result")
 
 
 def host_certificate(scope, cert_hash):

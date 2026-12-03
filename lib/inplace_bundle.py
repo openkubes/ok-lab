@@ -87,6 +87,8 @@ def parse_lock(path, component):
         if {"meta": 3, "base": 4, "image": 6, "binary": 3}.get(f[0]) != len(f):
             raise Stop(f"{path}:{n}: malformed '{f[0]}' record")
         if f[0] == "meta":
+            if f[1] in lock["meta"]:
+                raise Stop(f"{path}:{n}: duplicate meta record {f[1]}")
             lock["meta"][f[1]] = f[2]
         elif f[0] == "base":
             lock["base"][f[1]] = {"ref": f[2], "digest": f[3]}
@@ -116,10 +118,16 @@ def parse_lock(path, component):
 
 def parse_locks(guard_path, extension_path):
     guard, extension = parse_lock(guard_path, "guard"), parse_lock(extension_path, "extension")
-    for k in ("source_commit", "source_tree"):
-        if guard["meta"][k] != extension["meta"][k]:
-            raise Stop(f"the guard and the extension lock name different {k}: one bundle is one reviewed commit")
+    if mixed_sources((guard, extension)):
+        if guard["meta"]["source_commit"] == extension["meta"]["source_commit"]:
+            raise Stop("locks for the same commit name different source_tree values")
+        if guard["meta"].get("compatible_extension_sha256") != hashlib.sha256(read(extension_path)).hexdigest():
+            raise Stop("the guard and the extension lock name different sources without an exact compatibility pin")
     return guard, extension
+
+
+def mixed_sources(locks):
+    return any(locks[0]["meta"][key] != locks[1]["meta"][key] for key in ("source_commit", "source_tree"))
 
 
 def pinned(lock):
@@ -175,25 +183,85 @@ def reproduce(lock, src, work, results):
                    f"(golang {golang}, build host {build_host} vs CI amd64, go.sum-verified modules, offline go build)")
 
 
-def check_registry(body, lab, *, bootstrap=False):
-    """the reviewed registry: exactly one registration, of the lab's namespace and cluster, with a Cluster UID"""
+def registry_entries(body):
+    """Validate the retained Guard registry contract before selecting or changing an entry."""
+    def unique_fields(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError("duplicate JSON field")
+        return values
+
     try:
-        reg = json.loads(body)
-    except ValueError as e:
-        raise Stop(f"registry is not JSON: {e}")
+        reg = json.loads(body, object_pairs_hook=unique_fields)
+    except ValueError as exc:
+        raise Stop(f"registry is not valid JSON: {exc}") from exc
+    if not isinstance(reg, dict) or set(reg) != {"registrations"} or not isinstance(reg["registrations"], list):
+        raise Stop("registry must declare its registrations")
+    entries = {}
+    uids = set()
+    for entry in reg["registrations"]:
+        if not isinstance(entry, dict) or set(entry) != {"namespace", "clusterName", "clusterUID"}:
+            raise Stop("invalid registry entry")
+        ns, name, uid = (entry[key] for key in ("namespace", "clusterName", "clusterUID"))
+        if (not isinstance(ns, str) or not NAME.fullmatch(ns) or len(ns) > 63
+                or not isinstance(name, str) or len(name) > 253
+                or not all(NAME.fullmatch(label) and len(label) <= 63 for label in name.split("."))
+                or not isinstance(uid, str) or not UUID.fullmatch(uid)):
+            raise Stop("invalid registry namespace, Cluster name or UID")
+        if ns in entries:
+            raise Stop(f"duplicate namespace registration {ns}")
+        if uid in uids:
+            raise Stop("duplicate Cluster UID in Guard registry")
+        uids.add(uid)
+        entries[ns] = entry
+    return entries
+
+
+def selected_registration(entries, lab, uid):
+    selected = entries.get(lab)
+    if selected is not None and selected != {"namespace": lab, "clusterName": lab, "clusterUID": uid}:
+        raise Stop("guard registry is outside the selected Cluster scope")
+    return selected
+
+
+def register_in_registry(body, lab, uid):
+    entries = registry_entries(body)
+    selected_registration(entries, lab, uid)
+    if not NAME.fullmatch(lab) or len(lab) > 63 or not UUID.fullmatch(uid):
+        raise Stop("invalid target registration")
+    if any(ns != lab and entry["clusterUID"] == uid for ns, entry in entries.items()):
+        raise Stop("Cluster UID is registered in another namespace")
+    entries[lab] = {"namespace": lab, "clusterName": lab, "clusterUID": uid}
+    return {"registrations": list(entries.values())}
+
+
+def reset_registry(original, current, lab, uid, action):
+    """Allow only the sealed registry or its exact target-only withdrawal on retry."""
+    sealed, live = registry_entries(original), registry_entries(current)
+    selected_registration(sealed, lab, uid)
+    withdrawn = {ns: entry for ns, entry in sealed.items() if ns != lab}
+    if live != sealed and live != withdrawn:
+        raise Stop("guard registry changed outside the recorded withdrawal")
+    if action == "verify" and live != withdrawn:
+        raise Stop("selected Guard registration was not withdrawn")
+    if action not in ("verify", "withdraw", "restore"):
+        raise Stop("invalid Guard reset action")
+    return {"registrations": list((sealed if action == "restore" else withdrawn).values())}
+
+
+def check_registry(body, lab, *, bootstrap=False):
+    """Shared component installation retains its empty/single-registration gate."""
+    entries = registry_entries(body)
     if bootstrap:
-        if reg != {"registrations": []}:
+        if entries:
             raise Stop("bootstrap guard requires an empty registry")
         return "bootstrap-empty"
-    regs = reg.get("registrations") if isinstance(reg, dict) else None
-    if set(reg) != {"registrations"} or not isinstance(regs, list) or len(regs) != 1 or not isinstance(regs[0], dict):
+    if len(entries) != 1:
         raise Stop("registry must hold exactly one registration")
-    r = regs[0]
-    if set(r) != {"namespace", "clusterName", "clusterUID"} or r["namespace"] != lab or r["clusterName"] != lab:
+    entry = entries.get(lab)
+    if entry is None or entry["clusterName"] != lab:
         raise Stop(f"registry must register namespace and cluster {lab} with its clusterUID, nothing else")
-    if not isinstance(r["clusterUID"], str) or not UUID.match(r["clusterUID"]):
-        raise Stop("registry clusterUID is not a UID (render it from the live Cluster: hack/inplace/render-registry.sh)")
-    return r["clusterUID"]
+    return entry["clusterUID"]
 
 
 def overlay_path(src, lab):
@@ -268,6 +336,123 @@ def documents(text):
             raise Stop("manifest holds an object without exactly one kind and name")
         out.append((kind[0], name[0], namespace[0] if namespace else "", doc.strip("\n") + "\n"))
     return out
+
+
+def compare_guard_delta(baseline, candidate, guard, extension):
+    """Emit only standalone Guard changes and require exact retained objects."""
+    mutable = {("Deployment", "no-replacement-guard", SYSTEM_NS),
+               ("ClusterRole", "okx-no-replacement-guard", ""),
+               ("ValidatingWebhookConfiguration", "okx-no-replacement-guard", "")}
+
+    def index(text):
+        rows = documents(text)
+        result = {(kind, name, ns): body for kind, name, ns, body in rows}
+        if len(result) != len(rows):
+            raise Stop("duplicate object in mixed-pin rendering")
+        return result
+
+    old, new = index(baseline), index(candidate)
+    if old.keys() != new.keys():
+        raise Stop("mixed-pin Guard replacement changes the manifest object inventory")
+    changed = {key for key, body in new.items() if old[key] != body}
+    if not changed <= mutable:
+        raise Stop("mixed-pin Guard replacement changes retained components or shared configuration")
+    images = sorted(re.findall(r"(?m)^\s*(?:- )?image:\s*(\S+)\s*$", candidate))
+    if images != sorted((pinned(guard), pinned(extension))):
+        raise Stop("mixed-pin rendering differs from the exact image pins")
+    webhook = new.get(("ValidatingWebhookConfiguration", "okx-no-replacement-guard", ""), "")
+    if re.findall(r"(?m)^\s*failurePolicy: (\S+)\s*$", webhook) != ["Fail"] * WEBHOOKS:
+        raise Stop("mixed-pin Guard webhooks must all fail closed")
+    return "---\n".join(new[key] for key in sorted(changed))
+
+
+SCALE_ACTORS = ("BYOH_SCALE_CAPI_USER", "BYOH_SCALE_PROVIDER_USER",
+                "BYOH_SCALE_BOOTSTRAP_USER", "BYOH_SCALE_CLAIM_USER")
+SERVICE_ACCOUNT = re.compile(r"system:serviceaccount:[a-z0-9][a-z0-9-]*:[a-z0-9][a-z0-9-]*")
+
+
+def scale_guard_manifest(manifest, actors_path):
+    """Add the approved protected-scale actors to the standalone Deployment only."""
+    import yaml
+    from provision_inputs import UniqueKeyLoader
+
+    actors = yaml.load(read(actors_path), Loader=UniqueKeyLoader)
+    return render_scale_actors(manifest, actors)
+
+
+def render_scale_actors(manifest, actors):
+    import yaml
+
+    if (not isinstance(actors, dict) or set(actors) != set(SCALE_ACTORS)
+            or any(not isinstance(actor, str) or not SERVICE_ACCOUNT.fullmatch(actor) for actor in actors.values())
+            or len(set(actors.values())) != len(SCALE_ACTORS)):
+        raise Stop("protected scale requires four distinct exact ServiceAccount identities")
+    deployment_key = ("Deployment", "no-replacement-guard", SYSTEM_NS)
+    rows = documents(manifest)
+    if sum((kind, name, ns) == deployment_key for kind, name, ns, _ in rows) != 1:
+        raise Stop("standalone Guard Deployment is missing or ambiguous")
+    routes = [yaml.safe_load(body) for kind, name, _, body in rows
+              if kind == "ValidatingWebhookConfiguration" and name == "okx-no-replacement-guard"]
+    if len(routes) != 1:
+        raise Stop("protected scale requires the standalone Guard webhooks")
+    hooks = {item["name"]: item for item in routes[0]["webhooks"]}
+    machine = hooks.get("vmachine.no-replacement.openkubes.org", {})
+    prerequisites = hooks.get("vbyomachine.no-replacement.openkubes.org", {}).get("rules", [])
+    if (machine.get("sideEffects") != "NoneOnDryRun" or
+            not any(rule.get("resources") == ["kubeadmconfigs/status"] and rule.get("operations") == ["UPDATE"]
+                    for rule in prerequisites)):
+        raise Stop("locked Guard source lacks the protected-scale admission routes")
+    result = []
+    for kind, name, ns, body in rows:
+        if (kind, name, ns) == deployment_key:
+            doc = yaml.safe_load(body)
+            spec = doc["spec"]["template"]["spec"]
+            [container] = spec["containers"]
+            expected = f'system:serviceaccount:{ns}:{spec["serviceAccountName"]}'
+            env = container.setdefault("env", [])
+            if actors["BYOH_SCALE_CLAIM_USER"] != expected or any(e["name"] in SCALE_ACTORS for e in env):
+                raise Stop("the scale actor contract conflicts with the rendered Guard ServiceAccount or environment")
+            env.extend({"name": name, "value": actors[name]} for name in SCALE_ACTORS)
+            body = yaml.safe_dump(doc, sort_keys=False)
+        result.append(body)
+    return "---\n".join(result)
+
+
+def preserve_scale_actors(manifest, live_path, guard):
+    deployment = json.loads(read(live_path))
+    [container] = deployment["spec"]["template"]["spec"]["containers"]
+    entries = [item for item in container.get("env", []) if item["name"] in SCALE_ACTORS]
+    if not entries:
+        return manifest
+    if (container["image"] != pinned(guard) or len(entries) != len(SCALE_ACTORS)
+            or any(set(item) != {"name", "value"} for item in entries)):
+        raise Stop("live protected-scale actors differ from the pinned Guard contract")
+    return render_scale_actors(manifest, {item["name"]: item["value"] for item in entries})
+
+
+def render_guard_delta(old_guard_path, new_guard_path, extension_path, lab, registry_path, actors_path=None):
+    """Render a Guard-only update without reproducing or rebuilding the retained extension."""
+    old_guard, extension = parse_locks(old_guard_path, extension_path)
+    new_guard, _ = parse_locks(new_guard_path, extension_path)
+    registry = read(registry_path)
+    if not NAME.fullmatch(lab) or len(lab) > 31:
+        raise Stop("invalid Guard rollout namespace")
+    entries = registry_entries(registry)
+    if lab not in entries:
+        raise Stop("the original target must remain registered in the Guard delta")
+    repo = source_checkout()
+    kustomize = os.environ.get("OK_LAB_KUSTOMIZE", os.path.join(repo, "bin/kustomize-v5.7.0"))
+    with tempfile.TemporaryDirectory(prefix="guard-pin-") as work:
+        renders = []
+        for label, guard in (("current", old_guard), ("candidate", new_guard)):
+            src = os.path.join(work, label)
+            export_source(repo, guard["meta"], src)
+            manifest = render(src, lab, registry, (guard, extension), kustomize)
+            if label == "candidate" and actors_path is not None:
+                manifest = scale_guard_manifest(manifest, actors_path)
+            split(manifest)
+            renders.append(manifest)
+    return compare_guard_delta(*renders, new_guard, extension)
 
 
 def split(text):
@@ -346,9 +531,19 @@ def build(guard_path, extension_path, lab, registry_path, out, package_target=No
         src = os.path.join(work, "src")
         export_source(repo, meta, src)
         results.append(f"SOURCE {meta['source_commit']} tree={meta['source_tree']} (git archive; on origin/main)")
-        for lock in locks:
-            reproduce(lock, src, work, results)
-        files = split(render(src, lab, registry, locks, kustomize, package_target))
+        extension_src = src
+        if mixed_sources(locks):
+            extension_src = os.path.join(work, "extension-src")
+            ext_meta = locks[1]["meta"]
+            export_source(repo, ext_meta, extension_src)
+            results.append(f"EXTENSION SOURCE {ext_meta['source_commit']} tree={ext_meta['source_tree']} (git archive; on origin/main)")
+        reproduce(locks[0], src, work, results)
+        reproduce(locks[1], extension_src, work, results)
+        manifest = render(src, lab, registry, locks, kustomize, package_target)
+        if mixed_sources(locks):
+            retained = render(extension_src, lab, registry, locks, kustomize, package_target)
+            compare_guard_delta(retained, manifest, *locks)
+        files = split(manifest)
         check_manifests(files, locks, lab, registry, bootstrap=bootstrap)
         overlay = os.path.relpath(overlay_path(src, lab), src)
         results.append(f"MANIFEST {overlay} (commit's kustomize config scoped to {lab}; images by digest; {WEBHOOKS} webhooks Fail; "
@@ -357,7 +552,8 @@ def build(guard_path, extension_path, lab, registry_path, out, package_target=No
         os.makedirs(os.path.join(tmp, "manifest"), mode=0o700)
         prov = [f"GUARD_LOCK_SHA256={hashlib.sha256(read(guard_path)).hexdigest()}",
                 f"EXTENSION_LOCK_SHA256={hashlib.sha256(read(extension_path)).hexdigest()}",
-                f"SOURCE_COMMIT={meta['source_commit']}", f"LAB={lab}", f"CLUSTER_UID={uid}",
+                f"SOURCE_COMMIT={meta['source_commit']}", f"EXTENSION_SOURCE_COMMIT={locks[1]['meta']['source_commit']}",
+                f"LAB={lab}", f"CLUSTER_UID={uid}",
                 f"REGISTRY_SHA256={hashlib.sha256(registry).hexdigest()}",
                 f"GUARD_IMAGE={pinned(locks[0])}", f"EXTENSION_IMAGE={pinned(locks[1])}",
                 "INPLACE_BUILD_PROVENANCE=REPRODUCED",
@@ -400,6 +596,9 @@ def verify(guard_path, extension_path, d, *, bootstrap=False):
     for key, path in (("GUARD_LOCK_SHA256", guard_path), ("EXTENSION_LOCK_SHA256", extension_path)):
         if prov.get(key) != hashlib.sha256(read(path)).hexdigest():
             raise Stop(f"bundle was built from a different lock ({key})")
+    if mixed_sources(locks) and (prov.get("SOURCE_COMMIT") != locks[0]["meta"]["source_commit"]
+                                 or prov.get("EXTENSION_SOURCE_COMMIT") != locks[1]["meta"]["source_commit"]):
+        raise Stop("mixed in-place bundle provenance differs from the locked source commits")
     if prov.get("INPLACE_BUILD_PROVENANCE") != "REPRODUCED":
         raise Stop(f"bundle build provenance {prov.get('INPLACE_BUILD_PROVENANCE')}: only REPRODUCED is installable")
     lab = prov.get("LAB", "")
@@ -440,9 +639,25 @@ def main(argv):
             verify(*argv[1:], bootstrap=True)
         elif len(argv) == 3 and argv[0] == "inspect":
             inspect(*argv[1:])
-        elif len(argv) == 7 and argv[0] == "render-registry":
-            _, guard, extension, lab, registry, src, kustomize = argv
-            sys.stdout.write(render(src, lab, read(registry), parse_locks(guard, extension), kustomize))
+        elif len(argv) in (6, 7) and argv[0] == "render-guard-delta":
+            sys.stdout.write(render_guard_delta(*argv[1:]))
+        elif len(argv) in (7, 8) and argv[0] == "render-registry":
+            _, guard, extension, lab, registry, src, kustomize, *live = argv
+            locks = parse_locks(guard, extension)
+            manifest = render(src, lab, read(registry), locks, kustomize)
+            if live:
+                manifest = preserve_scale_actors(manifest, live[0], locks[0])
+            sys.stdout.write(manifest)
+        elif len(argv) == 4 and argv[0] == "check-registration":
+            _, path, lab, uid = argv
+            selected = selected_registration(registry_entries(read(path)), lab, uid)
+            print("registered" if selected else "absent")
+        elif len(argv) == 4 and argv[0] == "register-registry":
+            _, path, lab, uid = argv
+            print(json.dumps(register_in_registry(read(path), lab, uid), separators=(",", ":")))
+        elif len(argv) == 6 and argv[0] == "reset-registry":
+            _, original, current, lab, uid, action = argv
+            print(json.dumps(reset_registry(read(original), read(current), lab, uid, action)))
         else:
             print("\n".join(__doc__.strip().splitlines()[3:11]), file=sys.stderr)
             return 2

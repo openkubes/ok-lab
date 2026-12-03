@@ -50,6 +50,146 @@ def conditions(*names):
 
 
 class TopologyProvision(unittest.TestCase):
+    def test_audited_apiserver_requires_ready_static_pod_and_host_mounts(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "lib"))
+        import api_audit
+
+        with tempfile.TemporaryDirectory() as directory:
+            plan = Path(directory) / "plan.json"
+            plan.write_text(json.dumps({"apiAuditSHA256": api_audit.policy_digest({"apiAudit": True}),
+                                        "scope": {"controlPlaneReplicas": 1}}))
+            pods = Path(directory) / "pods.json"
+            container = {"name": "kube-apiserver", "command": ["kube-apiserver"] +
+                         [f"--{name}={value}" for name, value in api_audit.AUDIT_ARGS.items()],
+                         "volumeMounts": [
+                             {"name": "policy", "mountPath": api_audit.POLICY_PATH, "readOnly": True},
+                             {"name": "logs", "mountPath": api_audit.LOG_DIRECTORY},
+                         ]}
+            pod = {"metadata": {"namespace": "kube-system", "annotations": {"kubernetes.io/config.mirror": "fixture"}},
+                   "spec": {"nodeName": "cp-a", "containers": [container], "volumes": [
+                       {"name": "policy", "hostPath": {"path": api_audit.POLICY_PATH}},
+                       {"name": "logs", "hostPath": {"path": api_audit.LOG_DIRECTORY}},
+                   ]}, "status": {"phase": "Running", "containerStatuses": [{"name": "kube-apiserver", "ready": True}]}}
+            verify = judge["cmd_topology_api_audit"]
+            pods.write_text(json.dumps({"items": [pod]}))
+            verify(plan, pods)
+            pods.write_text(json.dumps({"items": []}))
+            with self.assertRaisesRegex(ValueError, "account for every"):
+                verify(plan, pods)
+            other = copy.deepcopy(pod)
+            other["spec"]["volumes"][1] = {"name": "logs", "emptyDir": {}}
+            pods.write_text(json.dumps({"items": [other]}))
+            with self.assertRaisesRegex(ValueError, "durable log mount"):
+                verify(plan, pods)
+            container["args"] = ["--audit-log-mode=batch"]
+            pods.write_text(json.dumps({"items": [pod]}))
+            with self.assertRaisesRegex(ValueError, "audit flags differ"):
+                verify(plan, pods)
+
+    def test_actual_provision_renderer_reuses_bound_audit_policy(self):
+        import api_audit
+
+        inventory = self.save("audit-inventory", self.inventory)
+        cluster = self.save("audit-cluster", self.cluster)
+        contract = {"apiAuditSHA256": api_audit.policy_digest({"apiAudit": True})}
+        with patch.dict(os.environ, {"OKC_DAY0_SCOPE": "fixture-contract"}), \
+                patch.dict(judge["cmd_topology_inputs"].__globals__, {"day0_contract": lambda _: (contract, None)}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            judge["cmd_topology_inputs"](inventory, cluster, self.temp)
+            plan = json.loads((self.temp / "plan.json").read_text())
+            self.assertEqual(plan["apiAuditSHA256"], contract["apiAuditSHA256"])
+            [control_plane] = [obj for obj in plan["profile"] if obj["kind"] == "KubeadmControlPlaneTemplate"]
+            spec = control_plane["spec"]["template"]["spec"]["kubeadmConfigSpec"]
+            self.assertEqual(spec["files"][0]["content"], api_audit.POLICY.read_text())
+            contract["apiAuditSHA256"] = "0" * 64
+            with self.assertRaisesRegex(ValueError, "policy differs"):
+                judge["cmd_topology_inputs"](inventory, cluster, self.temp)
+
+    def test_demo_direct_endpoint_requires_singleton_and_refused_port(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan_path = Path(directory) / "plan.json"
+            plan = {"providerPlacement": True,
+                    "scope": {"apiEndpoint": {"host": "192.0.2.12", "port": 6443}, "controlPlaneReplicas": 1},
+                    "eligible": {"cp": {"roles": ["control-plane"], "address": "192.0.2.12"}}}
+            plan_path.write_text(json.dumps(plan))
+            with patch.dict(judge["cmd_topology_target"].__globals__, {"topology_config": lambda *_: None}):
+                with patch("socket.create_connection", side_effect=ConnectionRefusedError):
+                    judge["cmd_topology_target"](plan_path, "fixture", "api", "CA")
+                with patch("socket.create_connection", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+                    judge["cmd_topology_target"](plan_path, "fixture", "api", "CA")
+                with patch("socket.create_connection"), self.assertRaisesRegex(ValueError, "already serving"):
+                    judge["cmd_topology_target"](plan_path, "fixture", "api", "CA")
+                plan["scope"]["apiEndpoint"]["host"] = "192.0.2.13"
+                plan_path.write_text(json.dumps(plan))
+                with patch("socket.create_connection") as connect, self.assertRaisesRegex(ValueError, "singleton"):
+                    judge["cmd_topology_target"](plan_path, "fixture", "api", "CA")
+                connect.assert_not_called()
+
+    def test_demo_native_selector_cannot_project_existing_or_foreign_authority(self):
+        plan = copy.deepcopy(self.plan)
+        prefix = judge["PROVIDER_PLACEMENT_PREFIX"]
+        plan["providerPlacement"] = True
+        for template in plan["profile"]:
+            if template["kind"] == "ByoMachineTemplate":
+                match = template["spec"]["template"]["spec"]["selector"]["matchLabels"]
+                [role] = [role for role in ("control-plane", "worker") if f"ok-lab.kubernauts.io/eligible-{role}" in match]
+                match.update({prefix + "placement-role": role, prefix + "placement-generation": plan["runId"]})
+        hosts = [obj("ByoHost", name) for name in plan["eligible"]]
+        for host in hosts:
+            host["metadata"]["labels"] = plan["eligible"][host["metadata"]["name"]]["placementLabels"].copy()
+        observe = judge["topology_hosts"]
+        self.assertEqual(set(observe(plan, hosts, False, before_authorization=True)), set(plan["eligible"]))
+        with self.assertRaisesRegex(ValueError, "miss an authorized host"):
+            observe(plan, hosts, False)
+        foreign = obj("ByoHost", "foreign")
+        for host in (foreign, hosts[0]):
+            original = host["metadata"].get("labels", {}).copy()
+            host["metadata"]["labels"] = {**original, prefix + "placement-generation": plan["runId"]}
+            with self.assertRaisesRegex(ValueError, "unexpected placement authorization"):
+                observe(plan, hosts + ([foreign] if host is foreign else []), False, before_authorization=True)
+            host["metadata"]["labels"] = original
+
+    def test_day0_reset_check_scopes_workloads_but_keeps_global_job_guard(self):
+        target = obj("Namespace", NS, "namespace-uid")
+        target["metadata"].pop("namespace")
+        cluster = obj("Cluster", NS, "target-uid", spec={})
+        machine = obj("Machine", "m", "machine-uid", status={"phase": "Running"})
+        byo_machine = obj("ByoMachine", "bm", "byomachine-uid", spec={"providerID": "byoh://fixture"})
+        host = obj("ByoHost", "host-a", "host-uid", spec={"byoMachineRef": {"uid": "byomachine-uid"}})
+        host["metadata"]["labels"] = {judge["ROLE"]: "control-plane"}
+        sibling = obj("Cluster", NS, "other-uid", spec={})
+        health = obj("MachineHealthCheck", "health", "health-uid")
+        for item in (sibling, health):
+            item["metadata"]["namespace"] = "sibling"
+        scope = {"namespaceUID": "namespace-uid", "hostUIDs": {"host-a": "host-uid"}}
+        with tempfile.TemporaryDirectory() as root:
+            snapshot, inventory = Path(root) / "snapshot.json", Path(root) / "hosts"
+            inventory.write_text("host-a 192.0.2.1 control-plane synthetic\n")
+            items = [target, cluster, machine, byo_machine, host, sibling, health]
+            before = copy.deepcopy(items)
+            snapshot.write_text(json.dumps({"items": items}))
+            with contextlib.redirect_stdout(io.StringIO()):
+                judge["cmd_check"]("reset-pre", snapshot, inventory, NS, scope)
+                with self.assertRaises(SystemExit):
+                    judge["cmd_check"]("reset-pre", snapshot, inventory, NS)
+            for item, replacement in ((health, {"namespace": NS}),
+                                      (host, {"uid": "replacement"}),
+                                      (target, {"uid": "replacement"})):
+                with self.subTest(kind=item["kind"]):
+                    saved = dict(item["metadata"])
+                    item["metadata"].update(replacement)
+                    snapshot.write_text(json.dumps({"items": items}))
+                    with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                        judge["cmd_check"]("reset-pre", snapshot, inventory, NS, scope)
+                    item["metadata"] = saved
+            self.assertEqual(items, before)
+            job = obj("Job", "external-job")
+            job["metadata"]["namespace"] = "sibling"
+            snapshot.write_text(json.dumps({"items": items + [job]}))
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                judge["cmd_check"]("reset-pre", snapshot, inventory, NS, scope)
+
     def test_provider_placement_patch_binds_the_original_generation_and_uids(self):
         make_patch = judge["provider_placement_patch"]
         mode, run_label = judge["PROVIDER_PLACEMENT_MODE"], judge["TOPOLOGY_RUN"]
@@ -568,7 +708,7 @@ stop() { echo "$*" >&2; exit 1; }
         self.save("after-addons.json", {"items": addons})
         self.save("admitted.json", after[0])
         shell = (ROOT / "scripts/host-reuse/host-reuse.sh").read_text()
-        functions = (shell[shell.index("topology_ready() {"):shell.index("kjson_workload() {")]
+        functions = (shell[shell.index("topology_api_audit() {"):shell.index("kjson_workload() {")]
                      + shell[shell.index("provision_finish() {"):shell.index("provision_resume() {")]
                      + shell[shell.index("scale_snapshot() {"):shell.index('\ncase "$CMD" in\nprovision)')])
         harness = r"""

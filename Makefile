@@ -34,11 +34,11 @@ ifneq ($(makefile_dir),$(working_dir))
 .PHONY: help
 help:
 	@echo 'Prepare a private deployment: make init from the reviewed checkout with WORKSPACE=/absolute/private/path'
-	@echo 'Day-0 deployment: bootstrap enroll provision-plan provision scale protect lifecycle-status'
+	@echo 'Day-0 deployment: bootstrap enroll provision-plan reservation-plan reserve provision scale register-guard protect lifecycle-status'
 	@echo 'Reset and reuse: reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard'
 	@echo 'Upgrade: upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover'
 
-day0_targets := bootstrap enroll provision-plan provision scale protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
+day0_targets := bootstrap enroll provision-plan protected-scale-plan demo-commission reservation-plan reserve provision scale register-guard protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
 day0_upgrades := upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover
 .PHONY: $(day0_targets) $(day0_upgrades)
 $(day0_targets) $(day0_upgrades): export OKC_DAY0_CONFIG = $(DAY0_CONFIG)
@@ -80,6 +80,12 @@ define day0_run
 	exec "$$OKC_PYTHON" -I $(call quote_path,$(makefile_dir)/lib/day0.py) $(1)
 endef
 
+protected-scale-plan demo-commission reservation-plan reserve enroll provision protect scale: export OKX_RESERVATION_AUTHORITY = $(RESERVATION_AUTHORITY)
+protected-scale-plan demo-commission reservation-plan reserve enroll provision protect scale: export OKX_RESERVATION_AUTHORITY_SHA256 = $(RESERVATION_AUTHORITY_SHA256)
+protected-scale-plan reserve scale: export OKX_SCALE_ADDITION = $(SCALE_ADDITION)
+protected-scale-plan reserve scale: export OKX_SCALE_ADDITION_SHA256 = $(SCALE_ADDITION_SHA256)
+protected-scale-plan reserve scale: export OKX_SCALE_CLUSTER = $(SCALE_CLUSTER)
+protected-scale-plan: export OKX_CHECK_SCALE_CLOSURE = $(CHECK_SCALE_CLOSURE)
 $(day0_targets):
 	$(call day0_run,$(patsubst status,lifecycle-status,$(patsubst reset,hard-reset,$@)) "$$OKX_EXPLICIT_LAB" $(if $(filter verify-clean retire-enrollments,$@),"$${HOST:-}"))
 
@@ -110,7 +116,7 @@ UPENV := K8S_VERSION='$(K8S_VERSION)' HOST='$(HOST)' CILIUM_PRERELEASE='$(CILIUM
 .PHONY: help status shims hosts-install-hard-clean hosts-verify-hard-clean reset reset-recover cleanup verify reprovision-check reprovision protect provision-plan provision test
 .PHONY: upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-verify upgrade-close upgrade-monitor
 .PHONY: scale handoff-check upgrade-run native-reset hard-reset verify-clean lifecycle-status
-.PHONY: install-reset-guard
+.PHONY: install-reset-guard register-guard demo-commission reservation-plan reserve
 
 help:
 	@echo 'make init WORKSPACE=/absolute/private/path [MANAGEMENT_MODE=fresh|existing]   local Day-0 workspace scaffolding'
@@ -184,7 +190,7 @@ protect:
 EXPLICIT_PYTHON := $(PYTHON)
 PYTHON ?= python3
 bootstrap enroll provision-plan provision scale handoff-check native-reset hard-reset verify-clean reset-recover install-reset-guard: export OKC_INVENTORY = $(INVENTORY)
-provision-plan provision scale handoff-check: export OKC_CLUSTER = $(CLUSTER)
+enroll provision-plan reservation-plan reserve provision scale handoff-check: export OKC_CLUSTER = $(CLUSTER)
 provision-plan:
 	@test -n "$$OKC_INVENTORY" && test -n "$$OKC_CLUSTER" || { echo "usage: make provision-plan INVENTORY=... CLUSTER=..." >&2; exit 1; }
 	@$(PYTHON) -I lib/provision_inputs.py -- "$$OKC_INVENTORY" "$$OKC_CLUSTER"
@@ -197,20 +203,30 @@ provision scale handoff-check: export OKC_MGMT_CA_SHA256 = $(MGMT_CA_SHA256)
 provision scale handoff-check: export OKC_KNOWN_HOSTS = $(KNOWN_HOSTS)
 enroll provision scale handoff-check: export OKC_AGENT_DIR = $(AGENT_DIR)
 .PHONY: bootstrap enroll
-DAY0_LIFECYCLE := protect scale handoff-check lifecycle-status upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-verify upgrade-close upgrade-monitor upgrade-close-recover retire-enrollments
+DAY0_LIFECYCLE := demo-commission reservation-plan reserve register-guard protect scale handoff-check lifecycle-status upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-verify upgrade-close upgrade-monitor upgrade-close-recover retire-enrollments
 bootstrap enroll provision native-reset hard-reset verify-clean reset-recover install-reset-guard $(DAY0_LIFECYCLE): export OKC_DAY0_CONFIG = $(DAY0_CONFIG)
 $(filter-out scale handoff-check,$(DAY0_LIFECYCLE)): export OKC_INVENTORY = $(INVENTORY)
 $(filter-out scale handoff-check,$(DAY0_LIFECYCLE)): export OKC_PYTHON = $(PYTHON)
 bootstrap enroll:
 	@$(PYTHON) -I lib/day0.py $@
+demo-commission reservation-plan reserve enroll provision protect: export OKX_RESERVATION_AUTHORITY = $(RESERVATION_AUTHORITY)
+demo-commission reservation-plan reserve enroll provision protect: export OKX_RESERVATION_AUTHORITY_SHA256 = $(RESERVATION_AUTHORITY_SHA256)
+demo-commission reservation-plan reserve register-guard: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
+demo-commission reservation-plan reserve register-guard:
+	@$(PYTHON) -I lib/day0.py $@ "$$OKX_EXPLICIT_LAB"
 install-reset-guard: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 install-reset-guard:
 	@$(PYTHON) -I lib/day0.py $@ "$${OKX_EXPLICIT_LAB:?set LAB explicitly}"
 provision:
 	@if [ -n "$$OKC_DAY0_CONFIG" ] || [ -e "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ] || [ -L "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ]; then OK_LAB_HOME="$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}" $(PYTHON) -I lib/day0.py provision; else $(HR) provision; fi
+scale: export OKX_RESERVATION_AUTHORITY = $(RESERVATION_AUTHORITY)
+scale: export OKX_RESERVATION_AUTHORITY_SHA256 = $(RESERVATION_AUTHORITY_SHA256)
+scale: export OKX_SCALE_ADDITION = $(SCALE_ADDITION)
+scale: export OKX_SCALE_ADDITION_SHA256 = $(SCALE_ADDITION_SHA256)
+scale: export OKX_SCALE_CLUSTER = $(SCALE_CLUSTER)
 scale: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 scale:
-	@if [ -n "$$OKC_DAY0_CONFIG" ] || [ -e "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ] || [ -L "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ]; then $(HR) scale "$$OKX_EXPLICIT_LAB"; else $(HR) scale; fi
+	@if [ -n "$$OKC_DAY0_CONFIG" ] || [ -e "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ] || [ -L "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ]; then $(PYTHON) -I lib/day0.py scale "$$OKX_EXPLICIT_LAB"; else $(HR) scale; fi
 handoff-check: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 handoff-check:
 	@$(HR) handoff-check "$$OKX_EXPLICIT_LAB"

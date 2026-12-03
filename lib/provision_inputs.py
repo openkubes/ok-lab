@@ -12,7 +12,6 @@ import sys
 
 import yaml
 
-
 PROFILE = Path(__file__).resolve().parents[1] / "profiles/byoh-kubeadm/v0.1.0/clusterclass.yaml"
 CAPI = "cluster.x-k8s.io/v1beta2"
 ROLE_LABEL = "ok-lab.kubernauts.io/role"
@@ -243,7 +242,104 @@ def placement_hosts(inventory, enrolled):
     return selected, explicit
 
 
-def provision_plan(cluster, inventory, templates, *, scaling=False):
+def reservation_keys(plan, authority, fingerprint):
+    """Resolve planner identities using independently authenticated authority records."""
+    if not isinstance(authority, dict) or set(authority) != {"assets", "listeners"}:
+        raise InputError("reservation authority requires assets and listeners")
+
+    def entries(group):
+        rows = authority[group]
+        if not isinstance(rows, dict) or not rows:
+            raise InputError(f"reservation authority needs {group}")
+        for key, value in rows.items():
+            if not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}", key):
+                raise InputError(f"invalid authority ID in {group}")
+            yield key, value
+
+    assets = {}
+    for key, row in entries("assets"):
+        if (not isinstance(row, dict) or set(row) != {"machineID", "sshFingerprint"}
+                or not isinstance(row["machineID"], str) or not re.fullmatch(r"[0-9a-f]{32}", row["machineID"])
+                or not isinstance(row["sshFingerprint"], str)
+                or not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", row["sshFingerprint"])):
+            raise InputError("invalid asset authority binding")
+        binding = (row["machineID"], row["sshFingerprint"])
+        if binding in assets:
+            raise InputError("ambiguous asset authority binding")
+        assets[binding] = key
+
+    def endpoint(row):
+        if not isinstance(row, dict) or set(row) != {"host", "port"} or not is_port(row["port"]):
+            raise InputError("invalid listener authority binding")
+        return address(row["host"], "authority listener address"), row["port"]
+
+    listeners = {}
+    for key, aliases in entries("listeners"):
+        if not isinstance(aliases, list) or not aliases:
+            raise InputError("listener authority needs at least one endpoint")
+        for alias in aliases:
+            normalized = endpoint(alias)
+            if normalized in listeners:
+                raise InputError("ambiguous listener authority binding")
+            listeners[normalized] = key
+
+    host_keys = {}
+    for name, host in sorted(plan["hosts"].items()):
+        if not host["eligible"]:
+            continue
+        key = assets.get((host["machineID"], fingerprint(host["address"])))
+        if key is None:
+            raise InputError(f"no authoritative asset binding for {name}")
+        host_keys[name] = "asset-" + hashlib.sha256(key.encode()).hexdigest()
+    if len(set(host_keys.values())) != len(host_keys):
+        raise InputError("multiple selected hosts resolve to the same asset")
+    listener = listeners.get(endpoint(plan["scope"]["apiEndpoint"]))
+    if listener is None:
+        raise InputError("no authoritative listener binding for workload endpoint")
+    return host_keys, "endpoint-" + hashlib.sha256(listener.encode()).hexdigest()
+
+
+def protected_scale_plan(cluster, desired, inventory, authority, addition, templates):
+    """Validate a one-worker append without changing the original catalogue or host cohort."""
+    host = dns_label(addition["host"], "scale host")
+    if set(addition) != {"host", "inventory", "assetID", "sshFingerprint"} or host in inventory:
+        raise InputError("protected scale requires a new host and one append-only asset")
+    proposed = {**inventory, host: addition["inventory"]}
+    before = provision_plan(cluster, inventory, templates)
+    after = provision_plan(desired, proposed, templates)
+    original, explicit = placement_hosts(inventory, host_inventory(inventory, before["scope"]["hostPool"]))
+    selected, target_explicit = placement_hosts(proposed, host_inventory(proposed, after["scope"]["hostPool"]))
+    if (not explicit or not target_explicit or set(selected) != {*original, host}
+            or any(selected[name] != data for name, data in original.items())
+            or selected[host]["roles"] != ["worker"]):
+        raise InputError("protected scale must preserve the eligible cohort and append exactly one worker")
+    allowed = deepcopy(cluster)
+    old_groups = allowed["spec"]["topology"].get("workers", {}).get("machineDeployments", [])
+    if len(old_groups) != 1:
+        raise InputError("the protected scale increment requires exactly one worker group")
+    current = old_groups[0]["replicas"]
+    if current < 1:
+        raise InputError("protected scale requires an existing worker replica")
+    old_groups[0]["replicas"] = current + 1
+    if allowed != desired:
+        raise InputError("only one worker replica may be added to protected Cluster topology")
+    asset = addition["assetID"]
+    binding = {"machineID": selected[host]["machineID"], "sshFingerprint": addition["sshFingerprint"]}
+    if asset in authority["assets"] or any(
+            row["machineID"] == binding["machineID"] or row["sshFingerprint"] == binding["sshFingerprint"]
+            for row in authority["assets"].values()):
+        raise InputError("the additional asset or physical identity is already in the original authority")
+    expanded = {**authority, "assets": {**authority["assets"], asset: binding}}
+    new_host_plan = {"hosts": {host: selected[host]}, "scope": after["scope"]}
+    selectors = reservation_keys(new_host_plan, expanded, lambda _: binding["sshFingerprint"])
+    # The fresh renderer derives a new cohort hash because the inventory grew.
+    # A running Cluster must retain its live selectors instead.
+    return {"host": host, "assetID": asset, "assetBinding": binding, "assetReservation": selectors[0][host],
+            "endpointReservation": selectors[1], "currentReplicas": current, "targetReplicas": current + 1,
+            "workerGroup": old_groups[0]["name"], "originalPlacement": before["placement"]}
+
+
+def provision_plan(cluster, inventory, templates, *, scaling=False, audit_sha256=None):
     scope = cluster_scope(cluster, templates[0], scaling=scaling)
     hosts = host_inventory(inventory, scope["hostPool"])
     selected, explicit = placement_hosts(inventory, hosts)
@@ -273,7 +369,14 @@ def provision_plan(cluster, inventory, templates, *, scaling=False):
         for obj in rendered:
             if obj["kind"] == "ByoMachineTemplate":
                 obj["spec"]["template"]["spec"]["selector"]["matchLabels"][PLACEMENT_LABEL] = placement
-    return {"scope": scope, "hosts": hosts, **({"placement": placement} if explicit else {}), "capacity": {
+    if audit_sha256 is not None:
+        from api_audit import configure_workload
+
+        rendered = deepcopy(rendered)
+        [control_plane] = [obj for obj in rendered if obj["kind"] == "KubeadmControlPlaneTemplate"]
+        configure_workload(control_plane["spec"]["template"]["spec"]["kubeadmConfigSpec"], audit_sha256)
+    return {"scope": scope, "hosts": hosts, **({"placement": placement} if explicit else {}),
+            **({"apiAuditSHA256": audit_sha256} if audit_sha256 is not None else {}), "capacity": {
         role: {"required": required[role], "eligible": available[role]} for role in ROLES
     }, "profile": rendered}
 
