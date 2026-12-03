@@ -1527,11 +1527,19 @@ topology_early() {
 	# The ClusterResourceSet controller can now reconcile via this very API, before Node/CNI readiness.
 }
 
+topology_api_audit() {
+	if jq -e 'has("apiAuditSHA256")' "$TMPD/plan.json" >/dev/null; then
+		kjson_workload "$TMPD/api-audit-pods.json" -n kube-system get pods -l component=kube-apiserver || return "$?"
+		judge topology-api-audit "$TMPD/plan.json" "$TMPD/api-audit-pods.json"
+	fi
+}
+
 topology_ready() {
 	kjson_workload "$TMPD/nodes.json" get nodes || return "$?"
 	kjson_workload "$TMPD/addons.json" -n kube-system get daemonsets,deployments || return "$?"
 	judge topology-ready "$TMPD/plan.json" "$TMPD/objects.json" "$TMPD/hostmap.json" "$CL_UID" \
-		"$TMPD/nodes.json" "$TMPD/addons.json" "$PSTATE" > "$TMPD/outcome.json"
+		"$TMPD/nodes.json" "$TMPD/addons.json" "$PSTATE" > "$TMPD/outcome.json" || return "$?"
+	topology_api_audit
 }
 
 kjson_workload() {
@@ -1837,6 +1845,9 @@ provision_resume() {
 		stop "the live resources or requested inputs differ from the recorded provisioning run"
 	if [ "$stage" = "done" ]; then
 		secrets_denied || stop "unexpected current host Secret access"
+		if jq -e 'has("apiAuditSHA256")' "$TMPD/plan.json" >/dev/null; then
+			topology_early && topology_api_audit || stop "recorded workload API auditing cannot be verified"
+		fi
 		if [ -n "$RAW" ]; then raw_receipt "$CL_UID" provision write; fi
 		echo "PROVISION ALREADY COMPLETE: $LAB/$CLUSTER_NAME UID $CL_UID. Evidence: $dir"
 		return

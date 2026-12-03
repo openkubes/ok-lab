@@ -282,7 +282,8 @@ byoh_bundle_ready() {
 }
 
 day0_discover() {
-  local name api kubesum capisum byohsum host result
+  local name api kubesum capisum byohsum host result audit=${1:-}
+  [[ -z "$audit" || "$audit" =~ ^[a-f0-9]{64}$ ]] || stop "invalid Day-0 API audit policy digest"
   name=$(tools_value KIND_CLUSTER_NAME)
   api=https://$(jget "$(contract)" kind_api_endpoint)
   kubesum=$(tools_value KUBECTL_SHA256); capisum=$(tools_value CAPI_LOCK_SHA256); byohsum=$(tools_value BYOH_LOCK_SHA256)
@@ -292,7 +293,7 @@ day0_discover() {
   host=$(gw_host); need_pinned "$host"
   # Stream code through SSH stdin. No SCP, gateway files or cluster writes.
   result=$(ssh "${SSH_OPTS[@]}" "root@$host" \
-    "bash -s -- day0-discover $name $api $kubesum $capisum $byohsum" < "$ROOT/scripts/mgmt/kind-up.sh") ||
+    "bash -s -- day0-discover $name $api $kubesum $capisum $byohsum${audit:+ $audit}" < "$ROOT/scripts/mgmt/kind-up.sh") ||
     stop "read-only Day-0 gateway discovery failed"
   [[ "$result" = fresh || "$result" =~ ^resume:[a-f0-9-]{36}:[a-f0-9]{64}$ ]] ||
     stop "unrecognized Day-0 gateway discovery result"
@@ -300,7 +301,7 @@ day0_discover() {
 }
 
 cmd_bootstrap() {
-  local mode="" byoh=0 exc="" phrase src lockrel="" byohrel="" name day0="" live
+  local mode="" byoh=0 exc="" phrase src lockrel="" byohrel="" name day0="" live audit="" policy=""
   name=$(tools_value KIND_CLUSTER_NAME)
   [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || stop "invalid locked kind cluster name"
   phrase="BOOTSTRAP $name"
@@ -312,6 +313,8 @@ cmd_bootstrap() {
         exc=$2; shift 2 ;;
       --day0-scope) [ "$#" -ge 2 ] && [ -z "$day0" ] || stop "invalid Day-0 bootstrap scope"
         day0=$2; shift 2 ;;
+      --api-audit) [ "$#" -ge 2 ] && [ -z "$audit" ] && [[ "$2" =~ ^[a-f0-9]{64}$ ]] || stop "invalid API audit policy digest"
+        audit=$2; shift 2 ;;
       --byoh) [ "$byoh" = 0 ] || stop "--byoh given twice"; byoh=1; shift ;;
       -*) stop "unknown bootstrap option $1 (usage: bootstrap --kind-only | bootstrap [--clusterctl-exception REF] [--byoh])" ;;
       *) stop "unexpected argument $1: BYOH components come only from the verified BYOH bundle (--byoh)" ;;
@@ -333,8 +336,13 @@ cmd_bootstrap() {
     [ -n "${OKC_DAY0_CONFIG:-}" ] && [ -n "$day0" ] && [ "$byoh" = 1 ] && [ "${src:-}" = bundle ] ||
       stop "Day-0 bootstrap requires a discovered scope and both verified provider bundles"
   fi
+  if [ -n "$audit" ]; then
+    [ -n "$day0" ] && [ -n "${OKC_DAY0_BOOTSTRAP_INPUTS:-}" ] || stop "API auditing requires bound Day-0 bootstrap inputs"
+    policy=scripts/mgmt/api-audit-policy.yaml
+    [ "$(shasum -a 256 "$ROOT/$policy" | cut -d' ' -f1)" = "$audit" ] || stop "API audit policy digest differs"
+  fi
   source_integrity scripts/mgmt/remote.sh scripts/mgmt/kind-up.sh scripts/mgmt/tools.env ${day0:+lib/day0_confirm.py} \
-    ${OKC_DAY0_BOOTSTRAP_INPUTS:+lib/day0.py} ${lockrel:+"$lockrel"} ${byohrel:+"$byohrel"}
+    ${OKC_DAY0_BOOTSTRAP_INPUTS:+lib/day0.py} ${lockrel:+"$lockrel"} ${byohrel:+"$byohrel"} ${policy:+"$policy"} ${audit:+lib/api_audit.py}
   echo "== gateway readiness"
   gw_ready || stop "gateway is not ready; bootstrap refused"
   if [ "$mode" = kind ]; then echo "== kind only on ok-lab-gw ($(gw_host)): no clusterctl, no CAPI, no BYOH"
@@ -343,28 +351,34 @@ cmd_bootstrap() {
     [ -z "$lockrel" ] || echo "== CAPI bundle: $CAPI_BUNDLE_DIR ($lockrel; build provenance ATTESTED)"; fi
   if [ -n "$day0" ]; then
     if [ -n "${OKC_DAY0_BOOTSTRAP_INPUTS:-}" ]; then
-      if [ "$day0" != fresh ] || ! "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-inputs; then
-        stop "cannot establish the fresh Day-0 bootstrap plan"
+      if { [ "$day0" != fresh ] && [ -z "$audit" ]; } ||
+        ! "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-inputs ${audit:+"$audit"}; then
+        stop "cannot establish the Day-0 bootstrap plan"
       fi
     fi
+    [ -z "$audit" ] || echo "Enable metadata-only API auditing from first boot and preserve logs on the gateway."
     "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0_confirm.py" "Install or resume the pinned management cluster on the verified gateway." ||
       stop "not confirmed; nothing was changed"
   else
     confirm "$phrase"
   fi
   if [ -n "$day0" ]; then
-    live=$(day0_discover) || stop "cannot revalidate the approved gateway"
+    live=$(day0_discover "$audit") || stop "cannot revalidate the approved gateway"
     [ "$live" = "$day0" ] || stop "Day-0 gateway scope changed before upload"
     if [ -n "${OKC_DAY0_BOOTSTRAP_INPUTS:-}" ]; then
-      "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-inputs || stop "Day-0 bootstrap plan changed before upload"
+      "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-inputs ${audit:+"$audit"} || stop "Day-0 bootstrap plan changed before upload"
     fi
   fi
-  evidence "bootstrap-$mode" "COMMAND=bootstrap" "MODE=$mode" "GATEWAY=$(gw_host)" "BYOH_LOCK=${byohrel:-none}" \
+  evidence "bootstrap-$mode" "COMMAND=bootstrap" "MODE=$mode" "GATEWAY=$(gw_host)" "API_AUDIT_SHA256=${audit:-disabled}" "BYOH_LOCK=${byohrel:-none}" \
     "BYOH_LOCK_SHA256=${byohrel:+$(tools_value BYOH_LOCK_SHA256)}" "BYOH_BUNDLE_SHA256SUMS=${byohrel:+$(shasum -a 256 "$BYOH_BUNDLE_DIR/SHA256SUMS" | cut -d' ' -f1)}" \
     "CLUSTERCTL_EXCEPTION=${exc:-none}" "CLUSTERCTL_EXCEPTION_RECORD_SHA256=${EXC_SHA:-none}" "CLUSTERCTL_EXCEPTION_EXPIRES=${EXC_EXPIRES:-none}" \
     "CAPI_LOCK=${lockrel:-none}" "CAPI_LOCK_SHA256=${lockrel:+$(tools_value CAPI_LOCK_SHA256)}" \
     "CAPI_BUNDLE_SHA256SUMS=${lockrel:+$(shasum -a 256 "$CAPI_BUNDLE_DIR/SHA256SUMS" | cut -d' ' -f1)}"
   gw_ssh 'install -d -m 700 /root/ok-lab'
+  if [ -n "$audit" ] && [ "$day0" = fresh ]; then
+    gw_ssh 'test ! -L /root/ok-lab/api-audit-policy.yaml' || stop "API audit policy path is a symlink"
+    gw_scp "$ROOT/$policy" "root@$(gw_host):/root/ok-lab/api-audit-policy.yaml"
+  fi
   gw_scp "$ROOT/scripts/mgmt/kind-up.sh" "$ROOT/scripts/mgmt/tools.env" "root@$(gw_host):/root/ok-lab/"
   if [ -n "$lockrel" ]; then   # kind-up re-checks every hash on the gateway before anything is used
     gw_scp "$CAPI_LOCK_PATH" "root@$(gw_host):/root/ok-lab/capi.lock"
@@ -377,7 +391,7 @@ cmd_bootstrap() {
     gw_scp -r "$BYOH_BUNDLE_DIR" "root@$(gw_host):/root/ok-lab/byoh-bundle"
   fi
   if [ "$mode" = kind ]; then gw_ssh "bash /root/ok-lab/kind-up.sh kind /root/ok-lab/tools.env"
-  else gw_ssh "bash /root/ok-lab/kind-up.sh up /root/ok-lab/tools.env${exc:+ --clusterctl-exception $exc $EXC_SHA $EXC_EXPIRES}${byohrel:+ --byoh}${day0:+ --day0-scope $day0}"; fi
+  else gw_ssh "bash /root/ok-lab/kind-up.sh up /root/ok-lab/tools.env${exc:+ --clusterctl-exception $exc $EXC_SHA $EXC_EXPIRES}${byohrel:+ --byoh}${day0:+ --day0-scope $day0}${audit:+ --api-audit $audit}"; fi
 }
 
 cmd_bootstrap_reset() {
@@ -891,7 +905,13 @@ case "${1:-}" in
   bootstrap-reset) cmd_bootstrap_reset ;;
   reconfigure) shift; cmd_reconfigure "$@" ;;
   bootstrap) shift; cmd_bootstrap "$@" ;;
-  bootstrap-discover) [ "$#" = 1 ] && [ -n "${OKC_DAY0_CONFIG:-}" ] || stop "Day-0 discovery only"; day0_discover ;;
+  bootstrap-discover)
+    [ -n "${OKC_DAY0_CONFIG:-}" ] || stop "Day-0 discovery only"
+    case "$#" in
+      1) day0_discover ;;
+      3) [ "$2" = --api-audit ] && [ -n "$3" ] || stop "invalid Day-0 discovery arguments"; day0_discover "$3" ;;
+      *) stop "invalid Day-0 discovery arguments" ;;
+    esac ;;
   kubeconfig) cmd_kubeconfig ;;
   mgmt-identity)
     [ "$#" = 3 ] && [ -n "$3" ] || stop "usage: mgmt-identity KUBECONFIG CONTEXT"

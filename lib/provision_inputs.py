@@ -12,7 +12,6 @@ import sys
 
 import yaml
 
-
 PROFILE = Path(__file__).resolve().parents[1] / "profiles/byoh-kubeadm/v0.1.0/clusterclass.yaml"
 CAPI = "cluster.x-k8s.io/v1beta2"
 ROLE_LABEL = "ok-lab.kubernauts.io/role"
@@ -340,7 +339,7 @@ def protected_scale_plan(cluster, desired, inventory, authority, addition, templ
             "workerGroup": old_groups[0]["name"], "originalPlacement": before["placement"]}
 
 
-def provision_plan(cluster, inventory, templates, *, scaling=False):
+def provision_plan(cluster, inventory, templates, *, scaling=False, audit_sha256=None):
     scope = cluster_scope(cluster, templates[0], scaling=scaling)
     hosts = host_inventory(inventory, scope["hostPool"])
     selected, explicit = placement_hosts(inventory, hosts)
@@ -370,7 +369,14 @@ def provision_plan(cluster, inventory, templates, *, scaling=False):
         for obj in rendered:
             if obj["kind"] == "ByoMachineTemplate":
                 obj["spec"]["template"]["spec"]["selector"]["matchLabels"][PLACEMENT_LABEL] = placement
-    return {"scope": scope, "hosts": hosts, **({"placement": placement} if explicit else {}), "capacity": {
+    if audit_sha256 is not None:
+        from api_audit import configure_workload
+
+        rendered = deepcopy(rendered)
+        [control_plane] = [obj for obj in rendered if obj["kind"] == "KubeadmControlPlaneTemplate"]
+        configure_workload(control_plane["spec"]["template"]["spec"]["kubeadmConfigSpec"], audit_sha256)
+    return {"scope": scope, "hosts": hosts, **({"placement": placement} if explicit else {}),
+            **({"apiAuditSHA256": audit_sha256} if audit_sha256 is not None else {}), "capacity": {
         role: {"required": required[role], "eligible": available[role]} for role in ROLES
     }, "profile": rendered}
 

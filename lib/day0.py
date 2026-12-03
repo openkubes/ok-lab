@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MGMT = ROOT / "scripts/mgmt"
 sys.path[:0] = [str(ROOT / "lib"), str(ROOT / "scripts/host-reuse")]
 
+import api_audit
 import byoh_agent
 import byoh_enroll as enroll
 import byoh_grants as grants
@@ -300,6 +301,8 @@ def bootstrap_inputs():
              ("OKC_DAY0_CONFIG", "OKC_INVENTORY", "OK_LAB_MGMT_CONTRACT")]
     paths += [Path(os.environ["OK_LAB_HOME"]) / "known_hosts", MGMT / "tools.env",
               MGMT / "inplace-up.sh", MGMT / "remote.sh", ROOT / "lib/inplace_bundle.py"]
+    if api_audit.policy_digest(doc(paths[0], "deployment")):
+        paths += [api_audit.POLICY, MGMT / "kind-up.sh", ROOT / "lib/api_audit.py"]
     return {"files": {str(path): digest(path.read_bytes()) for path in paths},
             "route": os.environ.get("OK_LAB_GW_VIA")}
 
@@ -342,8 +345,11 @@ def topology_patch(deployment):
 
 
 class Deployment:
+    api_audit_sha256 = None
+
     def __init__(self):
-        config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment", "lab", "hostPool", "management")
+        config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment", "lab", "hostPool", "management", "apiAudit")
+        self.api_audit_sha256 = api_audit.policy_digest(config)
         self.lab = dns_label(config.get("lab"), "lab")
         if len(self.lab) > 31 or self.lab.startswith("kube-") or self.lab in {*grants.DENY_NS, "default"}:
             raise Stop("lab must name a dedicated workload namespace of at most 31 characters")
@@ -615,7 +621,8 @@ class Deployment:
                 or ("safety.openkubes.org/in-place-only" in labels and not allow_protected)):
             raise Stop("the Day-0 namespace is deleting, protected or marked disposable")
         return {"managementUID": management_uid, "namespaceUID": meta["uid"],
-                "api": self.api, "caSHA256": self.ca, "pool": self.pool, "hosts": self.hosts}
+                "api": self.api, "caSHA256": self.ca, "pool": self.pool, "hosts": self.hosts,
+                **({"apiAuditSHA256": self.api_audit_sha256} if self.api_audit_sha256 else {})}
 
     def checked_scope(self, *, allow_inventory_subset=False, **scope_options):
         record = read_record(self.receipt)
@@ -715,7 +722,8 @@ class Deployment:
         record = read_record(self.receipt)
         fresh_intent = None
         if self.mode == "fresh":
-            gateway = run(self.remote, "bootstrap-discover", capture=True).strip()
+            audit_args = ("--api-audit", self.api_audit_sha256) if self.api_audit_sha256 else ()
+            gateway = run(self.remote, "bootstrap-discover", *audit_args, capture=True).strip()
             if not re.fullmatch(r"fresh|resume:[a-f0-9-]{36}:[a-f0-9]{64}", gateway):
                 raise Stop("unrecognized Day-0 gateway discovery result")
             if gateway == "fresh" and (record or Path(self.kubeconfig).exists()):
@@ -726,7 +734,7 @@ class Deployment:
             if record and gateway != f"resume:{record['scope']['managementUID']}:{record['scope']['caSHA256']}":
                 raise Stop("gateway identity differs from local bootstrap scope")
             if not record:
-                if gateway == "fresh":
+                if gateway == "fresh" or audit_args:
                     fresh_intent = bootstrap_inputs()
                 self.bundle("capi_bundle", "CAPI_LOCK")
                 self.bundle("byoh_bundle", "BYOH_LOCK")
@@ -734,16 +742,19 @@ class Deployment:
                 if fresh_intent is not None:
                     if bootstrap_inputs() != fresh_intent:
                         raise Stop("fresh bootstrap inputs changed during staging")
-                    print(f"Prepare fresh management with pinned CAPI and BYOH, then set up "
+                    print(f"Prepare management with pinned CAPI and BYOH, then set up "
                           f"the unarmed No-Replacement Guard, namespace {self.lab}, topology gates and scoped grants for "
                           f"{', '.join(sorted(self.hosts))}.", flush=True)
                     options["env"] = {**os.environ, "OKC_DAY0_BOOTSTRAP_INPUTS": json.dumps(fresh_intent)}
-                run(self.remote, "bootstrap", "--byoh", "--day0-scope", gateway,
-                    **options)
+                run(self.remote, "bootstrap", "--byoh", "--day0-scope", gateway, *audit_args, **options)
                 run(self.remote, "kubeconfig")
                 if gateway != "fresh" and f"resume:{self.identity()}:{self.ca}" != gateway:
                     raise Stop("resumed management identity differs from the gateway checkpoint")
+                if gateway != "fresh":
+                    fresh_intent = None
         self.identity()
+        if self.api_audit_sha256:
+            self.verify_management_audit()
         controllers = self.providers(require_gates=self.mode == "existing" or bool(record and record.get("ready")))
         namespace = self.get(f"namespace/{self.lab}", missing=True)
         demo = os.environ.get("WP917_DEMO") == "1"
@@ -1782,6 +1793,8 @@ class Deployment:
     def demo_operation(self, operation):
         """One successful operation per slot claim. Any abnormal exit retains authority."""
         scope = self.checked_scope()
+        if scope.get("apiAuditSHA256") and operation in ("enroll", "provision"):
+            self.verify_management_audit()
         self.verify_placement_provider(scope)
         reservation = self.reservation_plan(self.lab, require_bound=True)
         namespace, ref = "okx-lifecycle-system", "configmap/lifecycle-operation"
@@ -2357,6 +2370,8 @@ class Deployment:
     def enroll_hosts(self):
         with report_progress(f"verify enrollment scope and grants for {self.lab}"):
             scope = self.checked_scope()
+            if scope.get("apiAuditSHA256") and not self.demo:
+                self.verify_management_audit()
             inventory = doc(self.inventory, "inventory")
             namespace = self.get(f"namespace/{self.lab}")["metadata"]
             if namespace.get("uid") != scope["namespaceUID"] or namespace.get("deletionTimestamp"):
@@ -2445,6 +2460,10 @@ class Deployment:
             self.grant("verify") if allowed_hosts == self.hosts else self.grant("verify", hosts=allowed_hosts)
         print(f"ENROLL PASS: {self.lab} ({len(fleet)} verified identities)")
 
+    def verify_management_audit(self):
+        pods = self.get("pods", "-n", "kube-system", "-l", "component=kube-apiserver")
+        api_audit.verify_api_servers(pods, 1 if self.mode == "fresh" else None)
+
     def provision(self, operation="provision", lab=""):
         if lab and lab != self.lab:
             raise Stop("requested topology operation differs from the Day-0 lab")
@@ -2452,6 +2471,8 @@ class Deployment:
         inventory = doc(self.inventory, "inventory")
         _, explicit = placement_hosts(inventory, host_inventory(inventory, self.pool))
         scope = self.checked_scope(allow_inventory_subset=True) if explicit else self.checked_scope()
+        if scope.get("apiAuditSHA256") and (operation != "provision" or not self.demo):
+            self.verify_management_audit()
         with tempfile.TemporaryDirectory(prefix="provision-", dir=self.directory) as directory:
             files = {"OKC_INVENTORY": self.inventory, "OKC_CLUSTER": Path(os.environ["OKC_CLUSTER"]),
                      "OKC_KNOWN_HOSTS": Path(self.known)}
@@ -2770,6 +2791,8 @@ class Deployment:
         }
         if operation in ("provision", "scale", "handoff-check"):
             data["operation"] = operation
+            if scope.get("apiAuditSHA256"):
+                data["apiAuditSHA256"] = scope["apiAuditSHA256"]
             data["hashes"] = {key: digest(Path(path).read_bytes()) for key, path in (
                 ("inventory", inputs["OKC_INVENTORY"]), ("intent", inputs["OKC_CLUSTER"]),
                 ("knownHosts", known_hosts),
@@ -3122,9 +3145,11 @@ def main():
         if sys.argv[1:] == ["init"]:
             init_workspace()
             return 0
-        if sys.argv[1:] == ["check-bootstrap-inputs"]:
-            if json.loads(os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"]) != bootstrap_inputs():
-                raise Stop("fresh Day-0 bootstrap inputs changed")
+        if len(sys.argv) in (2, 3) and sys.argv[1] == "check-bootstrap-inputs":
+            expected_audit = sys.argv[2] if len(sys.argv) == 3 else None
+            if (json.loads(os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"]) != bootstrap_inputs()
+                    or api_audit.policy_digest(doc(os.environ["OKC_DAY0_CONFIG"], "deployment")) != expected_audit):
+                raise Stop("Day-0 bootstrap inputs changed")
             return 0
         if len(sys.argv) == 7 and sys.argv[1] == "check-host-tools-authorization":
             check_host_tools_authorization(*sys.argv[2:])
@@ -3158,7 +3183,8 @@ def main():
             resolved_lab(explicit_lab, configured.get("lab"))
         if operation == "provision-plan":
             plan = provision_plan(doc(os.environ["OKC_CLUSTER"], "Cluster"),
-                                  doc(os.environ["OKC_INVENTORY"], "inventory"), read_documents(PROFILE))
+                                  doc(os.environ["OKC_INVENTORY"], "inventory"), read_documents(PROFILE),
+                                  audit_sha256=api_audit.policy_digest(configured))
             scope = plan["scope"]
             if (scope["name"], scope["namespace"], scope["hostPool"]) != (
                     configured.get("lab"), configured.get("lab"), configured.get("hostPool")):

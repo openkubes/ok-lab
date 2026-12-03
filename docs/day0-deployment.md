@@ -270,6 +270,58 @@ Day-0 path requires its own enrollment receipts. RAW preparation has its own
 targets and credentials.
 
 
+## First-boot API audit logs
+
+Set `apiAudit: true` at the top level of the private `day0.yaml` before running
+`make bootstrap` in the fresh management workspace and in each workload
+workspace. Omit the field for the existing behavior. `make provision-plan`
+displays the policy digest and renders the same first-boot API audit settings
+used by `make provision`. The management bootstrap and workload provisioning
+checkpoints bind the choice and policy digest. Changing the setting on an
+existing deployment does not retrofit audit history and is rejected on resume.
+
+Fresh Kind management mounts the policy and log directory from the gateway
+before the first API-server process starts. In existing-management mode the
+administrator must already have deployed the same metadata-only policy and
+host-backed paths. The optional preflight needs read access to kube-system
+Pods. The Make workflow verifies the serving static Pods, audit flags and mounts.
+For existing management, the administrator must also verify the actual policy
+bytes and log collection independently. Day-0 makes no management changes to
+install auditing in this mode.
+
+Kubeadm writes the workload policy through the native control-plane
+configuration before `kubeadm init`. The API servers audit write requests and
+Secret get/list/watch at `Metadata` level. Request and response bodies are never
+included by this policy. The API server uses `blocking-strict` and rotates its
+JSON logs at 50 MB with a maximum of 16 rotated files and 30 days of retention.
+The gateway stores management logs in `/root/ok-lab/api-audit`. Each workload
+control-plane host stores its logs in `/var/log/openkubes/audit`. These paths are
+root-only and persist across API-server container restarts. For a new management
+bootstrap, archive existing logs outside the active directory before proceeding.
+
+For qualification, begin off-host capture before opening lifecycle operations.
+Use the existing pinned SSH route and keep the destination outside Git with mode
+0700. For each API server, set `host`, `known_hosts`, `log_path` and `archive` to
+its sealed values. Run the observer independently from a trusted collector:
+
+```bash
+umask 077
+ssh -n -F /dev/null -o "UserKnownHostsFile=$known_hosts" \
+  -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes \
+  -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ControlMaster=no \
+  -o ControlPath=none -o KnownHostsCommand=none -o VerifyHostKeyDNS=no \
+  -o BatchMode=yes "root@$host" "tail -n +1 -F -- '$log_path/api.ndjson'" \
+  >> "$archive/api.ndjson" 2>> "$archive/observer.log"
+```
+
+Keep the original rotated segments as well. After a disconnect, reconcile the
+archive against the original segments by API-server identity, `auditID` and
+stage before relying on coverage. A running observer or an audit mount does not
+establish complete collection. Qualify request and terminal-event correlation
+and off-host retention on all APIs before relying on the resulting evidence.
+The Make workflow does not provision an external collector or remove its
+durable host copies.
+
 ## Supply-chain limits of the development installer
 
 These exceptions apply to the pinned development BYOH installer and Cilium

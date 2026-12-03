@@ -668,7 +668,10 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
     cluster = single_object(read_documents(Path(cluster_file)), "Cluster")
     inventory = single_object(read_documents(Path(inventory_file)), "inventory")
     templates = read_documents(PROFILE)
-    plan = provision_plan(cluster, inventory, templates, scaling=mode == "scale")
+    contract_file = os.environ.get("OKC_DAY0_SCOPE")
+    contract = day0_contract(contract_file)[0] if contract_file else {}
+    plan = provision_plan(cluster, inventory, templates, scaling=mode == "scale",
+                          audit_sha256=contract.get("apiAuditSHA256"))
     scope = plan["scope"]
     validate_cilium_network(scope)
     [control_plane] = [obj for obj in plan["profile"] if obj["kind"] == "KubeadmControlPlaneTemplate"]
@@ -701,8 +704,7 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
     for obj in (configmap, crs):
         obj["metadata"] = {"name": resource_name, "namespace": scope["namespace"]}
     crs["spec"]["resources"] = [{"kind": "ConfigMap", "name": resource_name}]
-    if mode == "provision" and os.environ.get("OKC_DAY0_SCOPE"):
-        contract, _ = day0_contract(os.environ["OKC_DAY0_SCOPE"])
+    if mode == "provision":
         if contract.get("demoAuthority"):
             if not plan.get("placement"):
                 raise ValueError("the shared demo requires explicit host placement")
@@ -805,6 +807,7 @@ def cmd_day0_scope(contract_file, plan_file, config_file, namespaces_file, objec
     if (scope.get("operation", "provision") != os.environ.get("OKC_DAY0_TOPOLOGY_COMMAND", "provision")
             or scope["namespace"] != plan["scope"]["namespace"]
             or scope["cluster"] != plan["scope"]["name"]
+            or scope.get("apiAuditSHA256") != plan.get("apiAuditSHA256")
             or scope["hashes"] != {"inventory": sha(os.environ["OKC_INVENTORY"]),
                                    "intent": sha(os.environ["OKC_CLUSTER"]),
                                    "knownHosts": sha(pins["KNOWN_HOSTS"])}):
@@ -1235,6 +1238,16 @@ def cmd_reset_kubeconfig(objects, lab, uid, config_file):
     from provision_inputs import address
     host = address(host, "workload API address")
     strict_workload_kubeconfig(Path(config_file).read_bytes(), f"https://{f'[{host}]' if ':' in host else host}:{port}")
+
+
+def cmd_topology_api_audit(plan_file, pods_file):
+    sys.path.insert(0, str(ROOT / "lib"))
+    from api_audit import verify_api_servers
+
+    plan = load(plan_file)
+    if not plan.get("apiAuditSHA256"):
+        raise ValueError("API audit readback requires an audited plan")
+    verify_api_servers(load(pods_file), plan["scope"]["controlPlaneReplicas"])
 
 
 def cmd_topology_kubeconfig(plan_file, objects_file, uid, secret_path, output):
@@ -1726,6 +1739,7 @@ def main(a):
              "topology-artifacts": (cmd_topology_artifacts, 2), "topology-intent": (cmd_topology_intent, 2),
              "topology-kubeconfig": (cmd_topology_kubeconfig, 5),
              "topology-observe": (cmd_topology_observe, 4), "topology-ready": (cmd_topology_ready, 7),
+             "topology-api-audit": (cmd_topology_api_audit, 2),
              "released": (cmd_released, 3), "managers": (cmd_managers, 2), "stage": (cmd_stage, 4), "gate": (cmd_gate, 9)}
     if cmd == "state" and len(a) >= 3 and a[1] in ("get", "set"):
         return cmd_state(a[1:])

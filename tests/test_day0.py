@@ -590,6 +590,28 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
         self.assertEqual(json.loads(explicit.stdout), plan)
         self.assertFalse((self.workspace / "workload-example-ha").exists())
 
+    def test_linked_make_plans_first_boot_audit_only_when_opted_in(self):
+        before = self.make("provision-plan")
+        self.assertEqual(before.returncode, 0, before.stderr)
+        config = self.workspace / "day0.yaml"
+        original = config.read_text()
+        config.write_text(original + "\napiAudit: true\n")
+        result = self.make("provision-plan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected, audited = json.loads(before.stdout), json.loads(result.stdout)
+        self.assertEqual(audited.pop("apiAuditSHA256"), d.api_audit.policy_digest({"apiAudit": True}))
+        [kcp] = [obj for obj in audited["profile"] if obj["kind"] == "KubeadmControlPlaneTemplate"]
+        kubeadm = kcp["spec"]["template"]["spec"]["kubeadmConfigSpec"]
+        self.assertEqual(kubeadm.pop("files")[0]["content"], d.api_audit.POLICY.read_text())
+        self.assertEqual(kubeadm.pop("preKubeadmCommands"), ["install -d -m 0700 /var/log/openkubes/audit"])
+        api = kubeadm.pop("clusterConfiguration")["apiServer"]
+        self.assertEqual({arg["name"]: arg["value"] for arg in api["extraArgs"]}, d.api_audit.AUDIT_ARGS)
+        self.assertEqual(audited, expected)
+        config.write_text(original + '\napiAudit: "true"\n')
+        rejected = self.make("provision-plan")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("apiAudit must be a boolean", rejected.stderr)
+
     def test_linked_make_rejects_conflicts_before_lifecycle(self):
         (self.workspace / "other.yaml").write_text(
             (self.workspace / "day0.yaml").read_text().replace("example-ha", "wrong-lab"))
@@ -682,6 +704,7 @@ class Day0(unittest.TestCase):
         self.facts = {"active": "active", "enabled": "disabled", "present": {d.enroll.CRED}, "fingerprint": "fp"}
         self.host = {"metadata": {"name": HOST, "uid": "host-a"}, "spec": {}}
         self.mock = Mock()
+        self.mock.api_audit_sha256 = None
         self.mock.lab, self.mock.k, self.mock.directory = LAB, ("fake-kubectl",), self.path
         self.journal = self.path / f"host-{HOST}.json"
         self.request = {"metadata": {"uid": "request-a"}}
@@ -1117,6 +1140,26 @@ class Day0(unittest.TestCase):
         self.mock.guard_ready.assert_called_once()
         self.assertTrue(d.read_record(self.mock.receipt)["ready"])
 
+    def test_audited_existing_management_stops_before_namespace_writes_on_configuration_drift(self):
+        self.mock.mode, self.mock.receipt = "existing", self.path / "management.json"
+        self.mock.api_audit_sha256 = d.api_audit.policy_digest({"apiAudit": True})
+        self.mock.verify_management_audit.side_effect = ValueError("API server audit flags differ")
+        with self.assertRaisesRegex(ValueError, "audit flags differ"):
+            d.Deployment.bootstrap(self.mock)
+        self.mock.identity.assert_called_once()
+        self.mock.providers.assert_not_called()
+        self.confirm.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_audited_demonstration_preflight_stops_before_slot_acquisition(self):
+        self.mock.checked_scope.return_value = {"apiAuditSHA256": "a" * 64}
+        self.mock.verify_management_audit.side_effect = ValueError("API server audit flags differ")
+        with self.assertRaisesRegex(ValueError, "audit flags differ"):
+            with d.Deployment.demo_operation(self.mock, "provision"):
+                self.fail("audit failure allowed the operation")
+        self.mock.reservation_plan.assert_not_called()
+        self.mock.reservation_slot.assert_not_called()
+
     def test_existing_management_missing_guard_stops_before_namespace_or_grant_writes(self):
         self.mock.mode, self.mock.receipt = "existing", self.path / "management.json"
         self.mock.get.side_effect = [None, {"data": {"state": "hardened"}}]
@@ -1322,6 +1365,21 @@ class Day0(unittest.TestCase):
             state = gateway / "bootstrap.state"
             state.write_text(f"CLUSTER=ok-lab-mgmt\nSTEP=kind\nDAY0_IDENTITY={scope}\n")
             self.assertEqual(ORIGINAL_RUN(self.mock.remote, "bootstrap-discover", capture=True).strip(), scope)
+            audit_sha = d.api_audit.policy_digest({"apiAudit": True})
+            with self.assertRaises(subprocess.CalledProcessError):
+                ORIGINAL_RUN(self.mock.remote, "bootstrap-discover", "--api-audit", audit_sha, capture=True)
+            (gateway / "api-audit").mkdir()
+            (gateway / "api-audit-policy.yaml").write_bytes(d.api_audit.POLICY.read_bytes())
+            with state.open("a") as out:
+                out.write(f"DAY0_API_AUDIT_SHA256={audit_sha}\n")
+            self.assertEqual(ORIGINAL_RUN(self.mock.remote, "bootstrap-discover", "--api-audit", audit_sha,
+                                          capture=True).strip(), scope)
+            with self.assertRaises(subprocess.CalledProcessError):
+                ORIGINAL_RUN(self.mock.remote, "bootstrap-discover", capture=True)
+            (gateway / "api-audit-policy.yaml").write_text("replacement")
+            with self.assertRaises(subprocess.CalledProcessError):
+                ORIGINAL_RUN(self.mock.remote, "bootstrap-discover", "--api-audit", audit_sha, capture=True)
+            (gateway / "api-audit-policy.yaml").write_bytes(d.api_audit.POLICY.read_bytes())
             state.write_text(state.read_text().replace("1" * 36, "2" * 36))
             with self.assertRaises(subprocess.CalledProcessError):
                 ORIGINAL_RUN(self.mock.remote, "bootstrap-discover", capture=True)

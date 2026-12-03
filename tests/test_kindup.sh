@@ -35,7 +35,10 @@ cat > "$B/kubectl" <<'EOF'
 #!/usr/bin/env bash
 echo "kubectl $*" >> "$FAKE_LOG"
 case "$*" in
+  *"config view"*"--minify --raw -o json"*)
+    echo '{"clusters":[{"cluster":{"server":"https://172.16.0.10:6444","certificate-authority-data":"Q0E="}}}]}' ;;
   *"config view"*) echo "https://172.16.0.10:6444" ;;
+  *"get namespaces"*) echo '{"items":[{"metadata":{"name":"kube-system","uid":"11111111-1111-1111-1111-111111111111"}}]}' ;;
   *"-o name"*) [ -f "$FAKE_STATE/providers" ] && sed 's|^|provider.clusterctl.cluster.x-k8s.io/|' "$FAKE_STATE/providers" ;;
   *"get configmap ok-lab-byoh-rbac"*)   # like kubectl --ignore-not-found: absent = empty and exit 0
     [ ! -e "$FAKE_STATE/marker_error" ] || { echo "Unable to connect to the server: tls: failed to verify certificate" >&2; exit 1; }
@@ -72,7 +75,10 @@ EOF
 printf '#!/usr/bin/env bash\necho x86_64\n' > "$B/uname"
 cat > "$B/docker" <<'EOF'
 #!/usr/bin/env bash
-[ "$1" = port ] && printf '%b\n' "${FAKE_DOCKER_PORT:-172.16.0.10:6444}"
+[ "$1" != port ] || printf '%b\n' "${FAKE_DOCKER_PORT:-172.16.0.10:6444}"
+if [ "$1" = ps ] && grep -qx ok-lab-mgmt "$FAKE_STATE/clusters"; then
+  echo 'ok-lab-mgmt-control-plane ok-lab-mgmt'
+fi
 if [ "$1" = exec ]; then   # the kind node's crictl/ctr: preloading images by digest
   echo "docker $*" >> "$FAKE_LOG"
   case "$3 $4" in
@@ -511,6 +517,26 @@ ku up "$T/tools.env" > "$T/o" 2>&1 && ko "foreign cluster adopted" ||
 ku reset --confirm ok-lab-mgmt > "$T/o" 2>&1 && ko "reset of a foreign cluster" || { ! grep -q "kind delete" "$FAKE_LOG" && ok "M8 reset refuses a cluster without bootstrap state" || ko "foreign reset"; }
 : > "$FAKE_STATE/clusters"; mkdir -p "$T/work"; printf 'CLUSTER=ok-lab-mgmt\nSTEP=capi\n' > "$T/work/bootstrap.state"
 ku up "$T/tools.env" > "$T/o" 2>&1 && ko "vanished cluster ignored" || { grep -q "bootstrap-reset" "$T/o" && ok "M8 a recorded but vanished cluster requires an explicit reset" || { ko "vanished"; cat "$T/o"; }; }
+
+# Day-0 API auditing is bound before Kind starts. An unreadable or substituted policy cannot start the API.
+export OK_LAB_WORK=$T/audit-work
+mkdir -p "$OK_LAB_WORK"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$B/ss"; chmod +x "$B/ss"
+: > "$FAKE_STATE/clusters"
+mkbyoh "$T/byoh-bundle" "$T/byoh.lock" "$T/byoh.env"
+good_images
+policy=$OK_LAB_WORK/api-audit-policy.yaml
+cp "$R/scripts/mgmt/api-audit-policy.yaml" "$policy"
+audit_sha=$(shasum -a 256 "$policy" | cut -d' ' -f1)
+printf 'substituted\n' > "$policy"
+ku up "$T/byoh.env" --byoh --day0-scope fresh --api-audit "$audit_sha" > "$T/o" 2>&1 && ko "substituted audit policy accepted" ||
+  { grep -q "API audit policy differs" "$T/o" && ! grep -q "kind create" "$FAKE_LOG" && ok "audit policy digest drift stops before first boot" || { ko "audit policy drift"; cat "$T/o"; }; }
+cp "$R/scripts/mgmt/api-audit-policy.yaml" "$policy"
+FAKE_KIND_FAIL=1 ku up "$T/byoh.env" --byoh --day0-scope fresh --api-audit "$audit_sha" > "$T/o" 2>&1 && ko "expected fixture Kind failure" ||
+  { grep -q '^kind create' "$FAKE_LOG" && grep -qx "DAY0_API_AUDIT_SHA256=$audit_sha" "$OK_LAB_WORK/bootstrap.state" &&
+    grep -q 'name: audit-policy-file' "$OK_LAB_WORK/kind.yaml" && grep -q 'value: blocking-strict' "$OK_LAB_WORK/kind.yaml" &&
+    grep -Fq "hostPath: \"$OK_LAB_WORK/api-audit\"" "$OK_LAB_WORK/kind.yaml" &&
+    ok "audited Kind config and policy digest precede first boot" || { ko "audit Kind config"; cat "$T/o"; }; }
 
 echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]
