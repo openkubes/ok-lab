@@ -201,10 +201,13 @@ paths, including a symlinked `mgmt/` receipt directory, are refused. The
 workspace and its `mgmt/` directory must be owner-only directories owned by
 the operator, and the receipt and kubeconfig owner-only files. None of
 them may carry an ACL that grants access (macOS: any non-deny entry; Linux:
-POSIX, NFSv4 or rich ACLs). `day0.yaml` must not be writable by others. Every
-parent directory must be owned by root or the operator, and must not be
-writable by other users unless it is sticky like `/tmp`. Everything is
-checked before any content is read. A
+POSIX, NFSv4 or rich ACLs). `day0.yaml` must not be writable by others.
+Workspace paths are resolved component by component. Every directory
+passed must be owned by root or the operator, must not be writable by
+other users unless it is sticky like `/tmp`, and must carry no granting
+ACL. Every symlink passed must be owned by root or the operator. An alias
+through a directory that another user controls is refused. Everything is
+checked before any content is read or any directory is created. A
 `kind: workload` configuration without these pins is refused instead of
 being validated as a hand-written existing-management block. Do not edit them. Every workload target compares them with that receipt
 before contacting management, then checks the live `kube-system` UID, and

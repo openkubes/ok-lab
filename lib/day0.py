@@ -148,13 +148,39 @@ def owner_controlled(path, kind, mask=0o077):
 
 
 def trusted_ancestors(path):
-    """No other user can replace the path: each ancestor is root- or user-owned, not writable by
-    others unless sticky, and without ACL grants."""
-    for parent in Path(os.path.realpath(path)).parents:
-        info = os.lstat(parent)
+    """No other user can replace the path or retarget it: resolve it component by component, as the
+    kernel does, and require every directory and symlink passed on the way to be root- or user-owned
+    and without ACL grants, and every directory not to be writable by others unless sticky."""
+    pending, current, hops = list(Path(path).absolute().parts[1:]), Path("/"), 0
+    while True:
+        info = os.lstat(current)
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid())
-                or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX) or acl_grants(parent)):
-            raise Stop(f"{parent} lets other users replace {path}")
+                or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX) or acl_grants(current)):
+            raise Stop(f"{current} lets other users replace {path}")
+        while pending and pending[0] in ("", "."):
+            pending.pop(0)
+        if len(pending) <= 1:
+            return   # the caller checks the final component itself without following it
+        part = pending.pop(0)
+        if part == "..":
+            current = current.parent
+            continue
+        candidate = current / part
+        try:
+            info = os.lstat(candidate)
+        except FileNotFoundError:
+            return   # the rest is created by the operator inside the verified directory
+        if stat.S_ISLNK(info.st_mode):
+            hops += 1
+            if hops > 40 or info.st_uid not in (0, os.getuid()) or acl_grants(candidate):
+                raise Stop(f"{candidate} lets other users retarget {path}")
+            target = Path(os.readlink(candidate))
+            if target.is_absolute():
+                current, pending = Path("/"), list(target.parts[1:]) + pending
+            else:
+                pending = list(target.parts) + pending
+            continue
+        current = candidate
 
 
 def owner_only_dir(path):
@@ -166,6 +192,7 @@ def owner_only_dir(path):
 
 
 def private_dir(path):
+    trusted_ancestors(path)   # before anything is created through the path
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     owner_only_dir(path)
 
@@ -230,7 +257,7 @@ def init_workspace():
         source = requested_management or configured["management"]["workspace"]
         pins, audit = management_pins(source)
         if configured is not None:
-            if requested_management and Path(requested_management).resolve() != Path(pins["workspace"]):
+            if requested_management and Path(requested_management) != Path(pins["workspace"]):
                 raise Stop("MANAGEMENT differs from the management workspace in day0.yaml")
             if configured.get("management") != pins:
                 raise Stop("management pins in day0.yaml differ from the management receipt; reconcile first")
@@ -3573,6 +3600,8 @@ def main():
             raise Stop("set DAY0_CONFIG")
         operation = sys.argv[1]
         selected_config = Path(os.environ["OKC_DAY0_CONFIG"])
+        owner_only_dir(home)                 # before any workspace content is read
+        trusted_ancestors(selected_config)
         standalone = management_only(doc(selected_config, "deployment"))
         if standalone:
             if operation not in ("bootstrap", "check-bootstrap-guard-scope"):

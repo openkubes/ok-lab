@@ -1,7 +1,8 @@
 """Targeted offline Day-0 contracts. All management and host actions are faked."""
 import base64
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import copy
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -3095,15 +3096,23 @@ class WorkspaceKinds(unittest.TestCase):
                 return result
             return listxattr
 
-        for names, expected in (([], False), (["user.note", "security.selinux"], False),
-                                (["system.posix_acl_access"], True), (["system.posix_acl_default"], True),
-                                (["system.nfs4_acl"], True), (["system.richacl"], True), (d.errno.ENOTSUP, False)):
-            with self.subTest(linux=names), patch.object(d.sys, "platform", "linux"), \
-                    patch.object(d.os, "listxattr", listing(names)):
-                self.assertIs(d.acl_grants(self.path), expected)
-        with patch.object(d.sys, "platform", "linux"), patch.object(d.os, "listxattr", listing(d.errno.EACCES)), \
-                self.assertRaisesRegex(d.Stop, "cannot read the access control list"):
-            d.acl_grants(self.path)
+        for without_listxattr in (False, True):   # the macOS os module has no listxattr
+            with patch.dict(vars(d.os)):
+                if without_listxattr:
+                    vars(d.os).pop("listxattr", None)
+                for names, expected in (([], False), (["user.note", "security.selinux"], False),
+                                        (["system.posix_acl_access"], True), (["system.posix_acl_default"], True),
+                                        (["system.nfs4_acl"], True), (["system.richacl"], True),
+                                        (d.errno.ENOTSUP, False)):
+                    with self.subTest(linux=names, without_listxattr=without_listxattr), \
+                            patch.object(d.sys, "platform", "linux"), \
+                            patch.object(d.os, "listxattr", listing(names), create=True):
+                        self.assertIs(d.acl_grants(self.path), expected)
+                with patch.object(d.sys, "platform", "linux"), \
+                        patch.object(d.os, "listxattr", listing(d.errno.EACCES), create=True), \
+                        self.assertRaisesRegex(d.Stop, "cannot read the access control list"):
+                    d.acl_grants(self.path)
+                self.assertEqual(hasattr(d.os, "listxattr"), not without_listxattr)
         with patch.object(d.sys, "platform", "freebsd14"), self.assertRaisesRegex(d.Stop, "only Linux and macOS"):
             d.acl_grants(self.path)
 
@@ -3214,6 +3223,69 @@ class WorkspaceKinds(unittest.TestCase):
                     with self.assertRaisesRegex(d.Stop, "day0.yaml that only its owner can change"):
                         d.management_pins(str(self.mgmt))
         config.chmod(0o600)
+
+    def test_symlink_aliases_must_resolve_through_trusted_directories(self):
+        real = self.path / "real"
+        real.mkdir(mode=0o700)
+        shared = self.path / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)                       # writable by others and not sticky
+        (shared / "link").symlink_to(real, target_is_directory=True)
+        mine = self.path / "mine"
+        mine.mkdir(mode=0o700)
+        (shared / "second").symlink_to(real, target_is_directory=True)
+        (mine / "hop").symlink_to(shared / "second", target_is_directory=True)
+        (mine / "trusted").symlink_to(real, target_is_directory=True)
+        insecure = {"alias in a writable directory": shared / "link",
+                    "trusted link through a writable directory": mine / "hop",
+                    "dot-dot into a writable directory": mine / ".." / "shared" / "link"}
+        for label, alias in insecure.items():
+            with self.subTest(init=label):
+                refused = self.init(alias / "ws")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(f"{shared} lets other users replace", refused.stderr)
+                self.assertEqual(list(real.iterdir()), [], "nothing may be created through the alias")
+                with self.assertRaisesRegex(d.Stop, f"{re.escape(str(shared))} lets other users replace"):
+                    d.private_dir(alias / "ws")
+                self.assertEqual(list(real.iterdir()), [])
+
+        self.assertEqual(self.init(real / "mgmt").returncode, 0)
+        for label, alias in insecure.items():
+            with self.subTest(runtime=label):
+                read = Mock(side_effect=AssertionError("workspace content was read through an untrusted alias"))
+                environment = {"OK_LAB_HOME": str(alias / "mgmt"), "PATH": os.environ["PATH"]}
+                output = StringIO()
+                with patch.dict(os.environ, environment, clear=True), patch.object(sys, "argv", ["day0.py", "bootstrap"]), \
+                        patch.object(d, "doc", read), redirect_stderr(output), redirect_stdout(StringIO()):
+                    self.assertNotEqual(d.main(), 0)
+                read.assert_not_called()
+                self.assertIn(f"{shared} lets other users replace", output.getvalue())
+
+        accepted = self.init(mine / "trusted" / "ws")       # an operator-owned alias in a trusted directory
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertTrue((real / "ws/day0.yaml").is_file())
+        d.trusted_ancestors(real / "not/yet/created")         # created later inside a verified directory
+
+        (mine / "loop").symlink_to(mine / "loop")
+        with self.assertRaisesRegex(d.Stop, "lets other users retarget"):
+            d.trusted_ancestors(mine / "loop" / "ws")
+        sticky = self.path / "sticky"
+        sticky.mkdir()
+        sticky.chmod(0o1777)
+        (sticky / "theirs").symlink_to(real, target_is_directory=True)
+        d.trusted_ancestors(sticky / "theirs" / "ws")
+        real_lstat = os.lstat
+
+        def foreign(path, *args, **kwargs):
+            info = real_lstat(path, *args, **kwargs)
+            if Path(path) == sticky / "theirs":
+                fields = list(info[:10])
+                fields[4] = os.getuid() + 1
+                return os.stat_result(fields)
+            return info
+
+        with patch.object(d.os, "lstat", foreign), self.assertRaisesRegex(d.Stop, "lets other users retarget"):
+            d.trusted_ancestors(sticky / "theirs" / "ws")
 
     def test_day0_entry_point_has_no_default_workspace(self):
         legacy_home = self.path / ".ok-scaleway-lab"
