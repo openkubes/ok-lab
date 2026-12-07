@@ -207,6 +207,7 @@ DAY0_LIFECYCLE := demo-commission reservation-plan reserve register-guard protec
 bootstrap enroll provision native-reset hard-reset verify-clean reset-recover install-reset-guard $(DAY0_LIFECYCLE): export OKC_DAY0_CONFIG = $(DAY0_CONFIG)
 $(filter-out scale handoff-check,$(DAY0_LIFECYCLE)): export OKC_INVENTORY = $(INVENTORY)
 $(filter-out scale handoff-check,$(DAY0_LIFECYCLE)): export OKC_PYTHON = $(PYTHON)
+bootstrap: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 bootstrap enroll:
 	@$(PYTHON) -I lib/day0.py $@
 demo-commission reservation-plan reserve enroll provision protect: export OKX_RESERVATION_AUTHORITY = $(RESERVATION_AUTHORITY)

@@ -126,17 +126,30 @@ live_uid() {   # the registry of the bundle is the one of the live Cluster
   log "Cluster $lab/$lab has the UID of the bundle's registry ($uid)"
 }
 bootstrap_guard_scope() {
-  local lab=$1 management_uid=$2 namespace_uid=$3 objects
-  [[ "$management_uid" =~ ^[a-f0-9-]{36}$ && "$namespace_uid" =~ ^[a-f0-9-]{36}$ ]] ||
-    stop "invalid bootstrap management or namespace UID"
-  objects=$(k get namespaces kube-system "$lab" -o json)
+  local lab=$1 management_uid=$2 namespace_uid=${3:-} objects
+  local -a namespaces=(kube-system)
+  [[ "$management_uid" =~ ^[a-f0-9-]{36}$ ]] || stop "invalid bootstrap management UID"
+  if [ "$#" = 3 ]; then
+    [[ "$namespace_uid" =~ ^[a-f0-9-]{36}$ ]] || stop "invalid bootstrap workload namespace UID"
+    namespaces+=("$lab")
+  else
+    [ "$lab" = "$NS" ] || stop "standalone bootstrap Guard must use management scope"
+  fi
+  objects=$(k get namespaces "${namespaces[@]}" -o json)
   python3 -c '
 import json, sys
-data = json.load(sys.stdin)["items"]
-for name, uid in zip(("kube-system", sys.argv[1]), sys.argv[2:]):
-    [meta] = [n["metadata"] for n in data if n["metadata"]["name"] == name]
-    assert meta["uid"] == uid and not meta.get("deletionTimestamp")
-    assert not {"benchmark.openkubes.org/disposable", "safety.openkubes.org/in-place-only"} & meta.get("labels", {}).keys()
+data = json.load(sys.stdin)
+items = data["items"] if "items" in data else [data]
+expected = [("kube-system", sys.argv[2])]
+if sys.argv[3]:
+    expected.append((sys.argv[1], sys.argv[3]))
+for name, uid in expected:
+    [namespace] = [n for n in items if n["metadata"]["name"] == name]
+    meta = namespace["metadata"]
+    if (meta["uid"] != uid or meta.get("deletionTimestamp") is not None
+            or {"benchmark.openkubes.org/disposable", "safety.openkubes.org/in-place-only"} & meta.get("labels", {}).keys()
+            or (name == "okx-inplace-system" and namespace.get("status", {}).get("phase") != "Active")):
+        sys.exit("namespace identity or status differs from the checkpoint")
 ' "$lab" "$management_uid" "$namespace_uid" <<< "$objects" || stop "bootstrap guard namespace or management identity changed"
   objects=$(k get clusters.cluster.x-k8s.io -A -o name)
   [ -z "$objects" ] || stop "bootstrap guard requires management without workloads"
@@ -211,7 +224,8 @@ step_guard() {
     [ -z "$mounted" ] || stop "existing Guard requires a registry-preserving Guard-only rollout"
   fi
   k get crd certificates.cert-manager.io > /dev/null || stop "cert-manager is not installed: nothing applied"
-  for s in 10-namespace 20-identities 30-policies; do apply "$s"; done   # identities before the policies that need them
+  if [ "$#" = 1 ]; then apply 10-namespace; fi  # standalone already verified its namespace
+  for s in 20-identities 30-policies; do apply "$s"; done   # identities before the policies that need them
   preload "$GUARD_LOCK"
   apply 40-guard
   k -n "$NS" rollout status deployment/no-replacement-guard --timeout=180s
@@ -359,7 +373,7 @@ main() {
     status) [ $# = 3 ] || stop "status takes TOOLS_ENV LAB"; ours; status "$lab" ;;
     apply)
       if [ "$step" = bootstrap-guard ]; then
-        [ $# = 6 ] || stop "bootstrap guard requires bound management and namespace UIDs"
+        [ $# = 5 ] || [ $# = 6 ] || stop "bootstrap guard requires its bound identity"
         check "$lab" "$step"; ours
         # Independently verify the uploaded manifests before installing the guard-only step.
         python3 - "$BUNDLE/manifest/40-guard.yaml" <<'REGISTRY'
@@ -372,9 +386,41 @@ elif text.startswith('"'):
     text = json.loads(text)
 assert json.loads(text.strip("'")) == {"registrations": []}
 REGISTRY
-        bootstrap_guard_scope "$lab" "$5" "$6"
-        step_guard "$lab"
-        bootstrap_guard_scope "$lab" "$5" "$6"
+        bootstrap_guard_scope "$lab" "${@:5}"
+        if [ $# = 5 ]; then
+          local existing guard_uid bootstrap_state=$WORK/bootstrap.state
+          existing=$(k -n "$NS" get deployment no-replacement-guard --ignore-not-found -o name) ||
+            stop "cannot read standalone Guard Deployment"
+          [ -z "$existing" ] || stop "standalone Guard Deployment already exists; reconcile the checkpoint"
+          existing=$(k get validatingwebhookconfiguration okx-no-replacement-guard --ignore-not-found -o name) ||
+            stop "cannot read standalone Guard webhook"
+          [ -z "$existing" ] || stop "standalone Guard webhook already exists; reconcile the checkpoint"
+          guard_uid=$(sed -n 's/^DAY0_GUARD_NAMESPACE_UID=//p' "$bootstrap_state")
+          if [ -z "$guard_uid" ]; then
+            existing=$(k get namespace "$NS" --ignore-not-found -o name) ||
+              stop "cannot read standalone Guard namespace"
+            [ -z "$existing" ] || stop "standalone Guard namespace has no original UID checkpoint"
+            k get crd certificates.cert-manager.io > /dev/null || stop "cert-manager is not installed: nothing applied"
+            # Only a successful CREATE response can establish a namespace UID. An
+            # interrupted or conflicting CREATE leaves an unverified namespace.
+            guard_uid=$(k create -f "$BUNDLE/manifest/10-namespace.yaml" -o 'jsonpath={.metadata.uid}') ||
+              stop "cannot create the standalone Guard namespace; reconcile any existing namespace"
+            [[ "$guard_uid" =~ ^[a-f0-9-]{36}$ ]] || stop "standalone Guard namespace CREATE did not return a UID"
+            python3 - "$bootstrap_state" "$guard_uid" <<'CHECKPOINT'
+import os, sys
+with os.fdopen(os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW), "a") as state:
+    state.write(f"DAY0_GUARD_NAMESPACE_UID={sys.argv[2]}\n")
+    state.flush()
+    os.fsync(state.fileno())
+CHECKPOINT
+          fi
+          bootstrap_guard_scope "$lab" "$5" "$guard_uid"
+          step_guard "$lab" "$guard_uid"
+          bootstrap_guard_scope "$lab" "$5" "$guard_uid"
+        else
+          step_guard "$lab"
+          bootstrap_guard_scope "$lab" "${@:5}"
+        fi
         done_step "$step" "$lab"
         return
       fi

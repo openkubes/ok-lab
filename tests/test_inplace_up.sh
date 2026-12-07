@@ -37,6 +37,17 @@ dep() { case "$*" in *no-replacement-guard*) echo guard ;; *inplace-extension*) 
 case "$*" in
   *"get crd certificates.cert-manager.io"*) [ ! -e "$st/no_certmanager" ] || exit 1 ;;
   *"get namespaces kube-system ha1 -o json"*) cat "$st/bootstrap-namespaces" ;;
+  *"get namespaces kube-system okx-inplace-system -o json"*)
+    [ -s "$st/standalone-namespace" ] || exit 1
+    printf '{"items":[%s,%s]}\n' "$(cat "$st/bootstrap-management")" "$(cat "$st/standalone-namespace")" ;;
+  *"get namespaces kube-system -o json"*) cat "$st/bootstrap-management" ;;
+  *"create -f "*"/manifest/10-namespace.yaml -o jsonpath={.metadata.uid}"*)
+    [ ! -e "$st/standalone-namespace" ] || exit 1
+    uid=99999999-0000-4000-8000-000000000004
+    printf '{"metadata":{"name":"okx-inplace-system","uid":"%s"},"status":{"phase":"Active"}}\n' "$uid" > "$st/standalone-namespace"
+    touch "$st/applied.10-namespace"
+    [ ! -e "$st/lost-namespace-response" ] || exit 1
+    printf '%s' "$uid" ;;
   *"get clusters.cluster.x-k8s.io -A -o name"*) cat "$st/bootstrap-clusters" ;;
   *"get namespace okx-inplace-system --ignore-not-found -o name"*) [ ! -e "$st/applied.10-namespace" ] || echo namespace/okx-inplace-system ;;
   *"get configmaps -o json"*) cat "$st/bootstrap-configmaps" ;;
@@ -64,6 +75,10 @@ case "$*" in
   *"get pods"*".spec.containers"*) case "$*" in *app=no-replacement-guard*) cat "$st/spec.guard" ;; *) cat "$st/spec.extension" ;; esac ;;
   *"get pods"*) case "$*" in *app=no-replacement-guard*) cat "$st/run.guard" ;; *) cat "$st/run.extension" ;; esac ;;
   *"get validatingwebhookconfiguration"*".failurePolicy"*) [ -e "$st/applied.50-webhooks" ] || exit 1; cat "$st/policies" ;;
+  *"get validatingwebhookconfiguration okx-no-replacement-guard --ignore-not-found -o name"*)
+    [ ! -e "$st/applied.50-webhooks" ] || echo validatingwebhookconfiguration/okx-no-replacement-guard ;;
+  *"get deployment no-replacement-guard --ignore-not-found -o name"*)
+    [ ! -e "$st/applied.40-guard" ] || echo deployment/no-replacement-guard ;;
   *"get validatingwebhookconfiguration"*"caBundle"*) [ -e "$st/no_ca" ] || for _ in 1 2 3 4 5 6; do echo Q0E=; done ;;
   *"get deployment no-replacement-guard"*"volumes"*) echo okx-no-replacement-registry-abc ;;
   *"get configmap okx-no-replacement-registry-abc"*) cat "$st/registry" ;;
@@ -126,7 +141,7 @@ fresh() {   # a good work directory: locks, bundle, state of a cluster that kind
 }
 run() { PATH="$B:$PATH" FAKE_LOG=$T/log FAKE_STATE=$S OK_LAB_WORK=$W OK_LAB_INPLACE_WAIT=0 bash "$R/scripts/mgmt/inplace-up.sh" "$@" > "$T/out" 2>&1; }
 applied() { find "$S" -maxdepth 1 -name 'applied.*' | sed 's|.*/applied\.||' | sort | tr '\n' ' '; }
-writes() { local n; n=$(grep -cE 'kubectl .*(apply|label|patch) ' "$T/log" 2>/dev/null); echo "${n:-0}"; }
+writes() { local n; n=$(grep -cE 'kubectl .*(apply|label|patch|create) ' "$T/log" 2>/dev/null); echo "${n:-0}"; }
 edit() { sed "$1" "$2" > "$T/edit.tmp" && cat "$T/edit.tmp" > "$2"; }   # in place, without a backup file next to it
 refused() {   # refused MESSAGE EXPECTED-TEXT ARGS...: exit 1 with the text, and no write to the cluster
   local msg=$1 want=$2; shift 2
@@ -218,6 +233,62 @@ echo cluster.cluster.x-k8s.io/other > "$S/bootstrap-clusters"
 refused "bootstrap guard refuses any workload" "requires management without workloads" apply "$T/tools.env" ha1 bootstrap-guard "$UID0" "$UID0"
 bootstrap_fixture
 refused "bootstrap guard refuses namespace replacement" "identity changed" apply "$T/tools.env" ha1 bootstrap-guard "$UID0" 00000000-0000-4000-8000-000000000000
+
+standalone_bootstrap_fixture() {
+  bootstrap_fixture
+  printf '{"metadata":{"name":"kube-system","uid":"%s"}}\n' "$UID0" > "$S/bootstrap-management"
+  sed 's/^LAB=.*/LAB=okx-inplace-system/' "$W/inplace-bundle/PROVENANCE.txt" > "$T/prov"
+  mv "$T/prov" "$W/inplace-bundle/PROVENANCE.txt"
+}
+standalone_bootstrap_fixture
+if run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
+   [ "$(applied)" = "10-namespace 20-identities 30-policies 40-guard 50-webhooks " ] &&
+   grep -qx 'DAY0_GUARD_NAMESPACE_UID=99999999-0000-4000-8000-000000000004' "$W/bootstrap.state" &&
+   ! grep -Eq 'get namespaces kube-system ha1|label namespace' "$T/log"; then
+  ok "standalone bootstrap Guard checkpoints the created system namespace UID and leaves protection unarmed"
+else ko "standalone bootstrap Guard"; cat "$T/out"; fi
+standalone_bootstrap_fixture
+touch "$S/apply_fail.20-identities"
+if ! run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
+   [ "$(applied)" = "10-namespace " ]; then
+  rm "$S/apply_fail.20-identities"
+  if run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
+     [ "$(applied)" = "10-namespace 20-identities 30-policies 40-guard 50-webhooks " ] && [ ! -e "$S/label" ] &&
+     [ "$(grep -c 'create -f .*10-namespace.yaml' "$T/log")" = 1 ]; then
+    ok "standalone Guard resumes the checkpointed namespace without creating it again"
+  else ko "standalone Guard resume"; cat "$T/out"; fi
+else ko "standalone Guard interruption"; cat "$T/out"; fi
+for drift in replacement terminating lost-response; do
+  standalone_bootstrap_fixture
+  touch "$S/apply_fail.20-identities"
+  if [ "$drift" = lost-response ]; then touch "$S/lost-namespace-response"; fi
+  if run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0"; then
+    ko "standalone Guard did not stop when setting up $drift"; continue
+  fi
+  expected="identity changed"
+  case "$drift" in
+    replacement) edit 's/000000000004/000000000009/' "$S/standalone-namespace" ;;
+    terminating) edit 's/Active/Terminating/' "$S/standalone-namespace" ;;
+    lost-response) expected='no original UID checkpoint' ;;
+  esac
+  : > "$T/log"
+  refused "standalone Guard refuses $drift before a mutation" "$expected" \
+    apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0"
+done
+for existing_guard in 40-guard 50-webhooks; do
+  standalone_bootstrap_fixture
+  touch "$S/applied.$existing_guard"
+  if ! run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
+     grep -q 'standalone Guard .* already exists' "$T/out" && ! grep -q 'apply --server-side' "$T/log"; then
+    ok "standalone Guard refuses ambiguous $existing_guard without an apply"
+  else ko "standalone Guard ambiguous $existing_guard"; cat "$T/out"; fi
+done
+standalone_bootstrap_fixture
+refused "standalone bootstrap Guard refuses management replacement" "identity changed" \
+  apply "$T/tools.env" okx-inplace-system bootstrap-guard 00000000-0000-4000-8000-000000000000
+bootstrap_fixture
+refused "scoped bootstrap Guard still requires a workload namespace UID" "must use management scope" \
+  apply "$T/tools.env" ha1 bootstrap-guard "$UID0"
 
 # ---- protect --------------------------------------------------------------------------------------------------------------
 fresh; refused "protect: without an available guard the namespace is not labelled" "guard Deployment is not available" apply "$T/tools.env" ha1 protect

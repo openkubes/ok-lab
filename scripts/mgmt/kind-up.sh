@@ -336,7 +336,8 @@ check_exception() {   # check_exception REF SHA256 EXPIRES: format, not expired,
 
 # Read-only discovery is streamed over pinned SSH before the gateway receives a write.
 day0_identity() {
-  local api=$1 context="kind-$2" summary identity uid ca server
+  local api=$1 context="kind-$2" standalone=${3:-} summary identity uid ca server guard_uid=""
+  if [ "$standalone" = management-only ]; then guard_uid=$(state_get DAY0_GUARD_NAMESPACE_UID); fi
   summary=$("$BIN_DIR/kubectl" --kubeconfig "$KUBECONFIG_FILE" --context "$context" config view \
       --minify --raw -o json | python3 -c '
 import base64, hashlib, json, sys
@@ -350,20 +351,31 @@ print(c["server"], hashlib.sha256(base64.b64decode(c["certificate-authority-data
   [ "$server" = "$api" ] || stop "Day-0 management API differs from the authorized endpoint"
   identity=$("$BIN_DIR/kubectl" --kubeconfig "$KUBECONFIG_FILE" --context "$context" --request-timeout=15s \
       get namespaces -o json | python3 -c '
-import json, sys
-namespaces = [item["metadata"] for item in json.load(sys.stdin)["items"]]
+import json, re, sys
+items = json.load(sys.stdin)["items"]
+namespaces = [item["metadata"] for item in items]
 if any("benchmark.openkubes.org/disposable" in (item.get("labels") or {}) for item in namespaces):
     sys.exit("Day-0 refuses RAW management scopes")
+if sys.argv[1] == "management-only":
+    expected = sys.argv[2]
+    guard = [item for item in items if item["metadata"]["name"] == "okx-inplace-system"]
+    if expected or guard:
+        if len(guard) != 1 or not re.fullmatch(r"[a-f0-9-]{36}", expected):
+            sys.exit("standalone Guard namespace lacks its original UID checkpoint or is missing")
+        [namespace] = guard
+        if (namespace["metadata"]["uid"] != expected or namespace["metadata"].get("deletionTimestamp") is not None
+                or namespace.get("status", {}).get("phase") != "Active"):
+            sys.exit("standalone Guard namespace was replaced or is not Active")
 [system] = [item for item in namespaces if item["name"] == "kube-system" and not item.get("deletionTimestamp")]
 print(system["uid"])
-') || stop "Day-0 cannot establish management identity and isolation"
+' "$standalone" "$guard_uid") || stop "Day-0 cannot establish management identity and isolation"
   uid=$identity
   [[ "$uid" =~ ^[a-f0-9-]{36}$ && "$ca" =~ ^[a-f0-9]{64}$ ]] || stop "invalid Day-0 management identity"
   echo "resume:$uid:$ca"
 }
 
 day0_discover() {
-  local name=$1 api=$2 kubesum=$3 capisum=$4 byohsum=$5 audit=${6:-} direct=${7:-} containers step live
+  local name=$1 api=$2 kubesum=$3 capisum=$4 byohsum=$5 audit=${6:-} direct=${7:-} standalone=${8:-} containers step live
   if [ -n "$direct" ]; then
     direct_host_ready "$api"
     [ "$audit" != disabled ] || audit=""
@@ -400,7 +412,7 @@ day0_discover() {
   [ "$(sha256sum "$BIN_DIR/kubectl" | cut -d' ' -f1)" = "$kubesum" ] ||
     stop "Day-0 requires the locked kubectl on the installation host to verify the existing cluster"
   [ "$(state_get DAY0_DIRECT_PLAN)" = "$direct" ] || stop "Day-0 management bootstrap plan changed on resume"
-  live=$(day0_identity "$api" "$name") || return 1
+  live=$(day0_identity "$api" "$name" "$standalone") || return 1
   [ "$(docker port "$name-control-plane" 6443/tcp)" = "${api#https://}" ] ||
     stop "Day-0 management API publishing differs from the authorized endpoint"
   step=$(state_get STEP)
@@ -668,7 +680,7 @@ direct_transaction() (
   exec 9< "$(dirname "$WORK")"
   flock -xn 9 || stop "another direct management operation owns this host"
 
-  local audit="" scope="" locked_direct_plan="" live
+  local audit="" scope="" locked_direct_plan="" standalone="" live
   case "$operation" in
     install)
       [ "$#" = 6 ] || stop "direct installation requires the approved scope and pins"
@@ -678,9 +690,17 @@ direct_transaction() (
       [ "$scope" = "$live" ] || stop "Day-0 management scope changed under the host lock"
       ;;
     guard)
-      [ "$#" = 2 ] || [ "$#" = 4 ] || stop "invalid direct Guard scope"
+      if [ "$#" = 5 ]; then
+        [[ "$1" = okx-inplace-system && "$2" = bootstrap-guard && "$4" = management-only &&
+           "$5" =~ ^[a-f0-9]{64}$ && "$(state_get DAY0_DIRECT_PLAN)" = "$5" ]] ||
+          stop "standalone Guard scope differs from the original management plan"
+        standalone=$4
+        set -- "$1" "$2" "$3"
+      else
+        [ "$#" = 2 ] || [ "$#" = 4 ] || stop "invalid direct Guard scope"
+      fi
       direct_host_ready "$api"
-      live=$(day0_identity "$api" "$name") || exit 1
+      live=$(day0_identity "$api" "$name" "$standalone") || exit 1
       [[ "$(state_get DAY0_DIRECT_PLAN)" =~ ^[a-f0-9]{64}$ ]] &&
         [ "$(state_get CLUSTER)" = "$name" ] && [ "$(state_get STEP)" = byoh ] &&
         [ "$live" = "$(state_get DAY0_IDENTITY)" ] &&
@@ -750,7 +770,8 @@ case "${1:-}" in
     bundle_gate; bundle_check; clusterctl_config; echo "$CC_HOME/clusterctl.yaml" ;;
   day0-discover) shift
     [[ "$#" = 5 || ( "$#" = 6 && "$6" =~ ^[a-f0-9]{64}$ ) ||
-       ( "$#" = 7 && ( "$6" = disabled || "$6" =~ ^[a-f0-9]{64}$ ) && "$7" =~ ^[a-f0-9]{64}$ ) ]] ||
+       ( ( "$#" = 7 || ( "$#" = 8 && "$8" = management-only ) ) &&
+         ( "$6" = disabled || "$6" =~ ^[a-f0-9]{64}$ ) && "$7" =~ ^[a-f0-9]{64}$ ) ]] ||
       stop "invalid Day-0 discovery arguments"
     day0_discover "$@" ;;
   direct-transaction) shift; [ "$#" -ge 4 ] || stop "incomplete direct management transaction"; direct_transaction "$@" ;;

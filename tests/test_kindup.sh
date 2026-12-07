@@ -46,7 +46,9 @@ case "$*" in
       "${FAKE_API:-https://172.16.0.10:6444}" "${FAKE_CA:-Q0E=}" ;;
   *"config view"*) echo "${FAKE_API:-https://172.16.0.10:6444}" ;;
   *"get --raw=/readyz"*) echo ok ;;
-  *"get namespaces"*) echo '{"items":[{"metadata":{"name":"kube-system","uid":"11111111-1111-1111-1111-111111111111"}}]}' ;;
+  *"get namespaces"*)
+    if [ -f "$FAKE_STATE/namespaces" ]; then cat "$FAKE_STATE/namespaces"
+    else echo '{"items":[{"metadata":{"name":"kube-system","uid":"11111111-1111-1111-1111-111111111111"}}]}'; fi ;;
   *"-o name"*) [ -f "$FAKE_STATE/providers" ] && sed 's|^|provider.clusterctl.cluster.x-k8s.io/|' "$FAKE_STATE/providers" ;;
   *"get configmap ok-lab-byoh-rbac"*)   # like kubectl --ignore-not-found: absent = empty and exit 0
     [ ! -e "$FAKE_STATE/marker_error" ] || { echo "Unable to connect to the server: tls: failed to verify certificate" >&2; exit 1; }
@@ -701,6 +703,31 @@ if direct "$resume" > "$T/o" 2>&1 && direct "$resume" > "$T/o" 2>&1 &&
     ! grep -qE 'kind create|ok-lab-gw|clusterctl init|crictl pull' "$FAKE_LOG"; then
   ok "interrupted direct BYOH installation resumes, then verifies an idempotent rerun"
 else ko "direct BYOH resume"; cat "$T/o"; fi
+
+guard_uid=99999999-0000-4000-8000-000000000004
+work_namespace() {
+  printf '{"items":[{"metadata":{"name":"kube-system","uid":"%s"}},{"metadata":{"name":"okx-inplace-system","uid":"%s"},"status":{"phase":"%s"}}]}\n' \
+    "$uid" "$1" "$2" > "$FAKE_STATE/namespaces"
+}
+work_namespace "$guard_uid" Active
+if ! ku "${discovery[@]}" "$plan" management-only > "$T/o" 2>&1 &&
+   grep -q 'lacks its original UID checkpoint' "$T/o"; then
+  ok "standalone discovery refuses an unverified Guard namespace"
+else ko "standalone discovery adopted an unverified namespace"; cat "$T/o"; fi
+printf 'DAY0_GUARD_NAMESPACE_UID=%s\n' "$guard_uid" >> "$OK_LAB_WORK/bootstrap.state"
+if [ "$(ku "${discovery[@]}" "$plan" management-only)" = "$resume" ]; then
+  ok "standalone discovery accepts the original active Guard namespace"
+else ko "standalone discovery refused the original namespace"; fi
+work_namespace 99999999-0000-4000-8000-000000000009 Active
+if ! ku "${discovery[@]}" "$plan" management-only > "$T/o" 2>&1 &&
+   grep -q 'was replaced or is not Active' "$T/o"; then
+  ok "standalone discovery refuses the replacement UID"
+else ko "standalone discovery adopted a replacement UID"; cat "$T/o"; fi
+work_namespace "$guard_uid" Terminating
+if ! ku "${discovery[@]}" "$plan" management-only > "$T/o" 2>&1 &&
+   grep -q 'was replaced or is not Active' "$T/o"; then
+  ok "standalone discovery refuses the original UID while terminating"
+else ko "standalone discovery adopted a terminating namespace"; cat "$T/o"; fi
 
 echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]
