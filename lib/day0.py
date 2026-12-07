@@ -142,7 +142,7 @@ def init_workspace():
     templates = {"day0.yaml": f"day0-{mode}.yaml", "cluster.yaml": "day0-cluster.yaml"}
     if not any(path.exists() for path in inventories):
         templates["inventory.yaml"] = "day0-inventory.yaml"
-    if mode == "fresh":
+    if mode == "fresh" and not (config.exists() and direct_management(configured)):
         gateway = home / "gateway-contract.json"
         if config.exists():
             reference = configured.get("gatewayContract")
@@ -296,15 +296,47 @@ def check_host_tools_authorization(lab, host, address, machine_id, expected_dige
     print(receipt["expires"])
 
 
-def bootstrap_inputs():
-    paths = [Path(os.environ[key]).resolve(strict=True) for key in
-             ("OKC_DAY0_CONFIG", "OKC_INVENTORY", "OK_LAB_MGMT_CONTRACT")]
-    paths += [Path(os.environ["OK_LAB_HOME"]) / "known_hosts", MGMT / "tools.env",
+def direct_management(management):
+    if "sshHost" not in management:
+        return None
+    if set(management) != {"mode", "sshHost", "api"} or management["mode"] != "fresh":
+        raise Stop("direct management requires fresh mode, sshHost and api, without a gatewayContract")
+    host = address(management["sshHost"], "management.sshHost")
+    api = management["api"]
+    match = re.fullmatch(r"https://([0-9.]+):([1-9][0-9]{0,4})", api) if isinstance(api, str) else None
+    if (":" in host or not match or address(match[1], "management API bind address") != match[1]
+            or match[1] == "0.0.0.0" or match[1].startswith("127.") or int(match[2]) > 65535):
+        raise Stop("direct management requires an SSH IPv4 address or DNS name and api=https://<local IPv4>:<port>")
+    return host, api
+
+
+def bootstrap_inputs(guard_bundle_sha=None):
+    paths = [Path(os.environ[key]).resolve(strict=True) for key in ("OKC_DAY0_CONFIG", "OKC_INVENTORY")]
+    config = doc(paths[0], "deployment")
+    target = direct_management(config["management"])
+    if not target:
+        paths.append(Path(os.environ["OK_LAB_MGMT_CONTRACT"]).resolve(strict=True))
+    known = Path(os.environ["OK_LAB_HOME"]) / "known_hosts"
+    paths += [known, MGMT / "tools.env",
               MGMT / "inplace-up.sh", MGMT / "remote.sh", ROOT / "lib/inplace_bundle.py"]
-    if api_audit.policy_digest(doc(paths[0], "deployment")):
-        paths += [api_audit.POLICY, MGMT / "kind-up.sh", ROOT / "lib/api_audit.py"]
-    return {"files": {str(path): digest(path.read_bytes()) for path in paths},
-            "route": os.environ.get("OK_LAB_GW_VIA")}
+    if target or api_audit.policy_digest(config):
+        paths.append(MGMT / "kind-up.sh")
+    if api_audit.policy_digest(config):
+        paths += [api_audit.POLICY, ROOT / "lib/api_audit.py"]
+    plan = {"files": {str(path): digest(path.read_bytes()) for path in paths},
+            "route": os.environ.get("OK_LAB_GW_VIA") if not target else None}
+    if target:
+        host, api = target
+        fingerprint = enroll.pinned_fingerprint(host, known)
+        if (host, api, fingerprint) != tuple(os.environ.get(key) for key in (
+                "OKC_DAY0_MANAGEMENT_HOST", "OKC_DAY0_MANAGEMENT_API", "OKC_DAY0_MANAGEMENT_PIN")):
+            raise Stop("direct management target or SSH pin changed")
+        plan["target"] = {"host": host, "api": api, "sshFingerprint": fingerprint}
+        if guard_bundle_sha is not None:
+            if not re.fullmatch(r"[a-f0-9]{64}", guard_bundle_sha):
+                raise Stop("invalid prepared bootstrap Guard bundle digest")
+            plan["guardBundleSHA256"] = guard_bundle_sha
+    return plan
 
 
 def preconditions(obj):
@@ -346,6 +378,7 @@ def topology_patch(deployment):
 
 class Deployment:
     api_audit_sha256 = None
+    direct_management = None
 
     def __init__(self):
         config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment", "lab", "hostPool", "management", "apiAudit")
@@ -355,7 +388,7 @@ class Deployment:
             raise Stop("lab must name a dedicated workload namespace of at most 31 characters")
         self.pool = dns_label(config.get("hostPool"), "hostPool")
         self.management = object_at(config.get("management"), "management", "mode", "kubeconfig", "context",
-                                    "api", "caSHA256", "gatewayContract")
+                                    "api", "caSHA256", "gatewayContract", "sshHost")
         self.mode = self.management.get("mode")
         if self.mode not in ("existing", "fresh"):
             raise Stop("management.mode must be existing or fresh")
@@ -375,11 +408,19 @@ class Deployment:
         self.tools = dict(line.split("=", 1) for line in (MGMT / "tools.env").read_text().splitlines()
                           if line and not line.startswith("#") and "=" in line)
         self.known = os.environ.get("OKC_KNOWN_HOSTS") or str(self.home / "known_hosts")
+        self.direct_management = direct_management(self.management)
+        for key in ("OKC_DAY0_MANAGEMENT_HOST", "OKC_DAY0_MANAGEMENT_API", "OKC_DAY0_MANAGEMENT_PIN",
+                    "OKC_DAY0_DIRECT_PLAN"):
+            os.environ.pop(key, None)
         if self.mode == "fresh":
-            if set(self.management) != {"mode", "gatewayContract"}:
-                raise Stop("fresh management requires gatewayContract; its kubeconfig and pins come from bootstrap")
+            if not self.direct_management and set(self.management) != {"mode", "gatewayContract"}:
+                raise Stop("fresh management requires sshHost and api, or gatewayContract")
             if self.known != str(self.home / "known_hosts"):
                 raise Stop("fresh bootstrap uses the workspace known_hosts file")
+            if self.direct_management:
+                host, api = self.direct_management
+                os.environ.update(OKC_DAY0_MANAGEMENT_HOST=host, OKC_DAY0_MANAGEMENT_API=api,
+                                  OKC_DAY0_MANAGEMENT_PIN=enroll.pinned_fingerprint(host, self.known))
             self.kubeconfig = str(self.home / "mgmt/kubeconfig")
             self.context = f"kind-{self.tools['KIND_CLUSTER_NAME']}"
             self.api = self.ca = None
@@ -721,37 +762,60 @@ class Deployment:
         print(f"== Check management and bootstrap scope for {self.lab}", flush=True)
         record = read_record(self.receipt)
         fresh_intent = None
+        guard_bundle_sha = None
         if self.mode == "fresh":
+            if self.direct_management:
+                self.lockfile("INPLACE_GUARD_LOCK")
+                self.lockfile("INPLACE_EXTENSION_LOCK")
+                if Path(self.kubeconfig).is_symlink():
+                    raise Stop("direct management kubeconfig must not be a symlink")
+                guard_bundle_sha = self.prepare_guard_bundle()
+                if record:
+                    prior_sha = (record.get("guardBundleSHA256") if record["ready"] else
+                                 (record.get("bootstrapGuard") or {}).get("inputs", {}).get("guardBundleSHA256"))
+                    if prior_sha != guard_bundle_sha:
+                        raise Stop("rendered Guard bundle differs from the original bootstrap approval")
+                fresh_intent = bootstrap_inputs(guard_bundle_sha)
+                os.environ["OKC_DAY0_GUARD_BUNDLE_SHA256"] = guard_bundle_sha
+                os.environ["OKC_DAY0_DIRECT_PLAN"] = plan_digest(fresh_intent)
+                os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"] = json.dumps(fresh_intent)
             audit_args = ("--api-audit", self.api_audit_sha256) if self.api_audit_sha256 else ()
-            gateway = run(self.remote, "bootstrap-discover", *audit_args, capture=True).strip()
-            if not re.fullmatch(r"fresh|resume:[a-f0-9-]{36}:[a-f0-9]{64}", gateway):
-                raise Stop("unrecognized Day-0 gateway discovery result")
-            if gateway == "fresh" and (record or Path(self.kubeconfig).exists()):
-                raise Stop("gateway has no management cluster but local bootstrap evidence exists")
-            if gateway != "fresh" and Path(self.kubeconfig).is_file():
-                if f"resume:{self.identity()}:{self.ca}" != gateway:
-                    raise Stop("local management identity differs from the gateway checkpoint")
-            if record and gateway != f"resume:{record['scope']['managementUID']}:{record['scope']['caSHA256']}":
-                raise Stop("gateway identity differs from local bootstrap scope")
+            discovered = run(self.remote, "bootstrap-discover", *audit_args, capture=True).strip()
+            if not re.fullmatch(r"fresh|resume:[a-f0-9-]{36}:[a-f0-9]{64}", discovered):
+                raise Stop("unrecognized Day-0 management discovery result")
+            if discovered == "fresh" and (record or Path(self.kubeconfig).exists()):
+                raise Stop("installation host has no management cluster but local bootstrap evidence exists")
+            if discovered != "fresh" and Path(self.kubeconfig).is_file():
+                if f"resume:{self.identity()}:{self.ca}" != discovered:
+                    raise Stop("local management identity differs from the remote checkpoint")
+            if record and discovered != f"resume:{record['scope']['managementUID']}:{record['scope']['caSHA256']}":
+                raise Stop("management identity differs from local bootstrap scope")
             if not record:
-                if gateway == "fresh" or audit_args:
+                if fresh_intent is None and (discovered == "fresh" or audit_args):
                     fresh_intent = bootstrap_inputs()
                 self.bundle("capi_bundle", "CAPI_LOCK")
                 self.bundle("byoh_bundle", "BYOH_LOCK")
                 options = {}
                 if fresh_intent is not None:
-                    if bootstrap_inputs() != fresh_intent:
+                    if bootstrap_inputs(guard_bundle_sha) != fresh_intent:
                         raise Stop("fresh bootstrap inputs changed during staging")
                     print(f"Prepare management with pinned CAPI and BYOH, then set up "
                           f"the unarmed No-Replacement Guard, namespace {self.lab}, topology gates and scoped grants for "
                           f"{', '.join(sorted(self.hosts))}.", flush=True)
                     options["env"] = {**os.environ, "OKC_DAY0_BOOTSTRAP_INPUTS": json.dumps(fresh_intent)}
-                run(self.remote, "bootstrap", "--byoh", "--day0-scope", gateway, *audit_args, **options)
+                run(self.remote, "bootstrap", "--byoh", "--day0-scope", discovered, *audit_args, **options)
+                expected = discovered
+                if self.direct_management:
+                    expected = run(self.remote, "bootstrap-discover", *audit_args, capture=True).strip()
+                    if not expected.startswith("resume:") or (discovered != "fresh" and expected != discovered):
+                        raise Stop("direct management identity differs after installation")
                 run(self.remote, "kubeconfig")
-                if gateway != "fresh" and f"resume:{self.identity()}:{self.ca}" != gateway:
-                    raise Stop("resumed management identity differs from the gateway checkpoint")
-                if gateway != "fresh":
+                if expected != "fresh" and f"resume:{self.identity()}:{self.ca}" != expected:
+                    raise Stop("installed management identity differs from the remote checkpoint")
+                if discovered != "fresh" and not self.direct_management:
                     fresh_intent = None
+            else:
+                fresh_intent = None
         self.identity()
         if self.api_audit_sha256:
             self.verify_management_audit()
@@ -792,7 +856,7 @@ class Deployment:
         print(f"Day-0 management {self.api}, namespace {self.lab}, scoped hosts {', '.join(sorted(self.hosts))}")
         if not hardened:
             print("This management cluster has no enrolled hosts. Bootstrap will harden the global BYOH bindings.")
-        guard_inputs = (fresh_intent or bootstrap_inputs()) if self.mode == "fresh" else None
+        guard_inputs = (fresh_intent or bootstrap_inputs(guard_bundle_sha)) if self.mode == "fresh" else None
         if record and record.get("bootstrapGuard") and record["bootstrapGuard"]["inputs"] != guard_inputs:
             raise Stop("accepted bootstrap guard inputs changed")
         if guard_inputs is not None and not (record and record.get("bootstrapGuard")):
@@ -800,8 +864,8 @@ class Deployment:
         if fresh_intent is None:
             confirm(f"Prepare namespace {self.lab} and its scoped BYOH grants."
                     + (" Install the No-Replacement Guard with an empty registry." if guard_inputs else ""))
-        elif namespace or marker or bootstrap_inputs() != fresh_intent:
-            raise Stop("fresh bootstrap scope changed after gateway confirmation")
+        elif namespace or marker or bootstrap_inputs(guard_bundle_sha) != fresh_intent:
+            raise Stop("fresh bootstrap scope changed after confirmation")
         if self.identity() != management_uid:
             raise Stop("management identity changed during approval")
         created_uid = None
@@ -829,14 +893,14 @@ class Deployment:
             raise Stop("bootstrap scope changed before writes")
         checkpoint = {"scope": scope, "ready": False}
         if guard_inputs is not None:
-            if bootstrap_inputs() != guard_inputs:
+            if bootstrap_inputs(guard_bundle_sha) != guard_inputs:
                 raise Stop("bootstrap guard inputs changed during approval")
             checkpoint["bootstrapGuard"] = {"inputs": guard_inputs, "scope": scope}
-        save_record(self.receipt, checkpoint)
+        save_record(self.receipt, checkpoint, durable=bool(self.direct_management))
         for dep, patch in patches:
             if patch:
                 meta = dep["metadata"]
-                if self.scope() != scope or (fresh_intent is not None and bootstrap_inputs() != fresh_intent):
+                if self.scope() != scope or (fresh_intent is not None and bootstrap_inputs(guard_bundle_sha) != fresh_intent):
                     raise Stop("bootstrap scope changed before feature-gate write")
                 run(*self.k, "-n", meta["namespace"], "patch", f"deployment/{meta['name']}",
                     "--type=json", "-p", json.dumps(patch))
@@ -845,7 +909,7 @@ class Deployment:
         if self.mode == "fresh":
             self.providers(require_gates=True)
         if (self.scope() != scope or self.get(BYOHOST, "-n", self.lab)["items"]
-                or (fresh_intent is not None and bootstrap_inputs() != fresh_intent)):
+                or (fresh_intent is not None and bootstrap_inputs(guard_bundle_sha) != fresh_intent)):
             raise Stop("bootstrap scope changed before grant setup")
         if not hardened and self.get(f"{BYOHOST},{BKC}", "-A")["items"]:
             raise Stop("enrolled or enrolling hosts appeared before global BYOH hardening")
@@ -854,13 +918,22 @@ class Deployment:
         self.grant("verify")
         if guard_inputs is not None:
             plan = self.bootstrap_guard_plan(self.lab)
+            direct_inputs = ({
+                "OKC_DAY0_BOOTSTRAP_INPUTS": json.dumps(plan["inputs"]),
+                "OKC_DAY0_DIRECT_PLAN": plan_digest(plan["inputs"]),
+                "OKC_DAY0_GUARD_BUNDLE_SHA256": plan["inputs"]["guardBundleSHA256"],
+                "OKC_DAY0_GUARD_PLAN": json.dumps(plan),
+            } if self.direct_management else {})
             run(self.remote, "inplace", self.lab, "bootstrap-guard", env={
-                **os.environ, "OKC_PYTHON": sys.executable,
+                **os.environ, **direct_inputs, "OKC_PYTHON": sys.executable,
                 "OKC_DAY0_BOOTSTRAP_GUARD_SHA256": plan_digest(plan),
                 "OKC_DAY0_BOOTSTRAP_GUARD_UIDS": f"{scope['managementUID']} {scope['namespaceUID']}",
             })
             self.guard_ready()
-        save_record(self.receipt, {"scope": scope, "ready": True})
+        completed = {"scope": scope, "ready": True}
+        if guard_bundle_sha is not None:
+            completed["guardBundleSHA256"] = guard_bundle_sha
+        save_record(self.receipt, completed, durable=bool(self.direct_management))
         print(f"BOOTSTRAP PASS: {self.lab}")
 
     def guard_ready(self, *, deployment_snapshot=False, verify_serving=False):
@@ -2327,12 +2400,27 @@ class Deployment:
             if self.get(resource, missing=True):
                 raise Stop("the guard is already present or partially installed; inspect the existing installation")
 
+    def prepare_guard_bundle(self, uid=None):
+        action = "prepare-reset-guard" if uid is not None else "prepare-bootstrap-guard"
+        result = run(self.remote, "inplace", self.lab, action, capture=True,
+                     env={**os.environ, "OKC_DAY0_RESET_GUARD_UID": uid or "", "OKC_DAY0_GUARD_BUNDLE_SHA256": ""}).splitlines()
+        if not result or not re.fullmatch(r"[a-f0-9]{64}", result[-1]):
+            raise Stop("could not verify the rendered Guard bundle digest")
+        return result[-1]
+
     def bootstrap_guard_plan(self, lab):
         if self.mode != "fresh" or lab != self.lab:
             raise Stop("expected the matching Day-0 bootstrap-managed cluster")
         receipt = read_record(self.receipt)
-        plan = {"scope": self.scope(), "inputs": bootstrap_inputs()}
-        if not receipt or receipt["ready"] or receipt.get("bootstrapGuard") != plan:
+        approved_inputs = ((receipt or {}).get("bootstrapGuard") or {}).get("inputs", {})
+        bundle_sha = approved_inputs.get("guardBundleSHA256")
+        if self.direct_management and (not bundle_sha or bundle_sha != os.environ.get("OKC_DAY0_GUARD_BUNDLE_SHA256")):
+            raise Stop("bootstrap Guard bundle differs from the authorized checkpoint")
+        inputs = bootstrap_inputs(bundle_sha)
+        if not receipt or receipt["ready"] or approved_inputs != inputs:
+            raise Stop("bootstrap guard inputs differ from the authorized checkpoint")
+        plan = {"scope": self.scope(), "inputs": inputs}
+        if receipt["bootstrapGuard"] != plan:
             raise Stop("bootstrap guard scope differs from the authorized checkpoint")
         if self.get("clusters.cluster.x-k8s.io", "-A")["items"]:
             raise Stop("bootstrap guard requires a management cluster without workloads")
@@ -2358,14 +2446,23 @@ class Deployment:
         self.require_guard_absent()
         if not self.get("crd/certificates.cert-manager.io", missing=True):
             raise Stop("cert-manager is required by the existing guard installer")
-        return {"scope": scope, "clusterUID": meta["uid"],
-                "gateway": digest(Path(os.environ["OK_LAB_MGMT_CONTRACT"]).read_bytes()),
+        target = ({"target": self.direct_management} if self.direct_management else
+                  {"gateway": digest(Path(os.environ["OK_LAB_MGMT_CONTRACT"]).read_bytes())})
+        if self.direct_management:
+            target["inputs"] = bootstrap_inputs()
+        return {"scope": scope, "clusterUID": meta["uid"], **target,
                 "trust": digest(Path(self.known).read_bytes())}
 
     def install_reset_guard(self, lab):
         plan = self.reset_guard_plan(lab)
-        run(self.remote, "inplace", lab, "guard",
-            env={**os.environ, "OKC_DAY0_RESET_GUARD_SHA256": plan_digest(plan), "OKC_PYTHON": sys.executable})
+        env = {**os.environ, "OKC_PYTHON": sys.executable}
+        if self.direct_management:
+            plan["bundleSHA256"] = self.prepare_guard_bundle(plan["clusterUID"])
+            env.update(OKC_DAY0_BOOTSTRAP_INPUTS=json.dumps(plan["inputs"]),
+                       OKC_DAY0_DIRECT_PLAN=plan_digest(plan["inputs"]), OKC_DAY0_RESET_GUARD_UID=plan["clusterUID"],
+                       OKC_DAY0_GUARD_BUNDLE_SHA256=plan["bundleSHA256"], OKC_DAY0_GUARD_PLAN=json.dumps(plan))
+        env["OKC_DAY0_RESET_GUARD_SHA256"] = plan_digest(plan)
+        run(self.remote, "inplace", lab, "guard", env=env)
 
     def enroll_hosts(self):
         with report_progress(f"verify enrollment scope and grants for {self.lab}"):
@@ -3147,9 +3244,23 @@ def main():
             return 0
         if len(sys.argv) in (2, 3) and sys.argv[1] == "check-bootstrap-inputs":
             expected_audit = sys.argv[2] if len(sys.argv) == 3 else None
-            if (json.loads(os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"]) != bootstrap_inputs()
-                    or api_audit.policy_digest(doc(os.environ["OKC_DAY0_CONFIG"], "deployment")) != expected_audit):
+            guard = expected_audit in ("--bootstrap-guard", "--reset-guard")
+            approved = json.loads(os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"])
+            inputs = bootstrap_inputs(approved.get("guardBundleSHA256"))
+            if (approved != inputs
+                    or ("target" in inputs and os.environ.get("OKC_DAY0_DIRECT_PLAN") != plan_digest(inputs))
+                    or ("target" in inputs and not guard and "guardBundleSHA256" not in inputs)
+                    or (not guard
+                        and api_audit.policy_digest(doc(os.environ["OKC_DAY0_CONFIG"], "deployment")) != expected_audit)):
                 raise Stop("Day-0 bootstrap inputs changed")
+            if guard:
+                approval = json.loads(os.environ["OKC_DAY0_GUARD_PLAN"])
+                bootstrap = expected_audit == "--bootstrap-guard"
+                key = "OKC_DAY0_BOOTSTRAP_GUARD_SHA256" if bootstrap else "OKC_DAY0_RESET_GUARD_SHA256"
+                bundle_sha = inputs.get("guardBundleSHA256") if bootstrap else approval.get("bundleSHA256")
+                if ("target" not in inputs or approval["inputs"] != inputs or plan_digest(approval) != os.environ[key]
+                        or not bundle_sha or bundle_sha != os.environ["OKC_DAY0_GUARD_BUNDLE_SHA256"]):
+                    raise Stop("Guard bundle digest differs from the authorized plan")
             return 0
         if len(sys.argv) == 7 and sys.argv[1] == "check-host-tools-authorization":
             check_host_tools_authorization(*sys.argv[2:])
@@ -3191,7 +3302,11 @@ def main():
                 raise Stop("Cluster intent does not match the Day-0 scope")
             print(json.dumps(plan, indent=2, sort_keys=True))
             return 0
+        guard_check = operation in ("check-reset-guard-scope", "check-bootstrap-guard-scope")
+        requested_target = os.environ.get("OKC_DAY0_MANAGEMENT_HOST"), os.environ.get("OKC_DAY0_MANAGEMENT_API")
         deployment = Deployment()
+        if guard_check and requested_target != (deployment.direct_management or (None, None)):
+            raise Stop("Guard installation target differs from the verified management configuration")
         if operation == "demo-authorize-host":
             deployment.demo_authorize_host(*sys.argv[2:])
             return 0
@@ -3202,6 +3317,8 @@ def main():
         if operation == "check-reset-guard-scope":
             lab, bundle_uid = sys.argv[2:]
             plan = deployment.reset_guard_plan(lab)
+            if deployment.direct_management:
+                plan["bundleSHA256"] = os.environ["OKC_DAY0_GUARD_BUNDLE_SHA256"]
             if plan["clusterUID"] != bundle_uid or plan_digest(plan) != os.environ["OKC_DAY0_RESET_GUARD_SHA256"]:
                 raise Stop("authorized guard scope changed or the bundle belongs to another Cluster UID")
             return 0

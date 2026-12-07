@@ -204,6 +204,16 @@ if run apply "$T/tools.env" ha1 bootstrap-guard "$UID0" "$UID0" && [ ! -e "$S/la
   ok "fresh Day-0 bootstrap installs only the unarmed guard"
 else ko "bootstrap-guard"; cat "$T/out"; fi
 bootstrap_fixture
+touch "$S/apply_fail.30-policies"
+if ! run apply "$T/tools.env" ha1 bootstrap-guard "$UID0" "$UID0" &&
+   [ "$(applied)" = "10-namespace 20-identities " ] && [ ! -e "$S/label" ]; then
+  rm "$S/apply_fail.30-policies"
+  if run apply "$T/tools.env" ha1 bootstrap-guard "$UID0" "$UID0" &&
+     [ "$(applied)" = "10-namespace 20-identities 30-policies 40-guard 50-webhooks " ] && [ ! -e "$S/label" ]; then
+    ok "interrupted empty-registry bootstrap Guard install resumes in the same scope without activation"
+  else ko "bootstrap guard resume"; cat "$T/out"; fi
+else ko "bootstrap guard interruption"; cat "$T/out"; fi
+bootstrap_fixture
 echo cluster.cluster.x-k8s.io/other > "$S/bootstrap-clusters"
 refused "bootstrap guard refuses any workload" "requires management without workloads" apply "$T/tools.env" ha1 bootstrap-guard "$UID0" "$UID0"
 bootstrap_fixture

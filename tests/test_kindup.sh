@@ -26,8 +26,14 @@ case "$1 $2" in
   "get clusters") cat "$FAKE_STATE/clusters" ;;
   "create cluster") [ -z "${FAKE_KIND_FAIL:-}" ] || exit 1
     while [ $# -gt 0 ]; do case "$1" in --name) n=$2 ;; --kubeconfig) k=$2 ;; esac; shift; done
-    echo "$n" >> "$FAKE_STATE/clusters"; echo "server: https://172.16.0.10:6444" > "$k"
-    [ -n "${FAKE_NO_REORDER:-}" ] || touch "$FAKE_STATE/fw_bad" ;;   # Docker puts its FORWARD jumps first again
+    echo "$n" >> "$FAKE_STATE/clusters"; echo "server: ${FAKE_API:-https://172.16.0.10:6444}" > "$k"
+    [ -n "${FAKE_NO_REORDER:-}" ] || touch "$FAKE_STATE/fw_bad"   # Docker puts its FORWARD jumps first again
+    if [ -n "${FAKE_HOLD_KIND:-}" ]; then
+      printf '%s %s\n' "$PPID" "$$" > "$FAKE_STATE/kind-writer"
+      read -r _ < "$FAKE_STATE/kind-release"
+      touch "$FAKE_STATE/kind-finished"
+    fi
+    [ -z "${FAKE_KIND_LOST_RESPONSE:-}" ] || exit 1 ;;
   "delete cluster") grep -vx "$4" "$FAKE_STATE/clusters" > "$FAKE_STATE/c2"; mv "$FAKE_STATE/c2" "$FAKE_STATE/clusters" ;;
 esac
 EOF
@@ -36,8 +42,10 @@ cat > "$B/kubectl" <<'EOF'
 echo "kubectl $*" >> "$FAKE_LOG"
 case "$*" in
   *"config view"*"--minify --raw -o json"*)
-    echo '{"clusters":[{"cluster":{"server":"https://172.16.0.10:6444","certificate-authority-data":"Q0E="}}}]}' ;;
-  *"config view"*) echo "https://172.16.0.10:6444" ;;
+    printf '{"clusters":[{"cluster":{"server":"%s","certificate-authority-data":"%s"}}]}\n' \
+      "${FAKE_API:-https://172.16.0.10:6444}" "${FAKE_CA:-Q0E=}" ;;
+  *"config view"*) echo "${FAKE_API:-https://172.16.0.10:6444}" ;;
+  *"get --raw=/readyz"*) echo ok ;;
   *"get namespaces"*) echo '{"items":[{"metadata":{"name":"kube-system","uid":"11111111-1111-1111-1111-111111111111"}}]}' ;;
   *"-o name"*) [ -f "$FAKE_STATE/providers" ] && sed 's|^|provider.clusterctl.cluster.x-k8s.io/|' "$FAKE_STATE/providers" ;;
   *"get configmap ok-lab-byoh-rbac"*)   # like kubectl --ignore-not-found: absent = empty and exit 0
@@ -72,11 +80,11 @@ while [ \$# -gt 0 ]; do
   esac; shift
 done
 EOF
-printf '#!/usr/bin/env bash\necho x86_64\n' > "$B/uname"
+printf '#!/usr/bin/env bash\nif [ "$1" = -s ]; then echo Linux; else echo x86_64; fi\n' > "$B/uname"
 cat > "$B/docker" <<'EOF'
 #!/usr/bin/env bash
 [ "$1" != port ] || printf '%b\n' "${FAKE_DOCKER_PORT:-172.16.0.10:6444}"
-if [ "$1" = ps ] && grep -qx ok-lab-mgmt "$FAKE_STATE/clusters"; then
+if [ "$1" = ps ] && grep -qsx ok-lab-mgmt "$FAKE_STATE/clusters"; then
   echo 'ok-lab-mgmt-control-plane ok-lab-mgmt'
 fi
 if [ "$1" = exec ]; then   # the kind node's crictl/ctr: preloading images by digest
@@ -537,6 +545,162 @@ FAKE_KIND_FAIL=1 ku up "$T/byoh.env" --byoh --day0-scope fresh --api-audit "$aud
     grep -q 'name: audit-policy-file' "$OK_LAB_WORK/kind.yaml" && grep -q 'value: blocking-strict' "$OK_LAB_WORK/kind.yaml" &&
     grep -Fq "hostPath: \"$OK_LAB_WORK/api-audit\"" "$OK_LAB_WORK/kind.yaml" &&
     ok "audited Kind config and policy digest precede first boot" || { ko "audit Kind config"; cat "$T/o"; }; }
+
+# Direct management uses the same installer, without gateway configuration or services.
+export OK_LAB_WORK=$T/direct-work OK_LAB_GW_ENV=$T/no-gateway-env
+export FAKE_API=https://192.0.2.15:6443 FAKE_DOCKER_PORT=192.0.2.15:6443
+cat > "$B/ip" <<'EOF'
+#!/usr/bin/env bash
+echo "2: eth0 inet ${FAKE_BIND:-192.0.2.15}/24 scope global eth0"
+EOF
+cat > "$B/stat" <<'EOF'
+#!/usr/bin/env bash
+echo 0:700
+EOF
+cat > "$B/ss" <<'EOF'
+#!/usr/bin/env bash
+[ -z "${FAKE_LISTENER:-}" ] || echo "LISTEN :6443"
+EOF
+chmod +x "$B/ip" "$B/stat" "$B/ss"
+if ! command -v flock >/dev/null; then
+  # On macOS use the native kernel flock on the inherited descriptor.
+  printf '#!/usr/bin/env python3\nimport fcntl,sys\nfcntl.flock(int(sys.argv[-1]), fcntl.LOCK_EX | fcntl.LOCK_NB)\n' > "$B/flock"
+  chmod +x "$B/flock"
+fi
+: > "$FAKE_STATE/clusters"
+rm -f "$FAKE_STATE/providers"
+mkdir -m 700 "$OK_LAB_WORK"
+cp "$R/scripts/mgmt/api-audit-policy.yaml" "$OK_LAB_WORK/api-audit-policy.yaml"
+plan=$(hx direct-plan)
+byoh_sha=$(shasum -a 256 "$T/byoh.lock" | cut -d' ' -f1)
+discovery=(day0-discover ok-lab-mgmt "$FAKE_API" "$(s kubectl)" "$LOCK_SHA" "$byoh_sha" "$audit_sha")
+workspace_a=$T/workspace-a; workspace_b=$T/workspace-b
+mkdir "$workspace_a" "$workspace_b"
+cp "$T/byoh.env" "$workspace_a/tools.env"
+cp "$LOCK" "$workspace_a/capi.lock"
+cp "$T/byoh.lock" "$workspace_a/byoh.lock"
+cp -R "$BUN" "$workspace_a/capi-bundle"
+cp -R "$T/byoh-bundle" "$workspace_a/byoh-bundle"
+cp "$R/scripts/mgmt/api-audit-policy.yaml" "$workspace_a/api-audit-policy.yaml"
+cp -R "$workspace_a/." "$workspace_b/"
+printf '# a different approved workspace\n' >> "$workspace_b/tools.env"
+for workspace in "$workspace_a" "$workspace_b"; do
+  tar -cf "$workspace.tar" -C "$workspace" .
+done
+archive_a=$(shasum -a 256 "$workspace_a.tar" | cut -d' ' -f1)
+archive_b=$(shasum -a 256 "$workspace_b.tar" | cut -d' ' -f1)
+transaction() {
+  bash "$K" direct-transaction "$1" install "$FAKE_API" ok-lab-mgmt "$2" "$(s kubectl)" "$LOCK_SHA" "$byoh_sha" "$audit_sha" "$3"
+}
+direct() { : > "$FAKE_LOG"; transaction "$archive_a" "$1" "$plan" < "$workspace_a.tar"; }
+
+if ! FAKE_BIND=192.0.2.16 ku "${discovery[@]}" "$plan" > "$T/o" 2>&1 &&
+    grep -q 'assign the configured management API address' "$T/o" &&
+    ! FAKE_LISTENER=1 ku "${discovery[@]}" "$plan" > "$T/o" 2>&1 &&
+    grep -q 'unowned management API listener' "$T/o" && [ ! -e "$OK_LAB_WORK/bootstrap.state" ]; then
+  ok "direct discovery rejects an unassigned address and an occupied listener before writes"
+else ko "direct listener gate"; cat "$T/o"; fi
+if ! FAKE_WATCHES=64 ku "${discovery[@]}" "$plan" > "$T/o" 2>&1 &&
+    grep -q 'set management host inotify limits' "$T/o" &&
+    [ "$(ku "${discovery[@]}" "$plan")" = fresh ]; then
+  ok "direct discovery checks host prerequisites and can resume previously staged inputs"
+else ko "direct prerequisite gate"; cat "$T/o"; fi
+
+if ! transaction "$archive_a" fresh "$plan" < "$workspace_b.tar" > "$T/o" 2>&1 &&
+    grep -q 'does not match the approved bytes' "$T/o" && [ ! -e "$OK_LAB_WORK/bootstrap.state" ]; then
+  ok "substituting another workspace archive is refused before the original intent or installer writes"
+else ko "direct archive substitution"; cat "$T/o"; fi
+if ! (head -c 1024 "$workspace_a.tar" | transaction "$archive_a" fresh "$plan") > "$T/o" 2>&1 &&
+    grep -q 'does not match the approved bytes' "$T/o" && [ ! -e "$OK_LAB_WORK/bootstrap.state" ]; then
+  ok "a disconnected upload with incomplete bytes leaves no bootstrap intent"
+else ko "truncated archive"; cat "$T/o"; fi
+
+# Independent workspaces share a host, with distinct sealed archives and plan IDs.
+wait_fixture() {
+  local n
+  for ((n=0; n<200; n++)); do "$@" && return; sleep .025; done
+  return 1
+}
+staging_a() { compgen -G "$T/.ok-lab-stage.*/input.tar" >/dev/null; }
+try_b() { transaction "$archive_b" fresh "$(hx other-plan)" < "$workspace_b.tar" > "$T/b-result" 2>&1; }
+mkfifo "$T/upload-a" "$FAKE_STATE/kind-release"
+exec 8<> "$T/upload-a"
+: > "$FAKE_LOG"
+FAKE_HOLD_KIND=1 transaction "$archive_a" fresh "$plan" < "$T/upload-a" 8>&- > "$T/a-result" 2>&1 &
+client_a=$!
+if ! wait_fixture staging_a; then ko "first workspace never began staging"; cat "$T/a-result"; exit 1; fi
+if ! try_b && grep -q 'owns this host' "$T/b-result" &&
+    [ ! -e "$OK_LAB_WORK/bootstrap.state" ] && ! grep -q 'kind create' "$FAKE_LOG"; then
+  ok "two workspaces: the second cannot stage while the first is receiving its archive"
+else ko "two-workspace staging exclusion"; cat "$T/a-result" "$T/b-result"; fi
+cat "$workspace_a.tar" >&8
+exec 8>&-
+if wait_fixture test -s "$FAKE_STATE/kind-writer"; then
+  read -r installer writer < "$FAKE_STATE/kind-writer"
+  kill -TERM "$installer"
+  wait "$client_a" 2>/dev/null || :
+  if kill -0 "$writer" 2>/dev/null && ! try_b && grep -q 'owns this host' "$T/b-result" &&
+      [ "$(grep -c 'kind create' "$FAKE_LOG")" = 1 ]; then
+    ok "two workspaces: disconnect leaves the surviving installer child holding the host lock"
+  else ko "two-workspace disconnect fencing"; cat "$T/a-result" "$T/b-result"; fi
+  if ! bash "$K" direct-transaction "$archive_b" guard "$FAKE_API" ok-lab-mgmt ha1 guard \
+      < "$workspace_b.tar" > "$T/b-result" 2>&1 && grep -q 'owns this host' "$T/b-result"; then
+    ok "Guard staging shares the same exclusion while a bootstrap writer survives"
+  else ko "Guard could bypass the bootstrap lock"; cat "$T/b-result"; fi
+  printf 'finish\n' > "$FAKE_STATE/kind-release"
+  rejected_plan_b() { ! try_b && grep -q 'bootstrap plan changed' "$T/b-result"; }
+  if wait_fixture test -e "$FAKE_STATE/kind-finished" && wait_fixture rejected_plan_b; then
+    ok "two workspaces: a different plan cannot take over after the surviving writer exits"
+  else ko "two-workspace persisted intent"; cat "$T/a-result" "$T/b-result"; fi
+else
+  ko "first workspace did not reach the installer"
+  cat "$T/a-result" "$T/b-result"
+fi
+: > "$FAKE_STATE/clusters"
+rm -rf "$OK_LAB_WORK"
+mkdir -m 700 "$OK_LAB_WORK"
+
+if ! FAKE_KIND_LOST_RESPONSE=1 direct fresh > "$T/o" 2>&1 &&
+    grep -q '^kind create' "$FAKE_LOG" &&
+    ! ku "${discovery[@]}" "$plan" > "$T/o" 2>&1 && grep -q 'matching Day-0 identity checkpoint' "$T/o"; then
+  ok "a lost Kind create response without an identity checkpoint is never adopted"
+else ko "ambiguous Kind creation"; cat "$T/o"; fi
+# A separate clean fixture for the proven resume path.
+: > "$FAKE_STATE/clusters"
+rm -rf "$OK_LAB_WORK"
+mkdir -m 700 "$OK_LAB_WORK"
+cp "$R/scripts/mgmt/api-audit-policy.yaml" "$OK_LAB_WORK/api-audit-policy.yaml"
+touch "$FAKE_STATE/capi_partial"
+if ! direct fresh > "$T/o" 2>&1 &&
+    grep -qx 'STEP=kind' "$OK_LAB_WORK/bootstrap.state" &&
+    grep -q 'certSANs: \["192.0.2.15"\]' "$OK_LAB_WORK/kind.yaml" &&
+    grep -q 'audit-log-mode, value: blocking-strict' "$OK_LAB_WORK/kind.yaml" &&
+    ! grep -q 'ok-lab-gw' "$FAKE_LOG"; then
+  ok "direct Kind creation renders the exact bind, SAN and first-boot audit settings"
+else ko "direct Kind configuration"; cat "$T/o"; fi
+uid=11111111-1111-1111-1111-111111111111
+resume=resume:$uid:$(hx CA)
+if ! ku "${discovery[@]}" "$(hx other-plan)" > "$T/o" 2>&1 && grep -q 'bootstrap plan changed' "$T/o" &&
+    ! FAKE_CA=Rk9SRUlHTg== ku "${discovery[@]}" "$plan" > "$T/o" 2>&1 && grep -q 'matching Day-0 identity checkpoint' "$T/o" &&
+    ! FAKE_DOCKER_PORT=0.0.0.0:6443 ku "${discovery[@]}" "$plan" > "$T/o" 2>&1 && grep -q 'publishing differs' "$T/o" &&
+    [ "$(ku "${discovery[@]}" "$plan")" = "$resume" ]; then
+  ok "direct resume binds the original plan, exact CA, UID and listener"
+else ko "direct resume identity"; cat "$T/o"; fi
+rm "$FAKE_STATE/capi_partial"
+touch "$FAKE_STATE/byoh_rollout_fail"
+if ! direct "$resume" > "$T/o" 2>&1 &&
+    grep -qx 'STEP=capi' "$OK_LAB_WORK/bootstrap.state" &&
+    grep -q ' NO_PROXY=192.0.2.15 GOPROXY=off' "$FAKE_LOG" &&
+    ! grep -qE 'kind create|ok-lab-gw|clusterctl .*--core' "$FAKE_LOG"; then
+  ok "interrupted direct CAPI resumed only the missing providers and reached the BYOH stage"
+else ko "direct CAPI resume"; cat "$T/o"; fi
+rm "$FAKE_STATE/byoh_rollout_fail"
+if direct "$resume" > "$T/o" 2>&1 && direct "$resume" > "$T/o" 2>&1 &&
+    grep -qx 'STEP=byoh' "$OK_LAB_WORK/bootstrap.state" &&
+    grep -q 'already installed (step byoh)' "$T/o" &&
+    ! grep -qE 'kind create|ok-lab-gw|clusterctl init|crictl pull' "$FAKE_LOG"; then
+  ok "interrupted direct BYOH installation resumes, then verifies an idempotent rerun"
+else ko "direct BYOH resume"; cat "$T/o"; fi
 
 echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

@@ -26,10 +26,20 @@ echo "# fake scan"; echo "${!#} $(cut -d' ' -f1,2 "$FAKE_SCAN_KEY")"
 EOF
 cat > "$B/ssh" <<EOF
 #!/usr/bin/env bash
+case "\${!#}" in
+  "bash -c "*" 'direct-transaction' "*)
+    last=\${!#}
+    printf 'SSH %s direct-transaction%s\n' "\${*:1:\$#-1}" "\${last##*"'direct-transaction'"}" >> "\$FAKE_LOG"
+    bash -n -c "\$last" || exit 23
+    printf '%s' "\$last" | python3 -c 'import shlex,sys; sys.stdout.write(shlex.split(sys.stdin.read())[2])' > "\$FAKE_LOG.runner" || exit 24
+    cat > "\$FAKE_LOG.archive"
+    exit 0 ;;
+esac
 echo "SSH \$*" >> "\$FAKE_LOG"
 # like the real ssh: without -n it forwards (here: swallows) whatever is on stdin, e.g. a piped confirmation
 case " \$* " in *" -n "*) ;; *) [ -t 0 ] || cat > "\${FAKE_STDIN:-/dev/null}" ;; esac
 case "\$*" in
+  *"bash -s -- day0-discover "*) echo fresh ;;
   *server.pub*) echo "$GWPUB" ;;
   *"ok-lab-gw ready"*) if [ -n "\${FAKE_NOT_READY:-}" ]; then echo "FAIL private IP 172.16.0.10 assigned by DHCP on no interface"; echo READY=no; exit 1; fi; echo READY=yes ;;
   *"certificate-authority-data"*) echo "\${FAKE_GW_CA:-}" ;;
@@ -60,7 +70,7 @@ export PATH="$B:$PATH" OK_LAB_HOME=$T/home OK_LAB_BIN=$B/lab FAKE_LOG=$T/log FAK
 mkdir -p "$OK_LAB_HOME/wg"; printf 'cHJpdmF0ZS1rZXktZm9yLXRlc3RzLW9ubHktMDAwMDA=\n' > "$OK_LAB_HOME/wg/mac.key"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null   # scratch repo: no user hooks, signing or global config
 G=$T/repo; mkdir -p "$G/scripts"; cp -R "$R/scripts/mgmt" "$R/scripts/node" "$R/scripts/host-reuse" "$G/scripts/"
-printf '*.bak\n' > "$G/.gitignore"
+printf '*.bak\n__pycache__/\n' > "$G/.gitignore"
 g() { git -C "$G" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false "$@"; }
 # CAPI bundle mode (Gate B7.2): a small fake lock in the scratch repository and its bundle under $OK_LAB_HOME
 mkdir -p "$G/lib"; cp "$R/lib/capi_bundle.py" "$G/lib/"
@@ -183,6 +193,207 @@ for a in "x.yaml 0000" "--byoh --byoh" "--kind-only --byoh"; do
   grep -q "STOP:" "$T/o" && ! grep -qE "kind-up.sh|^SCP" "$FAKE_LOG" || ko "bootstrap args not refused: $a"
 done
 ok "positional BYOH manifests, a repeated --byoh and --kind-only --byoh are refused before any copy"
+
+# Run the real approval and input checks against the direct host. SSH and SCP stay offline.
+(
+  cp -R "$R/lib/." "$G/lib/"
+  g add lib && g commit -qm "Day-0 plan helpers" || exit 1
+  export OKC_DAY0_MANAGEMENT_HOST=192.0.2.25 OKC_DAY0_MANAGEMENT_API=https://192.0.2.15:6443 OKC_DAY0_MANAGEMENT_PIN=$FP
+  export OKC_DAY0_CONFIG=$OK_LAB_HOME/day0.yaml OKC_INVENTORY=$OK_LAB_HOME/inventory.yaml
+  printf 'management: {mode: fresh, sshHost: 192.0.2.25, api: "https://192.0.2.15:6443"}\n' > "$OKC_DAY0_CONFIG"
+  printf '{}\n' > "$OKC_INVENTORY"
+  awk '{print "192.0.2.25", $1, $2}' "$T/hostkey.pub" >> "$OK_LAB_HOME/known_hosts"
+  export OK_LAB_MGMT_CONTRACT=$T/unused
+  guard_lock=$(sed -n 's/^INPLACE_GUARD_LOCK=byoh-guard-\(.*\)\.lock$/\1/p' "$G/scripts/mgmt/tools.env")
+  ext_lock=$(sed -n 's/^INPLACE_EXTENSION_LOCK=byoh-extension-\(.*\)\.lock$/\1/p' "$G/scripts/mgmt/tools.env")
+  reset_bundle=$OK_LAB_HOME/mgmt/artifacts/inplace-$guard_lock-$ext_lock-ha1
+  guard_bundle=$reset_bundle-bootstrap
+  for bundle in "$guard_bundle" "$reset_bundle"; do
+    mkdir -p "$bundle/manifest"
+    printf 'kind: Deployment\n' > "$bundle/manifest/40-guard.yaml"
+    (cd "$bundle" && shasum -a 256 manifest/40-guard.yaml > SHA256SUMS)
+  done
+  printf 'CLUSTER_UID=bootstrap-empty\n' > "$guard_bundle/PROVENANCE.txt"
+  printf 'CLUSTER_UID=99999999-0000-4000-8000-000000000003\n' > "$reset_bundle/PROVENANCE.txt"
+  inputs=$(python3 - "$G/lib" "$guard_bundle" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+sys.path.insert(0,sys.argv[1])
+import day0
+bundle = Path(sys.argv[2])
+bundle_sha = hashlib.sha256(b"".join(hashlib.sha256((bundle / f).read_bytes()).digest()
+                                     for f in ("SHA256SUMS", "PROVENANCE.txt"))).hexdigest()
+inputs = day0.bootstrap_inputs(bundle_sha)
+print(day0.plan_digest(inputs))
+print(json.dumps(inputs))
+PY
+  ) || exit 1
+  export OKC_DAY0_DIRECT_PLAN=${inputs%%$'\n'*} OKC_DAY0_BOOTSTRAP_INPUTS=${inputs#*$'\n'}
+  export FIXTURE_PYTHON
+  FIXTURE_PYTHON=$(command -v python3)
+  cat > "$B/confirm-and-drift" <<'EOF'
+#!/usr/bin/env bash
+set -e
+"$FIXTURE_PYTHON" "$@"
+case "$2" in */day0_confirm.py) echo '# changed' >> "$OKC_DAY0_CONFIG" ;; esac
+EOF
+  chmod +x "$B/confirm-and-drift"
+  : > "$FAKE_LOG"
+  printf 'No\n' | remote bootstrap --byoh --day0-scope fresh > "$T/o" 2>&1 || :
+  grep -q 'not confirmed' "$T/o" && [ ! -s "$FAKE_LOG" ] || exit 1
+  printf 'Okay\n' | OKC_PYTHON=$B/confirm-and-drift remote bootstrap --byoh --day0-scope fresh > "$T/o" 2>&1 || :
+  grep -q 'plan changed before upload' "$T/o" && [ ! -s "$FAKE_LOG" ] || exit 1
+  sed -i.o '$d' "$OKC_DAY0_CONFIG"; rm -f "$OKC_DAY0_CONFIG.o"
+  : > "$FAKE_LOG"
+  printf 'Okay\n' | remote bootstrap --byoh --day0-scope fresh > "$T/o" 2>&1 || exit 1
+  [ "$(wc -l < "$FAKE_LOG" | tr -d ' ')" = 1 ] &&
+    grep -q "SSH .*root@192.0.2.25 direct-transaction '$(sh256 "$FAKE_LOG.archive")' 'install' 'https://192.0.2.15:6443'" "$FAKE_LOG" || exit 1
+  receipt=$(sed -n 's/^.*== evidence: //p' "$T/o")
+  grep -qx "DIRECT_PLAN_SHA256=$OKC_DAY0_DIRECT_PLAN" "$receipt" &&
+    grep -qx "RUNNER_SHA256=$(sh256 "$G/scripts/mgmt/kind-up.sh")" "$receipt" &&
+    cmp -s "$G/scripts/mgmt/kind-up.sh" "$FAKE_LOG.runner" &&
+    grep -qx "PAYLOAD_SHA256=$(sh256 "$FAKE_LOG.archive")" "$receipt" || exit 1
+
+  # Model a checkout moved to another clean commit after plan capture. The
+  # old check read the working tree again, which could already be restored.
+  export FIXTURE_APPROVED_HEAD FIXTURE_CHECKOUT=$G
+  FIXTURE_APPROVED_HEAD=$(g rev-parse HEAD)
+  cat > "$B/restore-approved-checkout" <<'EOF'
+#!/usr/bin/env bash
+set -e
+if [ "$3" = check-bootstrap-inputs ]; then
+  git -C "$FIXTURE_CHECKOUT" checkout -q --detach "$FIXTURE_APPROVED_HEAD"
+fi
+exec "$FIXTURE_PYTHON" "$@"
+EOF
+  chmod +x "$B/restore-approved-checkout"
+  printf '# different clean committed runner\n' >> "$G/scripts/mgmt/kind-up.sh"
+  g commit -qam 'Different fixture runner' || exit 1
+  different_runner=$(g rev-parse HEAD)
+  : > "$FAKE_LOG"
+  if remote bootstrap-discover > "$T/o" 2>&1; then exit 1; fi
+  grep -q 'plan changed before discovery' "$T/o" && [ ! -s "$FAKE_LOG" ] || exit 1
+  if printf 'Okay\n' | OKC_PYTHON=$B/restore-approved-checkout remote bootstrap --byoh --day0-scope fresh > "$T/o" 2>&1; then exit 1; fi
+  grep -q 'staged management input scripts/mgmt/kind-up.sh differs' "$T/o" && [ ! -s "$FAKE_LOG" ] || exit 1
+  g checkout -q --detach "$FIXTURE_APPROVED_HEAD"
+  printf '# different clean committed tools\n' >> "$G/scripts/mgmt/tools.env"
+  g commit -qam 'Different fixture tools' || exit 1
+  : > "$FAKE_LOG"
+  if printf 'Okay\n' | OKC_PYTHON=$B/restore-approved-checkout remote bootstrap --byoh --day0-scope fresh > "$T/o" 2>&1; then exit 1; fi
+  grep -q 'staged management input scripts/mgmt/tools.env differs' "$T/o" && [ ! -s "$FAKE_LOG" ] || exit 1
+  echo "VERIFIED: changed bootstrap runner and tools were rejected with zero SSH calls"
+
+  # Use a fixture Guard bundle verifier. The real scope and transport must
+  # remain unreachable when the Guard staging bytes or runner differ.
+  g checkout -q --detach "$FIXTURE_APPROVED_HEAD"
+  cat > "$B/python3" <<'EOF'
+#!/usr/bin/env bash
+if [ "${2##*/}" = inplace_bundle.py ] && [[ "${3:-}" = verify* ]]; then
+  cd "$6" && shasum -a 256 --check --quiet SHA256SUMS || exit 1
+  exec "$FIXTURE_PYTHON" -c '
+import hashlib, sys
+from pathlib import Path
+digest = hashlib.sha256(b"".join(hashlib.sha256(Path(p).read_bytes()).digest()
+                                 for p in ("SHA256SUMS", "PROVENANCE.txt"))).hexdigest()
+if sys.argv[1] == "--digest":
+    print(digest)
+elif sys.argv[1] and digest != sys.argv[1]:
+    raise SystemExit("staged Guard bundle differs from the approved digest")
+' "${7:-}"
+fi
+exec "$FIXTURE_PYTHON" "$@"
+EOF
+  chmod +x "$B/python3"
+  cat > "$B/guard-scope" <<'EOF'
+#!/usr/bin/env bash
+case "$3" in check-bootstrap-guard-scope|check-reset-guard-scope) exit 0 ;; esac
+exec "$FIXTURE_PYTHON" "$@"
+EOF
+  cat > "$B/kubectl" <<'EOF'
+#!/usr/bin/env bash
+printf '{"contexts":[{"name":"kind-ok-lab-mgmt","context":{"cluster":"mgmt"}}],"clusters":[{"name":"mgmt","cluster":{"server":"%s","certificate-authority-data":"%s"}}]}\n' "$OKC_DAY0_MANAGEMENT_API" "$FAKE_GW_CA"
+EOF
+  chmod +x "$B/kubectl" "$B/guard-scope"
+  touch "$OK_LAB_HOME/mgmt/kubeconfig"
+  export OKC_PYTHON=$B/guard-scope
+  export OKC_DAY0_BOOTSTRAP_GUARD_SHA256=$OKC_DAY0_DIRECT_PLAN
+  export OKC_DAY0_BOOTSTRAP_GUARD_UIDS="99999999-0000-4000-8000-000000000001 99999999-0000-4000-8000-000000000002"
+  export OKC_DAY0_RESET_GUARD_UID=99999999-0000-4000-8000-000000000003 OKC_DAY0_RESET_GUARD_SHA256=$OKC_DAY0_DIRECT_PLAN
+  : > "$FAKE_LOG"
+  for action in bootstrap-guard reset-guard; do
+    approved=$(remote inplace ha1 "prepare-$action") || exit 1
+    [[ "$approved" =~ ^[a-f0-9]{64}$ ]] && [ ! -s "$FAKE_LOG" ] || exit 1
+    plan=$(python3 - "$action" "$approved" <<'PY'
+import hashlib, json, os, sys
+plan = {"inputs": json.loads(os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"]), "scope": {"namespaceUID": "fixture"}}
+if sys.argv[1] == "reset-guard":
+    plan.update(clusterUID=os.environ["OKC_DAY0_RESET_GUARD_UID"], bundleSHA256=sys.argv[2])
+raw = json.dumps(plan, sort_keys=True, separators=(",", ":"))
+print(hashlib.sha256(raw.encode()).hexdigest())
+print(raw)
+PY
+    ) || exit 1
+    export OKC_DAY0_GUARD_PLAN=${plan#*$'\n'}
+    if [ "$action" = bootstrap-guard ]; then
+      bundle=$guard_bundle
+      install_action=$action
+      boot_sha=$approved
+      boot_plan=$OKC_DAY0_GUARD_PLAN
+      export OKC_DAY0_BOOTSTRAP_GUARD_SHA256=${plan%%$'\n'*}
+    else
+      bundle=$reset_bundle
+      install_action=guard
+      reset_sha=$approved
+      reset_plan=$OKC_DAY0_GUARD_PLAN
+      export OKC_DAY0_RESET_GUARD_SHA256=${plan%%$'\n'*}
+    fi
+    printf '# modified after approval\n' >> "$bundle/manifest/40-guard.yaml"
+    (cd "$bundle" && shasum -a 256 manifest/40-guard.yaml > SHA256SUMS && shasum -a 256 --check --quiet SHA256SUMS) || exit 1
+    if printf 'Okay\n' | OKC_DAY0_GUARD_BUNDLE_SHA256=$approved remote inplace ha1 "$install_action" > "$T/o" 2>&1; then exit 1; fi
+    grep -q 'staged Guard bundle differs from the approved digest' "$T/o" && [ ! -s "$FAKE_LOG" ] || exit 1
+    replacement=$(remote inplace ha1 "prepare-$action") || exit 1
+    if printf 'Okay\n' | OKC_DAY0_GUARD_BUNDLE_SHA256=$replacement remote inplace ha1 "$install_action" > "$T/o" 2>&1; then exit 1; fi
+    grep -q 'Guard bundle digest differs from the authorized plan' "$T/o" && [ ! -s "$FAKE_LOG" ] || exit 1
+    printf 'kind: Deployment\n' > "$bundle/manifest/40-guard.yaml"
+    (cd "$bundle" && shasum -a 256 manifest/40-guard.yaml > SHA256SUMS)
+    echo "VERIFIED: $action rejected rechecksummed manifests with zero SSH calls"
+  done
+  export OKC_DAY0_GUARD_BUNDLE_SHA256=$boot_sha OKC_DAY0_GUARD_PLAN=$boot_plan
+  g checkout -q --detach "$different_runner"
+  : > "$FAKE_LOG"
+  if FAKE_GW_CA=Zml4dHVyZS1jYQ== remote inplace ha1 bootstrap-guard > "$T/o" 2>&1; then exit 1; fi
+  grep -q 'staged management input scripts/mgmt/kind-up.sh differs' "$T/o" && [ ! -s "$FAKE_LOG" ] || exit 1
+  g checkout -q --detach "$FIXTURE_APPROVED_HEAD"
+  printf '# different clean committed Guard installer\n' >> "$G/scripts/mgmt/inplace-up.sh"
+  g commit -qam 'Different fixture Guard installer' || exit 1
+  : > "$FAKE_LOG"
+  if FAKE_GW_CA=Zml4dHVyZS1jYQ== remote inplace ha1 bootstrap-guard > "$T/o" 2>&1; then exit 1; fi
+  grep -q 'staged management input scripts/mgmt/inplace-up.sh differs' "$T/o" && [ ! -s "$FAKE_LOG" ] || exit 1
+  echo "VERIFIED: changed Guard runner and installer were rejected with zero SSH calls"
+  g checkout -q --detach "$FIXTURE_APPROVED_HEAD"
+  : > "$FAKE_LOG"
+  FAKE_GW_CA=Zml4dHVyZS1jYQ== remote inplace ha1 bootstrap-guard > "$T/o" 2>&1 || exit 1
+  grep -q "SSH .*root@192.0.2.25 direct-transaction '$(sh256 "$FAKE_LOG.archive")' 'guard' 'https://192.0.2.15:6443'" "$FAKE_LOG" || exit 1
+  receipt=$(sed -n 's/^.*== evidence: //p' "$T/o")
+  grep -qx "AUTHORIZED_PLAN_SHA256=$OKC_DAY0_BOOTSTRAP_GUARD_SHA256" "$receipt" &&
+    grep -qx "GUARD_BUNDLE_SHA256=$boot_sha" "$receipt" &&
+    grep -qx "RUNNER_SHA256=$(sh256 "$G/scripts/mgmt/kind-up.sh")" "$receipt" &&
+    cmp -s "$G/scripts/mgmt/kind-up.sh" "$FAKE_LOG.runner" &&
+    grep -qx "PAYLOAD_SHA256=$(sh256 "$FAKE_LOG.archive")" "$receipt" || exit 1
+  : > "$FAKE_LOG"
+  printf 'Okay\n' | FAKE_GW_CA=Zml4dHVyZS1jYQ== OKC_DAY0_GUARD_BUNDLE_SHA256=$reset_sha \
+    OKC_DAY0_GUARD_PLAN=$reset_plan remote inplace ha1 guard > "$T/o" 2>&1 || exit 1
+  receipt=$(sed -n 's/^.*== evidence: //p' "$T/o")
+  grep -qx "AUTHORIZED_PLAN_SHA256=$OKC_DAY0_RESET_GUARD_SHA256" "$receipt" &&
+    grep -qx "GUARD_BUNDLE_SHA256=$reset_sha" "$receipt" &&
+    grep -qx "PAYLOAD_SHA256=$(sh256 "$FAKE_LOG.archive")" "$receipt" || exit 1
+  rm "$B/python3" "$B/kubectl" "$OK_LAB_HOME/mgmt/kubeconfig"
+  rm -r -- "$guard_bundle" "$reset_bundle"
+  echo "VERIFIED: matching bootstrap and reset Guard staging records the approved bundle and transmitted archive digests"
+) && ok "direct bootstrap binds approval to the plan and sends every upload only to the pinned host" ||
+  { ko "direct bootstrap plan and transport"; cat "$T/o" "$FAKE_LOG"; }
+
 # ---- per-host BYOH RBAC (byoh-grants, Gate B10.2) -------------------------------------------------------------------
 cp "$R/lib/byoh_grants.py" "$G/lib/"; g add lib/byoh_grants.py; g commit -qm "byoh grants"
 cat > "$B/kubectl-fake" <<EOF

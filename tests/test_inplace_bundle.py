@@ -358,6 +358,28 @@ def main():
             fs = sorted(os.path.join("manifest", n) for n in os.listdir(os.path.join(c, "manifest")))
             wr(os.path.join(c, "SHA256SUMS"), "".join(f"{hashlib.sha256(rd(os.path.join(c, f)).encode()).hexdigest()}  {f}\n" for f in fs))
 
+        for mode, guard, extension, original in (
+            ("verify-bootstrap-guard", bootstrap_guard, bootstrap_extension, bootstrap_directory),
+            ("verify", g, e, out),
+        ):
+            approved = run(mode, guard, extension, original, "--digest")
+            if approved.returncode:
+                ko(f"{mode}: could not compute approved digest", approved.stderr)
+                continue
+            approved_sha = approved.stdout.splitlines()[-1]
+            accepted = run(mode, guard, extension, original, approved_sha)
+            changed = os.path.join(t, mode + "-rechecksummed")
+            shutil.copytree(original, changed)
+            manifest = os.path.join(changed, "manifest/40-guard.yaml")
+            wr(manifest, rd(manifest) + "# changed after approval\n")
+            resum(changed)
+            internally_valid = run(mode, guard, extension, changed)
+            rejected = run(mode, guard, extension, changed, approved_sha)
+            (ok if accepted.returncode == internally_valid.returncode == 0 and rejected.returncode == 1
+             and "differs from the approved digest" in rejected.stderr else ko)(
+                f"{mode}: an internally valid rechecksummed manifest fails the original approval",
+                accepted.stderr + internally_valid.stderr + rejected.stderr)
+
         def move_webhooks(c):   # the webhooks one step early, with matching sums
             a, b = os.path.join(c, "manifest/40-guard.yaml"), os.path.join(c, "manifest/50-webhooks.yaml")
             wr(a, rd(a) + "---\n" + rd(b))
