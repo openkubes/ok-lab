@@ -577,7 +577,7 @@ def build(guard_path, extension_path, lab, registry_path, out, package_target=No
     print(f"bundle {out}: guard and extension REPRODUCED at {meta['source_commit'][:12]}, registry of Cluster {lab} ({uid})")
 
 
-def verify(guard_path, extension_path, d, *, bootstrap=False):
+def verify(guard_path, extension_path, d, approval=None, *, bootstrap=False):
     locks = parse_locks(guard_path, extension_path)
     if not os.path.isdir(d) or os.path.islink(d):
         raise Stop(f"bundle {d} is missing (build it: lib/inplace_bundle.py build)")
@@ -590,9 +590,11 @@ def verify(guard_path, extension_path, d, *, bootstrap=False):
     if found != FILES | EXTRA:
         raise Stop(f"bundle {d}: missing {sorted(FILES | EXTRA - found)}, unexpected {sorted(found - FILES - EXTRA)}")
     files = {f: read(os.path.join(d, f)) for f in FILES}
-    if read(os.path.join(d, "SHA256SUMS")) != sums(files):
+    manifest_sums = read(os.path.join(d, "SHA256SUMS"))
+    if manifest_sums != sums(files):
         raise Stop("bundle: the manifests do not have the sha256 of SHA256SUMS")
-    prov = dict(x.split("=", 1) for x in read(os.path.join(d, "PROVENANCE.txt"), "r").splitlines() if re.match(r"^[A-Z_0-9]+=", x))
+    provenance = read(os.path.join(d, "PROVENANCE.txt"))
+    prov = dict(x.split("=", 1) for x in provenance.decode().splitlines() if re.match(r"^[A-Z_0-9]+=", x))
     for key, path in (("GUARD_LOCK_SHA256", guard_path), ("EXTENSION_LOCK_SHA256", extension_path)):
         if prov.get(key) != hashlib.sha256(read(path)).hexdigest():
             raise Stop(f"bundle was built from a different lock ({key})")
@@ -610,8 +612,13 @@ def verify(guard_path, extension_path, d, *, bootstrap=False):
     uid = check_manifests(files, locks, lab, bootstrap=bootstrap)
     if prov.get("CLUSTER_UID") != uid:
         raise Stop("bundle: the registry is not the one of its provenance record")
+    bundle_sha = hashlib.sha256(hashlib.sha256(manifest_sums).digest() + hashlib.sha256(provenance).digest()).hexdigest()
+    if approval not in (None, "--digest", bundle_sha):
+        raise Stop("staged Guard bundle differs from the approved digest")
     print(f"bundle {d}: guard and extension of {os.path.basename(guard_path)} and {os.path.basename(extension_path)} "
           f"(REPRODUCED), registry of Cluster {lab} ({uid})")
+    if approval == "--digest":
+        print(bundle_sha)
 
 
 def inspect(component, commit):
@@ -633,9 +640,9 @@ def main(argv):
             build(*argv[1:])
         elif len(argv) == 6 and argv[0] == "build-bootstrap-guard":
             build(*argv[1:], bootstrap=True)
-        elif len(argv) == 4 and argv[0] == "verify":
+        elif len(argv) in (4, 5) and argv[0] == "verify":
             verify(*argv[1:])
-        elif len(argv) == 4 and argv[0] == "verify-bootstrap-guard":
+        elif len(argv) in (4, 5) and argv[0] == "verify-bootstrap-guard":
             verify(*argv[1:], bootstrap=True)
         elif len(argv) == 3 and argv[0] == "inspect":
             inspect(*argv[1:])

@@ -164,6 +164,62 @@ versions, per-host selections and recovery run IDs where required.
 and lifecycle identity checks still run. The original repository-root
 invocation remains available for explicit workspaces and legacy workflows.
 
+### Fresh management on a dedicated host
+
+After `make init`, replace the `management` section in `day0.yaml`:
+
+```yaml
+management:
+  mode: fresh
+  sshHost: mgmt.example.test
+  api: https://192.0.2.15:6443
+```
+
+Set `sshHost` to an SSH IPv4 address or DNS name. Set `api` to an HTTPS
+endpoint using a non-loopback, locally assigned IPv4 address and explicit port.
+The targets may use different addresses. The operator needs SSH and API
+reachability, and enrolled hosts need API reachability. Normal routed access
+is sufficient. The dedicated host path uses no gateway contract or services.
+Use `mode: fresh` with `gatewayContract` to select the original gateway installation.
+
+Prepare a dedicated Linux AMD64 host with root SSH access, Bash, Python 3,
+curl, iproute2, tar, util-linux `flock` and running Docker managed by systemd. The existing Kind
+prerequisites include at least 524288 inotify watches and 512 instances.
+Use a private, owner-only workspace and independently authenticate the
+management host's ED25519 fingerprint before pinning it in the workspace
+`known_hosts`. Stage the verified CAPI, BYOH and Guard inputs for the exact
+reviewed checkout and provide the pinned binaries and images through the
+existing artifact paths. Bootstrap does not prepare the host OS or firewall.
+
+Run `make bootstrap` in the workspace. Review the printed host, HTTPS endpoint
+and installation plan, then type `Okay`. Expect `BOOTSTRAP PASS` only after
+the management identity, providers, topology gates, scoped RBAC and unarmed
+Guard are verified. Set `apiAudit: true` at the top level before the initial
+bootstrap if required. WP9.17 off-host audit collection has a separate
+verification procedure.
+
+A `STOP` before upload reports conditions such as an unpinned SSH key,
+an unassigned API address, missing runtime prerequisites, an occupied API
+port or foreign or orphaned management state. Correct the prerequisite and
+rerun the same command with the original inputs. The host serializes direct
+bootstrap and Guard installation across workspaces. It rechecks scope under
+the lock and verifies the complete staged archive before running an installer.
+If the host is busy or SSH disconnects, preserve the original plan. A remote
+installer child can still own the lock after the local command exits. Once
+it exits, the recorded intent still binds resume to the approved plan.
+Failed or interrupted installs can leave root-only staging material for
+investigation.
+
+On a recognized remote
+checkpoint, the installer verifies the original approved plan, listener,
+CA and management UID before resuming the provider stages. If Kind was
+created but its identity checkpoint is missing, preserve the state for
+administrator reconciliation. Do not retry with a changed plan or clear
+bootstrap evidence. This path changes management bootstrap only. Upgrade
+prerequisites are documented separately.
+
+### Explicit workspace and SSH pinning
+
 For initial SSH pinning, or when using the repository-root invocation,
 select the workspace explicitly:
 
@@ -280,8 +336,8 @@ used by `make provision`. The management bootstrap and workload provisioning
 checkpoints bind the choice and policy digest. Changing the setting on an
 existing deployment does not retrofit audit history and is rejected on resume.
 
-Fresh Kind management mounts the policy and log directory from the gateway
-before the first API-server process starts. In existing-management mode the
+Fresh Kind management mounts the policy and log directory from the installation
+host before the first API-server process starts. In existing-management mode the
 administrator must already have deployed the same metadata-only policy and
 host-backed paths. The optional preflight needs read access to kube-system
 Pods. The Make workflow verifies the serving static Pods, audit flags and mounts.
@@ -294,7 +350,7 @@ configuration before `kubeadm init`. The API servers audit write requests and
 Secret get/list/watch at `Metadata` level. Request and response bodies are never
 included by this policy. The API server uses `blocking-strict` and rotates its
 JSON logs at 50 MB with a maximum of 16 rotated files and 30 days of retention.
-The gateway stores management logs in `/root/ok-lab/api-audit`. Each workload
+The installation host stores management logs in `/root/ok-lab/api-audit`. Each workload
 control-plane host stores its logs in `/var/log/openkubes/audit`. These paths are
 root-only and persist across API-server container restarts. For a new management
 bootstrap, archive existing logs outside the active directory before proceeding.

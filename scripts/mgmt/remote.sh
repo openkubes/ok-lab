@@ -133,6 +133,79 @@ cmd_trust_host() {
 }
 gw_scp() { need_pinned "$(gw_host)"; scp -q "${SSH_OPTS[@]}" "$@"; }   # same lab-own pin as gw_ssh
 
+management_host() {
+  if [ -z "${OKC_DAY0_MANAGEMENT_HOST:-}" ]; then gw_host; return; fi
+  [[ -n "${OKC_DAY0_CONFIG:-}" && "$OKC_DAY0_MANAGEMENT_HOST" =~ ^[a-z0-9][a-z0-9.-]*$ &&
+     "${OKC_DAY0_MANAGEMENT_API:-}" =~ ^https://[0-9.]+:[1-9][0-9]{0,4}$ &&
+     "${OKC_DAY0_MANAGEMENT_PIN:-}" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]] || stop "invalid direct Day-0 management target"
+  local pin
+  pin=$(ssh-keygen -F "$OKC_DAY0_MANAGEMENT_HOST" -f "$KNOWN" -l | awk '$2 == "ED25519" {print $3}') ||
+    stop "check the independently verified management SSH key in $KNOWN"
+  [ "$pin" = "$OKC_DAY0_MANAGEMENT_PIN" ] || stop "management SSH pin changed"
+  printf '%s\n' "$OKC_DAY0_MANAGEMENT_HOST"
+}
+
+management_api() {
+  local endpoint
+  if [ -n "${OKC_DAY0_MANAGEMENT_HOST:-}" ]; then printf '%s\n' "$OKC_DAY0_MANAGEMENT_API"
+  else
+    endpoint=$(jget "$(contract)" kind_api_endpoint) || return 1
+    printf 'https://%s\n' "$endpoint"
+  fi
+}
+
+management_ssh() {
+  local host; host=$(management_host) || return 1
+  need_pinned "$host"; ssh -n "${SSH_OPTS[@]}" "root@$host" "$@"
+}
+
+management_scp() {
+  local host; host=$(management_host) || return 1
+  need_pinned "$host"; scp -q "${SSH_OPTS[@]}" "$@"
+}
+
+approved_management_sha() {
+  python3 -c '
+import json, os, sys
+from pathlib import Path
+path = Path(sys.argv[1]).resolve() / sys.argv[2]
+print(json.loads(os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"])["files"].get(str(path), ""))
+' "$ROOT" "$1"
+}
+
+check_management_file() {
+  local expected=${3:-}
+  if [ -z "$expected" ]; then expected=$(approved_management_sha "$1") || stop "missing approval for $1"; fi
+  [[ "$expected" =~ ^[a-f0-9]{64}$ ]] &&
+    [ "$(shasum -a 256 "$2" | cut -d' ' -f1)" = "$expected" ] ||
+    stop "staged management input $1 differs from the approved digest"
+}
+
+snapshot_mgmt_file() {
+  git -C "$ROOT" show "$SOURCE_REV:$1" > "$TMPD/$2"
+  check_management_file "$1" "$TMPD/$2" "${3:-}"
+}
+
+seal_management_payload() {
+  COPYFILE_DISABLE=1 tar -cf "$TMPD/payload.tar" -C "$TMPD/payload" . &&
+    shasum -a 256 "$TMPD/payload.tar" | cut -d' ' -f1
+}
+
+send_management_payload() {
+  local host runner arg command=""
+  host=$(management_host) || return 1
+  check_management_file management-archive "$TMPD/payload.tar" "$1"
+  # Preserve trailing newlines and authenticate the exact bytes passed to bash.
+  runner=$(cat "$TMPD/runner" && printf '.') || return 1
+  runner=${runner%.}
+  [ "$(printf '%s' "$runner" | shasum -a 256 | cut -d' ' -f1)" = "$(approved_management_sha scripts/mgmt/kind-up.sh)" ] ||
+    stop "staged management runner differs from the approved digest"
+  for arg in "$runner" kind-up direct-transaction "$@"; do
+    command="$command '${arg//\'/\'\\\'\'}'"
+  done
+  ssh "${SSH_OPTS[@]}" "root@$host" "bash -c$command" < "$TMPD/payload.tar"
+}
+
 cmd_untrust_host() {
   local host=${1:?usage: untrust-host HOST}
   pinned "$host" || stop "$host is not pinned"
@@ -260,7 +333,7 @@ EOF
 
 # CAPI bundle (tools.env CLUSTERCTL_SOURCE=bundle): the lock named in tools.env, and its bundle built on this Mac by
 # lib/capi_bundle.py under $OK_LAB_HOME/mgmt/artifacts/<lock name>; sets CAPI_LOCK_PATH and CAPI_BUNDLE_DIR
-tools_value() { sed -n "s/^$1=//p" "$ROOT/scripts/mgmt/tools.env" | tail -1; }
+tools_value() { sed -n "s/^$1=//p" "${2:-$ROOT/scripts/mgmt/tools.env}" | tail -1; }
 capi_bundle_ready() {
   local lock; lock=$(tools_value CAPI_LOCK)
   [[ "$lock" =~ ^capi-v[0-9]+\.[0-9]+\.[0-9]+\.lock$ ]] || stop "tools.env CAPI_LOCK must name scripts/mgmt/capi-vX.Y.Z.lock"
@@ -282,19 +355,30 @@ byoh_bundle_ready() {
 }
 
 day0_discover() {
-  local name api kubesum capisum byohsum host result audit=${1:-}
+  local name api kubesum capisum byohsum host result audit=${1:-} direct=${OKC_DAY0_DIRECT_PLAN:-}
+  local runner=$ROOT/scripts/mgmt/kind-up.sh tools=$ROOT/scripts/mgmt/tools.env
   [[ -z "$audit" || "$audit" =~ ^[a-f0-9]{64}$ ]] || stop "invalid Day-0 API audit policy digest"
-  name=$(tools_value KIND_CLUSTER_NAME)
-  api=https://$(jget "$(contract)" kind_api_endpoint)
-  kubesum=$(tools_value KUBECTL_SHA256); capisum=$(tools_value CAPI_LOCK_SHA256); byohsum=$(tools_value BYOH_LOCK_SHA256)
+  if [ -n "${OKC_DAY0_MANAGEMENT_HOST:-}" ]; then
+    [[ "$direct" =~ ^[a-f0-9]{64}$ ]] || stop "direct management discovery requires the bound bootstrap plan"
+    "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-inputs ${audit:+"$audit"} ||
+      stop "Day-0 bootstrap plan changed before discovery"
+    cp "$runner" "$TMPD/discovery.sh"; runner=$TMPD/discovery.sh
+    cp "$tools" "$TMPD/discovery-tools.env"; tools=$TMPD/discovery-tools.env
+    check_management_file scripts/mgmt/kind-up.sh "$runner"
+    check_management_file scripts/mgmt/tools.env "$tools"
+    audit=${audit:-disabled}
+  fi
+  name=$(tools_value KIND_CLUSTER_NAME "$tools")
+  api=$(management_api)
+  kubesum=$(tools_value KUBECTL_SHA256 "$tools"); capisum=$(tools_value CAPI_LOCK_SHA256 "$tools"); byohsum=$(tools_value BYOH_LOCK_SHA256 "$tools")
   [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,40}$ && "$api" =~ ^https://[A-Za-z0-9.-]+:[0-9]+$ &&
      "$kubesum" =~ ^[a-f0-9]{64}$ && "$capisum" =~ ^[a-f0-9]{64}$ && "$byohsum" =~ ^[a-f0-9]{64}$ ]] ||
-    stop "invalid Day-0 gateway discovery pins"
-  host=$(gw_host); need_pinned "$host"
-  # Stream code through SSH stdin. No SCP, gateway files or cluster writes.
+    stop "invalid Day-0 management discovery pins"
+  host=$(management_host) || return 1; need_pinned "$host"
+  # Stream code through SSH stdin before uploading anything.
   result=$(ssh "${SSH_OPTS[@]}" "root@$host" \
-    "bash -s -- day0-discover $name $api $kubesum $capisum $byohsum${audit:+ $audit}" < "$ROOT/scripts/mgmt/kind-up.sh") ||
-    stop "read-only Day-0 gateway discovery failed"
+    "bash -s -- day0-discover $name $api $kubesum $capisum $byohsum${audit:+ $audit}${direct:+ $direct}" < "$runner") ||
+    stop "read-only Day-0 management discovery failed"
   [[ "$result" = fresh || "$result" =~ ^resume:[a-f0-9-]{36}:[a-f0-9]{64}$ ]] ||
     stop "unrecognized Day-0 gateway discovery result"
   printf '%s\n' "$result"
@@ -302,6 +386,7 @@ day0_discover() {
 
 cmd_bootstrap() {
   local mode="" byoh=0 exc="" phrase src lockrel="" byohrel="" name day0="" live audit="" policy=""
+  local host api direct=${OKC_DAY0_DIRECT_PLAN:-} receipt_host payload_sha="" locked_tools=$ROOT/scripts/mgmt/tools.env
   name=$(tools_value KIND_CLUSTER_NAME)
   [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || stop "invalid locked kind cluster name"
   phrase="BOOTSTRAP $name"
@@ -343,55 +428,91 @@ cmd_bootstrap() {
   fi
   source_integrity scripts/mgmt/remote.sh scripts/mgmt/kind-up.sh scripts/mgmt/tools.env ${day0:+lib/day0_confirm.py} \
     ${OKC_DAY0_BOOTSTRAP_INPUTS:+lib/day0.py} ${lockrel:+"$lockrel"} ${byohrel:+"$byohrel"} ${policy:+"$policy"} ${audit:+lib/api_audit.py}
-  echo "== gateway readiness"
-  gw_ready || stop "gateway is not ready; bootstrap refused"
-  if [ "$mode" = kind ]; then echo "== kind only on ok-lab-gw ($(gw_host)): no clusterctl, no CAPI, no BYOH"
-  else echo "== kind + CAPI on ok-lab-gw ($(gw_host)); BYOH controller: ${byohrel:-not requested}${byohrel:+ ($BYOH_BUNDLE_DIR; build provenance REPRODUCED)}"
+  host=$(management_host) || return 1
+  if [ -z "${OKC_DAY0_MANAGEMENT_HOST:-}" ]; then
+    receipt_host=GATEWAY=$host
+    echo "== gateway readiness"
+    gw_ready || stop "gateway is not ready; bootstrap refused"
+  else
+    receipt_host=MANAGEMENT_HOST=$host
+    [[ -n "$day0" && -n "${OKC_DAY0_BOOTSTRAP_INPUTS:-}" && "$direct" =~ ^[a-f0-9]{64}$ ]] ||
+      stop "direct management bootstrap requires bound Day-0 inputs"
+    api=$(management_api)
+    mkdir "$TMPD/payload"
+    snapshot_mgmt_file scripts/mgmt/kind-up.sh runner
+    snapshot_mgmt_file scripts/mgmt/tools.env payload/tools.env
+    locked_tools=$TMPD/payload/tools.env
+    name=$(tools_value KIND_CLUSTER_NAME "$locked_tools")
+    snapshot_mgmt_file "$lockrel" payload/capi.lock "$(tools_value CAPI_LOCK_SHA256 "$locked_tools")"
+    snapshot_mgmt_file "$byohrel" payload/byoh.lock "$(tools_value BYOH_LOCK_SHA256 "$locked_tools")"
+    cp -R "$CAPI_BUNDLE_DIR" "$TMPD/payload/capi-bundle"
+    cp -R "$BYOH_BUNDLE_DIR" "$TMPD/payload/byoh-bundle"
+    python3 -I "$ROOT/lib/capi_bundle.py" verify "$TMPD/payload/capi.lock" "$TMPD/payload/capi-bundle"
+    python3 -I "$ROOT/lib/byoh_bundle.py" verify "$TMPD/payload/byoh.lock" "$TMPD/payload/byoh-bundle"
+    if [ -n "$audit" ]; then snapshot_mgmt_file "$policy" payload/api-audit-policy.yaml; fi
+    payload_sha=$(seal_management_payload) || stop "cannot seal the approved management archive"
+    CAPI_BUNDLE_DIR=$TMPD/payload/capi-bundle BYOH_BUNDLE_DIR=$TMPD/payload/byoh-bundle
+  fi
+  if [ "$mode" = kind ]; then echo "== kind only on $host: no clusterctl, no CAPI, no BYOH"
+  else echo "== kind + CAPI on $host${api:+ ($api)}; BYOH controller: ${byohrel:-not requested}${byohrel:+ ($BYOH_BUNDLE_DIR; build provenance REPRODUCED)}"
     echo "== clusterctl exception: ${exc:-none}${exc:+ (record sha256 $EXC_SHA, expires $EXC_EXPIRES; valid for this call only)}"
     [ -z "$lockrel" ] || echo "== CAPI bundle: $CAPI_BUNDLE_DIR ($lockrel; build provenance ATTESTED)"; fi
   if [ -n "$day0" ]; then
     if [ -n "${OKC_DAY0_BOOTSTRAP_INPUTS:-}" ]; then
-      if { [ "$day0" != fresh ] && [ -z "$audit" ]; } ||
+      if { [ "$day0" != fresh ] && [ -z "$audit$direct" ]; } ||
         ! "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-inputs ${audit:+"$audit"}; then
         stop "cannot establish the Day-0 bootstrap plan"
       fi
     fi
-    [ -z "$audit" ] || echo "Enable metadata-only API auditing from first boot and preserve logs on the gateway."
-    "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0_confirm.py" "Install or resume the pinned management cluster on the verified gateway." ||
+    [ -z "$audit" ] || echo "Enable metadata-only API auditing from first boot and preserve logs on the management host."
+    "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0_confirm.py" "Install or resume the pinned management cluster on $host${api:+ ($api)}." ||
       stop "not confirmed; nothing was changed"
   else
     confirm "$phrase"
   fi
   if [ -n "$day0" ]; then
-    live=$(day0_discover "$audit") || stop "cannot revalidate the approved gateway"
-    [ "$live" = "$day0" ] || stop "Day-0 gateway scope changed before upload"
+    if [ -z "$payload_sha" ]; then
+      live=$(day0_discover "$audit") || stop "cannot revalidate the approved management host"
+      [ "$live" = "$day0" ] || stop "Day-0 management scope changed before upload"
+    fi
     if [ -n "${OKC_DAY0_BOOTSTRAP_INPUTS:-}" ]; then
       "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-inputs ${audit:+"$audit"} || stop "Day-0 bootstrap plan changed before upload"
     fi
   fi
-  evidence "bootstrap-$mode" "COMMAND=bootstrap" "MODE=$mode" "GATEWAY=$(gw_host)" "API_AUDIT_SHA256=${audit:-disabled}" "BYOH_LOCK=${byohrel:-none}" \
-    "BYOH_LOCK_SHA256=${byohrel:+$(tools_value BYOH_LOCK_SHA256)}" "BYOH_BUNDLE_SHA256SUMS=${byohrel:+$(shasum -a 256 "$BYOH_BUNDLE_DIR/SHA256SUMS" | cut -d' ' -f1)}" \
-    "CLUSTERCTL_EXCEPTION=${exc:-none}" "CLUSTERCTL_EXCEPTION_RECORD_SHA256=${EXC_SHA:-none}" "CLUSTERCTL_EXCEPTION_EXPIRES=${EXC_EXPIRES:-none}" \
-    "CAPI_LOCK=${lockrel:-none}" "CAPI_LOCK_SHA256=${lockrel:+$(tools_value CAPI_LOCK_SHA256)}" \
-    "CAPI_BUNDLE_SHA256SUMS=${lockrel:+$(shasum -a 256 "$CAPI_BUNDLE_DIR/SHA256SUMS" | cut -d' ' -f1)}"
-  gw_ssh 'install -d -m 700 /root/ok-lab'
-  if [ -n "$audit" ] && [ "$day0" = fresh ]; then
-    gw_ssh 'test ! -L /root/ok-lab/api-audit-policy.yaml' || stop "API audit policy path is a symlink"
-    gw_scp "$ROOT/$policy" "root@$(gw_host):/root/ok-lab/api-audit-policy.yaml"
+  if [ -n "$payload_sha" ]; then
+    check_management_file management-archive "$TMPD/payload.tar" "$payload_sha"
+    check_management_file scripts/mgmt/kind-up.sh "$TMPD/runner"
   fi
-  gw_scp "$ROOT/scripts/mgmt/kind-up.sh" "$ROOT/scripts/mgmt/tools.env" "root@$(gw_host):/root/ok-lab/"
+  evidence "bootstrap-$mode" "COMMAND=bootstrap" "MODE=$mode" "$receipt_host" "MANAGEMENT_API=${api:-gateway-contract}" \
+    "DIRECT_PLAN_SHA256=${direct:-none}" "PAYLOAD_SHA256=${payload_sha:-none}" "API_AUDIT_SHA256=${audit:-disabled}" "BYOH_LOCK=${byohrel:-none}" \
+    "RUNNER_SHA256=${payload_sha:+$(approved_management_sha scripts/mgmt/kind-up.sh)}" \
+    "BYOH_LOCK_SHA256=${byohrel:+$(tools_value BYOH_LOCK_SHA256 "$locked_tools")}" "BYOH_BUNDLE_SHA256SUMS=${byohrel:+$(shasum -a 256 "$BYOH_BUNDLE_DIR/SHA256SUMS" | cut -d' ' -f1)}" \
+    "CLUSTERCTL_EXCEPTION=${exc:-none}" "CLUSTERCTL_EXCEPTION_RECORD_SHA256=${EXC_SHA:-none}" "CLUSTERCTL_EXCEPTION_EXPIRES=${EXC_EXPIRES:-none}" \
+    "CAPI_LOCK=${lockrel:-none}" "CAPI_LOCK_SHA256=${lockrel:+$(tools_value CAPI_LOCK_SHA256 "$locked_tools")}" \
+    "CAPI_BUNDLE_SHA256SUMS=${lockrel:+$(shasum -a 256 "$CAPI_BUNDLE_DIR/SHA256SUMS" | cut -d' ' -f1)}"
+  if [ -n "$payload_sha" ]; then
+    send_management_payload "$payload_sha" install "$api" "$name" "$day0" "$(tools_value KUBECTL_SHA256 "$locked_tools")" \
+      "$(tools_value CAPI_LOCK_SHA256 "$locked_tools")" "$(tools_value BYOH_LOCK_SHA256 "$locked_tools")" "${audit:-disabled}" "$direct"
+    return
+  fi
+  management_ssh 'install -d -m 700 /root/ok-lab'
+  if [ -n "$audit" ] && [ "$day0" = fresh ]; then
+    management_ssh 'test ! -L /root/ok-lab/api-audit-policy.yaml' || stop "API audit policy path is a symlink"
+    management_scp "$ROOT/$policy" "root@$host:/root/ok-lab/api-audit-policy.yaml"
+  fi
+  management_scp "$ROOT/scripts/mgmt/kind-up.sh" "$ROOT/scripts/mgmt/tools.env" "root@$host:/root/ok-lab/"
   if [ -n "$lockrel" ]; then   # kind-up re-checks every hash on the gateway before anything is used
-    gw_scp "$CAPI_LOCK_PATH" "root@$(gw_host):/root/ok-lab/capi.lock"
-    gw_ssh 'rm -rf /root/ok-lab/capi-bundle'
-    gw_scp -r "$CAPI_BUNDLE_DIR" "root@$(gw_host):/root/ok-lab/capi-bundle"
+    management_scp "$CAPI_LOCK_PATH" "root@$host:/root/ok-lab/capi.lock"
+    management_ssh 'rm -rf /root/ok-lab/capi-bundle'
+    management_scp -r "$CAPI_BUNDLE_DIR" "root@$host:/root/ok-lab/capi-bundle"
   fi
   if [ -n "$byohrel" ]; then
-    gw_scp "$BYOH_LOCK_PATH" "root@$(gw_host):/root/ok-lab/byoh.lock"
-    gw_ssh 'rm -rf /root/ok-lab/byoh-bundle'
-    gw_scp -r "$BYOH_BUNDLE_DIR" "root@$(gw_host):/root/ok-lab/byoh-bundle"
+    management_scp "$BYOH_LOCK_PATH" "root@$host:/root/ok-lab/byoh.lock"
+    management_ssh 'rm -rf /root/ok-lab/byoh-bundle'
+    management_scp -r "$BYOH_BUNDLE_DIR" "root@$host:/root/ok-lab/byoh-bundle"
   fi
-  if [ "$mode" = kind ]; then gw_ssh "bash /root/ok-lab/kind-up.sh kind /root/ok-lab/tools.env"
-  else gw_ssh "bash /root/ok-lab/kind-up.sh up /root/ok-lab/tools.env${exc:+ --clusterctl-exception $exc $EXC_SHA $EXC_EXPIRES}${byohrel:+ --byoh}${day0:+ --day0-scope $day0}${audit:+ --api-audit $audit}"; fi
+  if [ "$mode" = kind ]; then management_ssh "bash /root/ok-lab/kind-up.sh kind /root/ok-lab/tools.env"
+  else management_ssh "bash /root/ok-lab/kind-up.sh up /root/ok-lab/tools.env${exc:+ --clusterctl-exception $exc $EXC_SHA $EXC_EXPIRES}${byohrel:+ --byoh}${day0:+ --day0-scope $day0}${audit:+ --api-audit $audit}"; fi
 }
 
 cmd_bootstrap_reset() {
@@ -413,7 +534,7 @@ mgmt_context() {
     KCTX=kind-$(tools_value KIND_CLUSTER_NAME)
     [[ "$KCTX" =~ ^kind-[a-z0-9][a-z0-9-]{0,40}$ ]] || stop "tools.env KIND_CLUSTER_NAME is not a kind cluster name"
   fi
-  want=https://$(jget "$(contract)" kind_api_endpoint)
+  want=$(management_api)
   got=$(kubectl --kubeconfig "$kc" config view --raw -o json | python3 -c '
 import base64, hashlib, json, sys
 cfg, name = json.load(sys.stdin), sys.argv[1]
@@ -435,8 +556,8 @@ print(c.get("server", "-"), "exact" if not extra else "unexpected:" + ",".join(e
   [ "${got[0]}" = "$want" ] || stop "context $KCTX points at ${got[0]}, not the management API $want"
   [ "${got[1]}" = exact ] || stop "context $KCTX has settings beyond server and embedded CA (${got[1]#unexpected:}): refused"
   [[ "${got[2]}" =~ ^[0-9a-f]{64}$ ]] || stop "context $KCTX has no embedded CA"
-  gw=$(gw_ssh "kubectl --kubeconfig /root/ok-lab/mgmt.kubeconfig config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}'" | tr -d '\n' | shasum -a 256 | cut -d' ' -f1)
-  [ "${got[2]}" = "$gw" ] || stop "context $KCTX trusts another CA than the management cluster (sha256 ${got[2]:0:16} vs gateway ${gw:0:16})"
+  gw=$(management_ssh "kubectl --kubeconfig /root/ok-lab/mgmt.kubeconfig config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}'" | tr -d '\n' | shasum -a 256 | cut -d' ' -f1)
+  [ "${got[2]}" = "$gw" ] || stop "context $KCTX trusts another CA than the management cluster (sha256 ${got[2]:0:16} vs management host ${gw:0:16})"
   if [ "${3:-}" = pins ]; then
     printf '%s %s\n' "$want" "${got[3]}"
   else
@@ -696,12 +817,13 @@ print(n["private_ip"] if n.get("kind") == "vm" else "")' "$TMPD/nodes.json" "$ho
 }
 
 cmd_kubeconfig() {
-  local c out=$OK_LAB_HOME/mgmt/kubeconfig server
-  c=$(contract)
+  local host out=$OK_LAB_HOME/mgmt/kubeconfig server
+  host=$(management_host) || return 1
   mkdir -p "$OK_LAB_HOME/mgmt"; chmod 700 "$OK_LAB_HOME/mgmt"
-  gw_scp "root@$(gw_host):/root/ok-lab/mgmt.kubeconfig" "$TMPD/kubeconfig"
+  management_scp "root@$host:/root/ok-lab/mgmt.kubeconfig" "$TMPD/kubeconfig"
   server=$(python3 -c 'import re, sys; m = re.search(r"server:\s*(\S+)", open(sys.argv[1]).read()); print(m.group(1) if m else "")' "$TMPD/kubeconfig")
-  [ "$server" = "https://$(jget "$c" kind_api_endpoint)" ] || stop "kubeconfig server $server is not the expected kind API"
+  [ "$server" = "$(management_api)" ] || stop "kubeconfig server $server is not the expected kind API"
+  if [ -n "${OKC_DAY0_MANAGEMENT_HOST:-}" ]; then mgmt_context "$TMPD/kubeconfig"; fi
   install -m 600 "$TMPD/kubeconfig" "$out"
   echo "Wrote $out ($server). Use it explicitly: kubectl --kubeconfig $out get nodes"
 }
@@ -798,24 +920,42 @@ inplace_locks() {
     stop "$extension does not match INPLACE_EXTENSION_LOCK_SHA256 of tools.env"
 }
 inplace_bundle_ready() {
-  python3 -I "$ROOT/lib/inplace_bundle.py" "${2:-verify}" "$INPLACE_GUARD_PATH" "$INPLACE_EXTENSION_PATH" "$INPLACE_BUNDLE_DIR" ||
+  python3 -I "$ROOT/lib/inplace_bundle.py" "${2:-verify}" "$INPLACE_GUARD_PATH" "$INPLACE_EXTENSION_PATH" "$INPLACE_BUNDLE_DIR" ${3:+"$3"} ||
     stop "in-place bundle not ready: build it with 'scripts/mgmt/remote.sh inplace $1 build' (nothing was pushed)"
 }
 inplace_status() { gw_ssh "if [ -f /root/ok-lab/inplace-up.sh ]; then bash /root/ok-lab/inplace-up.sh status /root/ok-lab/tools.env $1; else echo 'inplace-up.sh was never pushed: nothing installed by remote.sh inplace'; fi"; }
 
 cmd_inplace() {
   local lab=${1:-} action=${2:-} kc=$OK_LAB_HOME/mgmt/kubeconfig uid phrase before guard_uids=""
+  local host receipt_host guard_runner="" payload_sha="" verify=verify locked_tools=$ROOT/scripts/mgmt/tools.env
+  local prepare=0 bundle_sha=${OKC_DAY0_GUARD_BUNDLE_SHA256:-} approval_sha=none
+  case "$action" in
+    prepare-bootstrap-guard) prepare=1; action=bootstrap-guard ;;
+    prepare-reset-guard) prepare=1; action=guard ;;
+  esac
   [[ "$lab" =~ ^[a-z][a-z0-9-]{0,30}$ ]] && [[ "$action" =~ ^(build|plan|status|kcp-surge-0|kcp-surge-1|guard|bootstrap-guard|protect|extension|gates|extensionconfig)$ ]] && [ $# = 2 ] ||
     stop "usage: inplace LAB build|plan|status|kcp-surge-0|kcp-surge-1|guard|protect|extension|gates|extensionconfig"
   inplace_locks "$lab"
+  if [ "$prepare" = 1 ]; then
+    [ -n "${OKC_DAY0_MANAGEMENT_HOST:-}" ] || stop "Guard approval preparation requires direct Day-0 management"
+    if [ "$action" = guard ] && [ -z "${OKC_DAY0_RESET_GUARD_UID:-}" ]; then
+      stop "reset Guard approval preparation requires the scoped Cluster UID"
+    fi
+  elif [ -n "${OKC_DAY0_MANAGEMENT_HOST:-}" ] && [[ "$action" = bootstrap-guard || "$action" = guard ]]; then
+    [[ "$bundle_sha" =~ ^[a-f0-9]{64}$ ]] || stop "direct Guard install requires the approved bundle digest"
+  fi
   case "$action" in
     status) inplace_status "$lab"; return ;;   # read-only
     plan) inplace_bundle_ready "$lab"; echo "== bundle: $INPLACE_BUNDLE_DIR"; inplace_status "$lab"; return ;;   # read-only
     build)   # reads the Cluster UID only; everything else happens on this Mac
       [ -f "$kc" ] || stop "no management kubeconfig: run 'remote.sh kubeconfig' first"
       [ ! -e "$INPLACE_BUNDLE_DIR" ] || stop "$INPLACE_BUNDLE_DIR exists: verify it with 'inplace $lab plan'; move it away to build again"
-      mgmt_context "$kc"
-      uid=$("${OK_LAB_KUBECTL:-kubectl}" --kubeconfig "$kc" --context "$KCTX" -n "$lab" get clusters.cluster.x-k8s.io "$lab" -o jsonpath='{.metadata.uid}') || stop "cannot read Cluster $lab/$lab"
+      if [ -n "${OKC_DAY0_MANAGEMENT_HOST:-}" ] && [ -n "${OKC_DAY0_RESET_GUARD_UID:-}" ]; then
+        uid=${OKC_DAY0_RESET_GUARD_UID:-}
+      else
+        mgmt_context "$kc"
+        uid=$("${OK_LAB_KUBECTL:-kubectl}" --kubeconfig "$kc" --context "$KCTX" -n "$lab" get clusters.cluster.x-k8s.io "$lab" -o jsonpath='{.metadata.uid}') || stop "cannot read Cluster $lab/$lab"
+      fi
       [[ "$uid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || stop "Cluster $lab/$lab has no UID"
       install -d -m 700 "$OK_LAB_HOME/mgmt/artifacts"
       printf '{"registrations": [{"namespace": "%s", "clusterName": "%s", "clusterUID": "%s"}]}\n' "$lab" "$lab" "$uid" > "$INPLACE_REGISTRY"
@@ -824,34 +964,70 @@ cmd_inplace() {
       python3 -I "$ROOT/lib/inplace_bundle.py" build "$INPLACE_GUARD_PATH" "$INPLACE_EXTENSION_PATH" "$lab" "$INPLACE_REGISTRY" "$INPLACE_BUNDLE_DIR" ${K8S_VERSION:+"$K8S_VERSION"}
       return ;;
   esac
-  if [ "$action" = guard ] && [ -n "${OKC_DAY0_RESET_GUARD_SHA256:-}" ]; then
-    [ -n "${OKC_DAY0_CONFIG:-}" ] && [ -n "${OK_LAB_MGMT_CONTRACT:-}" ] || stop "Day-0 guard scope is missing"
+  if [ "$action" = guard ] && { [ "$prepare" = 1 ] || [ -n "${OKC_DAY0_RESET_GUARD_SHA256:-}" ]; }; then
+    [ -n "${OKC_DAY0_CONFIG:-}" ] && [ -n "${OK_LAB_MGMT_CONTRACT:-}${OKC_DAY0_MANAGEMENT_HOST:-}" ] ||
+      stop "Day-0 guard scope is missing"
     if [ ! -e "$INPLACE_BUNDLE_DIR" ] && [ ! -L "$INPLACE_BUNDLE_DIR" ]; then
+      [ -z "$bundle_sha" ] || stop "the approved Guard bundle is missing"
       cmd_inplace "$lab" build
     fi
   fi
   if [ "$action" = bootstrap-guard ]; then
+    verify="verify-bootstrap-guard"
     guard_uids=${OKC_DAY0_BOOTSTRAP_GUARD_UIDS:-}
-    [[ "$guard_uids" =~ ^[a-f0-9-]{36}\ [a-f0-9-]{36}$ && -n "${OKC_DAY0_CONFIG:-}" && -n "${OK_LAB_MGMT_CONTRACT:-}" ]] ||
-      stop "bootstrap guard requires the verified Day-0 scope"
-    "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-guard-scope "$lab" ||
-      stop "bootstrap guard is outside the authorized scope"
+    if [ "$prepare" = 0 ]; then
+      [[ "$guard_uids" =~ ^[a-f0-9-]{36}\ [a-f0-9-]{36}$ && -n "${OKC_DAY0_CONFIG:-}" &&
+         -n "${OK_LAB_MGMT_CONTRACT:-}${OKC_DAY0_MANAGEMENT_HOST:-}" ]] ||
+        stop "bootstrap guard requires the verified Day-0 scope"
+      if [ -z "${OKC_DAY0_MANAGEMENT_HOST:-}" ]; then
+        "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-guard-scope "$lab" ||
+          stop "bootstrap guard is outside the authorized scope"
+      fi
+    fi
     INPLACE_BUNDLE_DIR=$INPLACE_BUNDLE_DIR-bootstrap
     INPLACE_REGISTRY=$INPLACE_BUNDLE_DIR.registry.json
     if [ ! -e "$INPLACE_BUNDLE_DIR" ] && [ ! -L "$INPLACE_BUNDLE_DIR" ]; then
+      [ -z "$bundle_sha" ] || stop "the approved bootstrap Guard bundle is missing"
       install -d -m 700 "$OK_LAB_HOME/mgmt/artifacts"
       printf '{"registrations": []}\n' > "$INPLACE_REGISTRY"
       python3 -I "$ROOT/lib/inplace_bundle.py" build-bootstrap-guard "$INPLACE_GUARD_PATH" "$INPLACE_EXTENSION_PATH" "$lab" "$INPLACE_REGISTRY" "$INPLACE_BUNDLE_DIR"
     fi
-    inplace_bundle_ready "$lab" verify-bootstrap-guard
-  else
-    inplace_bundle_ready "$lab"
+  fi
+  if [ "$prepare" = 1 ]; then
+    inplace_bundle_ready "$lab" "$verify" --digest
+    return
+  fi
+  inplace_bundle_ready "$lab" "$verify"
+  if [ -n "${OKC_DAY0_MANAGEMENT_HOST:-}" ]; then
+    [[ "$action" = bootstrap-guard || ( "$action" = guard && -n "${OKC_DAY0_RESET_GUARD_SHA256:-}" ) ]] ||
+      stop "direct management only supports the authorized bootstrap or reset Guard install here"
+    guard_runner=scripts/mgmt/kind-up.sh
   fi
   source_integrity scripts/mgmt/remote.sh scripts/mgmt/inplace-up.sh scripts/mgmt/tools.env "scripts/mgmt/$(basename "$INPLACE_GUARD_PATH")" "scripts/mgmt/$(basename "$INPLACE_EXTENSION_PATH")" \
-    ${OKC_DAY0_CONFIG:+lib/day0_confirm.py} ${OKC_DAY0_RESET_GUARD_SHA256:+lib/day0.py} ${guard_uids:+lib/day0.py lib/inplace_bundle.py}
-  echo "== gateway readiness"
-  gw_ready || stop "gateway is not ready; inplace refused"
-  echo "== in-place step '$action' for lab $lab on ok-lab-gw ($(gw_host)); bundle $INPLACE_BUNDLE_DIR (build provenance REPRODUCED)"
+    ${OKC_DAY0_CONFIG:+lib/day0_confirm.py} ${OKC_DAY0_RESET_GUARD_SHA256:+lib/day0.py} ${guard_uids:+lib/day0.py lib/inplace_bundle.py} ${guard_runner:+"$guard_runner"}
+  host=$(management_host) || return 1
+  if [ -z "${OKC_DAY0_MANAGEMENT_HOST:-}" ]; then
+    receipt_host=GATEWAY=$host
+    echo "== gateway readiness"
+    gw_ready || stop "gateway is not ready; inplace refused"
+  else
+    receipt_host=MANAGEMENT_HOST=$host
+    mkdir "$TMPD/payload"
+    snapshot_mgmt_file "$guard_runner" runner
+    snapshot_mgmt_file scripts/mgmt/inplace-up.sh payload/inplace-up.sh
+    snapshot_mgmt_file scripts/mgmt/tools.env payload/tools.env
+    locked_tools=$TMPD/payload/tools.env
+    snapshot_mgmt_file "scripts/mgmt/$(basename "$INPLACE_GUARD_PATH")" payload/inplace-guard.lock \
+      "$(tools_value INPLACE_GUARD_LOCK_SHA256 "$locked_tools")"
+    snapshot_mgmt_file "scripts/mgmt/$(basename "$INPLACE_EXTENSION_PATH")" payload/inplace-extension.lock \
+      "$(tools_value INPLACE_EXTENSION_LOCK_SHA256 "$locked_tools")"
+    cp -R "$INPLACE_BUNDLE_DIR" "$TMPD/payload/inplace-bundle"
+    python3 -I "$ROOT/lib/inplace_bundle.py" "$verify" "$TMPD/payload/inplace-guard.lock" \
+      "$TMPD/payload/inplace-extension.lock" "$TMPD/payload/inplace-bundle" "$bundle_sha"
+    payload_sha=$(seal_management_payload) || stop "cannot seal the approved Guard archive"
+    INPLACE_BUNDLE_DIR=$TMPD/payload/inplace-bundle
+  fi
+  echo "== in-place step '$action' for lab $lab on $host; bundle $INPLACE_BUNDLE_DIR (build provenance REPRODUCED)"
   case "$action" in
     protect) echo "== after this step the No-Replacement guard decides the Machine, MachineSet, ByoMachine, KubeadmControlPlane and MachineDeployment writes of namespace $lab" ;;
     gates) echo "== this step restarts the Cluster API core and KubeadmControlPlane controllers of the management cluster" ;;
@@ -860,16 +1036,24 @@ cmd_inplace() {
   esac
   phrase="INPLACE $(echo "$action" | tr '[:lower:]' '[:upper:]') $lab"
   if [ "$action" = guard ] && [ -n "${OKC_DAY0_RESET_GUARD_SHA256:-}" ]; then
+    approval_sha=$OKC_DAY0_RESET_GUARD_SHA256
     uid=$(sed -n 's/^CLUSTER_UID=//p' "$INPLACE_BUNDLE_DIR/PROVENANCE.txt")
-    "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-reset-guard-scope "$lab" "$uid" ||
-      stop "Day-0 guard scope or bundle is not authorized"
+    if [ -z "$payload_sha" ]; then
+      "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-reset-guard-scope "$lab" "$uid" ||
+        stop "Day-0 guard scope or bundle is not authorized"
+    fi
     "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0_confirm.py" "Install the No-Replacement Guard for $lab (Cluster UID $uid). Workload protection stays inactive." ||
       stop "not confirmed; nothing was changed"
-    "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-reset-guard-scope "$lab" "$uid" ||
-      stop "Day-0 guard scope changed before upload"
+    if [ -z "$payload_sha" ]; then
+      "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-reset-guard-scope "$lab" "$uid" ||
+        stop "Day-0 guard scope changed before upload"
+    fi
   elif [ "$action" = bootstrap-guard ]; then
-    "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-guard-scope "$lab" ||
-      stop "bootstrap guard scope changed before upload"
+    approval_sha=${OKC_DAY0_BOOTSTRAP_GUARD_SHA256:-none}
+    if [ -z "$payload_sha" ]; then
+      "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-guard-scope "$lab" ||
+        stop "bootstrap guard scope changed before upload"
+    fi
   elif [ -n "${OKC_DAY0_CONFIG:-}" ]; then
     mgmt_context "$kc"
     uid=$(sed -n 's/^CLUSTER_UID=//p' "$INPLACE_BUNDLE_DIR/PROVENANCE.txt")
@@ -885,16 +1069,43 @@ cmd_inplace() {
   else
     confirm "$phrase"
   fi
-  evidence "inplace-$action" "COMMAND=inplace" "LAB=$lab" "STEP=$action" "GATEWAY=$(gw_host)" \
-    "INPLACE_GUARD_LOCK_SHA256=$(tools_value INPLACE_GUARD_LOCK_SHA256)" "INPLACE_EXTENSION_LOCK_SHA256=$(tools_value INPLACE_EXTENSION_LOCK_SHA256)" \
+  if [ -n "$payload_sha" ]; then
+    local approval_mode=--reset-guard
+    if [ "$action" = bootstrap-guard ]; then approval_mode=--bootstrap-guard; fi
+    "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-inputs "$approval_mode" ||
+      stop "Day-0 Guard plan changed before upload"
+    check_management_file management-archive "$TMPD/payload.tar" "$payload_sha"
+    check_management_file scripts/mgmt/kind-up.sh "$TMPD/runner"
+    mgmt_context "$kc"
+    if [ "$action" = bootstrap-guard ]; then
+      "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-guard-scope "$lab" ||
+        stop "bootstrap guard scope changed before upload"
+    else
+      "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-reset-guard-scope "$lab" "$uid" ||
+        stop "Day-0 guard scope changed before upload"
+    fi
+  fi
+  evidence "inplace-$action" "COMMAND=inplace" "LAB=$lab" "STEP=$action" "$receipt_host" "PAYLOAD_SHA256=${payload_sha:-none}" \
+    "GUARD_BUNDLE_SHA256=${bundle_sha:-none}" \
+    "AUTHORIZED_PLAN_SHA256=$approval_sha" \
+    "DIRECT_PLAN_SHA256=${OKC_DAY0_DIRECT_PLAN:-none}" \
+    "RUNNER_SHA256=${payload_sha:+$(approved_management_sha scripts/mgmt/kind-up.sh)}" \
+    "INPLACE_GUARD_LOCK_SHA256=$(tools_value INPLACE_GUARD_LOCK_SHA256 "$locked_tools")" "INPLACE_EXTENSION_LOCK_SHA256=$(tools_value INPLACE_EXTENSION_LOCK_SHA256 "$locked_tools")" \
     "INPLACE_BUNDLE_SHA256SUMS=$(shasum -a 256 "$INPLACE_BUNDLE_DIR/SHA256SUMS" | cut -d' ' -f1)" "INPLACE_BUNDLE_PROVENANCE=$(shasum -a 256 "$INPLACE_BUNDLE_DIR/PROVENANCE.txt" | cut -d' ' -f1)"
-  gw_ssh 'install -d -m 700 /root/ok-lab'
-  gw_scp "$ROOT/scripts/mgmt/inplace-up.sh" "$ROOT/scripts/mgmt/tools.env" "root@$(gw_host):/root/ok-lab/"
-  gw_scp "$INPLACE_GUARD_PATH" "root@$(gw_host):/root/ok-lab/inplace-guard.lock"
-  gw_scp "$INPLACE_EXTENSION_PATH" "root@$(gw_host):/root/ok-lab/inplace-extension.lock"
-  gw_ssh 'rm -rf /root/ok-lab/inplace-bundle'   # inplace-up re-checks every hash on the gateway before anything is used
-  gw_scp -r "$INPLACE_BUNDLE_DIR" "root@$(gw_host):/root/ok-lab/inplace-bundle"
-  gw_ssh "bash /root/ok-lab/inplace-up.sh apply /root/ok-lab/tools.env $lab $action${guard_uids:+ $guard_uids}"
+  if [ -n "$payload_sha" ]; then
+    local -a uids=()
+    if [ -n "$guard_uids" ]; then read -r -a uids <<< "$guard_uids"; fi
+    send_management_payload "$payload_sha" guard "$(management_api)" "$(tools_value KIND_CLUSTER_NAME "$locked_tools")" \
+      "$lab" "$action" ${uids[@]+"${uids[@]}"}
+    return
+  fi
+  management_ssh 'install -d -m 700 /root/ok-lab'
+  management_scp "$ROOT/scripts/mgmt/inplace-up.sh" "$ROOT/scripts/mgmt/tools.env" "root@$host:/root/ok-lab/"
+  management_scp "$INPLACE_GUARD_PATH" "root@$host:/root/ok-lab/inplace-guard.lock"
+  management_scp "$INPLACE_EXTENSION_PATH" "root@$host:/root/ok-lab/inplace-extension.lock"
+  management_ssh 'rm -rf /root/ok-lab/inplace-bundle'   # inplace-up re-checks every hash before use
+  management_scp -r "$INPLACE_BUNDLE_DIR" "root@$host:/root/ok-lab/inplace-bundle"
+  management_ssh "bash /root/ok-lab/inplace-up.sh apply /root/ok-lab/tools.env $lab $action${guard_uids:+ $guard_uids}"
 }
 
 case "${1:-}" in

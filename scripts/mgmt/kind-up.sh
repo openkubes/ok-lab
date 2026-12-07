@@ -61,6 +61,7 @@ BYOH_BUNDLE=${OK_LAB_BYOH_BUNDLE:-$WORK/byoh-bundle}
 BYOH_LOCK_FILE=${OK_LAB_BYOH_LOCK:-$WORK/byoh.lock}
 BYOH_MANIFEST=manifest/byoh-components.yaml
 CAPI_NAMESPACES="capi-system capi-kubeadm-bootstrap-system capi-kubeadm-control-plane-system cert-manager"
+locked_direct_plan=""
 stop() { echo "STOP: $*" >&2; exit 1; }
 log() { echo "kind-up: $*"; }
 
@@ -80,8 +81,8 @@ state_set() { install -d -m 700 "$WORK"; echo "$1=$2" >> "$STATE"; chmod 600 "$S
 cluster_exists() { kind get clusters 2>/dev/null | grep -Fxq "$KIND_CLUSTER_NAME"; }
 CAPI_PROVIDERS="cluster-api bootstrap-kubeadm control-plane-kubeadm"
 installed_providers() { kubectl --kubeconfig "$KUBECONFIG_FILE" get providers.clusterctl.cluster.x-k8s.io -A -o name 2>/dev/null | sed 's|.*/||'; }
-api_published_privately() {   # the node's API port must be published on exactly <private IP>:<kind port>, nowhere else
-  [ "$(docker port "$KIND_CLUSTER_NAME-control-plane" 6443/tcp 2>/dev/null)" = "$GATEWAY_PRIVATE_IP:$KIND_API_PORT" ]
+api_published_privately() {
+  [ "$(docker port "$KIND_CLUSTER_NAME-control-plane" 6443/tcp 2>/dev/null)" = "$1" ]
 }
 
 gw_ready_ok() { "$GW_TOOL" ready > "$WORK/gw-ready.txt" 2>&1 && grep -qx 'READY=yes' "$WORK/gw-ready.txt"; }
@@ -106,6 +107,29 @@ install_tool() {   # install_tool NAME URL SHA256
   curl -fsSL --retry 3 -o "$tmp" "$url"
   [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$want" ] || { rm -f "$tmp"; stop "$name sha256 mismatch ($url)"; }
   install -m 0755 "$tmp" "$BIN_DIR/$name"; rm -f "$tmp"; log "$name installed ($url)"
+}
+
+direct_host_ready() {
+  local api=$1 bind=${1#https://} cmd path
+  [[ "$api" =~ ^https://[0-9.]+:[1-9][0-9]{0,4}$ ]] || stop "invalid direct management API"
+  [ "$(uname -s):$(uname -m)" = "Linux:x86_64" ] || stop "direct management requires an AMD64 Linux host"
+  for cmd in docker systemctl sysctl ip ss curl python3 sha256sum flock tar; do
+    command -v "$cmd" >/dev/null || stop "install $cmd on the management host before bootstrap"
+  done
+  systemctl is-active -q docker || stop "start Docker on the management host before bootstrap"
+  [ "$(sysctl -n fs.inotify.max_user_watches)" -ge 524288 ] && [ "$(sysctl -n fs.inotify.max_user_instances)" -ge 512 ] ||
+    stop "set management host inotify limits to at least 524288 watches and 512 instances before bootstrap"
+  ip -o -4 addr show | awk -v want="${bind%:*}" '$3=="inet" {split($4,a,"/"); if (a[1]==want) found=1} END{exit !found}' ||
+    stop "assign the configured management API address ${bind%:*} to the installation host"
+  [ ! -L "$WORK" ] || stop "$WORK must not be a symlink"
+  if [ -e "$WORK" ]; then
+    [ -d "$WORK" ] && [ "$(stat -c '%u:%a' "$WORK")" = 0:700 ] ||
+      stop "$WORK must be an owner-only root directory on the management host"
+  fi
+  for path in "$STATE" "$KUBECONFIG_FILE" "$WORK/tools.env" "$WORK/kind-up.sh" "$WORK/kind.yaml" \
+      "$CAPI_LOCK_FILE" "$BYOH_LOCK_FILE" "$CAPI_BUNDLE" "$BYOH_BUNDLE" "$AUDIT_POLICY" "$AUDIT_LOG_DIR"; do
+    [ ! -L "$path" ] || stop "unexpected symlink on the management host: $path"
+  done
 }
 
 # ---- CAPI bundle (CLUSTERCTL_SOURCE=bundle) ---------------------------------------------------------------------------
@@ -160,9 +184,10 @@ CLUSTERCTL_DISABLE_VERSIONCHECK: "true"
 EOF
 }
 clusterctl_offline() {   # nothing inherited (variables, tokens, overrides); any download attempt hits a dead proxy
-  local dead=http://127.0.0.1:9
+  local api_address=$1 dead=http://127.0.0.1:9
+  shift
   env -i PATH="$BIN_DIR:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin" HOME="$CC_HOME" XDG_CONFIG_HOME="$CC_HOME/.config" \
-    HTTPS_PROXY=$dead HTTP_PROXY=$dead https_proxy=$dead http_proxy=$dead NO_PROXY="$GATEWAY_PRIVATE_IP" no_proxy="$GATEWAY_PRIVATE_IP" \
+    HTTPS_PROXY=$dead HTTP_PROXY=$dead https_proxy=$dead http_proxy=$dead NO_PROXY="$api_address" no_proxy="$api_address" \
     GOPROXY=off clusterctl --config "$CC_HOME/clusterctl.yaml" "$@"
 }
 preload_images() {   # every locked image by its linux/amd64 digest, tagged in the kind node; the pods use IfNotPresent
@@ -320,9 +345,9 @@ c = entry["cluster"]
 if set(c) != {"server", "certificate-authority-data"}:
     sys.exit("Day-0 requires an embedded CA and exact TLS settings")
 print(c["server"], hashlib.sha256(base64.b64decode(c["certificate-authority-data"], validate=True)).hexdigest())
-') || stop "Day-0 cannot verify the gateway kubeconfig"
+') || stop "Day-0 cannot verify the management kubeconfig"
   read -r server ca <<< "$summary"
-  [ "$server" = "$api" ] || stop "Day-0 management API differs from the gateway contract"
+  [ "$server" = "$api" ] || stop "Day-0 management API differs from the authorized endpoint"
   identity=$("$BIN_DIR/kubectl" --kubeconfig "$KUBECONFIG_FILE" --context "$context" --request-timeout=15s \
       get namespaces -o json | python3 -c '
 import json, sys
@@ -338,15 +363,24 @@ print(system["uid"])
 }
 
 day0_discover() {
-  local name=$1 api=$2 kubesum=$3 capisum=$4 byohsum=$5 audit=${6:-} containers step live
+  local name=$1 api=$2 kubesum=$3 capisum=$4 byohsum=$5 audit=${6:-} direct=${7:-} containers step live
+  if [ -n "$direct" ]; then
+    direct_host_ready "$api"
+    [ "$audit" != disabled ] || audit=""
+  fi
   containers=$(docker ps -a --filter label=io.x-k8s.kind.cluster --format '{{.Names}} {{.Label "io.x-k8s.kind.cluster"}}') ||
-    stop "Day-0 cannot enumerate gateway kind containers"
+    stop "Day-0 cannot enumerate management Kind containers"
   if [ -z "$containers" ]; then
     local listening
     listening=$(ss -H -ltn "sport = :${api##*:}") || stop "Day-0 cannot inspect the management API listener"
     [ -z "$listening" ] || stop "Day-0 found an unowned management API listener"
-    [ ! -e "$STATE" ] && [ ! -e "$KUBECONFIG_FILE" ] && [ ! -L "$STATE" ] && [ ! -L "$KUBECONFIG_FILE" ] ||
-      stop "Day-0 found orphaned management state on the gateway"
+    [ ! -e "$KUBECONFIG_FILE" ] && [ ! -L "$KUBECONFIG_FILE" ] ||
+      stop "Day-0 found orphaned management state on the installation host"
+    if [ -e "$STATE" ] || [ -L "$STATE" ]; then
+      [ -n "$direct" ] && [ -f "$STATE" ] && [ ! -L "$STATE" ] &&
+        [ "$(cat "$STATE")" = "DAY0_DIRECT_PLAN=$direct" ] ||
+        stop "Day-0 found orphaned or differently authorized management state on the installation host"
+    fi
     if [ -n "$audit" ]; then
       [ ! -L "$AUDIT_LOG_DIR" ] || stop "management API audit log path is a symlink"
       if [ -e "$AUDIT_LOG_DIR" ]; then
@@ -360,14 +394,15 @@ day0_discover() {
     return
   fi
   [ "$containers" = "$name-control-plane $name" ] ||
-    stop "Day-0 requires an exclusive gateway kind cluster matching the pinned name"
+    stop "Day-0 requires an exclusive Kind cluster matching the pinned name"
   [ -f "$STATE" ] && [ ! -L "$STATE" ] && [ -f "$KUBECONFIG_FILE" ] && [ ! -L "$KUBECONFIG_FILE" ] ||
     stop "Day-0 cannot establish management bootstrap ownership"
   [ "$(sha256sum "$BIN_DIR/kubectl" | cut -d' ' -f1)" = "$kubesum" ] ||
-    stop "Day-0 requires the locked gateway kubectl to verify the existing cluster"
+    stop "Day-0 requires the locked kubectl on the installation host to verify the existing cluster"
+  [ "$(state_get DAY0_DIRECT_PLAN)" = "$direct" ] || stop "Day-0 management bootstrap plan changed on resume"
   live=$(day0_identity "$api" "$name") || return 1
   [ "$(docker port "$name-control-plane" 6443/tcp)" = "${api#https://}" ] ||
-    stop "Day-0 management API publishing differs from the gateway contract"
+    stop "Day-0 management API publishing differs from the authorized endpoint"
   step=$(state_get STEP)
   [ "$(state_get DAY0_API_AUDIT_SHA256)" = "$audit" ] || stop "Day-0 API audit mode changed on resume"
   if [ -n "$audit" ]; then
@@ -392,6 +427,7 @@ day0_discover() {
 
 up() {   # MODE=up (kind + CAPI [+ BYOH]) or MODE=kind (kind only)
   local tools_env=${1:?usage: kind-up.sh up|kind TOOLS_ENV [...]} byoh=0 step exc="" exc_sha="" exc_exp="" pos=() installed day0="" live audit=""
+  local direct="" api="" bind sans
   shift
   [ -z "${OK_LAB_CLUSTERCTL_EXCEPTION:-}" ] || stop "OK_LAB_CLUSTERCTL_EXCEPTION is not used: exceptions are explicit arguments only"
   while [ $# -gt 0 ]; do
@@ -402,6 +438,9 @@ up() {   # MODE=up (kind + CAPI [+ BYOH]) or MODE=kind (kind only)
         day0=$2; shift 2 ;;
       --api-audit) [ "$#" -ge 2 ] && [ -z "$audit" ] && [[ "$2" =~ ^[a-f0-9]{64}$ ]] || stop "invalid API audit policy digest"
         audit=$2; shift 2 ;;
+      --direct-api) [ "$#" -ge 3 ] && [ -z "$direct" ] && [[ "$3" =~ ^[a-f0-9]{64}$ ]] ||
+          stop "direct management API requires a bound bootstrap plan"
+        api=$2; direct=$3; shift 3 ;;
       --byoh) [ "$byoh" = 0 ] || stop "--byoh given twice"; byoh=1; shift ;;
       -*) stop "unknown option $1" ;;
       *) pos+=("$1"); shift ;;
@@ -410,7 +449,24 @@ up() {   # MODE=up (kind + CAPI [+ BYOH]) or MODE=kind (kind only)
   [ "${#pos[@]}" = 0 ] || stop "BYOH components come only from the verified BYOH bundle: use --byoh (usage: kind-up.sh up TOOLS_ENV [--clusterctl-exception REF SHA256 EXPIRES] [--byoh])"
   [ "$MODE" = up ] || [ "$byoh" = 0 ] || stop "kind only takes no --byoh"
   [ -z "$audit" ] || [ -n "$day0" ] || stop "API auditing requires Day-0 bootstrap"
-  load_env "$tools_env"; load_env "$GW_ENV"
+  load_env "$tools_env"
+  if [ -n "$direct" ]; then
+    [ "${locked_direct_plan:-}" = "$direct" ] || stop "direct management requires the host-locked installation path"
+    [ -n "$day0" ] && [ "$MODE" = up ] && [ "$byoh" = 1 ] && [ "$CLUSTERCTL_SOURCE" = bundle ] ||
+      stop "direct management requires the verified Day-0 CAPI and BYOH bootstrap"
+    bind=${api#https://}
+    sans="\"${bind%:*}\""
+  else
+    load_env "$GW_ENV"
+    : "${GATEWAY_PRIVATE_IP:?}" "${KIND_API_PORT:?}" "${WG_GATEWAY_IP:?}"
+    bind=$GATEWAY_PRIVATE_IP:$KIND_API_PORT
+    api=https://$bind
+    sans="\"$GATEWAY_PRIVATE_IP\", \"$WG_GATEWAY_IP\""
+    [ "$(uname -m)" = x86_64 ] || stop "expected an amd64 gateway"
+    if ! command -v docker >/dev/null || ! systemctl is-active -q docker; then stop "docker is not running (did ok-lab-gw setup finish?)"; fi
+    [ "$(sysctl -n fs.inotify.max_user_watches)" -ge 524288 ] && [ "$(sysctl -n fs.inotify.max_user_instances)" -ge 512 ] ||
+      stop "inotify limits below 524288/512: apply the current ok-lab-gw setup first (scripts/mgmt/remote.sh reconfigure)"
+  fi
   if [ "$MODE" = up ]; then
     [ "${CLUSTERCTL_PROVENANCE:-}" != VERIFIED ] ||
       stop "CLUSTERCTL_PROVENANCE=VERIFIED is never a TOOLS_ENV input: kind-up records it after the bundle and runtime image checks"
@@ -428,22 +484,22 @@ up() {   # MODE=up (kind + CAPI [+ BYOH]) or MODE=kind (kind only)
     esac
     [ "$byoh" = 0 ] || byoh_check   # before anything is downloaded or created
   fi
-  : "${GATEWAY_PRIVATE_IP:?}" "${KIND_API_PORT:?}" "${WG_GATEWAY_IP:?}" "${KIND_CLUSTER_NAME:?}"
+  : "${KIND_CLUSTER_NAME:?}"
   [[ "${KIND_NODE_IMAGE:-}" =~ ^kindest/node:v[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]] ||
     stop "KIND_NODE_IMAGE must be pinned by digest (kindest/node:vX.Y.Z@sha256:<64 hex>, from the kind release notes)"
   [[ "${KIND_EVICTION_MEMORY:-}" =~ ^[1-9][0-9]*(Mi|Gi)$ ]] && [[ "${KIND_SYSTEM_RESERVED_MEMORY:-}" =~ ^[1-9][0-9]*(Mi|Gi)$ ]] ||
     stop "KIND_EVICTION_MEMORY and KIND_SYSTEM_RESERVED_MEMORY must be set in TOOLS_ENV (e.g. 1Gi)"
-  trap 'echo "kind-up: FAILED after step ${step:-none}. Re-run the same remote.sh bootstrap command to resume, or remote.sh bootstrap-reset to start over." >&2' ERR
-  [ "$(uname -m)" = x86_64 ] || stop "expected an amd64 gateway"
-  if ! command -v docker >/dev/null || ! systemctl is-active -q docker; then stop "docker is not running (did ok-lab-gw setup finish?)"; fi
-  [ "$(sysctl -n fs.inotify.max_user_watches)" -ge 524288 ] && [ "$(sysctl -n fs.inotify.max_user_instances)" -ge 512 ] ||
-    stop "inotify limits below 524288/512: apply the current ok-lab-gw setup first (scripts/mgmt/remote.sh reconfigure)"
+  if [ -n "$direct" ]; then
+    trap 'echo "kind-up: FAILED after step ${step:-none}. Preserve evidence. Re-run the same make bootstrap only with a verified checkpoint." >&2' ERR
+  else
+    trap 'echo "kind-up: FAILED after step ${step:-none}. Re-run the same remote.sh bootstrap command to resume, or remote.sh bootstrap-reset to start over." >&2' ERR
+  fi
   if [ -n "$day0" ]; then
     [ "$MODE" = up ] && [ "$byoh" = 1 ] && [ "$CLUSTERCTL_SOURCE" = bundle ] ||
       stop "Day-0 requires the verified CAPI and BYOH bootstrap"
-    live=$(day0_discover "$KIND_CLUSTER_NAME" "https://$GATEWAY_PRIVATE_IP:$KIND_API_PORT" \
-      "$KUBECTL_SHA256" "$CAPI_LOCK_SHA256" "$BYOH_LOCK_SHA256" "$audit")
-    [ "$live" = "$day0" ] || stop "Day-0 gateway scope changed before tool installation"
+    live=$(day0_discover "$KIND_CLUSTER_NAME" "$api" \
+      "$KUBECTL_SHA256" "$CAPI_LOCK_SHA256" "$BYOH_LOCK_SHA256" "$audit" "$direct")
+    [ "$live" = "$day0" ] || stop "Day-0 management scope changed before tool installation"
     if [ -n "$audit" ]; then
       [ -f "$AUDIT_POLICY" ] && [ ! -L "$AUDIT_POLICY" ] &&
         [ "$(sha256sum "$AUDIT_POLICY" | cut -d' ' -f1)" = "$audit" ] || stop "API audit policy differs from the authorized digest"
@@ -473,8 +529,8 @@ up() {   # MODE=up (kind + CAPI [+ BYOH]) or MODE=kind (kind only)
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 networking:
-  apiServerAddress: "$GATEWAY_PRIVATE_IP"
-  apiServerPort: $KIND_API_PORT
+  apiServerAddress: "${bind%:*}"
+  apiServerPort: ${bind##*:}
 # The kubelet sees the whole VM's memory: evict pods while the host (sshd, WireGuard, HAProxy, dockerd) keeps headroom.
 # kind's own disk thresholds stay as they are (the patch merges into its KubeletConfiguration).
 kubeadmConfigPatches:
@@ -490,7 +546,7 @@ nodes:
       - |
         kind: ClusterConfiguration
         apiServer:
-          certSANs: ["$GATEWAY_PRIVATE_IP", "$WG_GATEWAY_IP"]
+          certSANs: [$sans]
 EOF
     if [ -n "$audit" ]; then
       chmod 600 "$AUDIT_POLICY"
@@ -522,22 +578,27 @@ EOF
 EOF
       state_set DAY0_API_AUDIT_SHA256 "$audit"
     fi
-    log "creating kind $KIND_CLUSTER_NAME ($KIND_NODE_IMAGE) on https://$GATEWAY_PRIVATE_IP:$KIND_API_PORT"
+    log "creating kind $KIND_CLUSTER_NAME ($KIND_NODE_IMAGE) on $api"
     state_set CLUSTER "$KIND_CLUSTER_NAME"   # recorded before creation: a half-created cluster is still ours to reset
     kind create cluster --name "$KIND_CLUSTER_NAME" --image "$KIND_NODE_IMAGE" --config "$WORK/kind.yaml" \
       --kubeconfig "$KUBECONFIG_FILE" --wait 300s
     chmod 600 "$KUBECONFIG_FILE"
     if [ -n "$day0" ]; then
-      live=$(day0_identity "https://$GATEWAY_PRIVATE_IP:$KIND_API_PORT" "$KIND_CLUSTER_NAME")
+      live=$(day0_identity "$api" "$KIND_CLUSTER_NAME")
       state_set DAY0_IDENTITY "$live"
     fi
     step=kind; state_set STEP kind
   fi
   local server missing="" p args=()
   server=$(kubectl --kubeconfig "$KUBECONFIG_FILE" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
-  [ "$server" = "https://$GATEWAY_PRIVATE_IP:$KIND_API_PORT" ] || stop "unexpected kind API server $server"
-  api_published_privately || stop "the kind API is not published exactly on $GATEWAY_PRIVATE_IP:$KIND_API_PORT (docker port); stop and inspect"
-  ensure_gateway_ready   # every run, whatever step is recorded: firewall order, API bindings, services
+  [ "$server" = "$api" ] || stop "unexpected kind API server $server"
+  api_published_privately "$bind" || stop "the kind API is not published exactly on $bind (docker port); stop and inspect"
+  if [ -n "$direct" ]; then
+    [ "$(kubectl --kubeconfig "$KUBECONFIG_FILE" --context "kind-$KIND_CLUSTER_NAME" --request-timeout=15s get --raw=/readyz)" = ok ] ||
+      stop "management API at $api is not TLS ready"
+  else
+    ensure_gateway_ready
+  fi
   if [ "$MODE" = kind ]; then
     trap - ERR
     log "kind only: done (step $step). clusterctl was neither downloaded nor run; CAPI not installed." \
@@ -555,7 +616,7 @@ EOF
         control-plane-kubeadm) args+=(--control-plane "kubeadm:$CAPI_VERSION") ;;
       esac; done
       log "clusterctl init (CAPI $CAPI_VERSION; missing:$missing; source $CLUSTERCTL_SOURCE)"
-      if [ "$CLUSTERCTL_SOURCE" = bundle ]; then clusterctl_offline init --kubeconfig "$KUBECONFIG_FILE" "${args[@]}" --wait-providers
+      if [ "$CLUSTERCTL_SOURCE" = bundle ]; then clusterctl_offline "${bind%:*}" init --kubeconfig "$KUBECONFIG_FILE" "${args[@]}" --wait-providers
       else clusterctl init --kubeconfig "$KUBECONFIG_FILE" "${args[@]}" --wait-providers; fi
     else
       log "CAPI providers already installed (resumed run): verifying rollout"
@@ -595,6 +656,75 @@ EOF
   log "done (step $step). Kubeconfig: $KUBECONFIG_FILE (fetch with scripts/mgmt/remote.sh kubeconfig)"
 }
 
+# A single SSH process owns staging and installation. Descendants inherit fd 9;
+# disconnecting the caller cannot remove the lock while a local writer is alive.
+direct_transaction() (
+  local expected=$1 operation=$2 api=$3 name=$4
+  shift 4
+  [[ "$expected" =~ ^[a-f0-9]{64}$ && "$name" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] ||
+    stop "invalid direct management transaction"
+  command -v flock >/dev/null || stop "install flock on the management host before bootstrap"
+  # The root-owned parent is stable across staging, workspace names and API ports.
+  exec 9< "$(dirname "$WORK")"
+  flock -xn 9 || stop "another direct management operation owns this host"
+
+  local audit="" scope="" locked_direct_plan="" live
+  case "$operation" in
+    install)
+      [ "$#" = 6 ] || stop "direct installation requires the approved scope and pins"
+      scope=$1; audit=$5; locked_direct_plan=$6
+      [[ "$locked_direct_plan" =~ ^[a-f0-9]{64}$ ]] || stop "invalid direct bootstrap plan"
+      live=$(day0_discover "$name" "$api" "$2" "$3" "$4" "$audit" "$locked_direct_plan") || exit 1
+      [ "$scope" = "$live" ] || stop "Day-0 management scope changed under the host lock"
+      ;;
+    guard)
+      [ "$#" = 2 ] || [ "$#" = 4 ] || stop "invalid direct Guard scope"
+      direct_host_ready "$api"
+      live=$(day0_identity "$api" "$name") || exit 1
+      [[ "$(state_get DAY0_DIRECT_PLAN)" =~ ^[a-f0-9]{64}$ ]] &&
+        [ "$(state_get CLUSTER)" = "$name" ] && [ "$(state_get STEP)" = byoh ] &&
+        [ "$live" = "$(state_get DAY0_IDENTITY)" ] &&
+        [ "$(docker port "$name-control-plane" 6443/tcp)" = "${api#https://}" ] ||
+        stop "direct Guard install requires the original completed provider checkpoint"
+      ;;
+    *) stop "unrecognized direct management transaction" ;;
+  esac
+
+  umask 077
+  stage=$(mktemp -d "$(dirname "$WORK")/.ok-lab-stage.XXXXXXXX")
+  cat > "$stage/input.tar"
+  if [ "$(sha256sum "$stage/input.tar" | cut -d' ' -f1)" != "$expected" ]; then
+    rm -rf -- "$stage"
+    stop "staged management archive does not match the approved bytes"
+  fi
+  tar -xf "$stage/input.tar" -C "$stage"
+
+  if [ "$operation" = guard ]; then
+    OK_LAB_INPLACE_BUNDLE=$stage/inplace-bundle OK_LAB_INPLACE_GUARD_LOCK=$stage/inplace-guard.lock \
+      OK_LAB_INPLACE_EXTENSION_LOCK=$stage/inplace-extension.lock bash "$stage/inplace-up.sh" apply "$stage/tools.env" "$@"
+    rm -rf -- "$stage"
+    exit
+  fi
+
+  local audit_args=()
+  if [ "$audit" != disabled ]; then
+    audit_args=(--api-audit "$audit")
+    [ "$(sha256sum "$stage/api-audit-policy.yaml" | cut -d' ' -f1)" = "$audit" ] ||
+      stop "staged API audit policy differs from the authorized digest"
+  fi
+  install -d -m 700 "$WORK"
+  if [ "$scope" = fresh ] && [ ! -e "$STATE" ]; then
+    printf 'DAY0_DIRECT_PLAN=%s\n' "$locked_direct_plan" > "$stage/bootstrap.intent"
+    mv -- "$stage/bootstrap.intent" "$STATE"
+  fi
+  if [ "$scope" = fresh ] && [ "$audit" != disabled ]; then
+    install -m 600 "$stage/api-audit-policy.yaml" "$AUDIT_POLICY"
+  fi
+  CAPI_BUNDLE=$stage/capi-bundle CAPI_LOCK_FILE=$stage/capi.lock BYOH_BUNDLE=$stage/byoh-bundle BYOH_LOCK_FILE=$stage/byoh.lock \
+    MODE=up up "$stage/tools.env" --byoh --day0-scope "$scope" --direct-api "$api" "$locked_direct_plan" ${audit_args[@]+"${audit_args[@]}"}
+  rm -rf -- "$stage"
+)
+
 status() {
   echo "bootstrap.state: $(tr '\n' ' ' < "$STATE" 2>/dev/null || echo 'none')"
   echo "kind clusters: $(kind get clusters 2>/dev/null | tr '\n' ' ')"
@@ -618,7 +748,12 @@ case "${1:-}" in
   clusterctl-config) [ $# = 2 ] || stop "usage: kind-up.sh clusterctl-config TOOLS_ENV"; load_env "$2"
     [ "${CLUSTERCTL_SOURCE:-}" = bundle ] || stop "clusterctl-config needs CLUSTERCTL_SOURCE=bundle"
     bundle_gate; bundle_check; clusterctl_config; echo "$CC_HOME/clusterctl.yaml" ;;
-  day0-discover) shift; [[ "$#" = 5 || ( "$#" = 6 && "$6" =~ ^[a-f0-9]{64}$ ) ]] || stop "invalid Day-0 discovery arguments"; day0_discover "$@" ;;
+  day0-discover) shift
+    [[ "$#" = 5 || ( "$#" = 6 && "$6" =~ ^[a-f0-9]{64}$ ) ||
+       ( "$#" = 7 && ( "$6" = disabled || "$6" =~ ^[a-f0-9]{64}$ ) && "$7" =~ ^[a-f0-9]{64}$ ) ]] ||
+      stop "invalid Day-0 discovery arguments"
+    day0_discover "$@" ;;
+  direct-transaction) shift; [ "$#" -ge 4 ] || stop "incomplete direct management transaction"; direct_transaction "$@" ;;
   status) status ;;
   reset) shift; reset "$@" ;;
   *) sed -n '2,26p' "$0"; exit 2 ;;

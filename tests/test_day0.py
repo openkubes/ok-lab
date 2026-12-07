@@ -113,6 +113,79 @@ class DeploymentDirectory(unittest.TestCase):
         return ORIGINAL_SUBPROCESS(
             ["make", *args], cwd=self.workspace, env=self.env, text=True, capture_output=True)
 
+    def test_linked_direct_bootstrap_requires_a_pin_and_refuses_a_foreign_api_before_upload(self):
+        config = self.workspace / "day0.yaml"
+        data = d.doc(config, "deployment")
+        # Use a distinct SSH address and API bind. A stale environment contract must not be used.
+        data["management"] = {"mode": "fresh", "sshHost": "192.0.2.25", "api": "https://192.0.2.15:6443"}
+        config.write_text(json.dumps(data))
+        bin_dir = self.path / "bin"
+        bin_dir.mkdir()
+        calls = self.path / "calls"
+        for name, body in {
+            "ssh": 'printf "%s\\n" "$*" >> "$CALLS"; case "${!#}" in "bash -s -- day0-discover "*) exec bash -c "${!#}" ;; *) exit 20 ;; esac',
+            "scp": 'echo SCP >> "$CALLS"; exit 21',
+            "docker": "exit 0",
+            "systemctl": "exit 0",
+            "uname": 'if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi',
+            "sysctl": "echo 524288",
+            "ip": 'echo "2: eth0 inet 192.0.2.15/24 scope global eth0"',
+            "ss": 'echo "foreign listener"',
+            "flock": "exit 0",
+            "python3": (
+                'case "${3:-}" in\n'
+                '  build-bootstrap-guard) mkdir -p "$8" ;;\n'
+                f'  verify-bootstrap-guard) printf "%s\\n" "{"a" * 64}" ;;\n'
+                f'  *) exec {shlex.quote(sys.executable)} "$@" ;;\n'
+                'esac'
+            ),
+            "sha256sum": 'exec shasum -a 256 "$@"',
+            "lab": 'echo LAB >> "$CALLS"; exit 22',
+        }.items():
+            path = bin_dir / name
+            path.write_text("#!/usr/bin/env bash\nset -eu\n" + body + "\n")
+            path.chmod(0o700)
+        self.env.update(PATH=f"{bin_dir}:{self.env['PATH']}", CALLS=str(calls),
+                        OK_LAB_BIN=str(bin_dir / "lab"), OK_LAB_WORK=str(self.path / "remote"),
+                        OK_LAB_MGMT_CONTRACT=str(self.path / "stale-contract.json"))
+        refused = self.make("bootstrap")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("no single pinned ED25519", refused.stderr)
+        self.assertFalse(calls.exists())
+        key = self.path / "key"
+        ORIGINAL_SUBPROCESS(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
+        (self.workspace / "known_hosts").write_text("192.0.2.25 " + key.with_suffix(".pub").read_text())
+        refused = self.make("bootstrap")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("unowned management API listener", refused.stderr)
+        [discovery] = calls.read_text().splitlines()
+        self.assertIn("root@192.0.2.25 bash -s -- day0-discover ok-lab-mgmt https://192.0.2.15:6443", discovery)
+        for option in ("StrictHostKeyChecking=yes", "GlobalKnownHostsFile=/dev/null", "ControlPath=none",
+                       "HostKeyAlgorithms=ssh-ed25519", "-F /dev/null"):
+            self.assertIn(option, discovery)
+        self.assertFalse((self.path / "remote").exists())
+
+        calls.unlink()
+        data["management"]["gatewayContract"] = str(self.path / "stale-contract.json")
+        config.write_text(json.dumps(data))
+        refused = self.make("bootstrap")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("without a gatewayContract", refused.stderr)
+        self.assertFalse(calls.exists())
+
+    def test_init_resumes_direct_workspace_without_gateway_contract(self):
+        config = self.workspace / "day0.yaml"
+        data = d.doc(config, "deployment")
+        data["management"] = {"mode": "fresh", "sshHost": "mgmt.example.test", "api": "https://192.0.2.15:6443"}
+        original = json.dumps(data)
+        config.write_text(original)
+        (self.workspace / "inventory.yaml").unlink()
+        result = self.make("init", f"PYTHON={sys.executable}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(config.read_text(), original)
+        self.assertTrue((self.workspace / "inventory.yaml").is_file())
+        self.assertFalse((self.workspace / "gateway-contract.json").exists())
+
     def test_init_scaffolds_private_workspace_without_replacing_inputs(self):
         target = self.path / "new deployment"
         for mode in ("fresh", "existing"):
@@ -705,6 +778,7 @@ class Day0(unittest.TestCase):
         self.host = {"metadata": {"name": HOST, "uid": "host-a"}, "spec": {}}
         self.mock = Mock()
         self.mock.api_audit_sha256 = None
+        self.mock.direct_management = None
         self.mock.lab, self.mock.k, self.mock.directory = LAB, ("fake-kubectl",), self.path
         self.journal = self.path / f"host-{HOST}.json"
         self.request = {"metadata": {"uid": "request-a"}}
@@ -1181,6 +1255,29 @@ class Day0(unittest.TestCase):
         self.assertEqual(self.run.call_args.args, ("fake-remote", "bootstrap-discover"))
         self.run.assert_called_once()
         self.confirm.assert_not_called()
+
+    def test_direct_bootstrap_requires_matching_post_install_identity_before_namespace_writes(self):
+        self.mock.mode, self.mock.receipt = "fresh", self.path / "management.json"
+        self.mock.direct_management = ("192.0.2.25", "https://192.0.2.15:6443")
+        self.mock.prepare_guard_bundle.return_value = "b" * 64
+        self.mock.remote = "fake-remote"
+        self.mock.kubeconfig = str(self.path / "fresh-kubeconfig")
+        self.mock.ca = "a" * 64
+        uid = "1" * 36
+        self.mock.identity.return_value = "2" * 36
+        self.mock.hosts = {HOST: IDENTITY}
+        self.run.side_effect = ["fresh\n", None, f"resume:{uid}:{self.mock.ca}\n", None]
+        inputs = {"target": {"host": "192.0.2.25", "api": "https://192.0.2.15:6443"},
+                  "guardBundleSHA256": "b" * 64}
+        with patch.object(d, "bootstrap_inputs", return_value=inputs), patch.dict(os.environ):
+            with self.assertRaisesRegex(d.Stop, "differs from the remote checkpoint"):
+                d.Deployment.bootstrap(self.mock)
+            self.assertEqual(os.environ["OKC_DAY0_DIRECT_PLAN"], d.plan_digest(inputs))
+        self.mock.prepare_guard_bundle.assert_called_once_with()
+        self.assertIn('"guardBundleSHA256"', self.run.call_args_list[1].kwargs["env"]["OKC_DAY0_BOOTSTRAP_INPUTS"])
+        self.mock.providers.assert_not_called()
+        self.mock.grant.assert_not_called()
+        self.assertFalse(self.mock.receipt.exists())
     def test_stage_resume_accepts_only_same_request_and_safe_tls_defaults(self):
         self.mock.api = "https://management.example.test:6444"
         d.enroll.A.api = self.mock.api
@@ -1812,6 +1909,31 @@ day0_scope -
                 flow.install_reset_guard(LAB)
             self.run.assert_not_called()
 
+    def test_direct_reset_guard_passes_rendered_bundle_digest_in_the_approval_plan(self):
+        flow = object.__new__(d.Deployment)
+        flow.lab, flow.remote = LAB, "fixture-remote"
+        flow.direct_management = ("192.0.2.25", "https://192.0.2.15:6443")
+        plan = {"clusterUID": "fixture-cluster", "inputs": {"target": flow.direct_management}}
+        flow.reset_guard_plan = Mock(return_value=plan)
+        self.run.side_effect = ["verified Guard manifest\n" + "c" * 64 + "\n", None]
+        flow.install_reset_guard(LAB)
+        prepare, install = self.run.call_args_list
+        self.assertEqual(prepare.args, ("fixture-remote", "inplace", LAB, "prepare-reset-guard"))
+        self.assertEqual(install.args, ("fixture-remote", "inplace", LAB, "guard"))
+        self.assertEqual(install.kwargs["env"]["OKC_DAY0_GUARD_BUNDLE_SHA256"], "c" * 64)
+        self.assertEqual(install.kwargs["env"]["OKC_DAY0_RESET_GUARD_SHA256"],
+                         d.plan_digest({**plan, "bundleSHA256": "c" * 64}))
+
+    def test_direct_bootstrap_rejects_replaced_bundle_before_resume_discovery(self):
+        self.mock.mode, self.mock.receipt = "fresh", self.path / "management.json"
+        self.mock.direct_management = ("192.0.2.25", "https://192.0.2.15:6443")
+        self.mock.kubeconfig = str(self.path / "mgmt-kubeconfig")
+        self.mock.prepare_guard_bundle.return_value = "b" * 64
+        d.save_record(self.mock.receipt, {"ready": False, "bootstrapGuard": {"inputs": {"guardBundleSHA256": "a" * 64}}})
+        with self.assertRaisesRegex(d.Stop, "original bootstrap approval"):
+            d.Deployment.bootstrap(self.mock)
+        self.run.assert_not_called()
+
     def test_reservation_plan_binds_all_enrollment_hosts_and_listener(self):
         flow = object.__new__(d.Deployment)
         flow.lab, flow.pool, flow.k = "example-ha", "example-pool", ("fixture-kubectl",)
@@ -2396,11 +2518,11 @@ inplace_locks() { :; }
 inplace_bundle_ready() { :; }
 source_integrity() { :; }
 gw_ready() { :; }
-gw_host() { echo fixture; }
+management_host() { echo fixture; }
 confirm() { echo "$*"; }
 stop() { echo "$*" >&2; exit 1; }
-gw_scp() { echo UPLOAD; }
-gw_ssh() { echo SSH_WRITE; }
+management_scp() { echo UPLOAD; }
+management_ssh() { echo SSH_WRITE; }
 reject_drift() {
     echo "$*"
     if [[ "$*" = *day0_confirm.py* ]]; then return 0; fi
