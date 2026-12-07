@@ -3039,6 +3039,182 @@ class WorkspaceKinds(unittest.TestCase):
         with self.assertRaisesRegex(d.Stop, "must be an owner-only directory"):
             d.private_dir(alias)
 
+    def test_acl_probe_uses_the_native_interface_of_each_platform(self):
+        class Libc:
+            def __init__(self, tags, link_errno=None, tag_status=0):
+                self.tags, self.link_errno, self.tag_status, self.freed = tags, link_errno, tag_status, []
+                for name in ("acl_get_link_np", "acl_get_entry", "acl_get_tag_type", "acl_free"):
+                    # Plain functions, like ctypes function pointers, accept restype and argtypes.
+                    setattr(self, name, (lambda method: lambda *args: method(*args))(getattr(self, "_" + name)))
+
+            def _acl_get_link_np(self, path, kind):
+                self.request = (path, kind)
+                if self.link_errno is not None:
+                    d.ctypes.set_errno(self.link_errno)
+                    return None
+                return 4242
+
+            def _acl_get_entry(self, acl, which, entry):
+                self.position = 0 if which == d.DARWIN_ACL_FIRST_ENTRY else self.position + 1
+                if self.position >= len(self.tags):
+                    return -1
+                entry._obj.value = 100 + self.position
+                return 0
+
+            def _acl_get_tag_type(self, entry, tag):
+                tag._obj.value = self.tags[self.position]
+                return self.tag_status
+
+            def _acl_free(self, acl):
+                self.freed.append(acl)
+
+        allow, deny = 1, d.DARWIN_ACL_EXTENDED_DENY
+        for label, libc, expected in (
+            ("no extended ACL", Libc([], link_errno=d.errno.ENOENT), False),
+            ("deny entries only", Libc([deny, deny]), False),
+            ("allow entry", Libc([deny, allow]), True),
+            ("unreadable tag", Libc([deny], tag_status=-1), True),
+            ("unknown tag", Libc([7]), True),
+        ):
+            with self.subTest(darwin=label), patch.object(d.sys, "platform", "darwin"), \
+                    patch.object(d.ctypes, "CDLL", return_value=libc) as loader:
+                self.assertIs(d.acl_grants(self.path / "x"), expected)
+                loader.assert_called_once_with("/usr/lib/libSystem.B.dylib", use_errno=True)
+                self.assertEqual(libc.request, (os.fsencode(self.path / "x"), d.DARWIN_ACL_TYPE_EXTENDED))
+                self.assertEqual(libc.freed, [] if libc.link_errno else [4242])
+        with patch.object(d.sys, "platform", "darwin"), \
+                patch.object(d.ctypes, "CDLL", return_value=Libc([], link_errno=d.errno.EACCES)), \
+                self.assertRaisesRegex(d.Stop, "cannot read the access control list"):
+            d.acl_grants(self.path)
+
+        def listing(result):
+            def listxattr(path, follow_symlinks=True):
+                self.assertFalse(follow_symlinks)
+                if isinstance(result, int):
+                    raise OSError(result, os.strerror(result))
+                return result
+            return listxattr
+
+        for names, expected in (([], False), (["user.note", "security.selinux"], False),
+                                (["system.posix_acl_access"], True), (["system.posix_acl_default"], True),
+                                (["system.nfs4_acl"], True), (["system.richacl"], True), (d.errno.ENOTSUP, False)):
+            with self.subTest(linux=names), patch.object(d.sys, "platform", "linux"), \
+                    patch.object(d.os, "listxattr", listing(names)):
+                self.assertIs(d.acl_grants(self.path), expected)
+        with patch.object(d.sys, "platform", "linux"), patch.object(d.os, "listxattr", listing(d.errno.EACCES)), \
+                self.assertRaisesRegex(d.Stop, "cannot read the access control list"):
+            d.acl_grants(self.path)
+        with patch.object(d.sys, "platform", "freebsd14"), self.assertRaisesRegex(d.Stop, "only Linux and macOS"):
+            d.acl_grants(self.path)
+
+    def native_acl(self, path, grant=True):
+        """Grant another principal access through the platform's own ACL tool, leaving mode bits private."""
+        if sys.platform == "darwin":
+            entry = ("everyone allow read,write,delete,add_file,add_subdirectory,list,search" if path.is_dir()
+                     else "everyone allow read,write") if grant else "everyone deny delete"
+            command = ["/bin/chmod", "+a", entry, str(path)]
+        else:
+            if not grant:
+                return False
+            tool = shutil.which("setfacl")
+            if not tool:
+                self.skipTest("setfacl is not installed; the ACL probe is covered by the interface test")
+            command = [tool, "-m", f"u:{os.getuid() + 1}:rwx,m::---", str(path)]
+        result = ORIGINAL_SUBPROCESS(command, text=True, capture_output=True)
+        if result.returncode and "Operation not supported" in result.stderr:
+            self.skipTest(f"this filesystem has no ACL support: {result.stderr.strip()}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mode = path.stat().st_mode & 0o077
+        self.assertEqual(mode, 0, "the native ACL must leave the Unix mode bits private")
+        return True
+
+    def clear_acl(self, path):
+        command = (["/bin/chmod", "-N", str(path)] if sys.platform == "darwin"
+                   else [shutil.which("setfacl") or "setfacl", "-b", str(path)])
+        self.assertEqual(ORIGINAL_SUBPROCESS(command, capture_output=True).returncode, 0)
+
+    def test_native_acl_grants_are_refused_before_receipts_or_credentials_are_read(self):
+        self.management()
+        env, calls = self.fake_tools()
+        state = self.mgmt / "mgmt"
+        cases = (
+            ("workspace", self.mgmt, f"{self.mgmt} must be an owner-only directory"),
+            ("receipt directory", state, f"{state} must be an owner-only directory"),
+            ("receipt", state / "management.json", "must be an owner-only record"),
+            ("kubeconfig", state / "kubeconfig", "kubeconfig must be an owner-only regular file"),
+            ("management day0.yaml", self.mgmt / "day0.yaml", "day0.yaml that only its owner can change"),
+            ("ancestor", self.path, f"{self.path} lets other users replace"),
+        )
+        for label, path, reason in cases:
+            with self.subTest(init=label):
+                self.native_acl(path)
+                try:
+                    refused = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn(reason, refused.stderr)
+                    self.assertFalse((self.workload / "day0.yaml").exists())
+                finally:
+                    self.clear_acl(path)
+        self.assertEqual(self.init(self.workload, f"MANAGEMENT={self.mgmt}").returncode, 0)
+        for label, path, reason in cases:
+            with self.subTest(runtime=label):
+                self.native_acl(path)
+                try:
+                    for target in ("lifecycle-status", "bootstrap"):
+                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                                                     cwd=self.workload, env=env, text=True, capture_output=True)
+                        self.assertNotEqual(result.returncode, 0, target)
+                        self.assertIn(reason, result.stderr, target)
+                    self.assertFalse(calls.exists())
+                finally:
+                    self.clear_acl(path)
+        if self.native_acl(self.mgmt, grant=False):
+            try:
+                accepted = d.management_pins(str(self.mgmt))
+                self.assertEqual(accepted[0]["workspace"], str(self.mgmt))
+            finally:
+                self.clear_acl(self.mgmt)
+
+    def test_ancestors_and_configuration_must_not_let_other_users_replace_trusted_paths(self):
+        self.management()
+        self.assertEqual(d.management_pins(str(self.mgmt))[0]["workspace"], str(self.mgmt))
+        original = self.path.stat().st_mode & 0o7777
+        try:
+            for mode, accepted in ((0o770, False), (0o707, False), (0o1777, True), (0o755, True)):
+                with self.subTest(ancestor_mode=oct(mode)):
+                    self.path.chmod(mode)
+                    if accepted:
+                        d.management_pins(str(self.mgmt))
+                    else:
+                        with self.assertRaisesRegex(d.Stop, f"{re.escape(str(self.path))} lets other users replace"):
+                            d.management_pins(str(self.mgmt))
+        finally:
+            self.path.chmod(original)
+        real_lstat = os.lstat
+
+        def foreign(path, *args, **kwargs):
+            info = real_lstat(path, *args, **kwargs)
+            if Path(path) == self.path:
+                fields = list(info[:10])
+                fields[4] = os.getuid() + 1
+                return os.stat_result(fields)
+            return info
+
+        read = Mock(side_effect=AssertionError("contents were read before the ancestor check"))
+        with patch.object(d.os, "lstat", foreign), patch.object(d, "read_record", read), patch.object(d, "doc", read), \
+                self.assertRaisesRegex(d.Stop, "lets other users replace"):
+            d.management_pins(str(self.mgmt))
+        config = self.mgmt / "day0.yaml"
+        for mode, accepted in ((0o664, False), (0o646, False), (0o644, True), (0o600, True)):
+            with self.subTest(day0_mode=oct(mode)):
+                config.chmod(mode)
+                if accepted:
+                    d.management_pins(str(self.mgmt))
+                else:
+                    with self.assertRaisesRegex(d.Stop, "day0.yaml that only its owner can change"):
+                        d.management_pins(str(self.mgmt))
+        config.chmod(0o600)
+
     def test_day0_entry_point_has_no_default_workspace(self):
         legacy_home = self.path / ".ok-scaleway-lab"
         legacy_home.mkdir(mode=0o700)

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Day-zero entry points over the existing management, enrollment and topology helpers."""
 import base64
+import ctypes
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from io import StringIO
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -97,11 +99,70 @@ def confirm(plan):
         raise Stop("authorization declined")
 
 
+DARWIN_ACL_TYPE_EXTENDED, DARWIN_ACL_FIRST_ENTRY, DARWIN_ACL_NEXT_ENTRY, DARWIN_ACL_EXTENDED_DENY = 0x100, 0, -1, 2
+
+
+def acl_grants(path):
+    """True if an extended ACL on the path itself may grant access beyond its mode bits (native interfaces)."""
+    if sys.platform == "darwin":
+        # macOS ACLs are independent of the mode bits; only deny entries are harmless.
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        libc.acl_get_link_np.restype = ctypes.c_void_p
+        libc.acl_get_link_np.argtypes = (ctypes.c_char_p, ctypes.c_int)
+        libc.acl_get_entry.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+        libc.acl_get_tag_type.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))
+        libc.acl_free.argtypes = (ctypes.c_void_p,)
+        acl = libc.acl_get_link_np(os.fsencode(path), DARWIN_ACL_TYPE_EXTENDED)
+        if not acl:
+            if ctypes.get_errno() == errno.ENOENT:
+                return False
+            raise Stop(f"cannot read the access control list of {path}")
+        try:
+            entry, tag, which = ctypes.c_void_p(), ctypes.c_int(), DARWIN_ACL_FIRST_ENTRY
+            while libc.acl_get_entry(acl, which, ctypes.byref(entry)) == 0:
+                if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0 or tag.value != DARWIN_ACL_EXTENDED_DENY:
+                    return True
+                which = DARWIN_ACL_NEXT_ENTRY
+            return False
+        finally:
+            libc.acl_free(acl)
+    if sys.platform.startswith("linux"):
+        try:
+            names = os.listxattr(path, follow_symlinks=False)
+        except OSError as error:
+            if error.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                return False   # no extended attributes, hence no ACLs, on this filesystem
+            raise Stop(f"cannot read the access control list of {path}") from error
+        return any(name.startswith(("system.posix_acl_", "system.nfs4", "system.richacl")) for name in names)
+    raise Stop("filesystem trust checks support only Linux and macOS")
+
+
+def owner_controlled(path, kind, mask=0o077):
+    """Read-only: the path is of the given lstat kind, owned by this user, without mask bits or ACL grants."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return (kind(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & mask
+            and not acl_grants(path))
+
+
+def trusted_ancestors(path):
+    """No other user can replace the path: each ancestor is root- or user-owned, not writable by
+    others unless sticky, and without ACL grants."""
+    for parent in Path(os.path.realpath(path)).parents:
+        info = os.lstat(parent)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid())
+                or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX) or acl_grants(parent)):
+            raise Stop(f"{parent} lets other users replace {path}")
+
+
 def owner_only_dir(path):
-    """Read-only check: a real directory owned by this user with no group or other access."""
-    info = os.lstat(path)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+    """Read-only check: a real directory owned by this user, with no group, other or ACL access,
+    below ancestors that no other user can change."""
+    if not owner_controlled(path, stat.S_ISDIR):
         raise Stop(f"{path} must be an owner-only directory")
+    trusted_ancestors(path)
 
 
 def private_dir(path):
@@ -227,7 +288,7 @@ def init_workspace():
 def read_record(path):
     if not path.exists() and not path.is_symlink():
         return None
-    if path.is_symlink() or not path.is_file() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
+    if not owner_controlled(path, stat.S_ISREG):
         raise Stop(f"{path} must be an owner-only record")
     return decode_record(path.read_text(), path.name)
 
@@ -400,8 +461,8 @@ def management_pins(workspace):
     if not makefile.is_symlink() or makefile.resolve() != ROOT / "Makefile":
         raise Stop("the management workspace does not link to this reviewed checkout")
     path = home / "day0.yaml"
-    if path.is_symlink() or not path.is_file():
-        raise Stop("the management workspace has no day0.yaml")
+    if not owner_controlled(path, stat.S_ISREG, mask=0o022):
+        raise Stop("the management workspace needs a day0.yaml that only its owner can change")
     config = doc(path, "deployment")
     if not management_only(config) or not direct_management(config["management"]):
         raise Stop("MANAGEMENT does not name a standalone direct management workspace")
@@ -415,8 +476,7 @@ def management_pins(workspace):
             or not re.fullmatch(r"[a-f0-9]{64}", str(scope["caSHA256"]))):
         raise Stop("the management workspace has no completed bootstrap receipt for its configuration")
     kubeconfig = state / "kubeconfig"
-    info = kubeconfig.lstat() if kubeconfig.exists() or kubeconfig.is_symlink() else None
-    if not info or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+    if not owner_controlled(kubeconfig, stat.S_ISREG):
         raise Stop("the management kubeconfig must be an owner-only regular file")
     tools = dict(line.split("=", 1) for line in (MGMT / "tools.env").read_text().splitlines()
                  if line and not line.startswith("#") and "=" in line)
