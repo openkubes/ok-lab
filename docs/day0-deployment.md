@@ -222,8 +222,10 @@ created exactly once, and the UID returned by each CREATE is recorded on the
 management host before the installer waits for it. If a standalone run stops,
 retry `make bootstrap` with the original workspace and approval checkpoint. An
 existing namespace, Deployment or webhook is resumed only when it still has its
-recorded UID, and the namespace must still be Active. It is then re-applied from
-the verified bundle. If a CREATE response was lost before its UID was recorded,
+recorded UID, and the namespace must still be Active. The Deployment and webhook
+are then patched from the verified bundle with their recorded `metadata.uid`. The
+API server rejects that write for any other object, and a patch never recreates
+a missing one. If a CREATE response was lost before its UID was recorded,
 or an object exists without its checkpoint, was replaced or disappeared,
 preserve the checkpoint and ask a management administrator to reconcile the
 outcome. Such objects are never adopted.

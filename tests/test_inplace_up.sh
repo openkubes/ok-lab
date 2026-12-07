@@ -88,6 +88,18 @@ case "$*" in
     echo 99999999-0000-4000-8000-000000000006 > "$st/uid.50-webhooks"; touch "$st/applied.50-webhooks"
     [ ! -e "$st/lost-create.50-webhooks" ] || exit 1
     cat "$st/uid.50-webhooks" ;;
+  *"patch -f "*".object.yaml --type=strategic --patch-file="*)
+    # like the API server: a patch never creates, and metadata.uid is immutable
+    o=40-guard; case "$*" in *50-webhooks.object.yaml*) o=50-webhooks ;; esac
+    pf="$*"; pf=${pf##*--patch-file=}
+    case "$(cat "$st/race.$o" 2>/dev/null)" in   # another writer acts just before this write arrives
+      replaced) echo 99999999-0000-4000-8000-00000000000d > "$st/uid.$o" ;;
+      deleted) rm -f "$st/applied.$o" ;;
+    esac
+    [ -e "$st/applied.$o" ] || { echo "Error from server (NotFound)" >&2; exit 1; }
+    [ "$(sed -n 's/^  uid: //p' "$pf")" = "$(cat "$st/uid.$o")" ] ||
+      { echo "metadata.uid: Invalid value: field is immutable" >&2; exit 1; }
+    echo "$(sed -n 's/^  uid: //p' "$pf")" > "$st/patched.$o" ;;
   *"get deployment no-replacement-guard --ignore-not-found -o jsonpath={.metadata.uid}"*)
     [ ! -e "$st/applied.40-guard" ] || cat "$st/uid.40-guard" 2>/dev/null || echo 99999999-0000-4000-8000-0000000000ff ;;
   *"get validatingwebhookconfiguration okx-no-replacement-guard --ignore-not-found -o jsonpath={.metadata.uid}"*)
@@ -322,10 +334,12 @@ for interruption in "guard_down 40-guard" "cert_fail 40-guard" "no_ca 50-webhook
   rm "$S/$fault"; : > "$T/log"
   if run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
      ! grep -qE 'create -f .*(10-namespace|40-guard\.object)' "$T/log" &&
-     grep -q 'apply --server-side .*manifest/40-guard.yaml' "$T/log" &&
+     ! grep -q 'apply --server-side .*manifest/40-guard.yaml' "$T/log" &&
+     grep -q 'patch -f .*40-guard.object.yaml --type=strategic' "$T/log" &&
+     [ "$(cat "$S/patched.40-guard")" = 99999999-0000-4000-8000-000000000005 ] &&
      [ "$(grep -c 'DAY0_GUARD_DEPLOYMENT_UID=' "$W/bootstrap.state")" = 1 ] &&
      [ "$(grep -c 'DAY0_GUARD_WEBHOOK_UID=' "$W/bootstrap.state")" = 1 ] && [ ! -e "$S/label" ]; then
-    ok "standalone Guard resumes after $fault with its checkpointed objects, without a second CREATE"
+    ok "standalone Guard resumes after $fault by a UID-bound patch of its checkpointed objects, without a second CREATE"
   else ko "standalone Guard resume after $fault"; cat "$T/out"; fi
 done
 for object in 40-guard 50-webhooks; do
@@ -346,6 +360,30 @@ for object in 40-guard 50-webhooks; do
     : > "$T/log"
     refused "standalone Guard refuses $drift $object before a mutation" "does not match its CREATE checkpoint" \
       apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0"
+  done
+done
+# WP-2-R1: the resumed write itself is bound to the checkpointed UID, and resuming never creates.
+for object in 40-guard 50-webhooks; do
+  for race in replaced deleted; do
+    standalone_bootstrap_fixture
+    touch "$S/no_ca"                              # stop after both objects were created and checkpointed
+    if run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" || [ ! -e "$S/applied.50-webhooks" ]; then
+      ko "standalone Guard did not stop after both CREATEs"; continue
+    fi
+    rm "$S/no_ca"; echo "$race" > "$S/race.$object"; : > "$T/log"
+    before=$(cat "$S/uid.$object")
+    if ! run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
+       grep -q 'is no longer its checkpointed object' "$T/out" && [ ! -e "$S/patched.$object" ] &&
+       ! grep -q "create -f .*$object.object.yaml" "$T/log" &&
+       ! grep -q "apply --server-side .*manifest/$object.yaml" "$T/log" &&
+       ! grep -q 'STEP=bootstrap-guard' "$W/inplace.state" 2>/dev/null; then
+      if [ "$race" = deleted ]; then
+        [ ! -e "$S/applied.$object" ] && ok "a $object deleted just before the resumed write is not recreated"
+      else
+        [ "$(cat "$S/uid.$object")" = 99999999-0000-4000-8000-00000000000d ] && [ "$before" != 99999999-0000-4000-8000-00000000000d ] &&
+          ok "a $object replaced just before the resumed write receives no write"
+      fi || ko "$object $race postcondition"
+    else ko "standalone Guard resumed write over a $race $object"; cat "$T/out"; fi
   done
 done
 standalone_bootstrap_fixture

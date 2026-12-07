@@ -231,9 +231,9 @@ checkpointed() {   # checkpointed KEY GET-ARGS...: the object is absent and unre
     stop "standalone Guard ${*: -1} does not match its CREATE checkpoint; preserve the checkpoint and reconcile"
 }
 create_checkpointed() {   # create_checkpointed STEP KIND NAME KEY: CREATE the object once and record the UID it returns
-  local step=$1 kind=$2 name=$3 key=$4 uid rest=$WORK/$1.rest.yaml one=$WORK/$1.object.yaml
-  if [ -n "$(state_value "$key")" ]; then apply "$step"; return; fi   # the live UID was verified against the checkpoint
-  python3 - "$BUNDLE/manifest/$step.yaml" "$kind" "$name" "$rest" "$one" <<'SPLIT' ||
+  local step=$1 kind=$2 name=$3 key=$4 uid rest=$WORK/$1.rest.yaml one=$WORK/$1.object.yaml patch=$WORK/$1.patch.yaml
+  uid=$(state_value "$key")
+  python3 - "$BUNDLE/manifest/$step.yaml" "$kind" "$name" "$rest" "$one" "$patch" "$uid" <<'SPLIT' ||
 import re, sys
 # The same object reading as lib/inplace_bundle.py documents(): kind and name from the object's own metadata.
 def identity(doc):
@@ -243,9 +243,19 @@ docs = [d.strip("\n") + "\n" for d in re.split(r"(?m)^---\s*$", open(sys.argv[1]
 [match] = [d for d in docs if identity(d) == ([sys.argv[2]], [sys.argv[3]])]
 open(sys.argv[4], "w").write("---\n".join(d for d in docs if d is not match))
 open(sys.argv[5], "w").write(match)
+if sys.argv[7]:
+    # The recorded UID makes the API server reject the write for any other object (metadata.uid is immutable).
+    assert re.fullmatch(r"[a-f0-9-]{36}", sys.argv[7]) and "\n  uid:" not in match
+    open(sys.argv[6], "w").write(re.sub(r"(?m)^metadata:\n", f"metadata:\n  uid: {sys.argv[7]}\n", match, count=1))
 SPLIT
     stop "the verified $step manifest does not hold exactly one $kind $name"
   if [ -s "$rest" ]; then k apply --server-side --field-manager=ok-lab-inplace -f "$rest"; fi
+  if [ -n "$uid" ]; then
+    # Resume: a patch never creates, and its metadata.uid binds the write itself to the checkpointed object.
+    k patch -f "$one" --type=strategic --patch-file="$patch" ||
+      stop "standalone Guard $kind is no longer its checkpointed object; preserve the checkpoint and reconcile"
+    return
+  fi
   # Only a successful CREATE response establishes the UID; a lost response leaves an unverified object.
   uid=$(k create -f "$one" -o 'jsonpath={.metadata.uid}') ||
     stop "cannot create the standalone Guard $kind; reconcile any existing object"
