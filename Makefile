@@ -19,6 +19,7 @@ working_dir := $(shell pwd -P)
 .PHONY: init
 init: export OKC_INIT_WORKSPACE = $(WORKSPACE)
 init: export OKC_INIT_MODE = $(MANAGEMENT_MODE)
+init: export OKC_INIT_MANAGEMENT = $(MANAGEMENT)
 init: export OKC_INIT_PYTHON = $(PYTHON)
 init:
 	@set -eu; python="$${OKC_INIT_PYTHON:-}"; \
@@ -33,7 +34,8 @@ ifneq ($(makefile_dir),$(working_dir))
 
 .PHONY: help
 help:
-	@echo 'Prepare a private deployment: make init from the reviewed checkout with WORKSPACE=/absolute/private/path'
+	@echo 'Create workspaces from the reviewed checkout: make init WORKSPACE=/absolute/mgmt, then'
+	@echo '  make init WORKSPACE=/absolute/workload MANAGEMENT=/absolute/mgmt for each workload cluster'
 	@echo 'Day-0 deployment: bootstrap enroll provision-plan reservation-plan reserve provision scale register-guard protect lifecycle-status'
 	@echo 'Reset and reuse: reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard'
 	@echo 'Upgrade: upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover'
@@ -119,7 +121,9 @@ UPENV := K8S_VERSION='$(K8S_VERSION)' HOST='$(HOST)' CILIUM_PRERELEASE='$(CILIUM
 .PHONY: install-reset-guard register-guard demo-commission reservation-plan reserve
 
 help:
-	@echo 'make init WORKSPACE=/absolute/private/path [MANAGEMENT_MODE=fresh|existing]   local Day-0 workspace scaffolding'
+	@echo 'make init WORKSPACE=/absolute/mgmt                           standalone management workspace'
+	@echo 'make init WORKSPACE=/absolute/workload MANAGEMENT=/absolute/mgmt  workload workspace pinned to that management'
+	@echo 'make init WORKSPACE=/absolute/path MANAGEMENT_MODE=fresh|existing  legacy combined deployment'
 	@echo "make status                    read-only: cluster objects, ByoHosts, guard, host tools of LAB=$(LAB)"
 	@echo "make hosts-install-hard-clean  install or update okx-host-hard-clean (entry point, scripts, host configuration,"
 	@echo "                               sha256 checked on the host) on all registered hosts, or HOST=<name>; idempotent,"
@@ -218,8 +222,9 @@ demo-commission reservation-plan reserve register-guard:
 install-reset-guard: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 install-reset-guard:
 	@$(PYTHON) -I lib/day0.py $@ "$${OKX_EXPLICIT_LAB:?set LAB explicitly}"
+# Only an explicit DAY0_CONFIG or exported OK_LAB_HOME selects Day-0; no default home does.
 provision:
-	@if [ -n "$$OKC_DAY0_CONFIG" ] || [ -e "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ] || [ -L "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ]; then OK_LAB_HOME="$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}" $(PYTHON) -I lib/day0.py provision; else $(HR) provision; fi
+	@if [ -n "$$OKC_DAY0_CONFIG" ] || { [ -n "$${OK_LAB_HOME:-}" ] && { [ -e "$$OK_LAB_HOME/day0.yaml" ] || [ -L "$$OK_LAB_HOME/day0.yaml" ]; }; }; then $(PYTHON) -I lib/day0.py provision; else $(HR) provision; fi
 scale: export OKX_RESERVATION_AUTHORITY = $(RESERVATION_AUTHORITY)
 scale: export OKX_RESERVATION_AUTHORITY_SHA256 = $(RESERVATION_AUTHORITY_SHA256)
 scale: export OKX_SCALE_ADDITION = $(SCALE_ADDITION)
@@ -227,7 +232,7 @@ scale: export OKX_SCALE_ADDITION_SHA256 = $(SCALE_ADDITION_SHA256)
 scale: export OKX_SCALE_CLUSTER = $(SCALE_CLUSTER)
 scale: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 scale:
-	@if [ -n "$$OKC_DAY0_CONFIG" ] || [ -e "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ] || [ -L "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ]; then $(PYTHON) -I lib/day0.py scale "$$OKX_EXPLICIT_LAB"; else $(HR) scale; fi
+	@if [ -n "$$OKC_DAY0_CONFIG" ] || { [ -n "$${OK_LAB_HOME:-}" ] && { [ -e "$$OK_LAB_HOME/day0.yaml" ] || [ -L "$$OK_LAB_HOME/day0.yaml" ]; }; }; then $(PYTHON) -I lib/day0.py scale "$$OKX_EXPLICIT_LAB"; else $(HR) scale; fi
 handoff-check: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 handoff-check:
 	@$(HR) handoff-check "$$OKX_EXPLICIT_LAB"

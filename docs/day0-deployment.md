@@ -166,10 +166,15 @@ invocation remains available for explicit workspaces and legacy workflows.
 
 ### Fresh management on a dedicated host
 
-For a standalone installation, use a private management workspace and put
-only management settings in `day0.yaml`. For example:
+For a standalone installation, create a management workspace from the
+reviewed checkout. It contains only management settings:
+
+```sh
+make init WORKSPACE=/absolute/private/mgmt
+```
 
 ```yaml
+kind: management
 apiAudit: true
 management:
   mode: fresh
@@ -182,9 +187,22 @@ Kind, the pinned providers, topology gates, global BYOH RBAC hardening and
 the Guard with an empty registry. It runs without `inventory.yaml` or
 `cluster.yaml`. It creates no workload namespace, per-host grant, enrollment
 credential or reservation. Keep the management receipt and kubeconfig under
-the private workspace's `mgmt/` directory. Prepare workload namespaces later
-in their own existing-management workspaces, using the verified management
-endpoint and CA. If a standalone run stops after the installer records the
+the private workspace's `mgmt/` directory. After `BOOTSTRAP PASS`, create one
+workspace per workload cluster:
+
+```sh
+make init WORKSPACE=/absolute/private/cluster-a MANAGEMENT=/absolute/private/mgmt
+```
+
+The workload `day0.yaml` receives the management API, decoded CA SHA256,
+management UID, kubeconfig and context from the completed management receipt.
+Do not edit them. Every workload target compares them with that receipt
+before contacting management, then checks the live `kube-system` UID, and
+stops on any difference. A missing or incomplete receipt stops `make init`
+before it writes any file. Configurations without `kind` keep their previous
+behavior.
+
+If a standalone run stops after the installer records the
 Guard system namespace UID but before it creates the Deployment or webhook,
 retry with the original workspace and approval checkpoint. The namespace
 must still be Active with the recorded UID. If the namespace create response

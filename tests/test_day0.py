@@ -2662,5 +2662,193 @@ OKC_PYTHON=reject_drift
 
 ORIGINAL_REVOKE = d.enroll.revoke
 
+
+class WorkspaceKinds(unittest.TestCase):
+    """OK-241 WP-1: explicit management and workload workspaces with receipt-bound pins."""
+    UID = "64151acf-55a1-4564-af42-afd7659ab23f"
+    CA = "a" * 64
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name).resolve()
+        self.env = {"HOME": str(self.path), "PATH": os.environ["PATH"]}
+        self.mgmt = self.path / "operator mgmt"
+        self.workload = self.path / "cluster-a"
+
+    def init(self, workspace, *args, cwd=ROOT):
+        return ORIGINAL_SUBPROCESS(
+            ["make", "init", f"WORKSPACE={workspace}", f"PYTHON={sys.executable}", *args],
+            cwd=cwd, env=self.env, text=True, capture_output=True)
+
+    def management(self, *, ready=True, audit=True):
+        self.assertEqual(self.init(self.mgmt).returncode, 0)
+        config = d.doc(self.mgmt / "day0.yaml", "deployment")
+        (self.mgmt / "mgmt").mkdir(mode=0o700)
+        policy = d.api_audit.policy_digest(config) if audit else None
+        d.save_record(self.mgmt / "mgmt/management.json", {"ready": ready, "scope": {
+            "managementUID": self.UID, "caSHA256": self.CA, "api": config["management"]["api"],
+            "apiAuditSHA256": policy}})
+        (self.mgmt / "mgmt/kubeconfig").touch()
+        (self.mgmt / "mgmt/kubeconfig").chmod(0o600)
+        return config
+
+    def test_management_init_writes_only_management_settings(self):
+        result = self.init(self.mgmt)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.mgmt.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.mgmt / "Makefile").resolve(), ROOT / "Makefile")
+        config = d.doc(self.mgmt / "day0.yaml", "deployment")
+        self.assertEqual(config["kind"], "management")
+        self.assertTrue(config["apiAudit"])
+        self.assertFalse({"lab", "hostPool"} & config.keys())
+        self.assertTrue(d.management_only(config))
+        for name in ("inventory.yaml", "cluster.yaml", "gateway-contract.json", "known_hosts", "mgmt"):
+            self.assertFalse((self.mgmt / name).exists(), name)
+        original = (self.mgmt / "day0.yaml").read_bytes()
+        again = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={sys.executable}"], cwd=self.mgmt,
+                                    env=self.env, text=True, capture_output=True)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual((self.mgmt / "day0.yaml").read_bytes(), original)
+        self.assertFalse((self.mgmt / "inventory.yaml").exists())
+        for extra in ("MANAGEMENT_MODE=fresh", f"MANAGEMENT={self.path}"):
+            refused = self.init(self.mgmt, extra)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("configures standalone management", refused.stderr)
+        rejected = ORIGINAL_SUBPROCESS(["make", "enroll"], cwd=self.mgmt, env=self.env, text=True, capture_output=True)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("use a workload workspace", rejected.stderr)
+
+    def test_workload_init_requires_a_completed_management_receipt(self):
+        self.assertEqual(self.init(self.mgmt).returncode, 0)
+        cases = (
+            ((), "no completed bootstrap receipt"),
+            (("ready",), "no completed bootstrap receipt"),
+            (("api",), "no completed bootstrap receipt"),
+            (("kubeconfig",), "owner-only regular file"),
+        )
+        (self.mgmt / "mgmt").mkdir(mode=0o700)
+        config = d.doc(self.mgmt / "day0.yaml", "deployment")
+        for faults, reason in cases:
+            with self.subTest(faults=faults):
+                receipt = self.mgmt / "mgmt/management.json"
+                kubeconfig = self.mgmt / "mgmt/kubeconfig"
+                for path in (receipt, kubeconfig):
+                    path.unlink(missing_ok=True)
+                if faults:
+                    d.save_record(receipt, {"ready": "ready" not in faults, "scope": {
+                        "managementUID": self.UID, "caSHA256": self.CA,
+                        "api": "https://192.0.2.99:6443" if "api" in faults else config["management"]["api"],
+                        "apiAuditSHA256": d.api_audit.policy_digest(config)}})
+                    kubeconfig.touch()
+                    kubeconfig.chmod(0o640 if "kubeconfig" in faults else 0o600)
+                refused = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(reason, refused.stderr)
+                self.assertFalse((self.workload / "day0.yaml").exists())
+        for args, reason in (((f"MANAGEMENT={self.mgmt}", "MANAGEMENT_MODE=existing"), "not both"),
+                             (("MANAGEMENT=relative/mgmt",), "absolute management workspace")):
+            refused = self.init(self.path / "other", *args)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(reason, refused.stderr)
+
+    def test_workload_init_hands_over_exact_receipt_pins(self):
+        self.management()
+        result = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(self.UID, result.stdout)
+        config = d.doc(self.workload / "day0.yaml", "deployment")
+        tools = dict(line.split("=", 1) for line in (ROOT / "scripts/mgmt/tools.env").read_text().splitlines()
+                     if line and not line.startswith("#") and "=" in line)
+        self.assertEqual(config["kind"], "workload")
+        self.assertIs(config["apiAudit"], True)
+        self.assertFalse(d.management_only(config))
+        self.assertEqual(config["management"], {
+            "mode": "existing", "workspace": str(self.mgmt), "kubeconfig": str(self.mgmt / "mgmt/kubeconfig"),
+            "context": f"kind-{tools['KIND_CLUSTER_NAME']}", "api": "https://192.0.2.15:6443",
+            "caSHA256": self.CA, "managementUID": self.UID})
+        for name in ("inventory.yaml", "cluster.yaml"):
+            self.assertTrue((self.workload / name).is_file())
+        self.assertFalse((self.workload / "known_hosts").exists())
+        self.assertFalse((self.workload / "gateway-contract.json").exists())
+        again = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={sys.executable}"], cwd=self.workload,
+                                    env=self.env, text=True, capture_output=True)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        refused = self.init(self.workload, f"MANAGEMENT={self.path}")
+        self.assertNotEqual(refused.returncode, 0)
+
+    def test_changed_pins_or_receipt_stop_before_any_management_access(self):
+        self.management()
+        self.assertEqual(self.init(self.workload, f"MANAGEMENT={self.mgmt}").returncode, 0)
+        config_path = self.workload / "day0.yaml"
+        handed_over = config_path.read_text()
+        receipt = self.mgmt / "mgmt/management.json"
+        original_receipt = d.read_record(receipt)
+        bin_dir = self.path / "bin"
+        bin_dir.mkdir()
+        calls = self.path / "calls"
+        for name in ("kubectl", "ssh", "scp"):
+            tool = bin_dir / name
+            tool.write_text(f'#!/bin/sh\necho {name} >> "{calls}"\nexit 9\n')
+            tool.chmod(0o755)
+        env = {**self.env, "PATH": f"{bin_dir}:{self.env['PATH']}"}
+        tampered_receipt = copy.deepcopy(original_receipt)
+        tampered_receipt["scope"]["managementUID"] = "00000000-0000-0000-0000-000000000000"
+        for label, mutate in (
+            ("pin", lambda: config_path.write_text(handed_over.replace(self.CA, "b" * 64))),
+            ("uid", lambda: config_path.write_text(handed_over.replace(self.UID, "0" * 8 + self.UID[8:]))),
+            ("receipt", lambda: d.save_record(receipt, tampered_receipt)),
+        ):
+            with self.subTest(label=label):
+                config_path.write_text(handed_over)
+                d.save_record(receipt, original_receipt)
+                mutate()
+                for target in ("init", "lifecycle-status", "bootstrap"):
+                    result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                                                 cwd=self.workload, env=env, text=True, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0, target)
+                    self.assertRegex(result.stderr, "differ from the management")
+                self.assertFalse(calls.exists())
+
+    def test_existing_management_uid_is_checked_against_the_live_cluster(self):
+        flow = Mock()
+        flow.mode, flow.api, flow.ca, flow.context = "existing", "https://192.0.2.15:6443", d.digest(b"ca"), "kind-x"
+        flow.k = ("kubectl",)
+        kubeconfig = {"clusters": [{"cluster": {"server": flow.api,
+                                                "certificate-authority-data": base64.b64encode(b"ca").decode()}}]}
+        flow.get.return_value = {"metadata": {"uid": self.UID, "labels": {}}}
+        with patch.object(d, "run", side_effect=lambda *args, **kw: (
+                json.dumps(kubeconfig) if "view" in args else "ok")):
+            flow.management_uid = self.UID
+            self.assertEqual(d.Deployment.identity(flow), self.UID)
+            flow.management_uid = "00000000-0000-0000-0000-000000000000"
+            with self.assertRaisesRegex(d.Stop, "differs from the management workspace receipt"):
+                d.Deployment.identity(flow)
+            flow.management_uid = None
+            self.assertEqual(d.Deployment.identity(flow), self.UID)
+
+    def test_kind_is_explicit_and_legacy_inference_is_unchanged(self):
+        fresh = {"mode": "fresh", "sshHost": "mgmt.example.test", "api": "https://192.0.2.15:6443"}
+        self.assertTrue(d.management_only({"management": fresh}))
+        self.assertFalse(d.management_only({"lab": "a", "hostPool": "p", "management": fresh}))
+        for config, reason in (
+            ({"kind": "management", "lab": "a", "management": fresh}, "without lab or hostPool"),
+            ({"kind": "management", "management": {"mode": "existing"}}, "fresh management only"),
+            ({"kind": "workload", "management": fresh}, "requires lab and hostPool"),
+            ({"kind": "cluster", "management": fresh}, "kind must be management or workload"),
+        ):
+            with self.subTest(config=config), self.assertRaisesRegex(d.Stop, reason):
+                d.management_only(config)
+
+    def test_day0_entry_point_has_no_default_workspace(self):
+        legacy_home = self.path / ".ok-scaleway-lab"
+        legacy_home.mkdir(mode=0o700)
+        shutil.copyfile(ROOT / "docs/examples/day0-existing.yaml", legacy_home / "day0.yaml")
+        result = ORIGINAL_SUBPROCESS([sys.executable, "-I", str(ROOT / "lib/day0.py"), "lifecycle-status", ""],
+                                     env=self.env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("set OK_LAB_HOME explicitly", result.stderr)
+        self.assertFalse((legacy_home / "workload-example-ha").exists())
+
 if __name__ == "__main__":
     unittest.main()
