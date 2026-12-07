@@ -151,8 +151,7 @@ def init_workspace():
     elif management_only(configured):
         kind = "management"
     else:
-        handed_over = isinstance(configured.get("management"), dict) and "workspace" in configured["management"]
-        kind = "workload" if handed_over else "legacy"
+        kind = "workload" if configured.get("kind") == "workload" else "legacy"
     if kind == "management":
         if mode or requested_management:
             raise Stop("this workspace configures standalone management; omit MANAGEMENT and MANAGEMENT_MODE")
@@ -358,7 +357,10 @@ def management_only(config):
     management = config.get("management")
     standalone = isinstance(management, dict) and management.get("mode") == "fresh"
     kind = config.get("kind")
+    handed_over = isinstance(management, dict) and bool({"workspace", "managementUID"} & management.keys())
     if kind is None:
+        if handed_over:
+            raise Stop("management workspace pins require kind: workload")
         # Configurations written before workspace kinds keep their original inference.
         return standalone and not {"lab", "hostPool"} & config.keys()
     if kind == "management":
@@ -368,6 +370,10 @@ def management_only(config):
     if kind == "workload":
         if not {"lab", "hostPool"} <= config.keys():
             raise Stop("a workload workspace requires lab and hostPool")
+        # An explicit workload never falls back to legacy management validation.
+        if (not isinstance(management, dict) or management.get("mode") != "existing"
+                or not {"workspace", "managementUID"} <= management.keys()):
+            raise Stop("a workload workspace requires the management pins from make init MANAGEMENT=...")
         return False
     raise Stop("kind must be management or workload")
 
@@ -377,9 +383,11 @@ def management_pins(workspace):
     home = Path(workspace)
     if not home.is_absolute():
         raise Stop("MANAGEMENT must be an absolute management workspace path")
-    if home.is_symlink() or not home.is_dir():
-        raise Stop("MANAGEMENT must name an existing management workspace directory")
-    home = home.resolve()
+    if not home.is_dir() or Path(os.path.realpath(home)) != home:
+        raise Stop("MANAGEMENT must be the canonical path of an existing directory, without symlinks")
+    state = home / "mgmt"
+    if state.is_symlink() or not state.is_dir():
+        raise Stop("the management receipt directory must be a real directory inside the management workspace")
     makefile = home / "Makefile"
     if not makefile.is_symlink() or makefile.resolve() != ROOT / "Makefile":
         raise Stop("the management workspace does not link to this reviewed checkout")
@@ -389,7 +397,7 @@ def management_pins(workspace):
     config = doc(path, "deployment")
     if not management_only(config) or not direct_management(config["management"]):
         raise Stop("MANAGEMENT does not name a standalone direct management workspace")
-    receipt = read_record(home / "mgmt/management.json")
+    receipt = read_record(state / "management.json")
     scope = (receipt or {}).get("scope")
     if (not receipt or receipt.get("ready") is not True or not isinstance(scope, dict)
             or set(scope) != {"managementUID", "caSHA256", "api", "apiAuditSHA256"}
@@ -398,7 +406,7 @@ def management_pins(workspace):
             or not re.fullmatch(r"[a-f0-9-]{36}", str(scope["managementUID"]))
             or not re.fullmatch(r"[a-f0-9]{64}", str(scope["caSHA256"]))):
         raise Stop("the management workspace has no completed bootstrap receipt for its configuration")
-    kubeconfig = home / "mgmt/kubeconfig"
+    kubeconfig = state / "kubeconfig"
     info = kubeconfig.lstat() if kubeconfig.exists() or kubeconfig.is_symlink() else None
     if not info or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise Stop("the management kubeconfig must be an owner-only regular file")
@@ -541,10 +549,9 @@ class Deployment:
             self.context = f"kind-{self.tools['KIND_CLUSTER_NAME']}"
             self.api = self.ca = None
         else:
-            if "workspace" in self.management or "managementUID" in self.management:
+            if config.get("kind") == "workload":
                 # Pins handed over by `make init MANAGEMENT=...` stay bound to the original receipt.
-                if "workspace" not in self.management or self.management != management_pins(
-                        self.management["workspace"])[0]:
+                if self.management != management_pins(self.management["workspace"])[0]:
                     raise Stop("management pins differ from the management workspace receipt")
                 self.management_uid = self.management["managementUID"]
             elif set(self.management) - {"gatewayContract"} != {"mode", "kubeconfig", "context", "api", "caSHA256"}:

@@ -196,7 +196,10 @@ make init WORKSPACE=/absolute/private/cluster-a MANAGEMENT=/absolute/private/mgm
 
 The workload `day0.yaml` receives the management API, decoded CA SHA256,
 management UID, kubeconfig and context from the completed management receipt.
-Do not edit them. Every workload target compares them with that receipt
+`MANAGEMENT` must be the canonical path of the management workspace. Symlinked
+paths, including a symlinked `mgmt/` receipt directory, are refused. A
+`kind: workload` configuration without these pins is refused instead of
+being validated as a hand-written existing-management block. Do not edit them. Every workload target compares them with that receipt
 before contacting management, then checks the live `kube-system` UID, and
 stops on any difference. A missing or incomplete receipt stops `make init`
 before it writes any file. Configurations without `kind` keep their previous

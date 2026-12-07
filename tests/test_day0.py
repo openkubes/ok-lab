@@ -2836,9 +2836,136 @@ class WorkspaceKinds(unittest.TestCase):
             ({"kind": "management", "management": {"mode": "existing"}}, "fresh management only"),
             ({"kind": "workload", "management": fresh}, "requires lab and hostPool"),
             ({"kind": "cluster", "management": fresh}, "kind must be management or workload"),
+            ({"kind": "workload", "lab": "a", "hostPool": "p", "management": fresh},
+             "requires the management pins"),
+            ({"kind": "workload", "lab": "a", "hostPool": "p",
+              "management": {"mode": "existing", "workspace": "/m"}}, "requires the management pins"),
+            ({"kind": "workload", "lab": "a", "hostPool": "p",
+              "management": {"mode": "fresh", "workspace": "/m", "managementUID": "x"}},
+             "requires the management pins"),
+            ({"kind": "workload", "lab": "a", "hostPool": "p"}, "requires the management pins"),
+            ({"lab": "a", "hostPool": "p", "management": {"mode": "existing", "managementUID": "x"}},
+             "require kind: workload"),
         ):
             with self.subTest(config=config), self.assertRaisesRegex(d.Stop, reason):
                 d.management_only(config)
+
+    def fake_tools(self):
+        bin_dir = self.path / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        calls = self.path / "calls"
+        for name in ("kubectl", "ssh", "scp"):
+            tool = bin_dir / name
+            tool.write_text(f'#!/bin/sh\necho {name} >> "{calls}"\nexit 9\n')
+            tool.chmod(0o755)
+        return {**self.env, "PATH": f"{bin_dir}:{self.env['PATH']}"}, calls
+
+    def test_explicit_workload_never_falls_back_to_legacy_validation(self):
+        self.management()
+        env, calls = self.fake_tools()
+        uid, ca = f"managementUID: {self.UID}\n", f"caSHA256: {self.CA}\n"
+        legacy = ("mode: existing\n  kubeconfig: /x/kubeconfig\n  context: c\n"
+                  "  api: https://192.0.2.15:6443\n  " + ca)
+        cases = {
+            "legacy existing block": legacy,
+            "uid without workspace": legacy + "  " + uid,
+            "workspace without uid": legacy + f"  workspace: {self.mgmt}\n",
+            "fresh gateway": "mode: fresh\n  gatewayContract: gateway-contract.json\n",
+            "fresh direct": "mode: fresh\n  sshHost: mgmt.example.test\n  api: https://192.0.2.15:6443\n",
+        }
+        self.workload.mkdir(mode=0o700)
+        os.symlink(ROOT / "Makefile", self.workload / "Makefile")
+        for label, block in cases.items():
+            with self.subTest(label=label):
+                (self.workload / "day0.yaml").write_text(
+                    f"kind: workload\nlab: cluster-a\nhostPool: pool-a\nmanagement:\n  {block}")
+                for target in ("init", "lifecycle-status", "bootstrap", "reserve"):
+                    result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                                                 cwd=self.workload, env=env, text=True, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0, target)
+                    self.assertIn("requires the management pins from make init MANAGEMENT", result.stderr, target)
+                self.assertFalse(calls.exists())
+                for name in ("inventory.yaml", "cluster.yaml", "gateway-contract.json", "workload-cluster-a"):
+                    self.assertFalse((self.workload / name).exists(), name)
+        (self.workload / "day0.yaml").write_text(
+            "lab: cluster-a\nhostPool: pool-a\nmanagement:\n  " + legacy + "  " + uid + f"  workspace: {self.mgmt}\n")
+        result = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={sys.executable}"],
+                                     cwd=self.workload, env=env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("require kind: workload", result.stderr)
+
+    def test_management_workspace_paths_must_be_canonical_and_contained(self):
+        self.management()
+        outside = self.path / "outside"
+        outside.mkdir(mode=0o700)
+        state = self.mgmt / "mgmt"
+        link = self.path / "link"
+        link.symlink_to(self.path, target_is_directory=True)
+        alias = self.path / "alias-mgmt"
+        alias.symlink_to(self.mgmt, target_is_directory=True)
+        for label, selected, reason in (
+            ("symlinked ancestor", link / self.mgmt.name, "canonical path"),
+            ("symlinked workspace", alias, "canonical path"),
+            ("dot-dot path", self.path / "outside/.." / self.mgmt.name, "canonical path"),
+        ):
+            with self.subTest(label=label):
+                refused = self.init(self.workload, f"MANAGEMENT={selected}")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(reason, refused.stderr)
+                self.assertFalse((self.workload / "day0.yaml").exists())
+
+        def escape_directory():
+            state.rename(outside / "mgmt")
+            state.symlink_to(outside / "mgmt", target_is_directory=True)
+
+        def restore_directory():
+            if state.is_symlink():
+                state.unlink()
+                (outside / "mgmt").rename(state)
+
+        def escape_file(name):
+            def change():
+                (state / name).rename(outside / name)
+                (state / name).symlink_to(outside / name)
+            return change
+
+        def restore_file(name):
+            def change():
+                if (state / name).is_symlink():
+                    (state / name).unlink()
+                    (outside / name).rename(state / name)
+            return change
+
+        escapes = (
+            ("receipt directory", escape_directory, restore_directory, "real directory inside the management workspace"),
+            ("receipt file", escape_file("management.json"), restore_file("management.json"), "owner-only record"),
+            ("kubeconfig", escape_file("kubeconfig"), restore_file("kubeconfig"), "owner-only regular file"),
+        )
+        for label, escape, restore, reason in escapes:
+            with self.subTest(label=label):
+                escape()
+                try:
+                    refused = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn(reason, refused.stderr)
+                    self.assertFalse((self.workload / "day0.yaml").exists())
+                finally:
+                    restore()
+
+        self.assertEqual(self.init(self.workload, f"MANAGEMENT={self.mgmt}").returncode, 0)
+        env, calls = self.fake_tools()
+        for label, escape, restore, reason in escapes:
+            with self.subTest(after_handoff=label):
+                escape()
+                try:
+                    for target in ("init", "lifecycle-status", "bootstrap"):
+                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                                                     cwd=self.workload, env=env, text=True, capture_output=True)
+                        self.assertNotEqual(result.returncode, 0, target)
+                        self.assertIn(reason, result.stderr, target)
+                    self.assertFalse(calls.exists())
+                finally:
+                    restore()
 
     def test_day0_entry_point_has_no_default_workspace(self):
         legacy_home = self.path / ".ok-scaleway-lab"
