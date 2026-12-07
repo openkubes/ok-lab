@@ -2967,6 +2967,78 @@ class WorkspaceKinds(unittest.TestCase):
                 finally:
                     restore()
 
+    def test_management_directories_must_be_private_before_their_contents_are_read(self):
+        self.management()
+        env, calls = self.fake_tools()
+        directories = {"workspace": self.mgmt, "receipt directory": self.mgmt / "mgmt"}
+        for label, directory in directories.items():
+            for mode in (0o750, 0o705, 0o770, 0o777):
+                with self.subTest(label=label, mode=oct(mode)):
+                    directory.chmod(mode)
+                    try:
+                        refused = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
+                        self.assertNotEqual(refused.returncode, 0)
+                        self.assertIn(f"{directory} must be an owner-only directory", refused.stderr)
+                        self.assertFalse((self.workload / "day0.yaml").exists())
+                    finally:
+                        directory.chmod(0o700)
+        self.assertEqual(self.init(self.workload, f"MANAGEMENT={self.mgmt}").returncode, 0)
+        for label, directory in directories.items():
+            with self.subTest(after_handoff=label):
+                directory.chmod(0o750)
+                try:
+                    for target in ("init", "lifecycle-status", "bootstrap"):
+                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                                                     cwd=self.workload, env=env, text=True, capture_output=True)
+                        self.assertNotEqual(result.returncode, 0, target)
+                        self.assertIn(f"{directory} must be an owner-only directory", result.stderr, target)
+                    self.assertFalse(calls.exists())
+                finally:
+                    directory.chmod(0o700)
+
+    def test_management_directories_must_be_owned_by_the_operator(self):
+        self.management()
+        self.assertEqual(self.init(self.workload, f"MANAGEMENT={self.mgmt}").returncode, 0)
+        real_lstat = os.lstat
+        for label, directory in {"workspace": self.mgmt, "receipt directory": self.mgmt / "mgmt"}.items():
+            def foreign(path, *args, **kwargs):
+                info = real_lstat(path, *args, **kwargs)
+                if Path(path) == directory:
+                    fields = list(info[:10])
+                    fields[4] = os.getuid() + 1
+                    return os.stat_result(fields)
+                return info
+
+            read = Mock(side_effect=AssertionError("contents were read before the ownership check"))
+            with self.subTest(label=label), patch.object(d.os, "lstat", foreign), \
+                    patch.object(d, "read_record", read), patch.object(d, "doc", read):
+                with self.assertRaisesRegex(d.Stop, f"{re.escape(str(directory))} must be an owner-only directory"):
+                    d.management_pins(str(self.mgmt))
+                read.assert_not_called()
+            environment = {"OKC_DAY0_CONFIG": str(self.workload / "day0.yaml"), "OK_LAB_HOME": str(self.workload),
+                           "OKC_INVENTORY": str(self.workload / "inventory.yaml")}
+            with self.subTest(runtime=label), patch.dict(os.environ, environment), \
+                    patch.object(d.os, "lstat", foreign), patch.object(d, "run") as run:
+                with self.assertRaisesRegex(d.Stop, f"{re.escape(str(directory))} must be an owner-only directory"):
+                    d.Deployment()
+                run.assert_not_called()
+        self.assertEqual(d.management_pins(str(self.mgmt))[0]["workspace"], str(self.mgmt))
+
+    def test_owner_only_directory_check_keeps_rejecting_non_directories(self):
+        private = self.path / "private"
+        d.private_dir(private)
+        d.owner_only_dir(private)
+        alias = self.path / "alias"
+        alias.symlink_to(private, target_is_directory=True)
+        regular = self.path / "regular"
+        regular.touch()
+        regular.chmod(0o600)
+        for path in (alias, regular):
+            with self.subTest(path=path.name), self.assertRaisesRegex(d.Stop, "must be an owner-only directory"):
+                d.owner_only_dir(path)
+        with self.assertRaisesRegex(d.Stop, "must be an owner-only directory"):
+            d.private_dir(alias)
+
     def test_day0_entry_point_has_no_default_workspace(self):
         legacy_home = self.path / ".ok-scaleway-lab"
         legacy_home.mkdir(mode=0o700)

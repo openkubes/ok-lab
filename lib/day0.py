@@ -97,10 +97,16 @@ def confirm(plan):
         raise Stop("authorization declined")
 
 
+def owner_only_dir(path):
+    """Read-only check: a real directory owned by this user with no group or other access."""
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Stop(f"{path} must be an owner-only directory")
+
+
 def private_dir(path):
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if path.is_symlink() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
-        raise Stop(f"{path} must be an owner-only directory")
+    owner_only_dir(path)
 
 
 def publish_file(path, content):
@@ -385,9 +391,11 @@ def management_pins(workspace):
         raise Stop("MANAGEMENT must be an absolute management workspace path")
     if not home.is_dir() or Path(os.path.realpath(home)) != home:
         raise Stop("MANAGEMENT must be the canonical path of an existing directory, without symlinks")
+    owner_only_dir(home)
     state = home / "mgmt"
     if state.is_symlink() or not state.is_dir():
         raise Stop("the management receipt directory must be a real directory inside the management workspace")
+    owner_only_dir(state)
     makefile = home / "Makefile"
     if not makefile.is_symlink() or makefile.resolve() != ROOT / "Makefile":
         raise Stop("the management workspace does not link to this reviewed checkout")
