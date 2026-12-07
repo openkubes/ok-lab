@@ -74,6 +74,7 @@ printf '*.bak\n__pycache__/\n' > "$G/.gitignore"
 g() { git -C "$G" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false "$@"; }
 # CAPI bundle mode (Gate B7.2): a small fake lock in the scratch repository and its bundle under $OK_LAB_HOME
 mkdir -p "$G/lib"; cp "$R/lib/capi_bundle.py" "$G/lib/"
+install -d -m 700 "$OK_LAB_HOME/mgmt"
 CB=$OK_LAB_HOME/mgmt/artifacts/capi-v1.14.4; mkdir -p "$CB/bin" "$CB/repo/cluster-api/v1.14.4"
 echo fake-clusterctl > "$CB/bin/clusterctl"; echo "# core" > "$CB/repo/cluster-api/v1.14.4/core-components.yaml"
 sh256() { shasum -a 256 "$1" | cut -d' ' -f1; }
@@ -200,7 +201,8 @@ ok "positional BYOH manifests, a repeated --byoh and --kind-only --byoh are refu
   g add lib && g commit -qm "Day-0 plan helpers" || exit 1
   export OKC_DAY0_MANAGEMENT_HOST=192.0.2.25 OKC_DAY0_MANAGEMENT_API=https://192.0.2.15:6443 OKC_DAY0_MANAGEMENT_PIN=$FP
   export OKC_DAY0_CONFIG=$OK_LAB_HOME/day0.yaml OKC_INVENTORY=$OK_LAB_HOME/inventory.yaml
-  printf 'management: {mode: fresh, sshHost: 192.0.2.25, api: "https://192.0.2.15:6443"}\n' > "$OKC_DAY0_CONFIG"
+  printf '%s\n' 'lab: ha1' 'hostPool: ha1' \
+    'management: {mode: fresh, sshHost: 192.0.2.25, api: "https://192.0.2.15:6443"}' > "$OKC_DAY0_CONFIG"
   printf '{}\n' > "$OKC_INVENTORY"
   awk '{print "192.0.2.25", $1, $2}' "$T/hostkey.pub" >> "$OK_LAB_HOME/known_hosts"
   export OK_LAB_MGMT_CONTRACT=$T/unused
@@ -388,8 +390,44 @@ PY
   grep -qx "AUTHORIZED_PLAN_SHA256=$OKC_DAY0_RESET_GUARD_SHA256" "$receipt" &&
     grep -qx "GUARD_BUNDLE_SHA256=$reset_sha" "$receipt" &&
     grep -qx "PAYLOAD_SHA256=$(sh256 "$FAKE_LOG.archive")" "$receipt" || exit 1
+  # Standalone uses the same verified payload path with only the management UID.
+  standalone_bundle=$OK_LAB_HOME/mgmt/artifacts/inplace-$guard_lock-$ext_lock-okx-inplace-system-bootstrap
+  cp -R "$guard_bundle" "$standalone_bundle"
+  sed -i.o -e '/^lab:/d' -e '/^hostPool:/d' "$OKC_DAY0_CONFIG"
+  unset OKC_INVENTORY
+  export OKC_DAY0_BOOTSTRAP_GUARD_UIDS=99999999-0000-4000-8000-000000000001
+  standalone=$(python3 - "$G/lib" "$boot_sha" <<'PYPLAN'
+import json, os, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import day0
+
+inputs = day0.bootstrap_inputs(sys.argv[2])
+assert inputs["managementOnly"]
+plan = {"inputs": inputs, "scope": {"managementUID": os.environ["OKC_DAY0_BOOTSTRAP_GUARD_UIDS"]}}
+print(day0.plan_digest(inputs))
+print(json.dumps(inputs))
+print(day0.plan_digest(plan))
+print(json.dumps(plan))
+PYPLAN
+  ) || exit 1
+  {
+    read -r OKC_DAY0_DIRECT_PLAN
+    read -r OKC_DAY0_BOOTSTRAP_INPUTS
+    read -r OKC_DAY0_BOOTSTRAP_GUARD_SHA256
+    read -r OKC_DAY0_GUARD_PLAN
+  } <<< "$standalone"
+  export OKC_DAY0_DIRECT_PLAN OKC_DAY0_BOOTSTRAP_INPUTS OKC_DAY0_BOOTSTRAP_GUARD_SHA256 OKC_DAY0_GUARD_PLAN
+  : > "$FAKE_LOG"
+  FAKE_GW_CA=Zml4dHVyZS1jYQ== remote inplace okx-inplace-system bootstrap-guard > "$T/o" 2>&1 || exit 1
+  grep -q "'okx-inplace-system' 'bootstrap-guard' '$OKC_DAY0_BOOTSTRAP_GUARD_UIDS' 'management-only' '$OKC_DAY0_DIRECT_PLAN'" "$FAKE_LOG" || exit 1
+  sed -i.o 's/sshHost: 192.0.2.25/sshHost: 192.0.2.26/' "$OKC_DAY0_CONFIG"
+  : > "$FAKE_LOG"
+  if FAKE_GW_CA=Zml4dHVyZS1jYQ== remote inplace okx-inplace-system bootstrap-guard > "$T/o" 2>&1; then exit 1; fi
+  [ ! -s "$FAKE_LOG" ] || exit 1
+  echo "VERIFIED: standalone Guard transport binds the management UID and approved plan and rejects config drift with zero SSH calls"
   rm "$B/python3" "$B/kubectl" "$OK_LAB_HOME/mgmt/kubeconfig"
-  rm -r -- "$guard_bundle" "$reset_bundle"
+  rm -r -- "$guard_bundle" "$reset_bundle" "$standalone_bundle"
   echo "VERIFIED: matching bootstrap and reset Guard staging records the approved bundle and transmitted archive digests"
 ) && ok "direct bootstrap binds approval to the plan and sends every upload only to the pinned host" ||
   { ko "direct bootstrap plan and transport"; cat "$T/o" "$FAKE_LOG"; }

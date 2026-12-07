@@ -579,6 +579,84 @@ if a[0] == "delete":
                 result = None
         check(result == expected, "Secret metadata audit: " + label)
 
+    for state, objects, denials, label in (
+        ("", [], [], "removes only the broad bindings and records hardened state"),
+        ("hardened", [], [], "verifies a resumed hardening without writing RBAC"),
+        ("", [{}], [], "refuses live enrollment before RBAC mutation"),
+        ("hardened", [], ["broad group binding"], "rejects drift in already-hardened RBAC"),
+    ):
+        hardened = state == "hardened"
+        states = [hardened, True] if hardened else [False, False, True]
+        with (patch.object(g, "management_rbac_hardened", side_effect=states),
+              patch.object(g, "kubectl", return_value=json.dumps({"items": objects})) as kube,
+              patch.object(g, "verify_management", return_value=denials),
+              patch.object(g, "set_marker") as marker):
+            try:
+                result = g.management_hardening("fixture", "harden-management")
+            except g.Stop:
+                result = None
+        writes = [call.args[1:] for call in kube.call_args_list if call.args[1] != "get"]
+        initial = not state and not objects
+        expected = [("delete", "clusterrolebinding", binding, "--ignore-not-found")
+                    for binding in g.BROAD] if initial else []
+        check(writes == expected and marker.call_count == int(initial)
+              and (result == 0) == (not objects and not denials), "management hardening " + label)
+
+    healthy_marker = {"apiVersion": "v1", "kind": "ConfigMap",
+                      "metadata": {"namespace": g.MARKER[0], "name": g.MARKER[1], "uid": "original-marker",
+                                   "labels": g.MANAGED},
+                      "data": {"state": "hardened"}}
+    absent_state = {**healthy_marker, "data": {"unrecognized": "value"}}
+    malformed_markers = (
+        (json.dumps(absent_state), "missing state"),
+        (json.dumps({**healthy_marker, "data": {"state": ""}}), "empty state"),
+        (json.dumps({**healthy_marker, "data": {"state": "pending"}}), "unexpected state"),
+        (json.dumps({**healthy_marker, "metadata": {**healthy_marker["metadata"], "name": "foreign"}}), "foreign name"),
+        (json.dumps({**healthy_marker, "metadata": {**healthy_marker["metadata"], "deletionTimestamp": "now"}}), "deleting marker"),
+        ("null", "non-object response"),
+        (" ", "malformed JSON"),
+    )
+    marker_read = ("fixture", "get", "configmap", g.MARKER[1], "-n", g.MARKER[0], "--ignore-not-found", "-o", "json")
+    for labels, owners in (({}, None), ({"app.kubernetes.io/managed-by": "foreign"}, None),
+                           (g.MANAGED, [{"name": "another-owner", "uid": "foreign"}])):
+        foreign = {**healthy_marker, "metadata": {**healthy_marker["metadata"], "labels": labels,
+                                                 "ownerReferences": owners}}
+        for action in ("harden-management", "verify-management"):
+            with patch.object(g, "kubectl", return_value=json.dumps(foreign)) as kube:
+                try:
+                    g.management_hardening("fixture", action)
+                except g.Stop as error:
+                    check("foreign management RBAC hardening marker" in str(error)
+                          and kube.call_count == 1 and kube.call_args.args == marker_read,
+                          f"{action}: foreign-owned marker rejected before any mutation")
+                else:
+                    ko(f"{action}: foreign-owned marker accepted")
+    with patch.object(g, "kubectl", return_value=json.dumps(healthy_marker)):
+        check(g.management_rbac_hardened("fixture"), "valid tool-owned hardening marker is recognized")
+    for raw, label in malformed_markers:
+        with patch.object(g, "kubectl", return_value=raw) as kube:
+            try:
+                g.management_hardening("fixture", "harden-management")
+            except g.Stop:
+                check(kube.call_count == 1 and kube.call_args.args == marker_read,
+                      "malformed marker stops before RBAC mutation: " + label)
+            else:
+                ko("malformed marker accepted: " + label)
+
+    with patch.object(g, "kubectl", side_effect=["", '{"items":[]}', json.dumps(absent_state)]) as kube:
+        try:
+            g.management_hardening("fixture", "harden-management")
+        except g.Stop:
+            check(len(kube.call_args_list) == 3 and all(c.args[1] == "get" for c in kube.call_args_list),
+                  "marker appearing during discovery stops before RBAC mutation")
+        else:
+            ko("marker appearing during discovery was accepted")
+
+    with patch.object(g, "kubectl") as kube:
+        g.set_marker("fixture", None)
+        check(kube.call_args.args == ("fixture", "create", "--field-manager=ok-lab-byoh-grants", "-f", "-"),
+              "standalone hardening marker creation cannot overwrite an existing marker")
+
     print(f"RESULT: {PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

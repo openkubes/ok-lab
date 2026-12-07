@@ -166,7 +166,35 @@ invocation remains available for explicit workspaces and legacy workflows.
 
 ### Fresh management on a dedicated host
 
-After `make init`, replace the `management` section in `day0.yaml`:
+For a standalone installation, use a private management workspace and put
+only management settings in `day0.yaml`. For example:
+
+```yaml
+apiAudit: true
+management:
+  mode: fresh
+  sshHost: mgmt.example.test
+  api: https://192.0.2.15:6443
+```
+
+With both `lab` and `hostPool` omitted, `make bootstrap` installs and verifies
+Kind, the pinned providers, topology gates, global BYOH RBAC hardening and
+the Guard with an empty registry. It runs without `inventory.yaml` or
+`cluster.yaml`. It creates no workload namespace, per-host grant, enrollment
+credential or reservation. Keep the management receipt and kubeconfig under
+the private workspace's `mgmt/` directory. Prepare workload namespaces later
+in their own existing-management workspaces, using the verified management
+endpoint and CA. If a standalone run stops after the installer records the
+Guard system namespace UID but before it creates the Deployment or webhook,
+retry with the original workspace and approval checkpoint. The namespace
+must still be Active with the recorded UID. If the namespace create response
+was lost before its UID was recorded, or the Deployment or webhook already
+exists with an incomplete receipt, preserve the checkpoint and ask a
+management administrator to reconcile the outcome.
+
+For the existing combined deployment, keep `lab`, `hostPool` and your
+workload inventory. After `make init`, replace only the `management` section
+in `day0.yaml`:
 
 ```yaml
 management:

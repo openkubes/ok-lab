@@ -355,13 +355,15 @@ byoh_bundle_ready() {
 }
 
 day0_discover() {
-  local name api kubesum capisum byohsum host result audit=${1:-} direct=${OKC_DAY0_DIRECT_PLAN:-}
+  local name api kubesum capisum byohsum host result audit=${1:-} direct=${OKC_DAY0_DIRECT_PLAN:-} standalone=""
   local runner=$ROOT/scripts/mgmt/kind-up.sh tools=$ROOT/scripts/mgmt/tools.env
   [[ -z "$audit" || "$audit" =~ ^[a-f0-9]{64}$ ]] || stop "invalid Day-0 API audit policy digest"
   if [ -n "${OKC_DAY0_MANAGEMENT_HOST:-}" ]; then
     [[ "$direct" =~ ^[a-f0-9]{64}$ ]] || stop "direct management discovery requires the bound bootstrap plan"
     "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-inputs ${audit:+"$audit"} ||
       stop "Day-0 bootstrap plan changed before discovery"
+    standalone=$(python3 -c 'import json, os; print("management-only" if
+        json.loads(os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"]).get("managementOnly") is True else "")')
     cp "$runner" "$TMPD/discovery.sh"; runner=$TMPD/discovery.sh
     cp "$tools" "$TMPD/discovery-tools.env"; tools=$TMPD/discovery-tools.env
     check_management_file scripts/mgmt/kind-up.sh "$runner"
@@ -377,7 +379,7 @@ day0_discover() {
   host=$(management_host) || return 1; need_pinned "$host"
   # Stream code through SSH stdin before uploading anything.
   result=$(ssh "${SSH_OPTS[@]}" "root@$host" \
-    "bash -s -- day0-discover $name $api $kubesum $capisum $byohsum${audit:+ $audit}${direct:+ $direct}" < "$runner") ||
+    "bash -s -- day0-discover $name $api $kubesum $capisum $byohsum${audit:+ $audit}${direct:+ $direct}${standalone:+ $standalone}" < "$runner") ||
     stop "read-only Day-0 management discovery failed"
   [[ "$result" = fresh || "$result" =~ ^resume:[a-f0-9-]{36}:[a-f0-9]{64}$ ]] ||
     stop "unrecognized Day-0 gateway discovery result"
@@ -819,7 +821,7 @@ print(n["private_ip"] if n.get("kind") == "vm" else "")' "$TMPD/nodes.json" "$ho
 cmd_kubeconfig() {
   local host out=$OK_LAB_HOME/mgmt/kubeconfig server
   host=$(management_host) || return 1
-  mkdir -p "$OK_LAB_HOME/mgmt"; chmod 700 "$OK_LAB_HOME/mgmt"
+  install -d -m 700 "$OK_LAB_HOME/mgmt"
   management_scp "root@$host:/root/ok-lab/mgmt.kubeconfig" "$TMPD/kubeconfig"
   server=$(python3 -c 'import re, sys; m = re.search(r"server:\s*(\S+)", open(sys.argv[1]).read()); print(m.group(1) if m else "")' "$TMPD/kubeconfig")
   [ "$server" = "$(management_api)" ] || stop "kubeconfig server $server is not the expected kind API"
@@ -957,7 +959,7 @@ cmd_inplace() {
         uid=$("${OK_LAB_KUBECTL:-kubectl}" --kubeconfig "$kc" --context "$KCTX" -n "$lab" get clusters.cluster.x-k8s.io "$lab" -o jsonpath='{.metadata.uid}') || stop "cannot read Cluster $lab/$lab"
       fi
       [[ "$uid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || stop "Cluster $lab/$lab has no UID"
-      install -d -m 700 "$OK_LAB_HOME/mgmt/artifacts"
+      install -d -m 700 "$OK_LAB_HOME/mgmt" "$OK_LAB_HOME/mgmt/artifacts"
       printf '{"registrations": [{"namespace": "%s", "clusterName": "%s", "clusterUID": "%s"}]}\n' "$lab" "$lab" "$uid" > "$INPLACE_REGISTRY"
       chmod 600 "$INPLACE_REGISTRY"
       echo "== registry of Cluster $lab/$lab (live UID $uid): $INPLACE_REGISTRY"
@@ -976,9 +978,15 @@ cmd_inplace() {
     verify="verify-bootstrap-guard"
     guard_uids=${OKC_DAY0_BOOTSTRAP_GUARD_UIDS:-}
     if [ "$prepare" = 0 ]; then
-      [[ "$guard_uids" =~ ^[a-f0-9-]{36}\ [a-f0-9-]{36}$ && -n "${OKC_DAY0_CONFIG:-}" &&
-         -n "${OK_LAB_MGMT_CONTRACT:-}${OKC_DAY0_MANAGEMENT_HOST:-}" ]] ||
-        stop "bootstrap guard requires the verified Day-0 scope"
+      if [[ "$guard_uids" =~ ^[a-f0-9-]{36}$ ]]; then
+        [[ "$lab" = okx-inplace-system && -n "${OKC_DAY0_CONFIG:-}" &&
+           -n "${OKC_DAY0_MANAGEMENT_HOST:-}" && "${OKC_DAY0_DIRECT_PLAN:-}" =~ ^[a-f0-9]{64}$ ]] ||
+          stop "standalone bootstrap Guard requires the verified direct management scope"
+      else
+        [[ "$guard_uids" =~ ^[a-f0-9-]{36}\ [a-f0-9-]{36}$ && -n "${OKC_DAY0_CONFIG:-}" &&
+           -n "${OK_LAB_MGMT_CONTRACT:-}${OKC_DAY0_MANAGEMENT_HOST:-}" ]] ||
+          stop "bootstrap guard requires the verified Day-0 scope"
+      fi
       if [ -z "${OKC_DAY0_MANAGEMENT_HOST:-}" ]; then
         "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-guard-scope "$lab" ||
           stop "bootstrap guard is outside the authorized scope"
@@ -988,7 +996,7 @@ cmd_inplace() {
     INPLACE_REGISTRY=$INPLACE_BUNDLE_DIR.registry.json
     if [ ! -e "$INPLACE_BUNDLE_DIR" ] && [ ! -L "$INPLACE_BUNDLE_DIR" ]; then
       [ -z "$bundle_sha" ] || stop "the approved bootstrap Guard bundle is missing"
-      install -d -m 700 "$OK_LAB_HOME/mgmt/artifacts"
+      install -d -m 700 "$OK_LAB_HOME/mgmt" "$OK_LAB_HOME/mgmt/artifacts"
       printf '{"registrations": []}\n' > "$INPLACE_REGISTRY"
       python3 -I "$ROOT/lib/inplace_bundle.py" build-bootstrap-guard "$INPLACE_GUARD_PATH" "$INPLACE_EXTENSION_PATH" "$lab" "$INPLACE_REGISTRY" "$INPLACE_BUNDLE_DIR"
     fi
@@ -1094,7 +1102,10 @@ cmd_inplace() {
     "INPLACE_BUNDLE_SHA256SUMS=$(shasum -a 256 "$INPLACE_BUNDLE_DIR/SHA256SUMS" | cut -d' ' -f1)" "INPLACE_BUNDLE_PROVENANCE=$(shasum -a 256 "$INPLACE_BUNDLE_DIR/PROVENANCE.txt" | cut -d' ' -f1)"
   if [ -n "$payload_sha" ]; then
     local -a uids=()
-    if [ -n "$guard_uids" ]; then read -r -a uids <<< "$guard_uids"; fi
+    if [ -n "$guard_uids" ]; then
+      read -r -a uids <<< "$guard_uids"
+      if [ "${#uids[@]}" = 1 ]; then uids+=("management-only" "$OKC_DAY0_DIRECT_PLAN"); fi
+    fi
     send_management_payload "$payload_sha" guard "$(management_api)" "$(tools_value KIND_CLUSTER_NAME "$locked_tools")" \
       "$lab" "$action" ${uids[@]+"${uids[@]}"}
     return

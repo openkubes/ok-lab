@@ -165,6 +165,30 @@ class DeploymentDirectory(unittest.TestCase):
             self.assertIn(option, discovery)
         self.assertFalse((self.path / "remote").exists())
 
+        # The same entry point reaches authenticated discovery with no workload inputs.
+        existing_workloads = set(self.workspace.glob("workload-*"))
+        calls.unlink()
+        for key in ("lab", "hostPool"):
+            del data[key]
+        for name in ("inventory.yaml", "cluster.yaml"):
+            (self.workspace / name).unlink()
+        config.write_text(json.dumps(data))
+        for args, reason in (
+            (("bootstrap", "INVENTORY=unexpected.yaml"), "does not accept LAB or INVENTORY"),
+            (("bootstrap", "LAB=unexpected"), "does not accept LAB or INVENTORY"),
+            (("enroll",), "use a workload workspace"),
+        ):
+            rejected = self.make(*args)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(reason, rejected.stderr)
+            self.assertFalse(calls.exists())
+        refused = self.make("bootstrap")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("unowned management API listener", refused.stderr)
+        self.assertEqual(len(calls.read_text().splitlines()), 1)
+        self.assertEqual(set(self.workspace.glob("workload-*")), existing_workloads)
+        self.assertEqual((self.workspace / "mgmt").stat().st_mode & 0o777, 0o700)
+
         calls.unlink()
         data["management"]["gatewayContract"] = str(self.path / "stale-contract.json")
         config.write_text(json.dumps(data))
@@ -779,6 +803,7 @@ class Day0(unittest.TestCase):
         self.mock = Mock()
         self.mock.api_audit_sha256 = None
         self.mock.direct_management = None
+        self.mock.management_only = False
         self.mock.lab, self.mock.k, self.mock.directory = LAB, ("fake-kubectl",), self.path
         self.journal = self.path / f"host-{HOST}.json"
         self.request = {"metadata": {"uid": "request-a"}}
@@ -1288,6 +1313,99 @@ class Day0(unittest.TestCase):
         req["spec"]["insecure-skip-tls-verify"] = True
         with self.assertRaisesRegex(d.Stop, "sealed enrollment"):
             d.enroll.check_enrollment_request(req, d.enroll.enrollment_request("test-ca", self.record["nonce"]))
+
+    def test_standalone_bootstrap_resumes_with_the_original_management_plan(self):
+        flow = object.__new__(d.Deployment)
+        flow.management_only = True
+        flow.mode = "fresh"
+        flow.api, flow.ca = "https://192.0.2.15:6443", "a" * 64
+        flow.api_audit_sha256 = "0" * 64
+        flow.direct_management = ("192.0.2.25", flow.api)
+        flow.kubeconfig, flow.context, flow.remote = "fixture-kc", "kind-fixture", "fake-remote"
+        flow.receipt = self.path / "management.json"
+        flow.identity = Mock(return_value="mgmt-uid")
+        guard_namespace = f"namespace/{d.SYSTEM_NS}"
+        observed = {}
+        flow.get = Mock(side_effect=lambda resource, *a, **k: observed.get(resource) if k.get("missing")
+                        else observed.get(resource, {"items": []}))
+        flow.providers = Mock(side_effect=[d.Stop("interrupted during topology verification"), None])
+        flow.guard_ready = Mock(return_value={"data": {"registry.json": '{"registrations":[]}'}})
+        inputs = {"managementOnly": True, "guardBundleSHA256": "b" * 64}
+        env = {"OKC_DAY0_GUARD_BUNDLE_SHA256": "b" * 64, "OKC_DAY0_DIRECT_PLAN": d.plan_digest(inputs)}
+        with patch.object(d, "bootstrap_inputs", return_value=inputs), patch.dict(os.environ, env):
+            with self.assertRaisesRegex(d.Stop, "interrupted"):
+                flow.finish_management_bootstrap(None, [])
+            original = d.read_record(flow.receipt)
+            self.assertIs(original["ready"], False)
+            self.assertNotIn("namespaceUID", original["scope"])
+            self.run.assert_not_called()
+
+            flow.identity.return_value = "replacement"
+            with self.assertRaisesRegex(d.Stop, "approval or identity changed"):
+                flow.finish_management_bootstrap(original, [])
+            self.run.assert_not_called()
+            self.assertEqual(d.read_record(flow.receipt), original)
+
+            flow.identity.return_value = "mgmt-uid"
+            original_bytes = flow.receipt.read_bytes()
+            # Simulate the original Guard attempt stopping after the system namespace was applied.
+            observed[guard_namespace] = {"metadata": {"uid": "original-guard-ns"}, "status": {"phase": "Active"}}
+            with self.assertRaisesRegex(d.Stop, "partially installed"):
+                flow.finish_management_bootstrap(None, [])
+            for resource in ("deployment/no-replacement-guard",
+                             "validatingwebhookconfiguration/okx-no-replacement-guard"):
+                with self.subTest(resource=resource):
+                    observed[resource] = {"metadata": {"uid": "potentially-committed"}}
+                    with self.assertRaisesRegex(d.Stop, "already exists"):
+                        flow.finish_management_bootstrap(original, [])
+                    del observed[resource]
+            observed[guard_namespace]["status"]["phase"] = "Terminating"
+            with self.assertRaisesRegex(d.Stop, "namespace is not Active"):
+                flow.finish_management_bootstrap(original, [])
+            self.run.assert_not_called()
+            observed[guard_namespace]["status"]["phase"] = "Active"
+            self.run.return_value = "fresh"
+            with self.assertRaisesRegex(d.Stop, "could not be verified against the host checkpoint"):
+                flow.finish_management_bootstrap(original, [])
+            self.run.assert_called_once_with("fake-remote", "bootstrap-discover",
+                                             "--api-audit", flow.api_audit_sha256, capture=True)
+            self.run.reset_mock()
+            self.run.return_value = f"resume:{flow.identity()}:{flow.ca}\n"
+            observed["configmaps"] = {"items": [{
+                "metadata": {"name": "okx-no-replacement-registry-closed"},
+                "data": {"registry.json": '{"registrations":[{"clusterName":"foreign"}]}'},
+            }]}
+            with self.assertRaisesRegex(d.Stop, "nonempty registry"):
+                flow.finish_management_bootstrap(original, [])
+            del observed["configmaps"]
+            self.run.assert_called_once_with("fake-remote", "bootstrap-discover",
+                                             "--api-audit", flow.api_audit_sha256, capture=True)
+            self.assertEqual(flow.receipt.read_bytes(), original_bytes)
+            self.run.reset_mock()
+
+            def submit(*args, **kwargs):
+                self.assertEqual(flow.receipt.read_bytes(), original_bytes)
+                if kwargs.get("capture"):
+                    return f"resume:{flow.identity()}:{flow.ca}\n"
+                return None
+
+            self.run.side_effect = submit
+            flow.finish_management_bootstrap(original, [])
+            hardened, guard = [c for c in self.run.call_args_list if not c.kwargs.get("capture")]
+            self.assertIn("harden-management", hardened.args)
+            for option in ("--namespace", "--hosts", "--cluster"):
+                self.assertNotIn(option, hardened.args)
+            self.assertEqual(guard.args, ("fake-remote", "inplace", d.SYSTEM_NS, "bootstrap-guard"))
+            self.assertEqual(guard.kwargs["env"]["OKC_DAY0_BOOTSTRAP_GUARD_UIDS"], "mgmt-uid")
+            complete = d.read_record(flow.receipt)
+            self.assertIs(complete["ready"], True)
+            self.assertEqual(complete["bootstrapGuard"], original["bootstrapGuard"])
+
+            self.run.reset_mock(side_effect=True)
+            flow.finish_management_bootstrap(complete, [])
+            self.run.assert_called_once()
+            self.assertIn("verify-management", self.run.call_args.args)
+            self.assertEqual(d.read_record(flow.receipt), complete)
 
     def test_existing_bootstrap_prepares_and_persists_scope(self):
         self.mock.mode, self.mock.receipt = "existing", self.path / "management.json"
