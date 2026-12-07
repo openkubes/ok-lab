@@ -169,6 +169,8 @@ def trusted_ancestors(path):
         try:
             info = os.lstat(candidate)
         except FileNotFoundError:
+            if ".." in pending:
+                raise Stop(f"{path} leaves its verified directory through '..' below a missing component")
             return   # the rest is created by the operator inside the verified directory
         if stat.S_ISLNK(info.st_mode):
             hops += 1
@@ -3602,6 +3604,8 @@ def main():
         selected_config = Path(os.environ["OKC_DAY0_CONFIG"])
         owner_only_dir(home)                 # before any workspace content is read
         trusted_ancestors(selected_config)
+        if not owner_controlled(selected_config, stat.S_ISREG, mask=0o022):   # the leaf, without following it
+            raise Stop("DAY0_CONFIG must be a regular file, not a symlink, that only its owner can change")
         standalone = management_only(doc(selected_config, "deployment"))
         if standalone:
             if operation not in ("bootstrap", "check-bootstrap-guard-scope"):

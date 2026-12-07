@@ -205,7 +205,9 @@ POSIX, NFSv4 or rich ACLs). `day0.yaml` must not be writable by others.
 Workspace paths are resolved component by component. Every directory
 passed must be owned by root or the operator, must not be writable by
 other users unless it is sticky like `/tmp`, and must carry no granting
-ACL. Every symlink passed must be owned by root or the operator. An alias
+ACL. Every symlink passed must be owned by root or the operator. A `..`
+below a component that does not exist yet is refused. `DAY0_CONFIG` itself
+must be a regular file, not a symlink, that only its owner can change. An alias
 through a directory that another user controls is refused. Everything is
 checked before any content is read or any directory is created. A
 `kind: workload` configuration without these pins is refused instead of

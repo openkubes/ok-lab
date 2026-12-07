@@ -3096,7 +3096,8 @@ class WorkspaceKinds(unittest.TestCase):
                 return result
             return listxattr
 
-        for without_listxattr in (False, True):   # the macOS os module has no listxattr
+        present = hasattr(d.os, "listxattr")       # absent on macOS
+        for without_listxattr in (False, True):   # also simulate the macOS os module on Linux
             with patch.dict(vars(d.os)):
                 if without_listxattr:
                     vars(d.os).pop("listxattr", None)
@@ -3112,7 +3113,8 @@ class WorkspaceKinds(unittest.TestCase):
                         patch.object(d.os, "listxattr", listing(d.errno.EACCES), create=True), \
                         self.assertRaisesRegex(d.Stop, "cannot read the access control list"):
                     d.acl_grants(self.path)
-                self.assertEqual(hasattr(d.os, "listxattr"), not without_listxattr)
+                self.assertEqual(hasattr(d.os, "listxattr"), present and not without_listxattr)
+        self.assertEqual(hasattr(d.os, "listxattr"), present)
         with patch.object(d.sys, "platform", "freebsd14"), self.assertRaisesRegex(d.Stop, "only Linux and macOS"):
             d.acl_grants(self.path)
 
@@ -3286,6 +3288,89 @@ class WorkspaceKinds(unittest.TestCase):
 
         with patch.object(d.os, "lstat", foreign), self.assertRaisesRegex(d.Stop, "lets other users retarget"):
             d.trusted_ancestors(sticky / "theirs" / "ws")
+
+    def test_missing_tail_cannot_leave_its_verified_directory(self):
+        real = self.path / "real"
+        real.mkdir(mode=0o700)
+        shared = self.path / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)                       # writable by others and not sticky
+        (shared / "link").symlink_to(real, target_is_directory=True)
+        escapes = {"into a writable directory": real / "missing/../../shared/link/ws",
+                   "within the verified directory": real / "missing/../ws"}
+        for label, path in escapes.items():
+            with self.subTest(init=label):
+                refused = self.init(path)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("leaves its verified directory through '..' below a missing component", refused.stderr)
+                with self.assertRaisesRegex(d.Stop, "below a missing component"):
+                    d.private_dir(path)
+                self.assertEqual(list(real.iterdir()), [], "nothing may be created before the rejection")
+                self.assertEqual(sorted(entry.name for entry in shared.iterdir()), ["link"])
+        nested = real / "one/two/three"
+        d.private_dir(nested)                      # ordinary nested creation below a verified directory
+        self.assertTrue(nested.is_dir())
+        accepted = self.init(real / "fresh" / "mgmt")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+
+    def test_day0_config_leaf_is_validated_before_it_is_read(self):
+        self.assertEqual(self.init(self.mgmt).returncode, 0)
+        env, calls = self.fake_tools()
+        config = self.mgmt / "day0.yaml"
+        original = config.read_bytes()
+        shared = self.path / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)
+        safe = self.path / "safe"
+        safe.mkdir(mode=0o700)
+
+        def link_into(directory):
+            def change():
+                target = directory / "day0.yaml"
+                target.write_bytes(original)
+                target.chmod(0o600)
+                config.unlink()
+                config.symlink_to(target)
+            return change
+
+        def group_writable():
+            config.chmod(0o664)
+
+        reason = "DAY0_CONFIG must be a regular file, not a symlink, that only its owner can change"
+        for label, change in (("symlink into a writable directory", link_into(shared)),
+                              ("symlink into a private directory", link_into(safe)),
+                              ("group-writable file", group_writable)):
+            with self.subTest(leaf=label):
+                if config.is_symlink():
+                    config.unlink()
+                config.write_bytes(original)
+                config.chmod(0o600)
+                change()
+                for target in ("bootstrap", "explicit-config"):
+                    if target == "explicit-config":
+                        # The explicit DAY0_CONFIG entry point of the reviewed checkout.
+                        result = ORIGINAL_SUBPROCESS(
+                            ["make", "bootstrap", f"PYTHON={sys.executable}", f"DAY0_CONFIG={config}"],
+                            cwd=ROOT, env={**env, "OK_LAB_HOME": str(self.mgmt)}, text=True, capture_output=True)
+                    else:
+                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                                                     cwd=self.mgmt, env=env, text=True, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0, target)
+                    self.assertIn(reason, result.stderr, target)
+                self.assertFalse(calls.exists(), "no tool may run")
+                read = Mock(side_effect=AssertionError("DAY0_CONFIG was read before its leaf was validated"))
+                with patch.dict(os.environ, {"OK_LAB_HOME": str(self.mgmt), "PATH": os.environ["PATH"]}, clear=True), \
+                        patch.object(sys, "argv", ["day0.py", "bootstrap"]), patch.object(d, "doc", read), \
+                        redirect_stderr(StringIO()) as output, redirect_stdout(StringIO()):
+                    self.assertNotEqual(d.main(), 0)
+                read.assert_not_called()
+                self.assertIn(reason, output.getvalue())
+        config.unlink()
+        config.write_bytes(original)
+        config.chmod(0o644)                        # readable by others, changeable only by the owner
+        result = ORIGINAL_SUBPROCESS(["make", "bootstrap", f"PYTHON={sys.executable}"],
+                                     cwd=self.mgmt, env=env, text=True, capture_output=True)
+        self.assertNotIn(reason, result.stderr)
 
     def test_day0_entry_point_has_no_default_workspace(self):
         legacy_home = self.path / ".ok-scaleway-lab"
