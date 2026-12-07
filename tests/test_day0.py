@@ -1333,9 +1333,10 @@ class Day0(unittest.TestCase):
         flow.guard_ready = Mock(return_value={"data": {"registry.json": '{"registrations":[]}'}})
         inputs = {"managementOnly": True, "guardBundleSHA256": "b" * 64}
         env = {"OKC_DAY0_GUARD_BUNDLE_SHA256": "b" * 64, "OKC_DAY0_DIRECT_PLAN": d.plan_digest(inputs)}
+        approved = ("b" * 64, d.plan_digest(inputs))   # passed explicitly, not read from the environment
         with patch.object(d, "bootstrap_inputs", return_value=inputs), patch.dict(os.environ, env):
             with self.assertRaisesRegex(d.Stop, "interrupted"):
-                flow.finish_management_bootstrap(None, [])
+                flow.finish_management_bootstrap(None, [], *approved)
             original = d.read_record(flow.receipt)
             self.assertIs(original["ready"], False)
             self.assertNotIn("namespaceUID", original["scope"])
@@ -1343,7 +1344,7 @@ class Day0(unittest.TestCase):
 
             flow.identity.return_value = "replacement"
             with self.assertRaisesRegex(d.Stop, "approval or identity changed"):
-                flow.finish_management_bootstrap(original, [])
+                flow.finish_management_bootstrap(original, [], *approved)
             self.run.assert_not_called()
             self.assertEqual(d.read_record(flow.receipt), original)
 
@@ -1352,22 +1353,37 @@ class Day0(unittest.TestCase):
             # Simulate the original Guard attempt stopping after the system namespace was applied.
             observed[guard_namespace] = {"metadata": {"uid": "original-guard-ns"}, "status": {"phase": "Active"}}
             with self.assertRaisesRegex(d.Stop, "partially installed"):
-                flow.finish_management_bootstrap(None, [])
+                flow.finish_management_bootstrap(None, [], *approved)
             for resource in ("deployment/no-replacement-guard",
                              "validatingwebhookconfiguration/okx-no-replacement-guard"):
                 with self.subTest(resource=resource):
+                    # An existing Guard object is never adopted locally: only the host's CREATE checkpoint decides.
                     observed[resource] = {"metadata": {"uid": "potentially-committed"}}
-                    with self.assertRaisesRegex(d.Stop, "already exists"):
-                        flow.finish_management_bootstrap(original, [])
+                    self.run.side_effect = d.Stop("standalone Guard does not match its CREATE checkpoint")
+                    with self.assertRaisesRegex(d.Stop, "does not match its CREATE checkpoint"):
+                        flow.finish_management_bootstrap(original, [], *approved)
+                    self.run.assert_called_once_with("fake-remote", "bootstrap-discover",
+                                                     "--api-audit", flow.api_audit_sha256, capture=True)
+                    self.run.reset_mock()
+                    self.run.side_effect = None
                     del observed[resource]
+            namespace = observed.pop(guard_namespace)
+            observed["validatingwebhookconfiguration/okx-no-replacement-guard"] = {"metadata": {"uid": "orphan"}}
+            with self.assertRaisesRegex(d.Stop, "webhook exists without its namespace"):
+                flow.finish_management_bootstrap(original, [], *approved)
+            del observed["validatingwebhookconfiguration/okx-no-replacement-guard"]
+            observed[guard_namespace] = namespace
+            for missing in ((None, approved[1]), (approved[0], None)):
+                with self.subTest(missing=missing), self.assertRaisesRegex(d.Stop, "approved Guard bundle and plan"):
+                    flow.finish_management_bootstrap(original, [], *missing)
             observed[guard_namespace]["status"]["phase"] = "Terminating"
             with self.assertRaisesRegex(d.Stop, "namespace is not Active"):
-                flow.finish_management_bootstrap(original, [])
+                flow.finish_management_bootstrap(original, [], *approved)
             self.run.assert_not_called()
             observed[guard_namespace]["status"]["phase"] = "Active"
             self.run.return_value = "fresh"
             with self.assertRaisesRegex(d.Stop, "could not be verified against the host checkpoint"):
-                flow.finish_management_bootstrap(original, [])
+                flow.finish_management_bootstrap(original, [], *approved)
             self.run.assert_called_once_with("fake-remote", "bootstrap-discover",
                                              "--api-audit", flow.api_audit_sha256, capture=True)
             self.run.reset_mock()
@@ -1377,7 +1393,7 @@ class Day0(unittest.TestCase):
                 "data": {"registry.json": '{"registrations":[{"clusterName":"foreign"}]}'},
             }]}
             with self.assertRaisesRegex(d.Stop, "nonempty registry"):
-                flow.finish_management_bootstrap(original, [])
+                flow.finish_management_bootstrap(original, [], *approved)
             del observed["configmaps"]
             self.run.assert_called_once_with("fake-remote", "bootstrap-discover",
                                              "--api-audit", flow.api_audit_sha256, capture=True)
@@ -1391,7 +1407,7 @@ class Day0(unittest.TestCase):
                 return None
 
             self.run.side_effect = submit
-            flow.finish_management_bootstrap(original, [])
+            flow.finish_management_bootstrap(original, [], *approved)
             hardened, guard = [c for c in self.run.call_args_list if not c.kwargs.get("capture")]
             self.assertIn("harden-management", hardened.args)
             for option in ("--namespace", "--hosts", "--cluster"):
@@ -1403,7 +1419,7 @@ class Day0(unittest.TestCase):
             self.assertEqual(complete["bootstrapGuard"], original["bootstrapGuard"])
 
             self.run.reset_mock(side_effect=True)
-            flow.finish_management_bootstrap(complete, [])
+            flow.finish_management_bootstrap(complete, [], *approved)
             self.run.assert_called_once()
             self.assertIn("verify-management", self.run.call_args.args)
             self.assertEqual(d.read_record(flow.receipt), complete)

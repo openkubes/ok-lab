@@ -214,6 +214,44 @@ guard_available() {
   k -n "$NS" rollout status deployment/no-replacement-guard --timeout=20s > /dev/null || stop "the guard Deployment is not available"
   webhooks_ready || stop "the guard webhooks are not all present with failurePolicy Fail and an injected CA"
 }
+state_value() { sed -n "s/^$1=//p" "$WORK/bootstrap.state" | tail -1; }
+checkpoint() {   # checkpoint KEY VALUE: durably recorded before anything depends on it
+  python3 - "$WORK/bootstrap.state" "$1" "$2" <<'CHECKPOINT'
+import os, sys
+with os.fdopen(os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW), "a") as state:
+    state.write(f"{sys.argv[2]}={sys.argv[3]}\n")
+    state.flush()
+    os.fsync(state.fileno())
+CHECKPOINT
+}
+checkpointed() {   # checkpointed KEY GET-ARGS...: the object is absent and unrecorded, or carries exactly its recorded UID
+  local key=$1 live; shift
+  live=$(k "$@" --ignore-not-found -o 'jsonpath={.metadata.uid}') || stop "cannot read the standalone Guard $*"
+  [ "$live" = "$(state_value "$key")" ] ||
+    stop "standalone Guard ${*: -1} does not match its CREATE checkpoint; preserve the checkpoint and reconcile"
+}
+create_checkpointed() {   # create_checkpointed STEP KIND NAME KEY: CREATE the object once and record the UID it returns
+  local step=$1 kind=$2 name=$3 key=$4 uid rest=$WORK/$1.rest.yaml one=$WORK/$1.object.yaml
+  if [ -n "$(state_value "$key")" ]; then apply "$step"; return; fi   # the live UID was verified against the checkpoint
+  python3 - "$BUNDLE/manifest/$step.yaml" "$kind" "$name" "$rest" "$one" <<'SPLIT' ||
+import re, sys
+# The same object reading as lib/inplace_bundle.py documents(): kind and name from the object's own metadata.
+def identity(doc):
+    meta = re.search(r"(?ms)^metadata:\n(.*?)(?=^\S|\Z)", doc)
+    return (re.findall(r"(?m)^kind: (\S+)\s*$", doc), re.findall(r"(?m)^  name: (\S+)\s*$", meta.group(1)) if meta else [])
+docs = [d.strip("\n") + "\n" for d in re.split(r"(?m)^---\s*$", open(sys.argv[1]).read()) if d.strip()]
+[match] = [d for d in docs if identity(d) == ([sys.argv[2]], [sys.argv[3]])]
+open(sys.argv[4], "w").write("---\n".join(d for d in docs if d is not match))
+open(sys.argv[5], "w").write(match)
+SPLIT
+    stop "the verified $step manifest does not hold exactly one $kind $name"
+  if [ -s "$rest" ]; then k apply --server-side --field-manager=ok-lab-inplace -f "$rest"; fi
+  # Only a successful CREATE response establishes the UID; a lost response leaves an unverified object.
+  uid=$(k create -f "$one" -o 'jsonpath={.metadata.uid}') ||
+    stop "cannot create the standalone Guard $kind; reconcile any existing object"
+  [[ "$uid" =~ ^[a-f0-9-]{36}$ ]] || stop "standalone Guard $kind CREATE did not return a UID"
+  checkpoint "$key" "$uid"
+}
 done_step() { echo "STEP=$1|lab=$2|utc=$(date -u +%Y%m%dT%H%M%SZ)|guard_lock=$INPLACE_GUARD_LOCK_SHA256|extension_lock=$INPLACE_EXTENSION_LOCK_SHA256" >> "$STATE"; chmod 600 "$STATE"; log "step $1 done"; }
 
 step_guard() {
@@ -227,11 +265,13 @@ step_guard() {
   if [ "$#" = 1 ]; then apply 10-namespace; fi  # standalone already verified its namespace
   for s in 20-identities 30-policies; do apply "$s"; done   # identities before the policies that need them
   preload "$GUARD_LOCK"
-  apply 40-guard
+  if [ "$#" = 1 ]; then apply 40-guard
+  else create_checkpointed 40-guard Deployment no-replacement-guard DAY0_GUARD_DEPLOYMENT_UID; fi
   k -n "$NS" rollout status deployment/no-replacement-guard --timeout=180s
   k -n "$NS" wait --for=condition=Ready certificate/no-replacement-guard-serving-cert --timeout=120s
   runtime_ok no-replacement-guard "$GUARD_LOCK"
-  apply 50-webhooks
+  if [ "$#" = 1 ]; then apply 50-webhooks
+  else create_checkpointed 50-webhooks ValidatingWebhookConfiguration okx-no-replacement-guard DAY0_GUARD_WEBHOOK_UID; fi
   webhooks_ready || stop "the guard webhooks are not all present with failurePolicy Fail and an injected CA"
   log "guard: $WEBHOOKS webhooks with failurePolicy Fail and the injected CA; no namespace is protected by this step"
 }
@@ -388,14 +428,10 @@ assert json.loads(text.strip("'")) == {"registrations": []}
 REGISTRY
         bootstrap_guard_scope "$lab" "${@:5}"
         if [ $# = 5 ]; then
-          local existing guard_uid bootstrap_state=$WORK/bootstrap.state
-          existing=$(k -n "$NS" get deployment no-replacement-guard --ignore-not-found -o name) ||
-            stop "cannot read standalone Guard Deployment"
-          [ -z "$existing" ] || stop "standalone Guard Deployment already exists; reconcile the checkpoint"
-          existing=$(k get validatingwebhookconfiguration okx-no-replacement-guard --ignore-not-found -o name) ||
-            stop "cannot read standalone Guard webhook"
-          [ -z "$existing" ] || stop "standalone Guard webhook already exists; reconcile the checkpoint"
-          guard_uid=$(sed -n 's/^DAY0_GUARD_NAMESPACE_UID=//p' "$bootstrap_state")
+          local existing guard_uid
+          checkpointed DAY0_GUARD_DEPLOYMENT_UID -n "$NS" get deployment no-replacement-guard
+          checkpointed DAY0_GUARD_WEBHOOK_UID get validatingwebhookconfiguration okx-no-replacement-guard
+          guard_uid=$(state_value DAY0_GUARD_NAMESPACE_UID)
           if [ -z "$guard_uid" ]; then
             existing=$(k get namespace "$NS" --ignore-not-found -o name) ||
               stop "cannot read standalone Guard namespace"
@@ -406,17 +442,13 @@ REGISTRY
             guard_uid=$(k create -f "$BUNDLE/manifest/10-namespace.yaml" -o 'jsonpath={.metadata.uid}') ||
               stop "cannot create the standalone Guard namespace; reconcile any existing namespace"
             [[ "$guard_uid" =~ ^[a-f0-9-]{36}$ ]] || stop "standalone Guard namespace CREATE did not return a UID"
-            python3 - "$bootstrap_state" "$guard_uid" <<'CHECKPOINT'
-import os, sys
-with os.fdopen(os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW), "a") as state:
-    state.write(f"DAY0_GUARD_NAMESPACE_UID={sys.argv[2]}\n")
-    state.flush()
-    os.fsync(state.fileno())
-CHECKPOINT
+            checkpoint DAY0_GUARD_NAMESPACE_UID "$guard_uid"
           fi
           bootstrap_guard_scope "$lab" "$5" "$guard_uid"
           step_guard "$lab" "$guard_uid"
           bootstrap_guard_scope "$lab" "$5" "$guard_uid"
+          checkpointed DAY0_GUARD_DEPLOYMENT_UID -n "$NS" get deployment no-replacement-guard
+          checkpointed DAY0_GUARD_WEBHOOK_UID get validatingwebhookconfiguration okx-no-replacement-guard
         else
           step_guard "$lab"
           bootstrap_guard_scope "$lab" "${@:5}"

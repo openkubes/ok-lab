@@ -371,6 +371,19 @@ print(system["uid"])
 ' "$standalone" "$guard_uid") || stop "Day-0 cannot establish management identity and isolation"
   uid=$identity
   [[ "$uid" =~ ^[a-f0-9-]{36}$ && "$ca" =~ ^[a-f0-9]{64}$ ]] || stop "invalid Day-0 management identity"
+  if [ "$standalone" = management-only ]; then
+    # A Guard object is either absent and unrecorded, or carries exactly the UID its CREATE returned.
+    local key live
+    for key in "DAY0_GUARD_DEPLOYMENT_UID -n okx-inplace-system get deployment no-replacement-guard" \
+               "DAY0_GUARD_WEBHOOK_UID get validatingwebhookconfiguration okx-no-replacement-guard"; do
+      read -r -a key <<< "$key"
+      live=$("$BIN_DIR/kubectl" --kubeconfig "$KUBECONFIG_FILE" --context "$context" --request-timeout=15s \
+          "${key[@]:1}" --ignore-not-found -o 'jsonpath={.metadata.uid}') ||
+        stop "Day-0 cannot read the standalone Guard ${key[*]: -1}"
+      [ "$live" = "$(state_get "${key[0]}")" ] ||
+        stop "standalone Guard ${key[*]: -1} does not match its CREATE checkpoint; preserve the checkpoint and reconcile"
+    done
+  fi
   echo "resume:$uid:$ca"
 }
 

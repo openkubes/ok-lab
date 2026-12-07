@@ -65,7 +65,8 @@ case "$*" in
     echo "$v" > "$st/kcp_surge"; echo $((rv + 1)) > "$st/kcp_rv" ;;
   *"apply --server-side"*) f=${all##*/}; [ ! -e "$st/apply_fail.${f%.yaml}" ] || { echo "apply failed" >&2; exit 1; }; touch "$st/applied.${f%.yaml}" ;;
   *"rollout status"*) d=$(dep "$*")
-    case "$d" in guard) [ -e "$st/applied.40-guard" ] && [ ! -e "$st/guard_down" ] || exit 1 ;;
+    case "$d" in guard) [ -e "$st/applied.40-guard" ] && [ ! -e "$st/guard_down" ] || exit 1
+                        if [ -e "$st/replace_during_wait" ]; then echo 99999999-0000-4000-8000-00000000000c > "$st/uid.40-guard"; fi ;;
                  extension) [ -e "$st/applied.60-extension" ] && [ ! -e "$st/extension_down" ] || exit 1 ;;
                  *) [ ! -e "$st/rollout_fail.$d" ] || exit 1 ;; esac ;;
   *"wait --for=condition=Ready certificate/"*) [ ! -e "$st/cert_fail" ] || exit 1 ;;
@@ -77,6 +78,20 @@ case "$*" in
   *"get validatingwebhookconfiguration"*".failurePolicy"*) [ -e "$st/applied.50-webhooks" ] || exit 1; cat "$st/policies" ;;
   *"get validatingwebhookconfiguration okx-no-replacement-guard --ignore-not-found -o name"*)
     [ ! -e "$st/applied.50-webhooks" ] || echo validatingwebhookconfiguration/okx-no-replacement-guard ;;
+  *"create -f "*"/40-guard.object.yaml -o jsonpath={.metadata.uid}"*)
+    [ ! -e "$st/applied.40-guard" ] || { echo "AlreadyExists" >&2; exit 1; }
+    echo 99999999-0000-4000-8000-000000000005 > "$st/uid.40-guard"; touch "$st/applied.40-guard"
+    [ ! -e "$st/lost-create.40-guard" ] || exit 1
+    cat "$st/uid.40-guard" ;;
+  *"create -f "*"/50-webhooks.object.yaml -o jsonpath={.metadata.uid}"*)
+    [ ! -e "$st/applied.50-webhooks" ] || { echo "AlreadyExists" >&2; exit 1; }
+    echo 99999999-0000-4000-8000-000000000006 > "$st/uid.50-webhooks"; touch "$st/applied.50-webhooks"
+    [ ! -e "$st/lost-create.50-webhooks" ] || exit 1
+    cat "$st/uid.50-webhooks" ;;
+  *"get deployment no-replacement-guard --ignore-not-found -o jsonpath={.metadata.uid}"*)
+    [ ! -e "$st/applied.40-guard" ] || cat "$st/uid.40-guard" 2>/dev/null || echo 99999999-0000-4000-8000-0000000000ff ;;
+  *"get validatingwebhookconfiguration okx-no-replacement-guard --ignore-not-found -o jsonpath={.metadata.uid}"*)
+    [ ! -e "$st/applied.50-webhooks" ] || cat "$st/uid.50-webhooks" 2>/dev/null || echo 99999999-0000-4000-8000-0000000000fe ;;
   *"get deployment no-replacement-guard --ignore-not-found -o name"*)
     [ ! -e "$st/applied.40-guard" ] || echo deployment/no-replacement-guard ;;
   *"get validatingwebhookconfiguration"*"caBundle"*) [ -e "$st/no_ca" ] || for _ in 1 2 3 4 5 6; do echo Q0E=; done ;;
@@ -236,14 +251,27 @@ refused "bootstrap guard refuses namespace replacement" "identity changed" apply
 
 standalone_bootstrap_fixture() {
   bootstrap_fixture
+  { printf 'apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: no-replacement-guard\n  namespace: okx-inplace-system\n---\n'
+    printf 'apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: no-replacement-guard\n  namespace: okx-inplace-system\nspec:\n'
+    printf '        image: %s\n' "$GIMG"
+    printf -- '---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: okx-no-replacement-registry-abc\n  namespace: okx-inplace-system\ndata:\n'
+    printf "  registry.json: '%s'\n" '{"registrations":[]}'; } > "$W/inplace-bundle/manifest/40-guard.yaml"
+  { printf 'apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingWebhookConfiguration\nmetadata:\n  name: okx-no-replacement-guard\nwebhooks:\n'
+    for _ in 1 2 3 4 5 6; do echo "- name: hook"; echo "  failurePolicy: Fail"; done; } > "$W/inplace-bundle/manifest/50-webhooks.yaml"
+  (cd "$W/inplace-bundle" && shasum -a 256 manifest/*.yaml > SHA256SUMS)
   printf '{"metadata":{"name":"kube-system","uid":"%s"}}\n' "$UID0" > "$S/bootstrap-management"
   sed 's/^LAB=.*/LAB=okx-inplace-system/' "$W/inplace-bundle/PROVENANCE.txt" > "$T/prov"
   mv "$T/prov" "$W/inplace-bundle/PROVENANCE.txt"
 }
 standalone_bootstrap_fixture
 if run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
-   [ "$(applied)" = "10-namespace 20-identities 30-policies 40-guard 50-webhooks " ] &&
+   [ "$(applied)" = "10-namespace 20-identities 30-policies 40-guard 40-guard.rest 50-webhooks " ] &&
    grep -qx 'DAY0_GUARD_NAMESPACE_UID=99999999-0000-4000-8000-000000000004' "$W/bootstrap.state" &&
+   grep -qx 'DAY0_GUARD_DEPLOYMENT_UID=99999999-0000-4000-8000-000000000005' "$W/bootstrap.state" &&
+   grep -qx 'DAY0_GUARD_WEBHOOK_UID=99999999-0000-4000-8000-000000000006' "$W/bootstrap.state" &&
+   [ "$(grep -c 'create -f .*40-guard.object.yaml' "$T/log")" = 1 ] &&
+   [ "$(grep -c 'create -f .*50-webhooks.object.yaml' "$T/log")" = 1 ] &&
+   ! grep -q 'apply --server-side .*manifest/40-guard.yaml' "$T/log" &&
    ! grep -Eq 'get namespaces kube-system ha1|label namespace' "$T/log"; then
   ok "standalone bootstrap Guard checkpoints the created system namespace UID and leaves protection unarmed"
 else ko "standalone bootstrap Guard"; cat "$T/out"; fi
@@ -253,7 +281,7 @@ if ! run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
    [ "$(applied)" = "10-namespace " ]; then
   rm "$S/apply_fail.20-identities"
   if run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
-     [ "$(applied)" = "10-namespace 20-identities 30-policies 40-guard 50-webhooks " ] && [ ! -e "$S/label" ] &&
+     [ "$(applied)" = "10-namespace 20-identities 30-policies 40-guard 40-guard.rest 50-webhooks " ] && [ ! -e "$S/label" ] &&
      [ "$(grep -c 'create -f .*10-namespace.yaml' "$T/log")" = 1 ]; then
     ok "standalone Guard resumes the checkpointed namespace without creating it again"
   else ko "standalone Guard resume"; cat "$T/out"; fi
@@ -279,10 +307,62 @@ for existing_guard in 40-guard 50-webhooks; do
   standalone_bootstrap_fixture
   touch "$S/applied.$existing_guard"
   if ! run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
-     grep -q 'standalone Guard .* already exists' "$T/out" && ! grep -q 'apply --server-side' "$T/log"; then
-    ok "standalone Guard refuses ambiguous $existing_guard without an apply"
+     grep -q 'does not match its CREATE checkpoint' "$T/out" && [ "$(writes)" = 0 ]; then
+    ok "standalone Guard refuses ambiguous $existing_guard without its CREATE checkpoint and without a write"
   else ko "standalone Guard ambiguous $existing_guard"; cat "$T/out"; fi
 done
+# WP-2: the Guard Deployment and webhook resume only with the UID that their CREATE returned.
+for interruption in "guard_down 40-guard" "cert_fail 40-guard" "no_ca 50-webhooks"; do
+  read -r fault object <<< "$interruption"
+  standalone_bootstrap_fixture
+  touch "$S/$fault"
+  if run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" || [ ! -e "$S/applied.$object" ]; then
+    ko "standalone Guard interruption by $fault did not stop after the $object CREATE"; cat "$T/out"; continue
+  fi
+  rm "$S/$fault"; : > "$T/log"
+  if run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
+     ! grep -qE 'create -f .*(10-namespace|40-guard\.object)' "$T/log" &&
+     grep -q 'apply --server-side .*manifest/40-guard.yaml' "$T/log" &&
+     [ "$(grep -c 'DAY0_GUARD_DEPLOYMENT_UID=' "$W/bootstrap.state")" = 1 ] &&
+     [ "$(grep -c 'DAY0_GUARD_WEBHOOK_UID=' "$W/bootstrap.state")" = 1 ] && [ ! -e "$S/label" ]; then
+    ok "standalone Guard resumes after $fault with its checkpointed objects, without a second CREATE"
+  else ko "standalone Guard resume after $fault"; cat "$T/out"; fi
+done
+for object in 40-guard 50-webhooks; do
+  for drift in lost-create replaced deleted; do
+    standalone_bootstrap_fixture
+    case "$drift" in
+      lost-create) touch "$S/lost-create.$object" ;;
+      *) if [ "$object" = 40-guard ]; then touch "$S/guard_down"; else touch "$S/no_ca"; fi ;;
+    esac
+    if run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0"; then
+      ko "standalone Guard did not stop when setting up $drift of $object"; continue
+    fi
+    rm -f "$S/guard_down" "$S/no_ca" "$S/lost-create.$object"
+    case "$drift" in
+      replaced) echo 99999999-0000-4000-8000-000000000009 > "$S/uid.$object" ;;
+      deleted) rm "$S/applied.$object" ;;
+    esac
+    : > "$T/log"
+    refused "standalone Guard refuses $drift $object before a mutation" "does not match its CREATE checkpoint" \
+      apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0"
+  done
+done
+standalone_bootstrap_fixture
+touch "$S/replace_during_wait"
+if ! run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
+   grep -q 'does not match its CREATE checkpoint' "$T/out" && ! grep -q '^STEP=bootstrap-guard' "$W/bootstrap.state" 2>/dev/null &&
+   ! grep -q 'STEP=bootstrap-guard' "$W/inplace.state" 2>/dev/null; then
+  ok "standalone Guard does not complete when its Deployment is replaced during the install"
+else ko "standalone Guard completed over a replaced Deployment"; cat "$T/out"; fi
+standalone_bootstrap_fixture
+edit 's/^  name: no-replacement-guard$/  name: some-other-guard/' "$W/inplace-bundle/manifest/40-guard.yaml"
+(cd "$W/inplace-bundle" && shasum -a 256 manifest/*.yaml > SHA256SUMS)
+if ! run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
+   grep -q 'does not hold exactly one Deployment no-replacement-guard' "$T/out" &&
+   ! grep -q 'create -f .*40-guard.object' "$T/log"; then
+  ok "standalone Guard stops when the verified manifest lacks the Deployment it must create"
+else ko "standalone Guard manifest without the Deployment"; cat "$T/out"; fi
 standalone_bootstrap_fixture
 refused "standalone bootstrap Guard refuses management replacement" "identity changed" \
   apply "$T/tools.env" okx-inplace-system bootstrap-guard 00000000-0000-4000-8000-000000000000
