@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Day-zero entry points over the existing management, enrollment and topology helpers."""
 import base64
+import ctypes
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from io import StringIO
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -97,10 +99,113 @@ def confirm(plan):
         raise Stop("authorization declined")
 
 
-def private_dir(path):
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if path.is_symlink() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
+DARWIN_ACL_TYPE_EXTENDED, DARWIN_ACL_FIRST_ENTRY, DARWIN_ACL_NEXT_ENTRY, DARWIN_ACL_EXTENDED_DENY = 0x100, 0, -1, 2
+
+
+def acl_grants(path):
+    """True if an extended ACL on the path itself may grant access beyond its mode bits (native interfaces)."""
+    if sys.platform == "darwin":
+        # macOS ACLs are independent of the mode bits; only deny entries are harmless.
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        libc.acl_get_link_np.restype = ctypes.c_void_p
+        libc.acl_get_link_np.argtypes = (ctypes.c_char_p, ctypes.c_int)
+        libc.acl_get_entry.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+        libc.acl_get_tag_type.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))
+        libc.acl_free.argtypes = (ctypes.c_void_p,)
+        acl = libc.acl_get_link_np(os.fsencode(path), DARWIN_ACL_TYPE_EXTENDED)
+        if not acl:
+            if ctypes.get_errno() == errno.ENOENT:
+                return False
+            raise Stop(f"cannot read the access control list of {path}")
+        try:
+            entry, tag, which = ctypes.c_void_p(), ctypes.c_int(), DARWIN_ACL_FIRST_ENTRY
+            while libc.acl_get_entry(acl, which, ctypes.byref(entry)) == 0:
+                if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0 or tag.value != DARWIN_ACL_EXTENDED_DENY:
+                    return True
+                which = DARWIN_ACL_NEXT_ENTRY
+            return False
+        finally:
+            libc.acl_free(acl)
+    if sys.platform.startswith("linux"):
+        try:
+            names = os.listxattr(path, follow_symlinks=False)
+        except OSError as error:
+            if error.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                return False   # no extended attributes, hence no ACLs, on this filesystem
+            raise Stop(f"cannot read the access control list of {path}") from error
+        return any(name.startswith(("system.posix_acl_", "system.nfs4", "system.richacl")) for name in names)
+    raise Stop("filesystem trust checks support only Linux and macOS")
+
+
+def owner_controlled(path, kind, mask=0o077):
+    """Read-only: the path is of the given lstat kind, owned by this user, without mask bits or ACL grants."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return (kind(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & mask
+            and not acl_grants(path))
+
+
+def trusted_ancestors(path):
+    """No other user can replace the path or retarget it: resolve it component by component, as the
+    kernel does, and require every directory and symlink passed on the way to be root- or user-owned
+    and without ACL grants, and every directory not to be writable by others unless sticky."""
+    pending, current, hops = list(Path(path).absolute().parts[1:]), Path("/"), 0
+    while True:
+        info = os.lstat(current)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid())
+                or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX) or acl_grants(current)):
+            raise Stop(f"{current} lets other users replace {path}")
+        while pending and pending[0] in ("", "."):
+            pending.pop(0)
+        if len(pending) <= 1:
+            return   # the caller checks the final component itself without following it
+        part = pending.pop(0)
+        if part == "..":
+            current = current.parent
+            continue
+        candidate = current / part
+        try:
+            info = os.lstat(candidate)
+        except FileNotFoundError:
+            if ".." in pending:
+                raise Stop(f"{path} leaves its verified directory through '..' below a missing component")
+            return   # the rest is created by the operator inside the verified directory
+        if stat.S_ISLNK(info.st_mode):
+            hops += 1
+            if hops > 40 or info.st_uid not in (0, os.getuid()) or acl_grants(candidate):
+                raise Stop(f"{candidate} lets other users retarget {path}")
+            target = Path(os.readlink(candidate))
+            if target.is_absolute():
+                current, pending = Path("/"), list(target.parts[1:]) + pending
+            else:
+                pending = list(target.parts) + pending
+            continue
+        current = candidate
+
+
+def owner_only_dir(path):
+    """Read-only check: a real directory owned by this user, with no group, other or ACL access,
+    below ancestors that no other user can change."""
+    if not owner_controlled(path, stat.S_ISDIR):
         raise Stop(f"{path} must be an owner-only directory")
+    trusted_ancestors(path)
+
+
+def private_dir(path):
+    trusted_ancestors(path)   # before anything is created through the path
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    owner_only_dir(path)
+
+
+def publish_file(path, content):
+    """Publish complete bytes in one operation, without replacing an operator file."""
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent) as output:
+        output.write(content)
+        output.flush()
+        os.fsync(output.fileno())
+        os.link(output.name, path)
 
 
 def init_workspace():
@@ -120,6 +225,9 @@ def init_workspace():
     mode = os.environ.get("OKC_INIT_MODE")
     if mode and mode not in ("fresh", "existing"):
         raise Stop("MANAGEMENT_MODE must be fresh or existing")
+    requested_management = os.environ.get("OKC_INIT_MANAGEMENT")
+    if mode and requested_management:
+        raise Stop("use MANAGEMENT for a workload workspace or MANAGEMENT_MODE for a combined deployment, not both")
     private_dir(home)
 
     config = home / "day0.yaml"
@@ -127,58 +235,89 @@ def init_workspace():
     for path in (config, home / "cluster.yaml", home / "gateway-contract.json", *inventories):
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise Stop(f"cannot initialize over {path.name}")
-    if config.exists():
-        configured = doc(config, "deployment").get("management")
-        existing_mode = configured.get("mode") if isinstance(configured, dict) else None
-        if existing_mode not in ("fresh", "existing") or (mode and mode != existing_mode):
-            raise Stop("MANAGEMENT_MODE differs from the existing day0.yaml")
-        mode = existing_mode
-    mode = mode or "fresh"
+    configured = doc(config, "deployment") if config.exists() else None
     makefile = home / "Makefile"
     if (makefile.exists() or makefile.is_symlink()) and (
             not makefile.is_symlink() or makefile.resolve() != ROOT / "Makefile"):
         raise Stop("workspace Makefile does not link to this reviewed checkout")
     examples = ROOT / "docs/examples"
-    templates = {"day0.yaml": f"day0-{mode}.yaml", "cluster.yaml": "day0-cluster.yaml"}
-    if not any(path.exists() for path in inventories):
-        templates["inventory.yaml"] = "day0-inventory.yaml"
-    if mode == "fresh" and not (config.exists() and direct_management(configured)):
-        gateway = home / "gateway-contract.json"
-        if config.exists():
-            reference = configured.get("gatewayContract")
-            if not isinstance(reference, str) or not reference:
-                raise Stop("existing day0.yaml has no gateway contract reference")
-            selected = home / reference
-            if selected.resolve() != gateway.resolve() and not selected.is_file():
-                raise Stop("supply the custom gateway contract referenced by day0.yaml")
-        if not config.exists() or selected.resolve() == gateway.resolve():
-            templates["gateway-contract.json"] = "day0-gateway-contract.json"
-    for name, source in templates.items():
+    templates = {}
+    if configured is None:
+        kind = "workload" if requested_management else "legacy" if mode else "management"
+    elif management_only(configured):
+        kind = "management"
+    else:
+        kind = "workload" if configured.get("kind") == "workload" else "legacy"
+    if kind == "management":
+        if mode or requested_management:
+            raise Stop("this workspace configures standalone management; omit MANAGEMENT and MANAGEMENT_MODE")
+        if configured is None:
+            templates["day0.yaml"] = (examples / "day0-management.yaml").read_text()
+        message = ("Management workspace prepared. Set management.sshHost and management.api in day0.yaml, "
+                   "pin the host key, then run make bootstrap.")
+    elif kind == "workload":
+        source = requested_management or configured["management"]["workspace"]
+        pins, audit = management_pins(source)
+        if configured is not None:
+            if requested_management and Path(requested_management) != Path(pins["workspace"]):
+                raise Stop("MANAGEMENT differs from the management workspace in day0.yaml")
+            if configured.get("management") != pins:
+                raise Stop("management pins in day0.yaml differ from the management receipt; reconcile first")
+        else:
+            settings = yaml.safe_dump({"apiAudit": audit, "management": pins}, sort_keys=False)
+            templates["day0.yaml"] = (examples / "day0-workload.yaml").read_text() + settings
+        if not any(path.exists() for path in inventories):
+            templates["inventory.yaml"] = (examples / "day0-inventory.yaml").read_text()
+        templates["cluster.yaml"] = (examples / "day0-cluster.yaml").read_text()
+        message = (f"Workload workspace prepared with the pins of management {pins['managementUID']}. "
+                   "Replace the example lab, hostPool, inventory and cluster values.")
+    else:
+        if requested_management:
+            raise Stop("the existing day0.yaml does not use a management workspace")
+        if configured is not None:
+            existing = configured.get("management")
+            existing_mode = existing.get("mode") if isinstance(existing, dict) else None
+            if existing_mode not in ("fresh", "existing") or (mode and mode != existing_mode):
+                raise Stop("MANAGEMENT_MODE differs from the existing day0.yaml")
+            mode = existing_mode
+        mode = mode or "fresh"
+        legacy = {"day0.yaml": f"day0-{mode}.yaml", "cluster.yaml": "day0-cluster.yaml"}
+        if not any(path.exists() for path in inventories):
+            legacy["inventory.yaml"] = "day0-inventory.yaml"
+        if mode == "fresh" and not (configured is not None and direct_management(configured["management"])):
+            gateway = home / "gateway-contract.json"
+            if configured is not None:
+                reference = configured["management"].get("gatewayContract")
+                if not isinstance(reference, str) or not reference:
+                    raise Stop("existing day0.yaml has no gateway contract reference")
+                selected = home / reference
+                if selected.resolve() != gateway.resolve() and not selected.is_file():
+                    raise Stop("supply the custom gateway contract referenced by day0.yaml")
+            if configured is None or selected.resolve() == gateway.resolve():
+                legacy["gateway-contract.json"] = "day0-gateway-contract.json"
+        for name, source in legacy.items():
+            content = (examples / source).read_text()
+            if name == "day0.yaml" and mode == "fresh":
+                content = content.replace("/absolute/private/operator/gateway-contract.json",
+                                          json.dumps(str(home / "gateway-contract.json")))
+            templates[name] = content
+        message = "Workspace prepared. Replace example values and establish SSH trust before bootstrap."
+    for name, content in templates.items():
         path = home / name
-        if path.exists():
-            continue
-        content = (examples / source).read_text()
-        if name == "day0.yaml" and mode == "fresh":
-            content = content.replace("/absolute/private/operator/gateway-contract.json",
-                                      json.dumps(str(home / "gateway-contract.json")))
-        # Publish complete bytes in one operation, without replacing an operator file.
-        with tempfile.NamedTemporaryFile(mode="w", dir=home) as output:
-            output.write(content)
-            output.flush()
-            os.fsync(output.fileno())
-            os.link(output.name, path)
+        if not path.exists():
+            publish_file(path, content)
     if not makefile.is_symlink():
         makefile.symlink_to(ROOT / "Makefile")
     virtualenv = home / ".venv"
     if sys.prefix != sys.base_prefix and not virtualenv.exists() and not virtualenv.is_symlink():
         virtualenv.symlink_to(Path(sys.prefix), target_is_directory=True)
-    print("Workspace prepared. Replace example values and establish SSH trust before bootstrap.")
+    print(message)
 
 
 def read_record(path):
     if not path.exists() and not path.is_symlink():
         return None
-    if path.is_symlink() or not path.is_file() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
+    if not owner_controlled(path, stat.S_ISREG):
         raise Stop(f"{path} must be an owner-only record")
     return decode_record(path.read_text(), path.name)
 
@@ -312,8 +451,68 @@ def direct_management(management):
 
 def management_only(config):
     management = config.get("management")
-    return (not {"lab", "hostPool"} & config.keys()
-            and isinstance(management, dict) and management.get("mode") == "fresh")
+    standalone = isinstance(management, dict) and management.get("mode") == "fresh"
+    kind = config.get("kind")
+    handed_over = isinstance(management, dict) and bool({"workspace", "managementUID"} & management.keys())
+    if kind is None:
+        if handed_over:
+            raise Stop("management workspace pins require kind: workload")
+        # Configurations written before workspace kinds keep their original inference.
+        return standalone and not {"lab", "hostPool"} & config.keys()
+    if kind == "management":
+        if {"lab", "hostPool"} & config.keys() or not standalone:
+            raise Stop("a management workspace configures fresh management only, without lab or hostPool")
+        return True
+    if kind == "workload":
+        if not {"lab", "hostPool"} <= config.keys():
+            raise Stop("a workload workspace requires lab and hostPool")
+        # An explicit workload never falls back to legacy management validation.
+        if (not isinstance(management, dict) or management.get("mode") != "existing"
+                or not {"workspace", "managementUID"} <= management.keys()):
+            raise Stop("a workload workspace requires the management pins from make init MANAGEMENT=...")
+        return False
+    raise Stop("kind must be management or workload")
+
+
+def management_pins(workspace):
+    """Existing-management pins for a workload, taken only from a completed standalone bootstrap receipt."""
+    home = Path(workspace)
+    if not home.is_absolute():
+        raise Stop("MANAGEMENT must be an absolute management workspace path")
+    if not home.is_dir() or Path(os.path.realpath(home)) != home:
+        raise Stop("MANAGEMENT must be the canonical path of an existing directory, without symlinks")
+    owner_only_dir(home)
+    state = home / "mgmt"
+    if state.is_symlink() or not state.is_dir():
+        raise Stop("the management receipt directory must be a real directory inside the management workspace")
+    owner_only_dir(state)
+    makefile = home / "Makefile"
+    if not makefile.is_symlink() or makefile.resolve() != ROOT / "Makefile":
+        raise Stop("the management workspace does not link to this reviewed checkout")
+    path = home / "day0.yaml"
+    if not owner_controlled(path, stat.S_ISREG, mask=0o022):
+        raise Stop("the management workspace needs a day0.yaml that only its owner can change")
+    config = doc(path, "deployment")
+    if not management_only(config) or not direct_management(config["management"]):
+        raise Stop("MANAGEMENT does not name a standalone direct management workspace")
+    receipt = read_record(state / "management.json")
+    scope = (receipt or {}).get("scope")
+    if (not receipt or receipt.get("ready") is not True or not isinstance(scope, dict)
+            or set(scope) != {"managementUID", "caSHA256", "api", "apiAuditSHA256"}
+            or scope["api"] != config["management"]["api"]
+            or scope["apiAuditSHA256"] != api_audit.policy_digest(config)
+            or not re.fullmatch(r"[a-f0-9-]{36}", str(scope["managementUID"]))
+            or not re.fullmatch(r"[a-f0-9]{64}", str(scope["caSHA256"]))):
+        raise Stop("the management workspace has no completed bootstrap receipt for its configuration")
+    kubeconfig = state / "kubeconfig"
+    if not owner_controlled(kubeconfig, stat.S_ISREG):
+        raise Stop("the management kubeconfig must be an owner-only regular file")
+    tools = dict(line.split("=", 1) for line in (MGMT / "tools.env").read_text().splitlines()
+                 if line and not line.startswith("#") and "=" in line)
+    pins = {"mode": "existing", "workspace": str(home), "kubeconfig": str(kubeconfig),
+            "context": f"kind-{tools['KIND_CLUSTER_NAME']}", "api": scope["api"],
+            "caSHA256": scope["caSHA256"], "managementUID": scope["managementUID"]}
+    return pins, scope["apiAuditSHA256"] is not None
 
 
 def bootstrap_inputs(guard_bundle_sha=None):
@@ -393,13 +592,15 @@ class Deployment:
     api_audit_sha256 = None
     direct_management = None
     management_only = False
+    management_uid = None
 
     def __init__(self):
-        config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment", "lab", "hostPool", "management", "apiAudit")
+        config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment",
+                           "kind", "lab", "hostPool", "management", "apiAudit")
         self.api_audit_sha256 = api_audit.policy_digest(config)
         self.management_only = management_only(config)
         self.management = object_at(config.get("management"), "management", "mode", "kubeconfig", "context",
-                                    "api", "caSHA256", "gatewayContract", "sshHost")
+                                    "api", "caSHA256", "gatewayContract", "sshHost", "workspace", "managementUID")
         self.mode = self.management.get("mode")
         if self.mode not in ("existing", "fresh"):
             raise Stop("management.mode must be existing or fresh")
@@ -445,7 +646,12 @@ class Deployment:
             self.context = f"kind-{self.tools['KIND_CLUSTER_NAME']}"
             self.api = self.ca = None
         else:
-            if set(self.management) - {"gatewayContract"} != {"mode", "kubeconfig", "context", "api", "caSHA256"}:
+            if config.get("kind") == "workload":
+                # Pins handed over by `make init MANAGEMENT=...` stay bound to the original receipt.
+                if self.management != management_pins(self.management["workspace"])[0]:
+                    raise Stop("management pins differ from the management workspace receipt")
+                self.management_uid = self.management["managementUID"]
+            elif set(self.management) - {"gatewayContract"} != {"mode", "kubeconfig", "context", "api", "caSHA256"}:
                 raise Stop("existing management requires kubeconfig, context, api and caSHA256")
             self.kubeconfig = self.management["kubeconfig"]
             self.context, self.api, self.ca = (self.management[key] for key in ("context", "api", "caSHA256"))
@@ -494,6 +700,8 @@ class Deployment:
         if run(*self.k, "get", "--raw=/readyz", capture=True).strip() != "ok":
             raise Stop("management API is not ready")
         meta = self.get("namespace/kube-system")["metadata"]
+        if self.management_uid is not None and meta["uid"] != self.management_uid:
+            raise Stop("management identity differs from the management workspace receipt")
         if "benchmark.openkubes.org/disposable" in meta.get("labels", {}):
             raise Stop("Day-0 refuses RAW management scopes")
         # WP2's upgrade state hashes the embedded Base64 text. Day-0's CA pin
@@ -3375,8 +3583,9 @@ def main():
         if len(sys.argv) == 7 and sys.argv[1] == "check-host-tools-authorization":
             check_host_tools_authorization(*sys.argv[2:])
             return 0
-        home = Path(os.environ.get("OK_LAB_HOME") or Path.home() / ".ok-scaleway-lab")
-        os.environ["OK_LAB_HOME"] = str(home)
+        if not os.environ.get("OK_LAB_HOME"):
+            raise Stop("run Day-0 targets from a deployment workspace, or set OK_LAB_HOME explicitly")
+        home = Path(os.environ["OK_LAB_HOME"])
         config = home / "day0.yaml"
         explicit_inventory = os.environ.get("OKC_INVENTORY")
         for key, paths in {
@@ -3393,6 +3602,10 @@ def main():
             raise Stop("set DAY0_CONFIG")
         operation = sys.argv[1]
         selected_config = Path(os.environ["OKC_DAY0_CONFIG"])
+        owner_only_dir(home)                 # before any workspace content is read
+        trusted_ancestors(selected_config)
+        if not owner_controlled(selected_config, stat.S_ISREG, mask=0o022):   # the leaf, without following it
+            raise Stop("DAY0_CONFIG must be a regular file, not a symlink, that only its owner can change")
         standalone = management_only(doc(selected_config, "deployment"))
         if standalone:
             if operation not in ("bootstrap", "check-bootstrap-guard-scope"):

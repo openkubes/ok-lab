@@ -1,0 +1,6 @@
+kind: management
+apiAudit: true
+management:
+  mode: fresh
+  sshHost: mgmt.example.test
+  api: https://192.0.2.15:6443

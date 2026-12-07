@@ -166,10 +166,15 @@ invocation remains available for explicit workspaces and legacy workflows.
 
 ### Fresh management on a dedicated host
 
-For a standalone installation, use a private management workspace and put
-only management settings in `day0.yaml`. For example:
+For a standalone installation, create a management workspace from the
+reviewed checkout. It contains only management settings:
+
+```sh
+make init WORKSPACE=/absolute/private/mgmt
+```
 
 ```yaml
+kind: management
 apiAudit: true
 management:
   mode: fresh
@@ -182,9 +187,37 @@ Kind, the pinned providers, topology gates, global BYOH RBAC hardening and
 the Guard with an empty registry. It runs without `inventory.yaml` or
 `cluster.yaml`. It creates no workload namespace, per-host grant, enrollment
 credential or reservation. Keep the management receipt and kubeconfig under
-the private workspace's `mgmt/` directory. Prepare workload namespaces later
-in their own existing-management workspaces, using the verified management
-endpoint and CA. If a standalone run stops after the installer records the
+the private workspace's `mgmt/` directory. After `BOOTSTRAP PASS`, create one
+workspace per workload cluster:
+
+```sh
+make init WORKSPACE=/absolute/private/cluster-a MANAGEMENT=/absolute/private/mgmt
+```
+
+The workload `day0.yaml` receives the management API, decoded CA SHA256,
+management UID, kubeconfig and context from the completed management receipt.
+`MANAGEMENT` must be the canonical path of the management workspace. Symlinked
+paths, including a symlinked `mgmt/` receipt directory, are refused. The
+workspace and its `mgmt/` directory must be owner-only directories owned by
+the operator, and the receipt and kubeconfig owner-only files. None of
+them may carry an ACL that grants access (macOS: any non-deny entry; Linux:
+POSIX, NFSv4 or rich ACLs). `day0.yaml` must not be writable by others.
+Workspace paths are resolved component by component. Every directory
+passed must be owned by root or the operator, must not be writable by
+other users unless it is sticky like `/tmp`, and must carry no granting
+ACL. Every symlink passed must be owned by root or the operator. A `..`
+below a component that does not exist yet is refused. `DAY0_CONFIG` itself
+must be a regular file, not a symlink, that only its owner can change. An alias
+through a directory that another user controls is refused. Everything is
+checked before any content is read or any directory is created. A
+`kind: workload` configuration without these pins is refused instead of
+being validated as a hand-written existing-management block. Do not edit them. Every workload target compares them with that receipt
+before contacting management, then checks the live `kube-system` UID, and
+stops on any difference. A missing or incomplete receipt stops `make init`
+before it writes any file. Configurations without `kind` keep their previous
+behavior.
+
+If a standalone run stops after the installer records the
 Guard system namespace UID but before it creates the Deployment or webhook,
 retry with the original workspace and approval checkpoint. The namespace
 must still be Active with the recorded UID. If the namespace create response

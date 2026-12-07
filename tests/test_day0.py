@@ -1,7 +1,8 @@
 """Targeted offline Day-0 contracts. All management and host actions are faked."""
 import base64
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import copy
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -2661,6 +2662,725 @@ OKC_PYTHON=reject_drift
         self.assertNotIn("SSH_WRITE", result.stdout)
 
 ORIGINAL_REVOKE = d.enroll.revoke
+
+
+class WorkspaceKinds(unittest.TestCase):
+    """OK-241 WP-1: explicit management and workload workspaces with receipt-bound pins."""
+    UID = "64151acf-55a1-4564-af42-afd7659ab23f"
+    CA = "a" * 64
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name).resolve()
+        self.env = {"HOME": str(self.path), "PATH": os.environ["PATH"]}
+        self.mgmt = self.path / "operator mgmt"
+        self.workload = self.path / "cluster-a"
+
+    def init(self, workspace, *args, cwd=ROOT):
+        return ORIGINAL_SUBPROCESS(
+            ["make", "init", f"WORKSPACE={workspace}", f"PYTHON={sys.executable}", *args],
+            cwd=cwd, env=self.env, text=True, capture_output=True)
+
+    def management(self, *, ready=True, audit=True):
+        self.assertEqual(self.init(self.mgmt).returncode, 0)
+        config = d.doc(self.mgmt / "day0.yaml", "deployment")
+        (self.mgmt / "mgmt").mkdir(mode=0o700)
+        policy = d.api_audit.policy_digest(config) if audit else None
+        d.save_record(self.mgmt / "mgmt/management.json", {"ready": ready, "scope": {
+            "managementUID": self.UID, "caSHA256": self.CA, "api": config["management"]["api"],
+            "apiAuditSHA256": policy}})
+        (self.mgmt / "mgmt/kubeconfig").touch()
+        (self.mgmt / "mgmt/kubeconfig").chmod(0o600)
+        return config
+
+    def test_management_init_writes_only_management_settings(self):
+        result = self.init(self.mgmt)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.mgmt.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.mgmt / "Makefile").resolve(), ROOT / "Makefile")
+        config = d.doc(self.mgmt / "day0.yaml", "deployment")
+        self.assertEqual(config["kind"], "management")
+        self.assertTrue(config["apiAudit"])
+        self.assertFalse({"lab", "hostPool"} & config.keys())
+        self.assertTrue(d.management_only(config))
+        for name in ("inventory.yaml", "cluster.yaml", "gateway-contract.json", "known_hosts", "mgmt"):
+            self.assertFalse((self.mgmt / name).exists(), name)
+        original = (self.mgmt / "day0.yaml").read_bytes()
+        again = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={sys.executable}"], cwd=self.mgmt,
+                                    env=self.env, text=True, capture_output=True)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual((self.mgmt / "day0.yaml").read_bytes(), original)
+        self.assertFalse((self.mgmt / "inventory.yaml").exists())
+        for extra in ("MANAGEMENT_MODE=fresh", f"MANAGEMENT={self.path}"):
+            refused = self.init(self.mgmt, extra)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("configures standalone management", refused.stderr)
+        rejected = ORIGINAL_SUBPROCESS(["make", "enroll"], cwd=self.mgmt, env=self.env, text=True, capture_output=True)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("use a workload workspace", rejected.stderr)
+
+    def test_workload_init_requires_a_completed_management_receipt(self):
+        self.assertEqual(self.init(self.mgmt).returncode, 0)
+        cases = (
+            ((), "no completed bootstrap receipt"),
+            (("ready",), "no completed bootstrap receipt"),
+            (("api",), "no completed bootstrap receipt"),
+            (("kubeconfig",), "owner-only regular file"),
+        )
+        (self.mgmt / "mgmt").mkdir(mode=0o700)
+        config = d.doc(self.mgmt / "day0.yaml", "deployment")
+        for faults, reason in cases:
+            with self.subTest(faults=faults):
+                receipt = self.mgmt / "mgmt/management.json"
+                kubeconfig = self.mgmt / "mgmt/kubeconfig"
+                for path in (receipt, kubeconfig):
+                    path.unlink(missing_ok=True)
+                if faults:
+                    d.save_record(receipt, {"ready": "ready" not in faults, "scope": {
+                        "managementUID": self.UID, "caSHA256": self.CA,
+                        "api": "https://192.0.2.99:6443" if "api" in faults else config["management"]["api"],
+                        "apiAuditSHA256": d.api_audit.policy_digest(config)}})
+                    kubeconfig.touch()
+                    kubeconfig.chmod(0o640 if "kubeconfig" in faults else 0o600)
+                refused = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(reason, refused.stderr)
+                self.assertFalse((self.workload / "day0.yaml").exists())
+        for args, reason in (((f"MANAGEMENT={self.mgmt}", "MANAGEMENT_MODE=existing"), "not both"),
+                             (("MANAGEMENT=relative/mgmt",), "absolute management workspace")):
+            refused = self.init(self.path / "other", *args)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(reason, refused.stderr)
+
+    def test_workload_init_hands_over_exact_receipt_pins(self):
+        self.management()
+        result = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(self.UID, result.stdout)
+        config = d.doc(self.workload / "day0.yaml", "deployment")
+        tools = dict(line.split("=", 1) for line in (ROOT / "scripts/mgmt/tools.env").read_text().splitlines()
+                     if line and not line.startswith("#") and "=" in line)
+        self.assertEqual(config["kind"], "workload")
+        self.assertIs(config["apiAudit"], True)
+        self.assertFalse(d.management_only(config))
+        self.assertEqual(config["management"], {
+            "mode": "existing", "workspace": str(self.mgmt), "kubeconfig": str(self.mgmt / "mgmt/kubeconfig"),
+            "context": f"kind-{tools['KIND_CLUSTER_NAME']}", "api": "https://192.0.2.15:6443",
+            "caSHA256": self.CA, "managementUID": self.UID})
+        for name in ("inventory.yaml", "cluster.yaml"):
+            self.assertTrue((self.workload / name).is_file())
+        self.assertFalse((self.workload / "known_hosts").exists())
+        self.assertFalse((self.workload / "gateway-contract.json").exists())
+        again = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={sys.executable}"], cwd=self.workload,
+                                    env=self.env, text=True, capture_output=True)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        refused = self.init(self.workload, f"MANAGEMENT={self.path}")
+        self.assertNotEqual(refused.returncode, 0)
+
+    def test_changed_pins_or_receipt_stop_before_any_management_access(self):
+        self.management()
+        self.assertEqual(self.init(self.workload, f"MANAGEMENT={self.mgmt}").returncode, 0)
+        config_path = self.workload / "day0.yaml"
+        handed_over = config_path.read_text()
+        receipt = self.mgmt / "mgmt/management.json"
+        original_receipt = d.read_record(receipt)
+        bin_dir = self.path / "bin"
+        bin_dir.mkdir()
+        calls = self.path / "calls"
+        for name in ("kubectl", "ssh", "scp"):
+            tool = bin_dir / name
+            tool.write_text(f'#!/bin/sh\necho {name} >> "{calls}"\nexit 9\n')
+            tool.chmod(0o755)
+        env = {**self.env, "PATH": f"{bin_dir}:{self.env['PATH']}"}
+        tampered_receipt = copy.deepcopy(original_receipt)
+        tampered_receipt["scope"]["managementUID"] = "00000000-0000-0000-0000-000000000000"
+        for label, mutate in (
+            ("pin", lambda: config_path.write_text(handed_over.replace(self.CA, "b" * 64))),
+            ("uid", lambda: config_path.write_text(handed_over.replace(self.UID, "0" * 8 + self.UID[8:]))),
+            ("receipt", lambda: d.save_record(receipt, tampered_receipt)),
+        ):
+            with self.subTest(label=label):
+                config_path.write_text(handed_over)
+                d.save_record(receipt, original_receipt)
+                mutate()
+                for target in ("init", "lifecycle-status", "bootstrap"):
+                    result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                                                 cwd=self.workload, env=env, text=True, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0, target)
+                    self.assertRegex(result.stderr, "differ from the management")
+                self.assertFalse(calls.exists())
+
+    def test_existing_management_uid_is_checked_against_the_live_cluster(self):
+        flow = Mock()
+        flow.mode, flow.api, flow.ca, flow.context = "existing", "https://192.0.2.15:6443", d.digest(b"ca"), "kind-x"
+        flow.k = ("kubectl",)
+        kubeconfig = {"clusters": [{"cluster": {"server": flow.api,
+                                                "certificate-authority-data": base64.b64encode(b"ca").decode()}}]}
+        flow.get.return_value = {"metadata": {"uid": self.UID, "labels": {}}}
+        with patch.object(d, "run", side_effect=lambda *args, **kw: (
+                json.dumps(kubeconfig) if "view" in args else "ok")):
+            flow.management_uid = self.UID
+            self.assertEqual(d.Deployment.identity(flow), self.UID)
+            flow.management_uid = "00000000-0000-0000-0000-000000000000"
+            with self.assertRaisesRegex(d.Stop, "differs from the management workspace receipt"):
+                d.Deployment.identity(flow)
+            flow.management_uid = None
+            self.assertEqual(d.Deployment.identity(flow), self.UID)
+
+    def test_kind_is_explicit_and_legacy_inference_is_unchanged(self):
+        fresh = {"mode": "fresh", "sshHost": "mgmt.example.test", "api": "https://192.0.2.15:6443"}
+        self.assertTrue(d.management_only({"management": fresh}))
+        self.assertFalse(d.management_only({"lab": "a", "hostPool": "p", "management": fresh}))
+        for config, reason in (
+            ({"kind": "management", "lab": "a", "management": fresh}, "without lab or hostPool"),
+            ({"kind": "management", "management": {"mode": "existing"}}, "fresh management only"),
+            ({"kind": "workload", "management": fresh}, "requires lab and hostPool"),
+            ({"kind": "cluster", "management": fresh}, "kind must be management or workload"),
+            ({"kind": "workload", "lab": "a", "hostPool": "p", "management": fresh},
+             "requires the management pins"),
+            ({"kind": "workload", "lab": "a", "hostPool": "p",
+              "management": {"mode": "existing", "workspace": "/m"}}, "requires the management pins"),
+            ({"kind": "workload", "lab": "a", "hostPool": "p",
+              "management": {"mode": "fresh", "workspace": "/m", "managementUID": "x"}},
+             "requires the management pins"),
+            ({"kind": "workload", "lab": "a", "hostPool": "p"}, "requires the management pins"),
+            ({"lab": "a", "hostPool": "p", "management": {"mode": "existing", "managementUID": "x"}},
+             "require kind: workload"),
+        ):
+            with self.subTest(config=config), self.assertRaisesRegex(d.Stop, reason):
+                d.management_only(config)
+
+    def fake_tools(self):
+        bin_dir = self.path / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        calls = self.path / "calls"
+        for name in ("kubectl", "ssh", "scp"):
+            tool = bin_dir / name
+            tool.write_text(f'#!/bin/sh\necho {name} >> "{calls}"\nexit 9\n')
+            tool.chmod(0o755)
+        return {**self.env, "PATH": f"{bin_dir}:{self.env['PATH']}"}, calls
+
+    def test_explicit_workload_never_falls_back_to_legacy_validation(self):
+        self.management()
+        env, calls = self.fake_tools()
+        uid, ca = f"managementUID: {self.UID}\n", f"caSHA256: {self.CA}\n"
+        legacy = ("mode: existing\n  kubeconfig: /x/kubeconfig\n  context: c\n"
+                  "  api: https://192.0.2.15:6443\n  " + ca)
+        cases = {
+            "legacy existing block": legacy,
+            "uid without workspace": legacy + "  " + uid,
+            "workspace without uid": legacy + f"  workspace: {self.mgmt}\n",
+            "fresh gateway": "mode: fresh\n  gatewayContract: gateway-contract.json\n",
+            "fresh direct": "mode: fresh\n  sshHost: mgmt.example.test\n  api: https://192.0.2.15:6443\n",
+        }
+        self.workload.mkdir(mode=0o700)
+        os.symlink(ROOT / "Makefile", self.workload / "Makefile")
+        for label, block in cases.items():
+            with self.subTest(label=label):
+                (self.workload / "day0.yaml").write_text(
+                    f"kind: workload\nlab: cluster-a\nhostPool: pool-a\nmanagement:\n  {block}")
+                for target in ("init", "lifecycle-status", "bootstrap", "reserve"):
+                    result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                                                 cwd=self.workload, env=env, text=True, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0, target)
+                    self.assertIn("requires the management pins from make init MANAGEMENT", result.stderr, target)
+                self.assertFalse(calls.exists())
+                for name in ("inventory.yaml", "cluster.yaml", "gateway-contract.json", "workload-cluster-a"):
+                    self.assertFalse((self.workload / name).exists(), name)
+        (self.workload / "day0.yaml").write_text(
+            "lab: cluster-a\nhostPool: pool-a\nmanagement:\n  " + legacy + "  " + uid + f"  workspace: {self.mgmt}\n")
+        result = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={sys.executable}"],
+                                     cwd=self.workload, env=env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("require kind: workload", result.stderr)
+
+    def test_management_workspace_paths_must_be_canonical_and_contained(self):
+        self.management()
+        outside = self.path / "outside"
+        outside.mkdir(mode=0o700)
+        state = self.mgmt / "mgmt"
+        link = self.path / "link"
+        link.symlink_to(self.path, target_is_directory=True)
+        alias = self.path / "alias-mgmt"
+        alias.symlink_to(self.mgmt, target_is_directory=True)
+        for label, selected, reason in (
+            ("symlinked ancestor", link / self.mgmt.name, "canonical path"),
+            ("symlinked workspace", alias, "canonical path"),
+            ("dot-dot path", self.path / "outside/.." / self.mgmt.name, "canonical path"),
+        ):
+            with self.subTest(label=label):
+                refused = self.init(self.workload, f"MANAGEMENT={selected}")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(reason, refused.stderr)
+                self.assertFalse((self.workload / "day0.yaml").exists())
+
+        def escape_directory():
+            state.rename(outside / "mgmt")
+            state.symlink_to(outside / "mgmt", target_is_directory=True)
+
+        def restore_directory():
+            if state.is_symlink():
+                state.unlink()
+                (outside / "mgmt").rename(state)
+
+        def escape_file(name):
+            def change():
+                (state / name).rename(outside / name)
+                (state / name).symlink_to(outside / name)
+            return change
+
+        def restore_file(name):
+            def change():
+                if (state / name).is_symlink():
+                    (state / name).unlink()
+                    (outside / name).rename(state / name)
+            return change
+
+        escapes = (
+            ("receipt directory", escape_directory, restore_directory, "real directory inside the management workspace"),
+            ("receipt file", escape_file("management.json"), restore_file("management.json"), "owner-only record"),
+            ("kubeconfig", escape_file("kubeconfig"), restore_file("kubeconfig"), "owner-only regular file"),
+        )
+        for label, escape, restore, reason in escapes:
+            with self.subTest(label=label):
+                escape()
+                try:
+                    refused = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn(reason, refused.stderr)
+                    self.assertFalse((self.workload / "day0.yaml").exists())
+                finally:
+                    restore()
+
+        self.assertEqual(self.init(self.workload, f"MANAGEMENT={self.mgmt}").returncode, 0)
+        env, calls = self.fake_tools()
+        for label, escape, restore, reason in escapes:
+            with self.subTest(after_handoff=label):
+                escape()
+                try:
+                    for target in ("init", "lifecycle-status", "bootstrap"):
+                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                                                     cwd=self.workload, env=env, text=True, capture_output=True)
+                        self.assertNotEqual(result.returncode, 0, target)
+                        self.assertIn(reason, result.stderr, target)
+                    self.assertFalse(calls.exists())
+                finally:
+                    restore()
+
+    def test_management_directories_must_be_private_before_their_contents_are_read(self):
+        self.management()
+        env, calls = self.fake_tools()
+        directories = {"workspace": self.mgmt, "receipt directory": self.mgmt / "mgmt"}
+        for label, directory in directories.items():
+            for mode in (0o750, 0o705, 0o770, 0o777):
+                with self.subTest(label=label, mode=oct(mode)):
+                    directory.chmod(mode)
+                    try:
+                        refused = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
+                        self.assertNotEqual(refused.returncode, 0)
+                        self.assertIn(f"{directory} must be an owner-only directory", refused.stderr)
+                        self.assertFalse((self.workload / "day0.yaml").exists())
+                    finally:
+                        directory.chmod(0o700)
+        self.assertEqual(self.init(self.workload, f"MANAGEMENT={self.mgmt}").returncode, 0)
+        for label, directory in directories.items():
+            with self.subTest(after_handoff=label):
+                directory.chmod(0o750)
+                try:
+                    for target in ("init", "lifecycle-status", "bootstrap"):
+                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                                                     cwd=self.workload, env=env, text=True, capture_output=True)
+                        self.assertNotEqual(result.returncode, 0, target)
+                        self.assertIn(f"{directory} must be an owner-only directory", result.stderr, target)
+                    self.assertFalse(calls.exists())
+                finally:
+                    directory.chmod(0o700)
+
+    def test_management_directories_must_be_owned_by_the_operator(self):
+        self.management()
+        self.assertEqual(self.init(self.workload, f"MANAGEMENT={self.mgmt}").returncode, 0)
+        real_lstat = os.lstat
+        for label, directory in {"workspace": self.mgmt, "receipt directory": self.mgmt / "mgmt"}.items():
+            def foreign(path, *args, **kwargs):
+                info = real_lstat(path, *args, **kwargs)
+                if Path(path) == directory:
+                    fields = list(info[:10])
+                    fields[4] = os.getuid() + 1
+                    return os.stat_result(fields)
+                return info
+
+            read = Mock(side_effect=AssertionError("contents were read before the ownership check"))
+            with self.subTest(label=label), patch.object(d.os, "lstat", foreign), \
+                    patch.object(d, "read_record", read), patch.object(d, "doc", read):
+                with self.assertRaisesRegex(d.Stop, f"{re.escape(str(directory))} must be an owner-only directory"):
+                    d.management_pins(str(self.mgmt))
+                read.assert_not_called()
+            environment = {"OKC_DAY0_CONFIG": str(self.workload / "day0.yaml"), "OK_LAB_HOME": str(self.workload),
+                           "OKC_INVENTORY": str(self.workload / "inventory.yaml")}
+            with self.subTest(runtime=label), patch.dict(os.environ, environment), \
+                    patch.object(d.os, "lstat", foreign), patch.object(d, "run") as run:
+                with self.assertRaisesRegex(d.Stop, f"{re.escape(str(directory))} must be an owner-only directory"):
+                    d.Deployment()
+                run.assert_not_called()
+        self.assertEqual(d.management_pins(str(self.mgmt))[0]["workspace"], str(self.mgmt))
+
+    def test_owner_only_directory_check_keeps_rejecting_non_directories(self):
+        private = self.path / "private"
+        d.private_dir(private)
+        d.owner_only_dir(private)
+        alias = self.path / "alias"
+        alias.symlink_to(private, target_is_directory=True)
+        regular = self.path / "regular"
+        regular.touch()
+        regular.chmod(0o600)
+        for path in (alias, regular):
+            with self.subTest(path=path.name), self.assertRaisesRegex(d.Stop, "must be an owner-only directory"):
+                d.owner_only_dir(path)
+        with self.assertRaisesRegex(d.Stop, "must be an owner-only directory"):
+            d.private_dir(alias)
+
+    def test_acl_probe_uses_the_native_interface_of_each_platform(self):
+        class Libc:
+            def __init__(self, tags, link_errno=None, tag_status=0):
+                self.tags, self.link_errno, self.tag_status, self.freed = tags, link_errno, tag_status, []
+                for name in ("acl_get_link_np", "acl_get_entry", "acl_get_tag_type", "acl_free"):
+                    # Plain functions, like ctypes function pointers, accept restype and argtypes.
+                    setattr(self, name, (lambda method: lambda *args: method(*args))(getattr(self, "_" + name)))
+
+            def _acl_get_link_np(self, path, kind):
+                self.request = (path, kind)
+                if self.link_errno is not None:
+                    d.ctypes.set_errno(self.link_errno)
+                    return None
+                return 4242
+
+            def _acl_get_entry(self, acl, which, entry):
+                self.position = 0 if which == d.DARWIN_ACL_FIRST_ENTRY else self.position + 1
+                if self.position >= len(self.tags):
+                    return -1
+                entry._obj.value = 100 + self.position
+                return 0
+
+            def _acl_get_tag_type(self, entry, tag):
+                tag._obj.value = self.tags[self.position]
+                return self.tag_status
+
+            def _acl_free(self, acl):
+                self.freed.append(acl)
+
+        allow, deny = 1, d.DARWIN_ACL_EXTENDED_DENY
+        for label, libc, expected in (
+            ("no extended ACL", Libc([], link_errno=d.errno.ENOENT), False),
+            ("deny entries only", Libc([deny, deny]), False),
+            ("allow entry", Libc([deny, allow]), True),
+            ("unreadable tag", Libc([deny], tag_status=-1), True),
+            ("unknown tag", Libc([7]), True),
+        ):
+            with self.subTest(darwin=label), patch.object(d.sys, "platform", "darwin"), \
+                    patch.object(d.ctypes, "CDLL", return_value=libc) as loader:
+                self.assertIs(d.acl_grants(self.path / "x"), expected)
+                loader.assert_called_once_with("/usr/lib/libSystem.B.dylib", use_errno=True)
+                self.assertEqual(libc.request, (os.fsencode(self.path / "x"), d.DARWIN_ACL_TYPE_EXTENDED))
+                self.assertEqual(libc.freed, [] if libc.link_errno else [4242])
+        with patch.object(d.sys, "platform", "darwin"), \
+                patch.object(d.ctypes, "CDLL", return_value=Libc([], link_errno=d.errno.EACCES)), \
+                self.assertRaisesRegex(d.Stop, "cannot read the access control list"):
+            d.acl_grants(self.path)
+
+        def listing(result):
+            def listxattr(path, follow_symlinks=True):
+                self.assertFalse(follow_symlinks)
+                if isinstance(result, int):
+                    raise OSError(result, os.strerror(result))
+                return result
+            return listxattr
+
+        present = hasattr(d.os, "listxattr")       # absent on macOS
+        for without_listxattr in (False, True):   # also simulate the macOS os module on Linux
+            with patch.dict(vars(d.os)):
+                if without_listxattr:
+                    vars(d.os).pop("listxattr", None)
+                for names, expected in (([], False), (["user.note", "security.selinux"], False),
+                                        (["system.posix_acl_access"], True), (["system.posix_acl_default"], True),
+                                        (["system.nfs4_acl"], True), (["system.richacl"], True),
+                                        (d.errno.ENOTSUP, False)):
+                    with self.subTest(linux=names, without_listxattr=without_listxattr), \
+                            patch.object(d.sys, "platform", "linux"), \
+                            patch.object(d.os, "listxattr", listing(names), create=True):
+                        self.assertIs(d.acl_grants(self.path), expected)
+                with patch.object(d.sys, "platform", "linux"), \
+                        patch.object(d.os, "listxattr", listing(d.errno.EACCES), create=True), \
+                        self.assertRaisesRegex(d.Stop, "cannot read the access control list"):
+                    d.acl_grants(self.path)
+                self.assertEqual(hasattr(d.os, "listxattr"), present and not without_listxattr)
+        self.assertEqual(hasattr(d.os, "listxattr"), present)
+        with patch.object(d.sys, "platform", "freebsd14"), self.assertRaisesRegex(d.Stop, "only Linux and macOS"):
+            d.acl_grants(self.path)
+
+    def native_acl(self, path, grant=True):
+        """Grant another principal access through the platform's own ACL tool, leaving mode bits private."""
+        if sys.platform == "darwin":
+            entry = ("everyone allow read,write,delete,add_file,add_subdirectory,list,search" if path.is_dir()
+                     else "everyone allow read,write") if grant else "everyone deny delete"
+            command = ["/bin/chmod", "+a", entry, str(path)]
+        else:
+            if not grant:
+                return False
+            tool = shutil.which("setfacl")
+            if not tool:
+                self.skipTest("setfacl is not installed; the ACL probe is covered by the interface test")
+            command = [tool, "-m", f"u:{os.getuid() + 1}:rwx,m::---", str(path)]
+        result = ORIGINAL_SUBPROCESS(command, text=True, capture_output=True)
+        if result.returncode and "Operation not supported" in result.stderr:
+            self.skipTest(f"this filesystem has no ACL support: {result.stderr.strip()}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mode = path.stat().st_mode & 0o077
+        self.assertEqual(mode, 0, "the native ACL must leave the Unix mode bits private")
+        return True
+
+    def clear_acl(self, path):
+        command = (["/bin/chmod", "-N", str(path)] if sys.platform == "darwin"
+                   else [shutil.which("setfacl") or "setfacl", "-b", str(path)])
+        self.assertEqual(ORIGINAL_SUBPROCESS(command, capture_output=True).returncode, 0)
+
+    def test_native_acl_grants_are_refused_before_receipts_or_credentials_are_read(self):
+        self.management()
+        env, calls = self.fake_tools()
+        state = self.mgmt / "mgmt"
+        cases = (
+            ("workspace", self.mgmt, f"{self.mgmt} must be an owner-only directory"),
+            ("receipt directory", state, f"{state} must be an owner-only directory"),
+            ("receipt", state / "management.json", "must be an owner-only record"),
+            ("kubeconfig", state / "kubeconfig", "kubeconfig must be an owner-only regular file"),
+            ("management day0.yaml", self.mgmt / "day0.yaml", "day0.yaml that only its owner can change"),
+            ("ancestor", self.path, f"{self.path} lets other users replace"),
+        )
+        for label, path, reason in cases:
+            with self.subTest(init=label):
+                self.native_acl(path)
+                try:
+                    refused = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn(reason, refused.stderr)
+                    self.assertFalse((self.workload / "day0.yaml").exists())
+                finally:
+                    self.clear_acl(path)
+        self.assertEqual(self.init(self.workload, f"MANAGEMENT={self.mgmt}").returncode, 0)
+        for label, path, reason in cases:
+            with self.subTest(runtime=label):
+                self.native_acl(path)
+                try:
+                    for target in ("lifecycle-status", "bootstrap"):
+                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                                                     cwd=self.workload, env=env, text=True, capture_output=True)
+                        self.assertNotEqual(result.returncode, 0, target)
+                        self.assertIn(reason, result.stderr, target)
+                    self.assertFalse(calls.exists())
+                finally:
+                    self.clear_acl(path)
+        if self.native_acl(self.mgmt, grant=False):
+            try:
+                accepted = d.management_pins(str(self.mgmt))
+                self.assertEqual(accepted[0]["workspace"], str(self.mgmt))
+            finally:
+                self.clear_acl(self.mgmt)
+
+    def test_ancestors_and_configuration_must_not_let_other_users_replace_trusted_paths(self):
+        self.management()
+        self.assertEqual(d.management_pins(str(self.mgmt))[0]["workspace"], str(self.mgmt))
+        original = self.path.stat().st_mode & 0o7777
+        try:
+            for mode, accepted in ((0o770, False), (0o707, False), (0o1777, True), (0o755, True)):
+                with self.subTest(ancestor_mode=oct(mode)):
+                    self.path.chmod(mode)
+                    if accepted:
+                        d.management_pins(str(self.mgmt))
+                    else:
+                        with self.assertRaisesRegex(d.Stop, f"{re.escape(str(self.path))} lets other users replace"):
+                            d.management_pins(str(self.mgmt))
+        finally:
+            self.path.chmod(original)
+        real_lstat = os.lstat
+
+        def foreign(path, *args, **kwargs):
+            info = real_lstat(path, *args, **kwargs)
+            if Path(path) == self.path:
+                fields = list(info[:10])
+                fields[4] = os.getuid() + 1
+                return os.stat_result(fields)
+            return info
+
+        read = Mock(side_effect=AssertionError("contents were read before the ancestor check"))
+        with patch.object(d.os, "lstat", foreign), patch.object(d, "read_record", read), patch.object(d, "doc", read), \
+                self.assertRaisesRegex(d.Stop, "lets other users replace"):
+            d.management_pins(str(self.mgmt))
+        config = self.mgmt / "day0.yaml"
+        for mode, accepted in ((0o664, False), (0o646, False), (0o644, True), (0o600, True)):
+            with self.subTest(day0_mode=oct(mode)):
+                config.chmod(mode)
+                if accepted:
+                    d.management_pins(str(self.mgmt))
+                else:
+                    with self.assertRaisesRegex(d.Stop, "day0.yaml that only its owner can change"):
+                        d.management_pins(str(self.mgmt))
+        config.chmod(0o600)
+
+    def test_symlink_aliases_must_resolve_through_trusted_directories(self):
+        real = self.path / "real"
+        real.mkdir(mode=0o700)
+        shared = self.path / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)                       # writable by others and not sticky
+        (shared / "link").symlink_to(real, target_is_directory=True)
+        mine = self.path / "mine"
+        mine.mkdir(mode=0o700)
+        (shared / "second").symlink_to(real, target_is_directory=True)
+        (mine / "hop").symlink_to(shared / "second", target_is_directory=True)
+        (mine / "trusted").symlink_to(real, target_is_directory=True)
+        insecure = {"alias in a writable directory": shared / "link",
+                    "trusted link through a writable directory": mine / "hop",
+                    "dot-dot into a writable directory": mine / ".." / "shared" / "link"}
+        for label, alias in insecure.items():
+            with self.subTest(init=label):
+                refused = self.init(alias / "ws")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(f"{shared} lets other users replace", refused.stderr)
+                self.assertEqual(list(real.iterdir()), [], "nothing may be created through the alias")
+                with self.assertRaisesRegex(d.Stop, f"{re.escape(str(shared))} lets other users replace"):
+                    d.private_dir(alias / "ws")
+                self.assertEqual(list(real.iterdir()), [])
+
+        self.assertEqual(self.init(real / "mgmt").returncode, 0)
+        for label, alias in insecure.items():
+            with self.subTest(runtime=label):
+                read = Mock(side_effect=AssertionError("workspace content was read through an untrusted alias"))
+                environment = {"OK_LAB_HOME": str(alias / "mgmt"), "PATH": os.environ["PATH"]}
+                output = StringIO()
+                with patch.dict(os.environ, environment, clear=True), patch.object(sys, "argv", ["day0.py", "bootstrap"]), \
+                        patch.object(d, "doc", read), redirect_stderr(output), redirect_stdout(StringIO()):
+                    self.assertNotEqual(d.main(), 0)
+                read.assert_not_called()
+                self.assertIn(f"{shared} lets other users replace", output.getvalue())
+
+        accepted = self.init(mine / "trusted" / "ws")       # an operator-owned alias in a trusted directory
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertTrue((real / "ws/day0.yaml").is_file())
+        d.trusted_ancestors(real / "not/yet/created")         # created later inside a verified directory
+
+        (mine / "loop").symlink_to(mine / "loop")
+        with self.assertRaisesRegex(d.Stop, "lets other users retarget"):
+            d.trusted_ancestors(mine / "loop" / "ws")
+        sticky = self.path / "sticky"
+        sticky.mkdir()
+        sticky.chmod(0o1777)
+        (sticky / "theirs").symlink_to(real, target_is_directory=True)
+        d.trusted_ancestors(sticky / "theirs" / "ws")
+        real_lstat = os.lstat
+
+        def foreign(path, *args, **kwargs):
+            info = real_lstat(path, *args, **kwargs)
+            if Path(path) == sticky / "theirs":
+                fields = list(info[:10])
+                fields[4] = os.getuid() + 1
+                return os.stat_result(fields)
+            return info
+
+        with patch.object(d.os, "lstat", foreign), self.assertRaisesRegex(d.Stop, "lets other users retarget"):
+            d.trusted_ancestors(sticky / "theirs" / "ws")
+
+    def test_missing_tail_cannot_leave_its_verified_directory(self):
+        real = self.path / "real"
+        real.mkdir(mode=0o700)
+        shared = self.path / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)                       # writable by others and not sticky
+        (shared / "link").symlink_to(real, target_is_directory=True)
+        escapes = {"into a writable directory": real / "missing/../../shared/link/ws",
+                   "within the verified directory": real / "missing/../ws"}
+        for label, path in escapes.items():
+            with self.subTest(init=label):
+                refused = self.init(path)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("leaves its verified directory through '..' below a missing component", refused.stderr)
+                with self.assertRaisesRegex(d.Stop, "below a missing component"):
+                    d.private_dir(path)
+                self.assertEqual(list(real.iterdir()), [], "nothing may be created before the rejection")
+                self.assertEqual(sorted(entry.name for entry in shared.iterdir()), ["link"])
+        nested = real / "one/two/three"
+        d.private_dir(nested)                      # ordinary nested creation below a verified directory
+        self.assertTrue(nested.is_dir())
+        accepted = self.init(real / "fresh" / "mgmt")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+
+    def test_day0_config_leaf_is_validated_before_it_is_read(self):
+        self.assertEqual(self.init(self.mgmt).returncode, 0)
+        env, calls = self.fake_tools()
+        config = self.mgmt / "day0.yaml"
+        original = config.read_bytes()
+        shared = self.path / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)
+        safe = self.path / "safe"
+        safe.mkdir(mode=0o700)
+
+        def link_into(directory):
+            def change():
+                target = directory / "day0.yaml"
+                target.write_bytes(original)
+                target.chmod(0o600)
+                config.unlink()
+                config.symlink_to(target)
+            return change
+
+        def group_writable():
+            config.chmod(0o664)
+
+        reason = "DAY0_CONFIG must be a regular file, not a symlink, that only its owner can change"
+        for label, change in (("symlink into a writable directory", link_into(shared)),
+                              ("symlink into a private directory", link_into(safe)),
+                              ("group-writable file", group_writable)):
+            with self.subTest(leaf=label):
+                if config.is_symlink():
+                    config.unlink()
+                config.write_bytes(original)
+                config.chmod(0o600)
+                change()
+                for target in ("bootstrap", "explicit-config"):
+                    if target == "explicit-config":
+                        # The explicit DAY0_CONFIG entry point of the reviewed checkout.
+                        result = ORIGINAL_SUBPROCESS(
+                            ["make", "bootstrap", f"PYTHON={sys.executable}", f"DAY0_CONFIG={config}"],
+                            cwd=ROOT, env={**env, "OK_LAB_HOME": str(self.mgmt)}, text=True, capture_output=True)
+                    else:
+                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                                                     cwd=self.mgmt, env=env, text=True, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0, target)
+                    self.assertIn(reason, result.stderr, target)
+                self.assertFalse(calls.exists(), "no tool may run")
+                read = Mock(side_effect=AssertionError("DAY0_CONFIG was read before its leaf was validated"))
+                with patch.dict(os.environ, {"OK_LAB_HOME": str(self.mgmt), "PATH": os.environ["PATH"]}, clear=True), \
+                        patch.object(sys, "argv", ["day0.py", "bootstrap"]), patch.object(d, "doc", read), \
+                        redirect_stderr(StringIO()) as output, redirect_stdout(StringIO()):
+                    self.assertNotEqual(d.main(), 0)
+                read.assert_not_called()
+                self.assertIn(reason, output.getvalue())
+        config.unlink()
+        config.write_bytes(original)
+        config.chmod(0o644)                        # readable by others, changeable only by the owner
+        result = ORIGINAL_SUBPROCESS(["make", "bootstrap", f"PYTHON={sys.executable}"],
+                                     cwd=self.mgmt, env=env, text=True, capture_output=True)
+        self.assertNotIn(reason, result.stderr)
+
+    def test_day0_entry_point_has_no_default_workspace(self):
+        legacy_home = self.path / ".ok-scaleway-lab"
+        legacy_home.mkdir(mode=0o700)
+        shutil.copyfile(ROOT / "docs/examples/day0-existing.yaml", legacy_home / "day0.yaml")
+        result = ORIGINAL_SUBPROCESS([sys.executable, "-I", str(ROOT / "lib/day0.py"), "lifecycle-status", ""],
+                                     env=self.env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("set OK_LAB_HOME explicitly", result.stderr)
+        self.assertFalse((legacy_home / "workload-example-ha").exists())
 
 if __name__ == "__main__":
     unittest.main()

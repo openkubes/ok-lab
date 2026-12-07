@@ -1,0 +1,4 @@
+kind: workload
+lab: example-ha
+hostPool: example-pool
+# The management pins below come from the completed management bootstrap receipt. Do not edit them.
