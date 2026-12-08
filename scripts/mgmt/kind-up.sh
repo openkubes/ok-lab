@@ -54,6 +54,7 @@ KUBECONFIG_FILE=$WORK/mgmt.kubeconfig
 AUDIT_POLICY=$WORK/api-audit-policy.yaml
 AUDIT_LOG_DIR=$WORK/api-audit
 GW_TOOL=${OK_LAB_GW_TOOL:-/usr/local/sbin/ok-lab-gw}
+SYSCTL_CONF=${OK_LAB_SYSCTL_CONF:-/etc/sysctl.d/90-ok-lab-mgmt.conf}
 CAPI_BUNDLE=${OK_LAB_CAPI_BUNDLE:-$WORK/capi-bundle}
 CAPI_LOCK_FILE=${OK_LAB_CAPI_LOCK:-$WORK/capi.lock}
 CC_HOME=$WORK/clusterctl
@@ -130,6 +131,28 @@ direct_host_ready() {
       "$CAPI_LOCK_FILE" "$BYOH_LOCK_FILE" "$CAPI_BUNDLE" "$BYOH_BUNDLE" "$AUDIT_POLICY" "$AUDIT_LOG_DIR"; do
     [ ! -L "$path" ] || stop "unexpected symlink on the management host: $path"
   done
+}
+
+# Persist the Kind inotify minimums on a direct management host. Runs only under the direct host lock, from the
+# authenticated runner's constants; a higher current value is kept, never lowered.
+direct_host_prepare() {
+  local item key want have tmp body=""
+  for item in fs.inotify.max_user_watches=524288 fs.inotify.max_user_instances=512; do
+    key=${item%=*} want=${item#*=}
+    if ! have=$(sysctl -n "$key") || [[ ! "$have" =~ ^[0-9]+$ ]]; then stop "cannot read $key on the management host"; fi
+    [ "$have" -lt "$want" ] || want=$have
+    body+="$key = $want"$'\n'
+  done
+  if [ -L "$SYSCTL_CONF" ] || { [ -e "$SYSCTL_CONF" ] && [ ! -f "$SYSCTL_CONF" ]; }; then
+    stop "$SYSCTL_CONF must be a regular file"
+  fi
+  if [ ! -e "$SYSCTL_CONF" ] || [ "$(cat "$SYSCTL_CONF")" != "${body%$'\n'}" ]; then
+    if ! { tmp=$(mktemp "$SYSCTL_CONF.XXXXXXXX") && printf '%s' "$body" > "$tmp" && chmod 644 "$tmp" &&
+           mv -f -- "$tmp" "$SYSCTL_CONF"; }; then
+      stop "cannot write $SYSCTL_CONF"
+    fi
+  fi
+  sysctl -q -p "$SYSCTL_CONF" > /dev/null || stop "cannot apply $SYSCTL_CONF"
 }
 
 # ---- CAPI bundle (CLUSTERCTL_SOURCE=bundle) ---------------------------------------------------------------------------
@@ -699,6 +722,7 @@ direct_transaction() (
       [ "$#" = 6 ] || stop "direct installation requires the approved scope and pins"
       scope=$1; audit=$5; locked_direct_plan=$6
       [[ "$locked_direct_plan" =~ ^[a-f0-9]{64}$ ]] || stop "invalid direct bootstrap plan"
+      direct_host_prepare
       live=$(day0_discover "$name" "$api" "$2" "$3" "$4" "$audit" "$locked_direct_plan") || exit 1
       [ "$scope" = "$live" ] || stop "Day-0 management scope changed under the host lock"
       ;;

@@ -438,7 +438,7 @@ def check_host_tools_authorization(lab, host, address, machine_id, expected_dige
 def direct_management(management):
     if "sshHost" not in management:
         return None
-    if set(management) != {"mode", "sshHost", "api"} or management["mode"] != "fresh":
+    if set(management) - {"sshFingerprint"} != {"mode", "sshHost", "api"} or management["mode"] != "fresh":
         raise Stop("direct management requires fresh mode, sshHost and api, without a gatewayContract")
     host = address(management["sshHost"], "management.sshHost")
     api = management["api"]
@@ -600,7 +600,8 @@ class Deployment:
         self.api_audit_sha256 = api_audit.policy_digest(config)
         self.management_only = management_only(config)
         self.management = object_at(config.get("management"), "management", "mode", "kubeconfig", "context",
-                                    "api", "caSHA256", "gatewayContract", "sshHost", "workspace", "managementUID")
+                                    "api", "caSHA256", "gatewayContract", "sshHost", "sshFingerprint", "workspace",
+                                    "managementUID")
         self.mode = self.management.get("mode")
         if self.mode not in ("existing", "fresh"):
             raise Stop("management.mode must be existing or fresh")
@@ -640,6 +641,7 @@ class Deployment:
                 raise Stop("fresh bootstrap uses the workspace known_hosts file")
             if self.direct_management:
                 host, api = self.direct_management
+                self.trust_host(host, self.management.get("sshFingerprint"), "management.sshFingerprint")
                 os.environ.update(OKC_DAY0_MANAGEMENT_HOST=host, OKC_DAY0_MANAGEMENT_API=api,
                                   OKC_DAY0_MANAGEMENT_PIN=enroll.pinned_fingerprint(host, self.known))
             self.kubeconfig = str(self.home / "mgmt/kubeconfig")
@@ -672,6 +674,35 @@ class Deployment:
                   "--context", self.context, "--request-timeout=30s"]
         self.remote = MGMT / "remote.sh"
         self.demo = None
+
+    def trust_host(self, host, fingerprint, source):
+        """Pin host's key from the fingerprint the operator read independently (console) and recorded in YAML,
+        with the existing trust-host check. An existing pin must equal it; nothing is trusted on first use."""
+        if fingerprint is not None and not (isinstance(fingerprint, str)
+                                            and re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", fingerprint)):
+            raise Stop(f"{source} must be the SHA256 host key fingerprint read from the host's console")
+        known = Path(self.known)
+        if known != self.home / "known_hosts":
+            raise Stop("host keys are pinned only in the workspace known_hosts file")
+        if (known.exists() or known.is_symlink()) and not owner_controlled(known, stat.S_ISREG, mask=0o022):
+            raise Stop(f"{known} must be a regular file that only its owner can change")
+        listed = subprocess.run(["ssh-keygen", "-F", host, "-f", str(known)], capture_output=True, text=True) \
+            if known.exists() else None
+        if listed is None or (listed.returncode == 1 and not listed.stdout.strip()):
+            if fingerprint is None:
+                raise Stop(f"the host key of {host} is not pinned: set {source}")
+            run(MGMT / "remote.sh", "trust-host", host, fingerprint, env={**os.environ, "OK_LAB_HOME": str(self.home)})
+        pinned = enroll.pinned_fingerprint(host, str(known))   # exactly one ED25519 key, or a stop
+        if fingerprint is not None and pinned != fingerprint:
+            raise Stop(f"the pinned host key of {host} differs from {source}; nothing was changed")
+
+    def trust_inventory(self):
+        """Pin each eligible inventory host that records ssh_fingerprint before an operation uses its host key.
+        Hosts without the field keep the existing requirement of an earlier pin where their key is used."""
+        raw = doc(self.inventory, "inventory")
+        for name, host in self.hosts.items():
+            if "ssh_fingerprint" in raw[name]:
+                self.trust_host(host["address"], raw[name]["ssh_fingerprint"], f"inventory {name}.ssh_fingerprint")
 
     def eligible(self, inventory):
         hosts = host_inventory(doc(inventory, "inventory"), self.pool)
@@ -3673,6 +3704,9 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             started = monotonic()
             try:
+                if not deployment.management_only and operation in (
+                        "bootstrap", "reservation-plan", "reserve", "enroll", "provision", "scale"):
+                    deployment.trust_inventory()
                 if operation in RESET_OPERATIONS:
                     lab, *host = sys.argv[2:]
                     deployment.reset(operation, resolved_lab(lab, deployment.lab), *host)

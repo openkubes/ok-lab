@@ -179,6 +179,7 @@ apiAudit: true
 management:
   mode: fresh
   sshHost: mgmt.example.test
+  sshFingerprint: "SHA256:<from-the-host-console>"
   api: https://192.0.2.15:6443
 ```
 
@@ -238,6 +239,7 @@ in `day0.yaml`:
 management:
   mode: fresh
   sshHost: mgmt.example.test
+  sshFingerprint: "SHA256:<from-the-host-console>"
   api: https://192.0.2.15:6443
 ```
 
@@ -249,13 +251,20 @@ is sufficient. The dedicated host path uses no gateway contract or services.
 Use `mode: fresh` with `gatewayContract` to select the original gateway installation.
 
 Prepare a dedicated Linux AMD64 host with root SSH access, Bash, Python 3,
-curl, iproute2, tar, util-linux `flock` and running Docker managed by systemd. The existing Kind
-prerequisites include at least 524288 inotify watches and 512 instances.
-Use a private, owner-only workspace and independently authenticate the
-management host's ED25519 fingerprint before pinning it in the workspace
-`known_hosts`. Stage the verified CAPI, BYOH and Guard inputs for the exact
+curl, iproute2, tar, util-linux `flock` and running Docker managed by systemd.
+Use a private, owner-only workspace. Read the management host's ED25519
+fingerprint from its console and record it as `management.sshFingerprint`.
+Inventory hosts may record theirs as `ssh_fingerprint`. Before the first SSH
+command, `make` pins each recorded key in the workspace `known_hosts` with
+`remote.sh trust-host`, only when the scanned ED25519 key matches. An existing
+pin must equal the recorded value and is never replaced. Without a recorded
+value an existing pin is required. `~/.ssh` and SSH client configuration are
+never used. Stage the verified CAPI, BYOH and Guard inputs for the exact
 reviewed checkout and provide the pinned binaries and images through the
-existing artifact paths. Bootstrap does not prepare the host OS or firewall.
+existing artifact paths. Under the direct host lock, bootstrap persists at
+least 524288 inotify watches and 512 instances in
+`/etc/sysctl.d/90-ok-lab-mgmt.conf` and applies them. Higher values are kept.
+Bootstrap does not install Docker or configure the firewall.
 
 Run `make bootstrap` in the workspace. Review the printed host, HTTPS endpoint
 and installation plan, then type `Okay`. Expect `BOOTSTRAP PASS` only after

@@ -1,3 +1,5 @@
+# Optional per host: ssh_fingerprint: "SHA256:..." read from the host's console. Make pins it in the
+# workspace known_hosts before the first use, only if the scanned ed25519 key matches.
 cp-a:
   role: control-plane
   private_ip: 192.0.2.11

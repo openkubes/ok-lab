@@ -103,9 +103,13 @@ exit 0
 EOF
 cat > "$B/sysctl" <<'EOF'
 #!/usr/bin/env bash
+if [ "$1 $2" = "-q -p" ]; then
+  echo "sysctl -p $3" >> "$FAKE_LOG"; sed 's/ = /=/' "$3" > "$FAKE_STATE/sysctl"; exit 0
+fi
+applied=$(grep "^$2=" "$FAKE_STATE/sysctl" 2>/dev/null | cut -d= -f2)
 case "$2" in
-  fs.inotify.max_user_watches) echo "${FAKE_WATCHES:-524288}" ;;
-  fs.inotify.max_user_instances) echo "${FAKE_INSTANCES:-512}" ;;
+  fs.inotify.max_user_watches) echo "${applied:-${FAKE_WATCHES:-524288}}" ;;
+  fs.inotify.max_user_instances) echo "${applied:-${FAKE_INSTANCES:-512}}" ;;
 esac
 EOF
 cat > "$B/systemctl" <<'EOF'
@@ -554,6 +558,7 @@ FAKE_KIND_FAIL=1 ku up "$T/byoh.env" --byoh --day0-scope fresh --api-audit "$aud
 
 # Direct management uses the same installer, without gateway configuration or services.
 export OK_LAB_WORK=$T/direct-work OK_LAB_GW_ENV=$T/no-gateway-env
+export OK_LAB_SYSCTL_CONF=$T/90-ok-lab-mgmt.conf
 export FAKE_API=https://192.0.2.15:6443 FAKE_DOCKER_PORT=192.0.2.15:6443
 cat > "$B/ip" <<'EOF'
 #!/usr/bin/env bash
@@ -612,6 +617,18 @@ if ! FAKE_WATCHES=64 ku "${discovery[@]}" "$plan" > "$T/o" 2>&1 &&
   ok "direct discovery checks host prerequisites and can resume previously staged inputs"
 else ko "direct prerequisite gate"; cat "$T/o"; fi
 
+if ! FAKE_WATCHES=64 FAKE_INSTANCES=128 transaction "$archive_a" fresh "$plan" < "$workspace_b.tar" > "$T/o" 2>&1 &&
+    grep -q 'does not match the approved bytes' "$T/o" &&
+    [ "$(cat "$OK_LAB_SYSCTL_CONF")" = $'fs.inotify.max_user_watches = 524288\nfs.inotify.max_user_instances = 512' ] &&
+    [ -n "$(find "$OK_LAB_SYSCTL_CONF" -perm 0644)" ] &&
+    rm -f "$FAKE_STATE/sysctl" && ! FAKE_WATCHES=1048576 transaction "$archive_a" fresh "$plan" < "$workspace_b.tar" > "$T/o" 2>&1 &&
+    grep -qx 'fs.inotify.max_user_watches = 1048576' "$OK_LAB_SYSCTL_CONF" &&
+    ln -sf "$T/elsewhere" "$OK_LAB_SYSCTL_CONF.link" && ! OK_LAB_SYSCTL_CONF=$OK_LAB_SYSCTL_CONF.link \
+      transaction "$archive_a" fresh "$plan" < "$workspace_a.tar" > "$T/o" 2>&1 &&
+    grep -q 'must be a regular file' "$T/o" && [ ! -e "$T/elsewhere" ] && [ ! -e "$OK_LAB_WORK/bootstrap.state" ]; then
+  ok "direct installation persists the inotify minimums under the host lock, never lowers them and refuses a symlink"
+else ko "direct host sysctl preparation"; cat "$T/o"; fi
+rm -f "$FAKE_STATE/sysctl" "$OK_LAB_SYSCTL_CONF" "$OK_LAB_SYSCTL_CONF.link"
 if ! transaction "$archive_a" fresh "$plan" < "$workspace_b.tar" > "$T/o" 2>&1 &&
     grep -q 'does not match the approved bytes' "$T/o" && [ ! -e "$OK_LAB_WORK/bootstrap.state" ]; then
   ok "substituting another workspace archive is refused before the original intent or installer writes"

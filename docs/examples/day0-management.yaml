@@ -3,4 +3,7 @@ apiAudit: true
 management:
   mode: fresh
   sshHost: mgmt.example.test
+  # SHA256 ed25519 host key fingerprint, read independently from the host's console.
+  # make bootstrap pins it in the workspace known_hosts only if the scanned key matches.
+  sshFingerprint: "SHA256:<from-the-host-console>"
   api: https://192.0.2.15:6443
