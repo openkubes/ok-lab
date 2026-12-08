@@ -58,7 +58,7 @@ load_env() {   # KEY=VALUE data only, nothing evaluated
     [[ "$line" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || stop "$1: malformed line"
     key=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}
     if [[ "$v" =~ ^\"(.*)\"$ ]]; then v=${BASH_REMATCH[1]}; fi
-    [[ "$v" =~ ^[A-Za-z0-9.:/|=+_@\ -]*$ ]] || stop "$1: $key contains unexpected characters"
+    [[ "$v" =~ ^[A-Za-z0-9.:/|=+_@~\ -]*$ ]] || stop "$1: $key contains unexpected characters"
     printf -v "$key" '%s' "$v"
   done < "$1"
 }

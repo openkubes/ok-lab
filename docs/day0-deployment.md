@@ -179,6 +179,7 @@ apiAudit: true
 management:
   mode: fresh
   sshHost: mgmt.example.test
+  sshFingerprint: "SHA256:<from-the-host-console>"
   api: https://192.0.2.15:6443
 ```
 
@@ -238,6 +239,7 @@ in `day0.yaml`:
 management:
   mode: fresh
   sshHost: mgmt.example.test
+  sshFingerprint: "SHA256:<from-the-host-console>"
   api: https://192.0.2.15:6443
 ```
 
@@ -248,14 +250,37 @@ reachability, and enrolled hosts need API reachability. Normal routed access
 is sufficient. The dedicated host path uses no gateway contract or services.
 Use `mode: fresh` with `gatewayContract` to select the original gateway installation.
 
-Prepare a dedicated Linux AMD64 host with root SSH access, Bash, Python 3,
-curl, iproute2, tar, util-linux `flock` and running Docker managed by systemd. The existing Kind
-prerequisites include at least 524288 inotify watches and 512 instances.
-Use a private, owner-only workspace and independently authenticate the
-management host's ED25519 fingerprint before pinning it in the workspace
-`known_hosts`. Stage the verified CAPI, BYOH and Guard inputs for the exact
+Prepare a dedicated Ubuntu 24.04 LTS AMD64 host with root SSH access, Bash,
+Python 3, curl, iproute2, tar and util-linux `flock`. Docker is not required
+beforehand.
+Use a private, owner-only workspace. Read the management host's ED25519
+fingerprint from its console and record it as `management.sshFingerprint`.
+Inventory hosts may record theirs as `ssh_fingerprint`. Before the first SSH
+command, `make` pins each recorded key in the workspace `known_hosts` with
+`remote.sh trust-host`, only when the scanned ED25519 key matches. An existing
+pin must equal the recorded value and is never replaced. Without a recorded
+value an existing pin is required. `~/.ssh` and SSH client configuration are
+never used. Stage the verified CAPI, BYOH and Guard inputs for the exact
 reviewed checkout and provide the pinned binaries and images through the
-existing artifact paths. Bootstrap does not prepare the host OS or firewall.
+existing artifact paths.
+
+The approved `scripts/mgmt/tools.env` pins the host OS (`MGMT_HOST_OS`) and the
+Ubuntu packages `docker.io`, `containerd` and `runc` (`MGMT_*_VERSION`). The
+installation plan shows them. Under the direct host lock, after the staged
+archive matches its approved digest, bootstrap:
+
+- refuses any other OS release;
+- installs only absent pinned packages, with `apt-get --no-remove` from the
+  host's configured Ubuntu archive;
+- holds all three and starts containerd and Docker;
+- persists at least 524288 inotify watches and 512 instances in
+  `/etc/sysctl.d/90-ok-lab-mgmt.conf` and applies them, keeping higher values.
+
+A pinned package in another version, a half-installed package or a container
+runtime that the pinned packages did not install stops bootstrap before any
+package or service change. Reconcile it on the host, then rerun. Bootstrap
+does not upgrade, downgrade, remove or replace packages, and does not
+configure the firewall. Discovery before approval stays read-only.
 
 Run `make bootstrap` in the workspace. Review the printed host, HTTPS endpoint
 and installation plan, then type `Okay`. Expect `BOOTSTRAP PASS` only after
@@ -265,7 +290,7 @@ bootstrap if required. WP9.17 off-host audit collection has a separate
 verification procedure.
 
 A `STOP` before upload reports conditions such as an unpinned SSH key,
-an unassigned API address, missing runtime prerequisites, an occupied API
+an unassigned API address, missing host tools, a stopped Docker, an occupied API
 port or foreign or orphaned management state. Correct the prerequisite and
 rerun the same command with the original inputs. The host serializes direct
 bootstrap and Guard installation across workspaces. It rechecks scope under

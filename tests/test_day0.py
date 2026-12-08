@@ -3,6 +3,7 @@ import base64
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import copy
 from io import StringIO
+import io
 import json
 import os
 from pathlib import Path
@@ -114,12 +115,8 @@ class DeploymentDirectory(unittest.TestCase):
         return ORIGINAL_SUBPROCESS(
             ["make", *args], cwd=self.workspace, env=self.env, text=True, capture_output=True)
 
-    def test_linked_direct_bootstrap_requires_a_pin_and_refuses_a_foreign_api_before_upload(self):
-        config = self.workspace / "day0.yaml"
-        data = d.doc(config, "deployment")
-        # Use a distinct SSH address and API bind. A stale environment contract must not be used.
-        data["management"] = {"mode": "fresh", "sshHost": "192.0.2.25", "api": "https://192.0.2.15:6443"}
-        config.write_text(json.dumps(data))
+    def fake_direct_host(self):
+        """Fake the management host: SSH runs only read-only discovery locally; every other remote command fails."""
         bin_dir = self.path / "bin"
         bin_dir.mkdir()
         calls = self.path / "calls"
@@ -133,6 +130,7 @@ class DeploymentDirectory(unittest.TestCase):
             "ip": 'echo "2: eth0 inet 192.0.2.15/24 scope global eth0"',
             "ss": 'echo "foreign listener"',
             "flock": "exit 0",
+            "dpkg-query": "exit 1", "apt-get": 'echo APT >> "$CALLS"; exit 23', "apt-mark": "exit 24",
             "python3": (
                 'case "${3:-}" in\n'
                 '  build-bootstrap-guard) mkdir -p "$8" ;;\n'
@@ -149,9 +147,125 @@ class DeploymentDirectory(unittest.TestCase):
         self.env.update(PATH=f"{bin_dir}:{self.env['PATH']}", CALLS=str(calls),
                         OK_LAB_BIN=str(bin_dir / "lab"), OK_LAB_WORK=str(self.path / "remote"),
                         OK_LAB_MGMT_CONTRACT=str(self.path / "stale-contract.json"))
+        return calls
+
+    def test_management_fingerprint_pins_through_trust_host_before_any_remote_write(self):
+        config = self.workspace / "day0.yaml"
+        data = d.doc(config, "deployment")
+        calls = self.fake_direct_host()
+        key, other = self.path / "host-key", self.path / "other-key"
+        fingerprints = []
+        for path in (key, other):
+            ORIGINAL_SUBPROCESS(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", path], check=True)
+            listed = ORIGINAL_SUBPROCESS(["ssh-keygen", "-lf", path.with_suffix(".pub")],
+                                         check=True, capture_output=True, text=True)
+            fingerprints.append(listed.stdout.split()[1])
+        scan = self.path / "scan"
+        scan.write_text("192.0.2.25 " + key.with_suffix(".pub").read_text())
+        scanned = self.path / "scanned"
+        (self.path / "bin/ssh-keyscan").write_text(
+            '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$SCANNED"; cat "$SCAN"\n')
+        (self.path / "bin/ssh-keyscan").chmod(0o700)
+        # A pin and client configuration in ~/.ssh are never consulted.
+        (self.path / ".ssh").mkdir(mode=0o700)
+        (self.path / ".ssh/known_hosts").write_text(scan.read_text())
+        (self.path / ".ssh/config").write_text("Host *\n  StrictHostKeyChecking no\n")
+        self.env.update(SCAN=str(scan), SCANNED=str(scanned))
+        known = self.workspace / "known_hosts"
+
+        def bootstrap(fingerprint):
+            data["management"] = {"mode": "fresh", "sshHost": "192.0.2.25", "api": "https://192.0.2.15:6443"}
+            if fingerprint is not None:
+                data["management"]["sshFingerprint"] = fingerprint
+            config.write_text(json.dumps(data))
+            return self.make("bootstrap")
+
+        for fingerprint, reason in (
+            (None, "the host key of 192.0.2.25 is not pinned: set management.sshFingerprint"),
+            ("SHA256:short", "management.sshFingerprint must be the SHA256 host key fingerprint"),
+            (fingerprints[1], "host key MISMATCH for 192.0.2.25"),
+        ):
+            refused = bootstrap(fingerprint)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(reason, refused.stderr)
+            self.assertFalse(calls.exists())
+            self.assertFalse(known.exists())
+        self.assertEqual(scanned.read_text().splitlines(), ["-T 10 -t ed25519 192.0.2.25"])
+
+        refused = bootstrap(fingerprints[0])
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("unowned management API listener", refused.stderr)
+        self.assertEqual(known.read_text(), scan.read_text())
+        self.assertEqual(known.stat().st_mode & 0o777, 0o600)
+        [discovery] = calls.read_text().splitlines()
+        self.assertIn("root@192.0.2.25 bash -s -- day0-discover", discovery)
+
+        # An existing pin must equal the recorded fingerprint; it is never replaced or scanned again.
+        calls.unlink()
+        pinned = known.read_text()
+        refused = bootstrap(fingerprints[1])
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("the pinned host key of 192.0.2.25 differs from management.sshFingerprint", refused.stderr)
+        self.assertFalse(calls.exists())
+        self.assertEqual(known.read_text(), pinned)
+        self.assertEqual(len(scanned.read_text().splitlines()), 2)
+        known.chmod(0o620)
+        refused = bootstrap(fingerprints[0])
+        self.assertIn("must be a regular file that only its owner can change", refused.stderr)
+        self.assertFalse(calls.exists())
+
+    def test_inventory_fingerprint_pins_each_host_before_the_first_remote_command(self):
+        config = self.workspace / "day0.yaml"
+        data = d.doc(config, "deployment")
+        calls = self.fake_direct_host()
+        keys, fingerprints = {}, {}
+        for name in ("management", "cp-a", "other"):
+            keys[name] = self.path / f"{name}-key"
+            ORIGINAL_SUBPROCESS(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keys[name]], check=True)
+            fingerprints[name] = ORIGINAL_SUBPROCESS(
+                ["ssh-keygen", "-lf", keys[name].with_suffix(".pub")],
+                check=True, capture_output=True, text=True).stdout.split()[1]
+        scans = self.path / "scans"
+        scans.mkdir()
+        (scans / "192.0.2.25").write_text("192.0.2.25 " + keys["management"].with_suffix(".pub").read_text())
+        (scans / "192.0.2.11").write_text("192.0.2.11 " + keys["cp-a"].with_suffix(".pub").read_text())
+        (self.path / "bin/ssh-keyscan").write_text('#!/usr/bin/env bash\ncat "$SCANS/${!#}"\n')
+        (self.path / "bin/ssh-keyscan").chmod(0o700)
+        self.env.update(SCANS=str(scans))
+        data["management"] = {"mode": "fresh", "sshHost": "192.0.2.25", "api": "https://192.0.2.15:6443",
+                              "sshFingerprint": fingerprints["management"]}
+        config.write_text(json.dumps(data))
+        inventory = self.workspace / "inventory.yaml"
+        original = inventory.read_text()
+        known = self.workspace / "known_hosts"
+        for fingerprint, reason in (
+            ("SHA256:short", "inventory cp-a.ssh_fingerprint must be the SHA256 host key fingerprint"),
+            (fingerprints["other"], "host key MISMATCH for 192.0.2.11"),
+        ):
+            inventory.write_text(original.replace('  private_ip: 192.0.2.11\n',
+                                                  f'  private_ip: 192.0.2.11\n  ssh_fingerprint: "{fingerprint}"\n'))
+            refused = self.make("bootstrap")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(reason, refused.stderr)
+            self.assertFalse(calls.exists())
+            self.assertNotIn("192.0.2.11", known.read_text())
+        inventory.write_text(original.replace('  private_ip: 192.0.2.11\n',
+                                              f'  private_ip: 192.0.2.11\n  ssh_fingerprint: "{fingerprints["cp-a"]}"\n'))
+        refused = self.make("bootstrap")
+        self.assertIn("unowned management API listener", refused.stderr)
+        self.assertEqual(d.enroll.pinned_fingerprint("192.0.2.11", str(known)), fingerprints["cp-a"])
+        self.assertEqual(len(calls.read_text().splitlines()), 1)
+
+    def test_linked_direct_bootstrap_requires_a_pin_and_refuses_a_foreign_api_before_upload(self):
+        config = self.workspace / "day0.yaml"
+        data = d.doc(config, "deployment")
+        # Use a distinct SSH address and API bind. A stale environment contract must not be used.
+        data["management"] = {"mode": "fresh", "sshHost": "192.0.2.25", "api": "https://192.0.2.15:6443"}
+        config.write_text(json.dumps(data))
+        calls = self.fake_direct_host()
         refused = self.make("bootstrap")
         self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("no single pinned ED25519", refused.stderr)
+        self.assertIn("the host key of 192.0.2.25 is not pinned: set management.sshFingerprint", refused.stderr)
         self.assertFalse(calls.exists())
         key = self.path / "key"
         ORIGINAL_SUBPROCESS(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
@@ -1295,10 +1409,25 @@ class Day0(unittest.TestCase):
         self.run.side_effect = ["fresh\n", None, f"resume:{uid}:{self.mock.ca}\n", None]
         inputs = {"target": {"host": "192.0.2.25", "api": "https://192.0.2.15:6443"},
                   "guardBundleSHA256": "b" * 64}
+        tools = dict(line.split("=", 1) for line in (d.MGMT / "tools.env").read_text().splitlines()
+                     if line and not line.startswith("#") and "=" in line)
+        self.mock.tools = {key: value for key, value in tools.items() if key != "MGMT_RUNC_VERSION"}
         with patch.object(d, "bootstrap_inputs", return_value=inputs), patch.dict(os.environ):
+            with self.assertRaisesRegex(d.Stop, "tools.env must pin the management host OS and packages"):
+                d.Deployment.bootstrap(self.mock)
+            self.assertEqual(len(self.run.call_args_list), 1)   # discovery only, nothing staged
+        self.run.reset_mock()
+        self.mock.prepare_guard_bundle.reset_mock()
+        self.run.side_effect = ["fresh\n", None, f"resume:{uid}:{self.mock.ca}\n", None]
+        self.mock.tools = tools
+        with patch.object(d, "bootstrap_inputs", return_value=inputs), patch.dict(os.environ), \
+                patch("sys.stdout", new_callable=io.StringIO) as shown:
             with self.assertRaisesRegex(d.Stop, "differs from the remote checkpoint"):
                 d.Deployment.bootstrap(self.mock)
             self.assertEqual(os.environ["OKC_DAY0_DIRECT_PLAN"], d.plan_digest(inputs))
+        self.assertIn(f"Prepare the ubuntu-24.04 management host under its lock: hold docker.io "
+                      f"{tools['MGMT_DOCKER_IO_VERSION']}, containerd {tools['MGMT_CONTAINERD_VERSION']} and runc "
+                      f"{tools['MGMT_RUNC_VERSION']}", shown.getvalue())
         self.mock.prepare_guard_bundle.assert_called_once_with()
         self.assertIn('"guardBundleSHA256"', self.run.call_args_list[1].kwargs["env"]["OKC_DAY0_BOOTSTRAP_INPUTS"])
         self.mock.providers.assert_not_called()

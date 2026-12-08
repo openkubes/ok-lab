@@ -103,9 +103,13 @@ exit 0
 EOF
 cat > "$B/sysctl" <<'EOF'
 #!/usr/bin/env bash
+if [ "$1 $2" = "-q -p" ]; then
+  echo "sysctl -p $3" >> "$FAKE_LOG"; [ -n "${FAKE_SYSCTL_IGNORED:-}" ] || sed 's/ = /=/' "$3" > "$FAKE_STATE/sysctl"; exit 0
+fi
+applied=$(grep "^$2=" "$FAKE_STATE/sysctl" 2>/dev/null | cut -d= -f2)
 case "$2" in
-  fs.inotify.max_user_watches) echo "${FAKE_WATCHES:-524288}" ;;
-  fs.inotify.max_user_instances) echo "${FAKE_INSTANCES:-512}" ;;
+  fs.inotify.max_user_watches) echo "${applied:-${FAKE_WATCHES:-524288}}" ;;
+  fs.inotify.max_user_instances) echo "${applied:-${FAKE_INSTANCES:-512}}" ;;
 esac
 EOF
 cat > "$B/systemctl" <<'EOF'
@@ -554,6 +558,41 @@ FAKE_KIND_FAIL=1 ku up "$T/byoh.env" --byoh --day0-scope fresh --api-audit "$aud
 
 # Direct management uses the same installer, without gateway configuration or services.
 export OK_LAB_WORK=$T/direct-work OK_LAB_GW_ENV=$T/no-gateway-env
+export OK_LAB_SYSCTL_CONF=$T/90-ok-lab-mgmt.conf OK_LAB_OS_RELEASE=$T/os-release
+printf 'NAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu\n' > "$OK_LAB_OS_RELEASE"
+# Debian package database of the management host: "PACKAGE STATUS|VERSION" lines; apt-get and apt-mark change it.
+cat > "$B/dpkg-query" <<'EOF'
+#!/usr/bin/env bash
+line=$(grep "^${!#} " "$FAKE_STATE/dpkg" 2>/dev/null) || exit 1
+printf '%s' "${line#* }"
+EOF
+cat > "$B/apt-get" <<'EOF'
+#!/usr/bin/env bash
+echo "apt-get $*" >> "$FAKE_LOG"
+[ -z "${FAKE_APT_FAIL:-}" ] || [ "$*" = "-q update" ] || exit 100
+for arg in "$@"; do
+  case "$arg" in
+    -*) ;;
+    *=*) grep -v "^${arg%%=*} " "$FAKE_STATE/dpkg" > "$FAKE_STATE/dpkg.new"; mv "$FAKE_STATE/dpkg.new" "$FAKE_STATE/dpkg"
+         echo "${arg%%=*} install ok installed|${arg#*=}" >> "$FAKE_STATE/dpkg" ;;
+  esac
+done
+EOF
+cat > "$B/apt-mark" <<'EOF'
+#!/usr/bin/env bash
+echo "apt-mark $*" >> "$FAKE_LOG"
+case "$1" in
+  hold) shift; [ -n "${FAKE_HOLD_LOST:-}" ] || printf '%s\n' "$@" >> "$FAKE_STATE/held" ;;
+  showhold) shift; for p in "$@"; do if grep -qx "$p" "$FAKE_STATE/held" 2>/dev/null; then echo "$p"; fi; done ;;
+esac
+EOF
+chmod +x "$B/dpkg-query" "$B/apt-get" "$B/apt-mark"
+pin() { sed -n "s/^$1=//p" "$R/scripts/mgmt/tools.env"; }
+pinned_packages() {
+  printf 'docker.io install ok installed|%s\ncontainerd install ok installed|%s\nrunc install ok installed|%s\n' \
+    "$(pin MGMT_DOCKER_IO_VERSION)" "$(pin MGMT_CONTAINERD_VERSION)" "$(pin MGMT_RUNC_VERSION)" > "$FAKE_STATE/dpkg"
+}
+pinned_packages
 export FAKE_API=https://192.0.2.15:6443 FAKE_DOCKER_PORT=192.0.2.15:6443
 cat > "$B/ip" <<'EOF'
 #!/usr/bin/env bash
@@ -583,6 +622,7 @@ discovery=(day0-discover ok-lab-mgmt "$FAKE_API" "$(s kubectl)" "$LOCK_SHA" "$by
 workspace_a=$T/workspace-a; workspace_b=$T/workspace-b
 mkdir "$workspace_a" "$workspace_b"
 cp "$T/byoh.env" "$workspace_a/tools.env"
+grep '^MGMT_' "$R/scripts/mgmt/tools.env" >> "$workspace_a/tools.env"
 cp "$LOCK" "$workspace_a/capi.lock"
 cp "$T/byoh.lock" "$workspace_a/byoh.lock"
 cp -R "$BUN" "$workspace_a/capi-bundle"
@@ -606,12 +646,99 @@ if ! FAKE_BIND=192.0.2.16 ku "${discovery[@]}" "$plan" > "$T/o" 2>&1 &&
     grep -q 'unowned management API listener' "$T/o" && [ ! -e "$OK_LAB_WORK/bootstrap.state" ]; then
   ok "direct discovery rejects an unassigned address and an occupied listener before writes"
 else ko "direct listener gate"; cat "$T/o"; fi
-if ! FAKE_WATCHES=64 ku "${discovery[@]}" "$plan" > "$T/o" 2>&1 &&
-    grep -q 'set management host inotify limits' "$T/o" &&
+if [ "$(FAKE_WATCHES=64 ku "${discovery[@]}" "$plan")" = fresh ] &&
+    ! FAKE_SYSCTL_IGNORED=1 FAKE_WATCHES=64 FAKE_LISTENER=1 transaction "$archive_a" fresh "$plan" < "$workspace_a.tar" > "$T/o" 2>&1 &&
+    grep -q 'set management host inotify limits' "$T/o" && [ ! -e "$OK_LAB_WORK/bootstrap.state" ] &&
     [ "$(ku "${discovery[@]}" "$plan")" = fresh ]; then
-  ok "direct discovery checks host prerequisites and can resume previously staged inputs"
+  ok "direct discovery leaves host preparation to the lock; the prepared host must meet the runtime prerequisites"
 else ko "direct prerequisite gate"; cat "$T/o"; fi
+rm -f "$FAKE_STATE/sysctl" "$OK_LAB_SYSCTL_CONF"
 
+# A fresh host without Docker: discovery is read-only and finds no management cluster (Kind needs Docker).
+mkdir "$T/nodocker"
+IFS=: read -ra dirs <<< "$PATH"
+for dir in "${dirs[@]}"; do
+  for cmd in "$dir"/*; do
+    name=${cmd##*/}
+    case "$name" in docker|dockerd|containerd|runc) continue ;; esac
+    if [ -x "$cmd" ] && [ ! -e "$T/nodocker/$name" ]; then ln -s "$cmd" "$T/nodocker/$name"; fi
+  done
+done
+if [ "$(PATH=$T/nodocker ku "${discovery[@]}" "$plan")" = fresh ] &&
+    ! PATH=$T/nodocker FAKE_LISTENER=1 ku "${discovery[@]}" "$plan" > "$T/o" 2>&1 &&
+    grep -q 'unowned management API listener' "$T/o" && [ ! -e "$OK_LAB_WORK/bootstrap.state" ]; then
+  ok "direct discovery on a host without Docker is fresh and still refuses an unowned listener"
+else ko "direct discovery without Docker"; cat "$T/o"; fi
+
+# Host preparation runs under the lock only after the archive matched; FAKE_LISTENER stops right after it.
+prepare() { : > "$FAKE_LOG"; FAKE_LISTENER=1 transaction "$archive_a" fresh "$plan" < "$workspace_a.tar" > "$T/o" 2>&1; }
+: > "$FAKE_LOG"
+if ! FAKE_WATCHES=64 FAKE_INSTANCES=128 transaction "$archive_a" fresh "$plan" < "$workspace_b.tar" > "$T/o" 2>&1 &&
+    grep -q 'does not match the approved bytes' "$T/o" && [ ! -e "$OK_LAB_SYSCTL_CONF" ] &&
+    ! grep -q 'apt-' "$FAKE_LOG" &&
+    ! FAKE_WATCHES=64 FAKE_INSTANCES=128 prepare && grep -q 'unowned management API listener' "$T/o" &&
+    [ "$(cat "$OK_LAB_SYSCTL_CONF")" = $'fs.inotify.max_user_watches = 524288\nfs.inotify.max_user_instances = 512' ] &&
+    [ -n "$(find "$OK_LAB_SYSCTL_CONF" -perm 0644)" ] &&
+    rm -f "$FAKE_STATE/sysctl" && ! FAKE_WATCHES=1048576 prepare &&
+    grep -qx 'fs.inotify.max_user_watches = 1048576' "$OK_LAB_SYSCTL_CONF" &&
+    ln -sf "$T/elsewhere" "$OK_LAB_SYSCTL_CONF.link" && ! OK_LAB_SYSCTL_CONF=$OK_LAB_SYSCTL_CONF.link prepare &&
+    grep -q 'must be a regular file' "$T/o" && [ ! -e "$T/elsewhere" ] && [ ! -e "$OK_LAB_WORK/bootstrap.state" ]; then
+  ok "direct installation persists the inotify minimums under the host lock, never lowers them and refuses a symlink"
+else ko "direct host sysctl preparation"; cat "$T/o"; fi
+rm -f "$FAKE_STATE/sysctl" "$OK_LAB_SYSCTL_CONF" "$OK_LAB_SYSCTL_CONF.link"
+
+# Pinned packages: installed and held when absent; never upgraded, downgraded or replaced.
+docker_pin=$(pin MGMT_DOCKER_IO_VERSION)
+grep -v '^docker.io ' "$FAKE_STATE/dpkg" > "$T/dpkg"; mv "$T/dpkg" "$FAKE_STATE/dpkg"; rm -f "$FAKE_STATE/held"
+if ! prepare && grep -q 'unowned management API listener' "$T/o" &&
+    grep -q '^apt-get -q update' "$FAKE_LOG" &&
+    grep -qx "apt-get -q -y --no-install-recommends --no-remove -o Dpkg::Options::=--force-confold install docker.io=$docker_pin" "$FAKE_LOG" &&
+    grep -qx "docker.io install ok installed|$docker_pin" "$FAKE_STATE/dpkg" &&
+    grep -qx 'apt-mark hold docker.io containerd runc' "$FAKE_LOG" &&
+    grep -qx 'systemctl enable --now containerd.service docker.service' "$FAKE_LOG" &&
+    ! prepare && grep -q 'unowned management API listener' "$T/o" && ! grep -q '^apt-get' "$FAKE_LOG"; then
+  ok "an absent pinned package is installed with apt-get --no-remove, all three are held and Docker started; a rerun installs nothing"
+else ko "direct host package installation"; cat "$T/o"; cat "$FAKE_LOG"; fi
+
+sed 's/^containerd install ok installed|.*/containerd install ok installed|2.2.1-0ubuntu1~24.04.5/' "$FAKE_STATE/dpkg" > "$T/dpkg"
+mv "$T/dpkg" "$FAKE_STATE/dpkg"
+if ! prepare && grep -q 'containerd is install ok installed 2.2.1-0ubuntu1~24.04.5 instead of the pinned' "$T/o" &&
+    ! grep -q '^apt-get' "$FAKE_LOG" && ! grep -q 'enable --now' "$FAKE_LOG"; then
+  ok "a management host package in another version stops before apt-get or any service change"
+else ko "direct host package version mismatch"; cat "$T/o"; fi
+sed 's/^containerd install ok installed|.*/containerd install ok half-installed|2.2.1-0ubuntu1~24.04.4/' "$FAKE_STATE/dpkg" > "$T/dpkg"
+mv "$T/dpkg" "$FAKE_STATE/dpkg"
+if ! prepare && grep -q 'containerd is install ok half-installed' "$T/o" && ! grep -q '^apt-get' "$FAKE_LOG"; then
+  ok "a half-installed management host package is never repaired automatically"
+else ko "direct host half-installed package"; cat "$T/o"; fi
+: > "$FAKE_STATE/dpkg"
+if ! prepare && grep -q 'a container runtime (docker) not installed from the pinned packages exists' "$T/o" &&
+    ! grep -q '^apt-get' "$FAKE_LOG"; then
+  ok "an unpackaged container runtime is never replaced by the pinned packages"
+else ko "direct host foreign runtime"; cat "$T/o"; fi
+pinned_packages; rm -f "$FAKE_STATE/held"
+grep -v '^runc ' "$FAKE_STATE/dpkg" > "$T/dpkg"; mv "$T/dpkg" "$FAKE_STATE/dpkg"
+if ! FAKE_APT_FAIL=1 prepare && grep -q 'cannot install the pinned management host packages runc=' "$T/o" &&
+    ! grep -q 'apt-mark hold' "$FAKE_LOG" && ! grep -q 'enable --now' "$FAKE_LOG" &&
+    pinned_packages && ! FAKE_HOLD_LOST=1 prepare && grep -q 'packages are not held' "$T/o" &&
+    ! grep -q 'enable --now' "$FAKE_LOG"; then
+  ok "a failed install or a missing hold stops before Docker is started"
+else ko "direct host package install failure"; cat "$T/o"; fi
+printf 'ID=debian\nVERSION_ID="12"\n' > "$OK_LAB_OS_RELEASE"
+if ! prepare && grep -q 'direct management requires ubuntu-24.04 (found debian-12)' "$T/o" && ! grep -q '^apt-' "$FAKE_LOG"; then
+  ok "direct installation refuses a host OS other than the pinned release"
+else ko "direct host OS pin"; cat "$T/o"; fi
+printf 'NAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu\n' > "$OK_LAB_OS_RELEASE"
+mkdir "$T/nopin"; cp -R "$workspace_a/." "$T/nopin/"
+grep -v '^MGMT_RUNC_VERSION' "$workspace_a/tools.env" > "$T/nopin/tools.env"
+tar -cf "$T/nopin.tar" -C "$T/nopin" .
+nopin=$(shasum -a 256 "$T/nopin.tar" | cut -d' ' -f1)
+: > "$FAKE_LOG"
+if ! FAKE_LISTENER=1 transaction "$nopin" fresh "$plan" < "$T/nopin.tar" > "$T/o" 2>&1 &&
+    grep -q 'tools.env must pin exactly one MGMT_RUNC_VERSION' "$T/o" && ! grep -q '^apt-' "$FAKE_LOG"; then
+  ok "direct installation requires every package pin in the approved tools.env"
+else ko "direct host package pin required"; cat "$T/o"; fi
+pinned_packages; rm -f "$FAKE_STATE/sysctl" "$OK_LAB_SYSCTL_CONF"
 if ! transaction "$archive_a" fresh "$plan" < "$workspace_b.tar" > "$T/o" 2>&1 &&
     grep -q 'does not match the approved bytes' "$T/o" && [ ! -e "$OK_LAB_WORK/bootstrap.state" ]; then
   ok "substituting another workspace archive is refused before the original intent or installer writes"

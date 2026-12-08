@@ -153,6 +153,7 @@ fresh() {   # a good work directory: locks, bundle, state of a cluster that kind
   GSHA=$(shasum -a 256 "$W/inplace-guard.lock" | cut -d' ' -f1); ESHA=$(shasum -a 256 "$W/inplace-extension.lock" | cut -d' ' -f1)
   printf 'GUARD_LOCK_SHA256=%s\nEXTENSION_LOCK_SHA256=%s\nLAB=ha1\nCLUSTER_UID=%s\nINPLACE_BUILD_PROVENANCE=REPRODUCED\n' "$GSHA" "$ESHA" "$UID0" > "$W/inplace-bundle/PROVENANCE.txt"
   printf 'KIND_CLUSTER_NAME=ok-lab-mgmt\nINPLACE_GUARD_LOCK_SHA256=%s\nINPLACE_EXTENSION_LOCK_SHA256=%s\n' "$GSHA" "$ESHA" > "$T/tools.env"
+  grep '^MGMT_' "$R/scripts/mgmt/tools.env" >> "$T/tools.env"   # the shared file's Debian package versions (~)
   echo "CLUSTER=ok-lab-mgmt" > "$W/bootstrap.state"; : > "$W/mgmt.kubeconfig"
   echo "$UID0" > "$S/cluster_uid"; echo cp-1 > "$S/machines"
   printf '%s sha256:%s\n%s sha256:%s\n' "$GIMG" "$(hx cno-replacement-guard)" "$EIMG" "$(hx cinplace-extension)" > "$S/configs"
