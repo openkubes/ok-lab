@@ -217,13 +217,18 @@ stops on any difference. A missing or incomplete receipt stops `make init`
 before it writes any file. Configurations without `kind` keep their previous
 behavior.
 
-If a standalone run stops after the installer records the
-Guard system namespace UID but before it creates the Deployment or webhook,
-retry with the original workspace and approval checkpoint. The namespace
-must still be Active with the recorded UID. If the namespace create response
-was lost before its UID was recorded, or the Deployment or webhook already
-exists with an incomplete receipt, preserve the checkpoint and ask a
-management administrator to reconcile the outcome.
+The standalone Guard system namespace, Deployment and webhook are each
+created exactly once, and the UID returned by each CREATE is recorded on the
+management host before the installer waits for it. If a standalone run stops,
+retry `make bootstrap` with the original workspace and approval checkpoint. An
+existing namespace, Deployment or webhook is resumed only when it still has its
+recorded UID, and the namespace must still be Active. The Deployment and webhook
+are then patched from the verified bundle with their recorded `metadata.uid`. The
+API server rejects that write for any other object, and a patch never recreates
+a missing one. If a CREATE response was lost before its UID was recorded,
+or an object exists without its checkpoint, was replaced or disappeared,
+preserve the checkpoint and ask a management administrator to reconcile the
+outcome. Such objects are never adopted.
 
 For the existing combined deployment, keep `lab`, `hostPool` and your
 workload inventory. After `make init`, replace only the `management` section

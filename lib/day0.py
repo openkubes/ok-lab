@@ -993,7 +993,7 @@ class Deployment:
             print(f"== Check management and bootstrap scope for {self.lab}", flush=True)
         record = read_record(self.receipt)
         fresh_intent = None
-        guard_bundle_sha = None
+        guard_bundle_sha = direct_plan = None
         if self.mode == "fresh":
             if self.direct_management:
                 self.lockfile("INPLACE_GUARD_LOCK")
@@ -1008,7 +1008,8 @@ class Deployment:
                         raise Stop("rendered Guard bundle differs from the original bootstrap approval")
                 fresh_intent = bootstrap_inputs(guard_bundle_sha)
                 os.environ["OKC_DAY0_GUARD_BUNDLE_SHA256"] = guard_bundle_sha
-                os.environ["OKC_DAY0_DIRECT_PLAN"] = plan_digest(fresh_intent)
+                direct_plan = plan_digest(fresh_intent)
+                os.environ["OKC_DAY0_DIRECT_PLAN"] = direct_plan   # for the bound child processes
                 os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"] = json.dumps(fresh_intent)
             audit_args = ("--api-audit", self.api_audit_sha256) if self.api_audit_sha256 else ()
             discovered = run(self.remote, "bootstrap-discover", *audit_args, capture=True).strip()
@@ -1056,7 +1057,7 @@ class Deployment:
             self.verify_management_audit()
         controllers = self.providers(require_gates=self.mode == "existing" or bool(record and record.get("ready")))
         if self.management_only:
-            self.finish_management_bootstrap(record, controllers)
+            self.finish_management_bootstrap(record, controllers, guard_bundle_sha, direct_plan)
             return
         namespace = self.get(f"namespace/{self.lab}", missing=True)
         demo = os.environ.get("WP917_DEMO") == "1"
@@ -1167,11 +1168,11 @@ class Deployment:
         return {"managementUID": uid, "caSHA256": self.ca, "api": self.api,
                 "apiAuditSHA256": self.api_audit_sha256}
 
-    def finish_management_bootstrap(self, record, controllers):
+    def finish_management_bootstrap(self, record, controllers, bundle_sha, direct_plan):
+        if not bundle_sha or not direct_plan:
+            raise Stop("standalone management bootstrap requires its approved Guard bundle and plan")
         scope = self.management_bootstrap_scope()
-        bundle_sha = os.environ["OKC_DAY0_GUARD_BUNDLE_SHA256"]
         inputs = bootstrap_inputs(bundle_sha)
-        direct_plan = os.environ["OKC_DAY0_DIRECT_PLAN"]
         plan = {"scope": scope, "inputs": inputs}
         if (plan_digest(inputs) != direct_plan or
                 (record is not None and (type(record.get("ready")) is not bool
@@ -2727,13 +2728,14 @@ class Deployment:
         plan = {"scope": scope, "inputs": inputs}
         if receipt["bootstrapGuard"] != plan:
             raise Stop("bootstrap guard scope differs from the authorized checkpoint")
-        if self.management_only and (
-                self.get("deployment/no-replacement-guard", "-n", SYSTEM_NS, missing=True)
-                or self.get("validatingwebhookconfiguration/okx-no-replacement-guard", missing=True)):
-            raise Stop("standalone Guard Deployment or webhook already exists; preserve the checkpoint and reconcile")
         if self.get("clusters.cluster.x-k8s.io", "-A")["items"]:
             raise Stop("bootstrap guard requires a management cluster without workloads")
         namespace = self.get(f"namespace/{SYSTEM_NS}", missing=True)
+        # Existing standalone Guard objects are resumed only through the host's CREATE checkpoints below.
+        if self.management_only and not namespace and (
+                self.get("deployment/no-replacement-guard", "-n", SYSTEM_NS, missing=True)
+                or self.get("validatingwebhookconfiguration/okx-no-replacement-guard", missing=True)):
+            raise Stop("standalone Guard webhook exists without its namespace; preserve the checkpoint and reconcile")
         if namespace:
             if self.management_only:
                 if (namespace["metadata"].get("deletionTimestamp") is not None

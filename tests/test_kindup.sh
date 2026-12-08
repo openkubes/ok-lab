@@ -59,6 +59,10 @@ case "$*" in
   *"get pods"*".spec.containers"*) while [ $# -gt 0 ]; do [ "$1" = -n ] && ns=$2; shift; done; cat "$FAKE_STATE/specs.$ns" 2>/dev/null ;;
   *"get pods"*) while [ $# -gt 0 ]; do [ "$1" = -n ] && ns=$2; shift; done; cat "$FAKE_STATE/pods.$ns" 2>/dev/null ;;
   *"rollout status deployment/byoh-controller-manager"*) [ ! -e "$FAKE_STATE/byoh_rollout_fail" ] || exit 1 ;;
+  *"get deployment no-replacement-guard --ignore-not-found -o jsonpath={.metadata.uid}"*)
+    cat "$FAKE_STATE/guard-deployment-uid" 2>/dev/null ;;
+  *"get validatingwebhookconfiguration okx-no-replacement-guard --ignore-not-found -o jsonpath={.metadata.uid}"*)
+    cat "$FAKE_STATE/guard-webhook-uid" 2>/dev/null ;;
   *"get validatingwebhookconfiguration"*|*"get crd byohosts"*) [ -e "$FAKE_STATE/no_ca" ] || echo Q0E= ;;
 esac
 exit 0
@@ -728,6 +732,35 @@ if ! ku "${discovery[@]}" "$plan" management-only > "$T/o" 2>&1 &&
    grep -q 'was replaced or is not Active' "$T/o"; then
   ok "standalone discovery refuses the original UID while terminating"
 else ko "standalone discovery adopted a terminating namespace"; cat "$T/o"; fi
+
+# WP-2: an existing standalone Guard Deployment or webhook resumes only with the UID that its CREATE returned.
+work_namespace "$guard_uid" Active
+for object in deployment webhook; do
+  key=DAY0_GUARD_DEPLOYMENT_UID; [ "$object" = deployment ] || key=DAY0_GUARD_WEBHOOK_UID
+  echo 99999999-0000-4000-8000-00000000000a > "$FAKE_STATE/guard-$object-uid"
+  if ! ku "${discovery[@]}" "$plan" management-only > "$T/o" 2>&1 &&
+     grep -q 'does not match its CREATE checkpoint' "$T/o"; then
+    ok "standalone discovery refuses a Guard $object without its CREATE checkpoint"
+  else ko "standalone discovery adopted an unrecorded Guard $object"; cat "$T/o"; fi
+  printf '%s=99999999-0000-4000-8000-00000000000a\n' "$key" >> "$OK_LAB_WORK/bootstrap.state"
+  if [ "$(ku "${discovery[@]}" "$plan" management-only)" = "$resume" ]; then
+    ok "standalone discovery accepts the Guard $object with its recorded CREATE UID"
+  else ko "standalone discovery refused the recorded Guard $object"; fi
+  echo 99999999-0000-4000-8000-00000000000b > "$FAKE_STATE/guard-$object-uid"
+  if ! ku "${discovery[@]}" "$plan" management-only > "$T/o" 2>&1 &&
+     grep -q 'does not match its CREATE checkpoint' "$T/o"; then
+    ok "standalone discovery refuses a replaced Guard $object"
+  else ko "standalone discovery adopted a replaced Guard $object"; cat "$T/o"; fi
+  rm "$FAKE_STATE/guard-$object-uid"
+  if ! ku "${discovery[@]}" "$plan" management-only > "$T/o" 2>&1 &&
+     grep -q 'does not match its CREATE checkpoint' "$T/o"; then
+    ok "standalone discovery refuses a recorded Guard $object that disappeared"
+  else ko "standalone discovery ignored a missing recorded Guard $object"; cat "$T/o"; fi
+  echo 99999999-0000-4000-8000-00000000000a > "$FAKE_STATE/guard-$object-uid"
+done
+if [ "$(ku "${discovery[@]}" "$plan" management-only)" = "$resume" ]; then
+  ok "standalone discovery accepts the recorded namespace, Deployment and webhook together"
+else ko "standalone discovery refused the complete recorded Guard"; fi
 
 echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]
