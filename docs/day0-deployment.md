@@ -103,12 +103,44 @@ Management mode determines these additional prerequisites:
   before bootstrap. Day-0 checks the running guard and reports missing or
   mismatched prerequisites before namespace or grant writes.
 
-On the operator machine, install Bash, Make, Git, OpenSSH, OpenSSL, kubectl
-and Python 3.12 or newer with PyYAML. Fresh artifact builds also need registry,
-source and module access, cosign for the CAPI bundle, and a usable Docker context
-for BYOH binary reproduction. Set `OK_LAB_BYOH_REPO` to a
-[public BYOH checkout](https://github.com/openkubes/ok-baremetal-byoh) that
-contains the locked source. Set `OK_LAB_DOCKER_CONTEXT` when the existing
+On the operator machine, install Bash, Make, Git, OpenSSH, OpenSSL and
+Python 3.12 or newer. `make init` prepares the rest of the workspace:
+
+- `.venv`, created with `pip install --require-hashes --only-binary :all:`
+  from `lib/requirements.lock` (PyYAML, every distribution hash-pinned);
+- `bin/kubectl` and `bin/kustomize` for this machine, each downloaded and
+  accepted only if its archive matches the digest in `scripts/mgmt/tools.env`
+  (kubectl: the SHA-512 published in the Kubernetes changelog; kustomize: the
+  SHA-256 from its release checksums), recorded in `bin/tools.json`.
+
+Every Make target uses only these, checks them first and stops with `run make
+init` if they are missing or changed. Python's `urllib` must trust the
+download hosts; on macOS run the Python installer's `Install Certificates`
+step once if HTTPS verification fails.
+
+Fresh artifact builds also need registry, source and module access, cosign for
+the CAPI bundle, and a usable Docker context for BYOH binary reproduction.
+A management or workload workspace selects the BYOH source in `day0.yaml`:
+
+```yaml
+artifacts:
+  developmentSource:
+    url: https://github.com/openkubes/ok-baremetal-byoh
+    commit: <full reviewed main commit>
+```
+
+Make keeps a private source cache in `mgmt/sources/`. It fetches `main`,
+requires the commit to be on it, and points the cache's `origin/main` at that
+commit. The existing bundle verifiers then accept only locked commits with
+their locked trees that are on the reviewed commit. Bootstrap, enrollment,
+Guard registration and upgrade print `ARTIFACTS DEVELOPMENT …`; so does
+`make lifecycle-status`. This is development evidence, not GA evidence.
+`artifacts.release` is reserved for the BYOH release packaging and stops until
+that packaging is available. A workload workspace takes `artifacts` from its
+management workspace at `make init MANAGEMENT=…` and stops if they differ
+later. Configurations without a workspace kind keep using `OK_LAB_BYOH_REPO`
+and report `ARTIFACTS UNMANAGED`; `OK_LAB_BYOH_REPO` together with `artifacts`
+stops. Set `OK_LAB_DOCKER_CONTEXT` when the existing
 default is unsuitable. Previously verified bundles can be staged in
 `$OK_LAB_HOME/mgmt/artifacts/`; a present but invalid bundle blocks rather
 than being replaced. No OpenTofu initialization is required.
@@ -122,7 +154,8 @@ verification and control sockets. Supply SSH authentication through an agent
 or default identity file and use directly reachable addresses.
 
 From the reviewed checkout, initialize a private deployment workspace with
-Python 3.12 or newer and PyYAML available on PATH or supplied through `PYTHON`:
+Python 3.12 or newer on PATH (or supplied through `PYTHON`) and network access
+to PyPI, dl.k8s.io and GitHub:
 
 ```sh
 make init WORKSPACE=/absolute/private/operator MANAGEMENT_MODE=fresh
@@ -130,7 +163,8 @@ make init WORKSPACE=/absolute/private/operator MANAGEMENT_MODE=fresh
 
 Use `MANAGEMENT_MODE=existing` for administrator-managed Kubernetes. The
 initializer copies the existing examples, links the reviewed Makefile and
-reuses the invoking virtual environment when one is active. It preserves
+prepares `.venv` and `bin/` as described above. A `.venv` link from an earlier
+initialization is replaced; a `.venv` that `make init` did not create stops. It preserves
 existing inputs and does not generate credentials, enroll hosts or contact
 infrastructure. Replace the example values and establish SSH trust before
 bootstrap. Keep the checkout and link pinned for the lifetime of the deployment.

@@ -1,14 +1,18 @@
 """Targeted offline Day-0 contracts. All management and host actions are faked."""
+import atexit
 import base64
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import copy
 from io import StringIO
 import io
+import tarfile
+import hashlib
 import json
 import os
 from pathlib import Path
 import pty
 import re
+import stat
 import subprocess
 import shutil
 import shlex
@@ -23,11 +27,28 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import day0 as d
 
+import workspace_tools as wt
+sys.path.insert(0, str(ROOT / "tests"))
+import workspace_seed
+
 ORIGINAL_RUN = d.run
 ORIGINAL_SSH = d.enroll.ssh
 ORIGINAL_SUBPROCESS = subprocess.run
 
+# PYTHON for make: `make init` seeds the workspace offline (tests/workspace_seed.py) instead of downloading.
+_PYTHON_DIR = tempfile.mkdtemp()
+atexit.register(shutil.rmtree, _PYTHON_DIR, True)
+PY = Path(_PYTHON_DIR) / "python"
+PY.write_text(f"""#!/bin/sh
+if [ "$1 $2 $3" = "-I {ROOT}/lib/workspace_tools.py init" ]; then
+  exec {shlex.quote(sys.executable)} -I {shlex.quote(str(ROOT / "tests/workspace_seed.py"))} init
+fi
+exec {shlex.quote(sys.executable)} "$@"
+""")
+PY.chmod(0o755)
+
 LAB, HOST = "example-ha", "cp-a"
+SOURCE_COMMIT = "7d434d63e5a7249f1e86e06f31e8e29e4c5cdeae"   # a reviewed main commit of the BYOH source (fixture)
 IDENTITY = {"address": "192.0.2.11", "machineID": "0" * 31 + "1"}
 CERT = b"issued certificate"
 
@@ -103,12 +124,7 @@ class DeploymentDirectory(unittest.TestCase):
             ("day0-cluster.yaml", "cluster.yaml"),
         ):
             shutil.copyfile(ROOT / "docs/examples" / source, self.workspace / destination)
-        interpreter = self.workspace / ".venv/bin/python"
-        if sys.prefix != sys.base_prefix:
-            (self.workspace / ".venv").symlink_to(sys.prefix, target_is_directory=True)
-        else:
-            interpreter.parent.mkdir(parents=True)
-            interpreter.symlink_to(sys.executable)
+        workspace_seed.seed(self.workspace)
         self.env = {"HOME": str(self.path), "PATH": os.environ["PATH"]}
 
     def make(self, *args):
@@ -319,7 +335,7 @@ class DeploymentDirectory(unittest.TestCase):
         original = json.dumps(data)
         config.write_text(original)
         (self.workspace / "inventory.yaml").unlink()
-        result = self.make("init", f"PYTHON={sys.executable}")
+        result = self.make("init", f"PYTHON={PY}")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(config.read_text(), original)
         self.assertTrue((self.workspace / "inventory.yaml").is_file())
@@ -330,7 +346,7 @@ class DeploymentDirectory(unittest.TestCase):
         for mode in ("fresh", "existing"):
             with self.subTest(mode=mode):
                 home = target / mode
-                args = ["make", "init", f"WORKSPACE={home}", f"MANAGEMENT_MODE={mode}", f"PYTHON={sys.executable}"]
+                args = ["make", "init", f"WORKSPACE={home}", f"MANAGEMENT_MODE={mode}", f"PYTHON={PY}"]
                 result = ORIGINAL_SUBPROCESS(args, cwd=ROOT, env=self.env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(home.stat().st_mode & 0o777, 0o700)
@@ -355,7 +371,7 @@ class DeploymentDirectory(unittest.TestCase):
         target.mkdir(mode=0o700)
         (target / "Makefile").write_text("# foreign\n")
         result = ORIGINAL_SUBPROCESS(
-            ["make", "init", f"WORKSPACE={target}", f"PYTHON={sys.executable}"],
+            ["make", "init", f"WORKSPACE={target}", f"PYTHON={PY}"],
             cwd=ROOT, env=self.env, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("workspace Makefile does not link", result.stderr)
@@ -370,7 +386,7 @@ class DeploymentDirectory(unittest.TestCase):
         shutil.copytree(ROOT / "docs/examples", checkout / "docs/examples")
         (checkout / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
         makefile = checkout / "Makefile"
-        first = self.make("-f", str(makefile), "init", f"PYTHON={sys.executable}")
+        first = self.make("-f", str(makefile), "init", f"PYTHON={PY}")
         self.assertNotEqual(first.returncode, 0)
         self.assertIn("workspace Makefile does not link", first.stderr)
         (self.workspace / "Makefile").unlink()
@@ -379,7 +395,7 @@ class DeploymentDirectory(unittest.TestCase):
             "/absolute/private/operator/gateway-contract.json", "gateway-contract.json") + "# operator comment\n")
         (self.workspace / "cluster.yaml").unlink()
         original = config.read_bytes()
-        result = self.make("-f", str(makefile), "init", f"PYTHON={sys.executable}")
+        result = self.make("-f", str(makefile), "init", f"PYTHON={PY}")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(config.read_bytes(), original)
         self.assertEqual((self.workspace / "Makefile").resolve(), makefile)
@@ -796,7 +812,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
         (self.workspace / "inventory.yaml").rename(self.workspace / "inventory.yml")
         (self.workspace / "cluster.yaml").rename(self.workspace / "desired.yaml")
         explicit = self.make(
-            "provision-plan", "CLUSTER=desired.yaml", f"PYTHON={sys.executable}",
+            "provision-plan", "CLUSTER=desired.yaml", f"PYTHON={PY}",
             f"OK_LAB_HOME={self.workspace}", "LAB=example-ha")
         self.assertEqual(explicit.returncode, 0, explicit.stderr)
         self.assertEqual(json.loads(explicit.stdout), plan)
@@ -888,7 +904,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
         self.assertEqual(result.stdout.strip(), "scripts/host-reuse/host-reuse.sh legacy-fixture reset")
 
     def test_day0_dispatch_uses_the_verified_lab_for_lifecycle(self):
-        selected = Mock(lab="example-ha", directory=self.workspace)
+        selected = Mock(lab="example-ha", directory=self.workspace, artifacts=None)
         for args, env, expected in (
             (["native-reset", ""], {}, ("reset", ("native-reset", "example-ha"), {})),
             (["lifecycle-status", ""], {}, ("lifecycle", ("lifecycle-status", "example-ha"), {})),
@@ -904,6 +920,23 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
                 self.assertEqual(d.main(), 0)
                 method, positional, keywords = expected
                 getattr(selected, method).assert_called_once_with(*positional, **keywords)
+
+
+    def test_only_source_operations_use_the_development_source_cache(self):
+        selected = Mock(lab="example-ha", directory=self.workspace, management_only=True,
+                        artifacts={"url": d.BYOH_SOURCE_URL, "commit": SOURCE_COMMIT})
+        for args, uses in ((["bootstrap"], True), (["enroll"], True), (["register-guard", ""], True),
+                           (["install-reset-guard", ""], True), (["upgrade", "", "run"], True),
+                           (["upgrade", "", "monitor"], False), (["lifecycle-status", ""], False),
+                           (["native-reset", ""], False), (["protect", ""], False)):
+            with self.subTest(args=args), patch.dict(os.environ, {"OK_LAB_HOME": str(self.workspace)}, clear=True), \
+                    patch.object(d, "Deployment", return_value=selected), patch.object(sys, "argv", ["day0.py", *args]), \
+                    redirect_stdout(StringIO()) as shown:
+                selected.reset_mock()
+                self.assertEqual(d.main(), 0)
+                self.assertEqual(selected.artifact_source.call_count, int(uses))
+                if args[0] == "lifecycle-status":
+                    self.assertIn(f"ARTIFACTS DEVELOPMENT {d.BYOH_SOURCE_URL}@{SOURCE_COMMIT}", shown.getvalue())
 
 
 class Day0(unittest.TestCase):
@@ -2809,6 +2842,324 @@ OKC_PYTHON=reject_drift
 ORIGINAL_REVOKE = d.enroll.revoke
 
 
+def archive(member, data):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        info = tarfile.TarInfo(member)
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+class WorkspaceToolPins(unittest.TestCase):
+    """OK-241 WP-4 (T-06): pinned operator tools and their mismatches."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve() / "workspace"
+        wt.private_dir(self.home)
+        self.archives = {
+            "kubectl": archive("kubernetes/client/bin/kubectl", b"kubectl v1.36.4\n"),
+            "kustomize": archive("kustomize", b"kustomize v5.7.0\n"),
+        }
+        self.pins = {
+            "kubectl": ("https://dl.k8s.io/kubectl.tar.gz", "sha512",
+                        hashlib.sha512(self.archives["kubectl"]).hexdigest(), "kubernetes/client/bin/kubectl"),
+            "kustomize": ("https://github.com/kustomize.tar.gz", "sha256",
+                          hashlib.sha256(self.archives["kustomize"]).hexdigest(), "kustomize"),
+        }
+        self.fetched = []
+        pins = patch.object(wt, "tool_pins", side_effect=lambda tools=None: dict(self.pins))
+        pins.start()
+        self.addCleanup(pins.stop)
+
+    def fetch(self, url):
+        self.fetched.append(url)
+        return self.archives["kubectl" if "kubectl" in url else "kustomize"]
+
+    def test_pinned_archives_install_once_and_verify(self):
+        tools = wt.prepare_tools(self.home, self.fetch)
+        self.assertEqual(tools, {"kubectl": self.home / "bin/kubectl", "kustomize": self.home / "bin/kustomize"})
+        self.assertEqual((self.home / "bin/kubectl").read_bytes(), b"kubectl v1.36.4\n")
+        self.assertEqual(stat.S_IMODE((self.home / "bin/kubectl").stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.home / "bin/tools.json").stat().st_mode), 0o600)
+        self.assertEqual(len(self.fetched), 2)
+        wt.prepare_tools(self.home, self.fetch)
+        self.assertEqual(len(self.fetched), 2)   # a verified installation is not downloaded again
+        self.assertEqual(wt.verify_tools(self.home), tools)
+
+    def test_archive_digest_mismatch_installs_nothing(self):
+        self.archives["kubectl"] = archive("kubernetes/client/bin/kubectl", b"substituted\n")
+        with self.assertRaisesRegex(wt.Stop, "downloaded kubectl archive differs from its pinned sha512"):
+            wt.prepare_tools(self.home, self.fetch)
+        self.assertEqual(sorted(path.name for path in (self.home / "bin").iterdir()), [])
+
+    def test_archive_without_the_pinned_member_installs_nothing(self):
+        self.archives["kustomize"] = archive("kustomize/kustomize", b"elsewhere\n")
+        self.pins["kustomize"] = (*self.pins["kustomize"][:2], hashlib.sha256(self.archives["kustomize"]).hexdigest(),
+                                  "kustomize")
+        with self.assertRaises(KeyError):
+            wt.prepare_tools(self.home, self.fetch)
+        self.assertFalse((self.home / "bin/kustomize").exists())
+        self.assertFalse((self.home / "bin/tools.json").exists())
+
+    def test_runtime_refuses_changed_binaries_pins_or_records(self):
+        wt.prepare_tools(self.home, self.fetch)
+        record = json.loads((self.home / "bin/tools.json").read_text())
+        for label, change, message in (
+            ("binary", lambda: (self.home / "bin/kubectl").write_bytes(b"replaced\n"), "kubectl differs from its pin"),
+            ("writable", lambda: (self.home / "bin/kustomize").chmod(0o720), "kustomize differs from its pin"),
+            ("pin", lambda: self.pins.update(kubectl=(*self.pins["kubectl"][:2], "0" * 128, "x")),
+             "kubectl differs from its pin"),
+            ("record", lambda: (self.home / "bin/tools.json").unlink(), "no pinned operator tools: run make init"),
+            ("extra", lambda: (self.home / "bin/tools.json").write_text(json.dumps({**record, "helm": {}})),
+             "differ from tools.env: run make init"),
+        ):
+            with self.subTest(label):
+                saved_pins = dict(self.pins)
+                change()
+                (self.home / "bin/tools.json").exists() and (self.home / "bin/tools.json").chmod(0o600)
+                with self.assertRaisesRegex(wt.Stop, message):
+                    wt.verify_tools(self.home)
+                self.pins.clear()
+                self.pins.update(saved_pins)
+                for path in (self.home / "bin").iterdir():
+                    path.unlink()
+                wt.prepare_tools(self.home, self.fetch)
+
+    def test_operator_tool_pins_cover_every_supported_platform(self):
+        tools = wt.tools_env()
+        for system, machine in (("darwin", "arm64"), ("darwin", "x86_64"), ("linux", "x86_64"), ("linux", "aarch64")):
+            with self.subTest(system=system, machine=machine), patch.object(wt.sys, "platform", system), \
+                    patch.object(wt.platform, "machine", return_value=machine):
+                pins = TOOL_PINS(tools)
+                url, algorithm, digest, member = pins["kubectl"]
+                self.assertRegex(url, rf"^https://dl\.k8s\.io/{tools['KUBECTL_VERSION']}/kubernetes-client-"
+                                      rf"{system}-(arm64|amd64)\.tar\.gz$")
+                self.assertEqual((algorithm, member), ("sha512", "kubernetes/client/bin/kubectl"))
+                self.assertRegex(digest, r"^[0-9a-f]{128}$")
+                url, algorithm, digest, member = pins["kustomize"]
+                self.assertTrue(url.startswith("https://github.com/kubernetes-sigs/kustomize/releases/download/"))
+                self.assertEqual((algorithm, member), ("sha256", "kustomize"))
+                self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        with patch.object(wt.sys, "platform", "freebsd14"), self.assertRaisesRegex(wt.Stop, "no pinned operator"):
+            TOOL_PINS(tools)
+        with patch.object(wt.sys, "platform", "linux"), patch.object(wt.platform, "machine", return_value="x86_64"), \
+                self.assertRaisesRegex(wt.Stop, "tools.env has no pin KUSTOMIZE_SHA256_LINUX_AMD64"):
+            TOOL_PINS({key: value for key, value in tools.items() if key != "KUSTOMIZE_SHA256_LINUX_AMD64"})
+
+
+TOOL_PINS = wt.tool_pins   # the unpatched function
+
+
+class WorkspaceVenv(unittest.TestCase):
+    """OK-241 WP-4 (T-06): the hash-locked workspace .venv."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve() / "workspace"
+        wt.private_dir(self.home)
+        self.calls = []
+
+    def fake_run(self, args, check):
+        """python -m venv creates bin/python; pip records its arguments."""
+        self.calls.append(args)
+        if args[1:4] == ["-I", "-m", "venv"]:
+            staging = Path(args[4])
+            (staging / "bin").mkdir(parents=True)
+            (staging / "bin/python").symlink_to(sys.executable)
+        elif self.pip_fails:
+            raise subprocess.CalledProcessError(1, args)
+
+    def prepare(self, pip_fails=False):
+        self.pip_fails = pip_fails
+        with patch.object(wt.subprocess, "run", side_effect=self.fake_run):
+            return wt.prepare_venv(self.home)
+
+    def test_lock_pins_every_requirement_by_hash(self):
+        text = wt.REQUIREMENTS.read_text()
+        requirements = [line for line in text.splitlines() if line and not line.startswith(("#", " "))]
+        self.assertEqual(requirements, ["PyYAML==6.0.3 \\"])
+        hashes = re.findall(r"--hash=sha256:([0-9a-f]{64})", text)
+        self.assertGreaterEqual(len(hashes), 30)
+        self.assertEqual(len(hashes), len(set(hashes)))
+
+    def test_init_installs_only_hashed_binary_requirements_and_marks_the_lock(self):
+        interpreter = self.prepare()
+        self.assertEqual(interpreter, self.home / ".venv/bin/python")
+        [venv, pip] = self.calls
+        self.assertEqual(pip[1:], ["-I", "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+                                   "--no-input", "--require-hashes", "--only-binary", ":all:", "--no-deps",
+                                   "-r", str(wt.REQUIREMENTS)])
+        self.assertEqual((self.home / ".venv" / wt.MARKER).read_text().strip(), wt.requirements_digest())
+        self.assertEqual(stat.S_IMODE((self.home / ".venv").stat().st_mode), 0o700)
+        self.calls.clear()
+        self.assertEqual(self.prepare(), interpreter)
+        self.assertEqual(self.calls, [])   # a current .venv is verified, not rebuilt
+
+    def test_failed_install_leaves_no_environment(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.prepare(pip_fails=True)
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_stale_marker_rebuilds_and_foreign_environment_stops(self):
+        self.prepare()
+        (self.home / ".venv" / wt.MARKER).write_text("0" * 64 + "\n")
+        with self.assertRaisesRegex(wt.Stop, "not prepared from lib/requirements.lock"):
+            wt.verify_venv(self.home)
+        self.prepare()
+        self.assertEqual(sorted(path.name for path in self.home.iterdir()), [".venv"])
+        wt.verify_venv(self.home)
+        (self.home / ".venv" / wt.MARKER).unlink()
+        with self.assertRaisesRegex(wt.Stop, "was not created by make init: move it aside"):
+            self.prepare()
+        self.assertTrue((self.home / ".venv/bin/python").exists())
+
+    def test_linked_environment_is_replaced_and_never_trusted(self):
+        elsewhere = self.home.parent / "shared-venv"
+        elsewhere.mkdir()
+        (self.home / ".venv").symlink_to(elsewhere, target_is_directory=True)
+        with self.assertRaisesRegex(wt.Stop, "must be an owner-only directory"):
+            wt.verify_venv(self.home)
+        self.prepare()
+        self.assertFalse((self.home / ".venv").is_symlink())
+        self.assertTrue(elsewhere.is_dir())   # only the link is removed
+
+    def test_init_entry_refuses_a_workspace_of_another_checkout_before_writing(self):
+        (self.home / "Makefile").write_text("# foreign\n")
+        with patch.dict(os.environ, {"OKC_INIT_WORKSPACE": str(self.home)}), \
+                patch.object(wt, "prepare_venv") as venv, patch.object(wt, "prepare_tools") as tools, \
+                self.assertRaisesRegex(wt.Stop, "workspace Makefile does not link"):
+            wt.main(["init"])
+        venv.assert_not_called()
+        tools.assert_not_called()
+        self.assertEqual([path.name for path in self.home.iterdir()], ["Makefile"])
+        (self.home / "Makefile").unlink()
+        with patch.dict(os.environ, {"OKC_INIT_WORKSPACE": str(self.home)}), \
+                patch.object(wt, "prepare_venv", return_value=self.home / ".venv/bin/python") as venv, \
+                patch.object(wt, "prepare_tools") as tools, redirect_stdout(StringIO()) as shown:
+            self.assertEqual(wt.main(["init"]), 0)
+        venv.assert_called_once_with(self.home)
+        tools.assert_called_once_with(self.home)
+        self.assertEqual(shown.getvalue(), f"{self.home / '.venv/bin/python'}\n")
+
+    def test_group_access_to_the_environment_stops(self):
+        self.prepare()
+        (self.home / ".venv").chmod(0o750)
+        with self.assertRaisesRegex(wt.Stop, "must be an owner-only directory"):
+            wt.verify_venv(self.home)
+
+
+class ArtifactSource(unittest.TestCase):
+    """OK-241 WP-4 (T-06): artifact selection and the development source cache."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name).resolve()
+        self.env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                    "GIT_COMMITTER_EMAIL": "t@t"}
+        self.upstream = self.path / "upstream"
+        self.git("init", "-q", "-b", "main", str(self.upstream), cwd=self.path)
+        self.commits = {}
+        for name in ("reviewed", "later"):
+            (self.upstream / "file").write_text(name)
+            self.git("add", "file")
+            self.git("commit", "-q", "-m", name)
+            self.commits[name] = self.git("rev-parse", "HEAD").strip()
+        self.git("checkout", "-q", "-b", "side", self.commits["reviewed"])
+        (self.upstream / "file").write_text("unreviewed")
+        self.git("commit", "-q", "-am", "unreviewed")
+        self.commits["unreviewed"] = self.git("rev-parse", "HEAD").strip()
+        self.home = self.path / "workspace"
+        wt.private_dir(self.home)
+        for patcher in (patch.object(d, "BYOH_SOURCE_URL", str(self.upstream)),
+                        patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": "/dev/null"})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        os.environ.pop("OK_LAB_BYOH_REPO", None)
+
+    def git(self, *args, cwd=None):
+        return ORIGINAL_SUBPROCESS(["git", *args], cwd=cwd or self.upstream, env=self.env, check=True,
+                                   capture_output=True, text=True).stdout
+
+    def flow(self, commit):
+        return SimpleNamespace(home=self.home, artifacts={"url": d.BYOH_SOURCE_URL, "commit": commit})
+
+    def tree(self, commit):
+        return self.git("rev-parse", commit + "^{tree}").strip()
+
+    def test_selection_requires_one_valid_source_for_workspace_kinds(self):
+        source = {"url": d.BYOH_SOURCE_URL, "commit": SOURCE_COMMIT}
+        self.assertIsNone(d.artifact_selection({"management": {}}))
+        self.assertEqual(d.artifact_selection({"kind": "workload", "artifacts": {"developmentSource": source}}),
+                         source)
+        for label, config, message in (
+            ("missing", {"kind": "management"}, "must select artifacts.developmentSource"),
+            ("release", {"artifacts": {"release": {"lock": "byoh-v1.0.0.lock", "sha256": "a" * 64}}},
+             "requires the BYOH release packaging"),
+            ("both", {"artifacts": {"release": {}, "developmentSource": source}}, "exactly one"),
+            ("other url", {"artifacts": {"developmentSource": {**source, "url": "https://github.com/fork/byoh"}}},
+             "requires url"),
+            ("short commit", {"artifacts": {"developmentSource": {**source, "commit": SOURCE_COMMIT[:12]}}},
+             "full reviewed main commit"),
+            ("extra field", {"artifacts": {"developmentSource": {**source, "ref": "main"}}}, "unsupported field"),
+        ):
+            with self.subTest(label), self.assertRaisesRegex((d.Stop, ValueError), message):
+                d.artifact_selection(config)
+
+    def test_cache_pins_origin_main_to_the_reviewed_commit_for_the_bundle_verifiers(self):
+        import byoh_bundle
+        with redirect_stdout(StringIO()) as shown:
+            d.Deployment.artifact_source(self.flow(self.commits["reviewed"]))
+        cache = self.home / "mgmt/sources/ok-baremetal-byoh.git"
+        self.assertEqual(os.environ["OK_LAB_BYOH_REPO"], str(cache))
+        self.assertIn(f"ARTIFACTS DEVELOPMENT {self.upstream}@{self.commits['reviewed']}", shown.getvalue())
+        self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o700)
+        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main", cwd=cache).strip(),
+                         self.commits["reviewed"])
+        meta = {"source_commit": self.commits["reviewed"], "source_tree": self.tree(self.commits["reviewed"])}
+        byoh_bundle.export_source(str(cache), meta, str(self.path / "src"))
+        self.assertEqual((self.path / "src/file").read_text(), "reviewed")
+        # A later main commit is not reviewed: the verifiers refuse locks that name it.
+        later = {"source_commit": self.commits["later"], "source_tree": self.tree(self.commits["later"])}
+        with self.assertRaisesRegex(byoh_bundle.Stop, "not on origin/main"):
+            byoh_bundle.export_source(str(cache), later, str(self.path / "later"))
+        with self.assertRaisesRegex(byoh_bundle.Stop, "another tree"):
+            byoh_bundle.export_source(str(cache), {**meta, "source_tree": later["source_tree"]},
+                                      str(self.path / "tree"))
+
+    def test_commit_off_main_or_a_conflicting_checkout_stops_before_the_verifiers_use_it(self):
+        with self.assertRaisesRegex(d.Stop, "is not on main of"):
+            d.Deployment.artifact_source(self.flow(self.commits["unreviewed"]))
+        self.assertNotIn("OK_LAB_BYOH_REPO", os.environ)
+        cache = self.home / "mgmt/sources/ok-baremetal-byoh.git"
+        self.assertEqual(ORIGINAL_SUBPROCESS(["git", "-C", str(cache), "rev-parse", "-q", "--verify",
+                                              "refs/remotes/origin/main"], capture_output=True).returncode, 1)
+        with patch.dict(os.environ, {"OK_LAB_BYOH_REPO": str(self.upstream)}), \
+                self.assertRaisesRegex(d.Stop, "OK_LAB_BYOH_REPO conflicts with artifacts"):
+            d.Deployment.artifact_source(self.flow(self.commits["reviewed"]))
+
+    def test_cache_directory_must_stay_private(self):
+        with redirect_stdout(StringIO()):
+            d.Deployment.artifact_source(self.flow(self.commits["reviewed"]))
+        os.environ.pop("OK_LAB_BYOH_REPO")
+        cache = self.home / "mgmt/sources/ok-baremetal-byoh.git"
+        cache.chmod(0o750)
+        with self.assertRaisesRegex(d.Stop, "must be an owner-only directory"):
+            d.Deployment.artifact_source(self.flow(self.commits["reviewed"]))
+        self.assertNotIn("OK_LAB_BYOH_REPO", os.environ)
+
+    def test_unmanaged_selection_is_reported_and_left_to_the_operator(self):
+        with redirect_stdout(StringIO()) as shown:
+            d.Deployment.artifact_source(SimpleNamespace(artifacts=None))
+        self.assertIn("ARTIFACTS UNMANAGED", shown.getvalue())
+        self.assertNotIn("OK_LAB_BYOH_REPO", os.environ)
+
+
 class WorkspaceKinds(unittest.TestCase):
     """OK-241 WP-1: explicit management and workload workspaces with receipt-bound pins."""
     UID = "64151acf-55a1-4564-af42-afd7659ab23f"
@@ -2824,12 +3175,14 @@ class WorkspaceKinds(unittest.TestCase):
 
     def init(self, workspace, *args, cwd=ROOT):
         return ORIGINAL_SUBPROCESS(
-            ["make", "init", f"WORKSPACE={workspace}", f"PYTHON={sys.executable}", *args],
+            ["make", "init", f"WORKSPACE={workspace}", f"PYTHON={PY}", *args],
             cwd=cwd, env=self.env, text=True, capture_output=True)
 
     def management(self, *, ready=True, audit=True):
         self.assertEqual(self.init(self.mgmt).returncode, 0)
         config = d.doc(self.mgmt / "day0.yaml", "deployment")
+        config["artifacts"]["developmentSource"]["commit"] = SOURCE_COMMIT
+        (self.mgmt / "day0.yaml").write_text(json.dumps(config))
         (self.mgmt / "mgmt").mkdir(mode=0o700)
         policy = d.api_audit.policy_digest(config) if audit else None
         d.save_record(self.mgmt / "mgmt/management.json", {"ready": ready, "scope": {
@@ -2852,7 +3205,7 @@ class WorkspaceKinds(unittest.TestCase):
         for name in ("inventory.yaml", "cluster.yaml", "gateway-contract.json", "known_hosts", "mgmt"):
             self.assertFalse((self.mgmt / name).exists(), name)
         original = (self.mgmt / "day0.yaml").read_bytes()
-        again = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={sys.executable}"], cwd=self.mgmt,
+        again = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={PY}"], cwd=self.mgmt,
                                     env=self.env, text=True, capture_output=True)
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertEqual((self.mgmt / "day0.yaml").read_bytes(), original)
@@ -2913,15 +3266,58 @@ class WorkspaceKinds(unittest.TestCase):
             "mode": "existing", "workspace": str(self.mgmt), "kubeconfig": str(self.mgmt / "mgmt/kubeconfig"),
             "context": f"kind-{tools['KIND_CLUSTER_NAME']}", "api": "https://192.0.2.15:6443",
             "caSHA256": self.CA, "managementUID": self.UID})
+        self.assertEqual(config["artifacts"], {"developmentSource": {
+            "url": d.BYOH_SOURCE_URL, "commit": SOURCE_COMMIT}})
         for name in ("inventory.yaml", "cluster.yaml"):
             self.assertTrue((self.workload / name).is_file())
         self.assertFalse((self.workload / "known_hosts").exists())
         self.assertFalse((self.workload / "gateway-contract.json").exists())
-        again = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={sys.executable}"], cwd=self.workload,
+        again = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={PY}"], cwd=self.workload,
                                     env=self.env, text=True, capture_output=True)
         self.assertEqual(again.returncode, 0, again.stderr)
         refused = self.init(self.workload, f"MANAGEMENT={self.path}")
         self.assertNotEqual(refused.returncode, 0)
+
+    def test_workload_artifacts_stay_those_of_the_management_workspace(self):
+        self.management()
+        self.assertEqual(self.init(self.workload, f"MANAGEMENT={self.mgmt}").returncode, 0)
+        path = self.workload / "day0.yaml"
+        config = d.doc(path, "deployment")
+        config["artifacts"]["developmentSource"]["commit"] = "1" * 40
+        path.write_text(json.dumps(config))
+        again = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={PY}"], cwd=self.workload,
+                                    env=self.env, text=True, capture_output=True)
+        self.assertIn("artifacts in day0.yaml differ from the management workspace", again.stderr)
+        status = ORIGINAL_SUBPROCESS(["make", "lifecycle-status", f"PYTHON={PY}"], cwd=self.workload,
+                                     env=self.env, text=True, capture_output=True)
+        self.assertIn("artifacts differ from the management workspace", status.stderr)
+
+    def test_make_targets_require_the_initialized_environment_and_tools(self):
+        self.management()
+        for label, change, message in (
+            ("no environment", lambda: (self.mgmt / ".venv").rename(self.path / "moved"),
+             "the workspace has no .venv: run make init"),
+            ("stale lock", lambda: (self.mgmt / ".venv" / wt.MARKER).write_text("0" * 64),
+             "not prepared from lib/requirements.lock"),
+            ("linked environment", lambda: ((self.mgmt / ".venv").rename(self.path / "moved"),
+                                            (self.mgmt / ".venv").symlink_to(self.path / "moved")),
+             "must be an owner-only directory"),
+            ("no tools", lambda: (self.mgmt / "bin/tools.json").unlink(), "no pinned operator tools: run make init"),
+            ("replaced kubectl", lambda: (self.mgmt / "bin/kubectl").write_text("#!/bin/sh\n"),
+             "kubectl differs from its pin: run make init"),
+        ):
+            with self.subTest(label):
+                change()
+                result = ORIGINAL_SUBPROCESS(["make", "bootstrap"], cwd=self.mgmt, env=self.env,
+                                             text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                for leftover in (self.mgmt / ".venv", self.mgmt / "bin", self.path / "moved"):
+                    if leftover.is_symlink() or leftover.is_file():
+                        leftover.unlink()
+                    elif leftover.exists():
+                        shutil.rmtree(leftover)
+                workspace_seed.seed(self.mgmt)
 
     def test_changed_pins_or_receipt_stop_before_any_management_access(self):
         self.management()
@@ -2950,7 +3346,7 @@ class WorkspaceKinds(unittest.TestCase):
                 d.save_record(receipt, original_receipt)
                 mutate()
                 for target in ("init", "lifecycle-status", "bootstrap"):
-                    result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                    result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"],
                                                  cwd=self.workload, env=env, text=True, capture_output=True)
                     self.assertNotEqual(result.returncode, 0, target)
                     self.assertRegex(result.stderr, "differ from the management")
@@ -3026,7 +3422,7 @@ class WorkspaceKinds(unittest.TestCase):
                 (self.workload / "day0.yaml").write_text(
                     f"kind: workload\nlab: cluster-a\nhostPool: pool-a\nmanagement:\n  {block}")
                 for target in ("init", "lifecycle-status", "bootstrap", "reserve"):
-                    result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                    result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"],
                                                  cwd=self.workload, env=env, text=True, capture_output=True)
                     self.assertNotEqual(result.returncode, 0, target)
                     self.assertIn("requires the management pins from make init MANAGEMENT", result.stderr, target)
@@ -3035,7 +3431,7 @@ class WorkspaceKinds(unittest.TestCase):
                     self.assertFalse((self.workload / name).exists(), name)
         (self.workload / "day0.yaml").write_text(
             "lab: cluster-a\nhostPool: pool-a\nmanagement:\n  " + legacy + "  " + uid + f"  workspace: {self.mgmt}\n")
-        result = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={sys.executable}"],
+        result = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={PY}"],
                                      cwd=self.workload, env=env, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("require kind: workload", result.stderr)
@@ -3105,7 +3501,7 @@ class WorkspaceKinds(unittest.TestCase):
                 escape()
                 try:
                     for target in ("init", "lifecycle-status", "bootstrap"):
-                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"],
                                                      cwd=self.workload, env=env, text=True, capture_output=True)
                         self.assertNotEqual(result.returncode, 0, target)
                         self.assertIn(reason, result.stderr, target)
@@ -3134,7 +3530,7 @@ class WorkspaceKinds(unittest.TestCase):
                 directory.chmod(0o750)
                 try:
                     for target in ("init", "lifecycle-status", "bootstrap"):
-                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"],
                                                      cwd=self.workload, env=env, text=True, capture_output=True)
                         self.assertNotEqual(result.returncode, 0, target)
                         self.assertIn(f"{directory} must be an owner-only directory", result.stderr, target)
@@ -3196,12 +3592,12 @@ class WorkspaceKinds(unittest.TestCase):
             def _acl_get_link_np(self, path, kind):
                 self.request = (path, kind)
                 if self.link_errno is not None:
-                    d.ctypes.set_errno(self.link_errno)
+                    wt.ctypes.set_errno(self.link_errno)
                     return None
                 return 4242
 
             def _acl_get_entry(self, acl, which, entry):
-                self.position = 0 if which == d.DARWIN_ACL_FIRST_ENTRY else self.position + 1
+                self.position = 0 if which == wt.DARWIN_ACL_FIRST_ENTRY else self.position + 1
                 if self.position >= len(self.tags):
                     return -1
                 entry._obj.value = 100 + self.position
@@ -3214,24 +3610,24 @@ class WorkspaceKinds(unittest.TestCase):
             def _acl_free(self, acl):
                 self.freed.append(acl)
 
-        allow, deny = 1, d.DARWIN_ACL_EXTENDED_DENY
+        allow, deny = 1, wt.DARWIN_ACL_EXTENDED_DENY
         for label, libc, expected in (
-            ("no extended ACL", Libc([], link_errno=d.errno.ENOENT), False),
+            ("no extended ACL", Libc([], link_errno=wt.errno.ENOENT), False),
             ("deny entries only", Libc([deny, deny]), False),
             ("allow entry", Libc([deny, allow]), True),
             ("unreadable tag", Libc([deny], tag_status=-1), True),
             ("unknown tag", Libc([7]), True),
         ):
             with self.subTest(darwin=label), patch.object(d.sys, "platform", "darwin"), \
-                    patch.object(d.ctypes, "CDLL", return_value=libc) as loader:
-                self.assertIs(d.acl_grants(self.path / "x"), expected)
+                    patch.object(wt.ctypes, "CDLL", return_value=libc) as loader:
+                self.assertIs(wt.acl_grants(self.path / "x"), expected)
                 loader.assert_called_once_with("/usr/lib/libSystem.B.dylib", use_errno=True)
-                self.assertEqual(libc.request, (os.fsencode(self.path / "x"), d.DARWIN_ACL_TYPE_EXTENDED))
+                self.assertEqual(libc.request, (os.fsencode(self.path / "x"), wt.DARWIN_ACL_TYPE_EXTENDED))
                 self.assertEqual(libc.freed, [] if libc.link_errno else [4242])
         with patch.object(d.sys, "platform", "darwin"), \
-                patch.object(d.ctypes, "CDLL", return_value=Libc([], link_errno=d.errno.EACCES)), \
+                patch.object(wt.ctypes, "CDLL", return_value=Libc([], link_errno=wt.errno.EACCES)), \
                 self.assertRaisesRegex(d.Stop, "cannot read the access control list"):
-            d.acl_grants(self.path)
+            wt.acl_grants(self.path)
 
         def listing(result):
             def listxattr(path, follow_symlinks=True):
@@ -3249,19 +3645,19 @@ class WorkspaceKinds(unittest.TestCase):
                 for names, expected in (([], False), (["user.note", "security.selinux"], False),
                                         (["system.posix_acl_access"], True), (["system.posix_acl_default"], True),
                                         (["system.nfs4_acl"], True), (["system.richacl"], True),
-                                        (d.errno.ENOTSUP, False)):
+                                        (wt.errno.ENOTSUP, False)):
                     with self.subTest(linux=names, without_listxattr=without_listxattr), \
                             patch.object(d.sys, "platform", "linux"), \
                             patch.object(d.os, "listxattr", listing(names), create=True):
-                        self.assertIs(d.acl_grants(self.path), expected)
+                        self.assertIs(wt.acl_grants(self.path), expected)
                 with patch.object(d.sys, "platform", "linux"), \
-                        patch.object(d.os, "listxattr", listing(d.errno.EACCES), create=True), \
+                        patch.object(d.os, "listxattr", listing(wt.errno.EACCES), create=True), \
                         self.assertRaisesRegex(d.Stop, "cannot read the access control list"):
-                    d.acl_grants(self.path)
+                    wt.acl_grants(self.path)
                 self.assertEqual(hasattr(d.os, "listxattr"), present and not without_listxattr)
         self.assertEqual(hasattr(d.os, "listxattr"), present)
         with patch.object(d.sys, "platform", "freebsd14"), self.assertRaisesRegex(d.Stop, "only Linux and macOS"):
-            d.acl_grants(self.path)
+            wt.acl_grants(self.path)
 
     def native_acl(self, path, grant=True):
         """Grant another principal access through the platform's own ACL tool, leaving mode bits private."""
@@ -3317,7 +3713,7 @@ class WorkspaceKinds(unittest.TestCase):
                 self.native_acl(path)
                 try:
                     for target in ("lifecycle-status", "bootstrap"):
-                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"],
                                                      cwd=self.workload, env=env, text=True, capture_output=True)
                         self.assertNotEqual(result.returncode, 0, target)
                         self.assertIn(reason, result.stderr, target)
@@ -3495,10 +3891,10 @@ class WorkspaceKinds(unittest.TestCase):
                     if target == "explicit-config":
                         # The explicit DAY0_CONFIG entry point of the reviewed checkout.
                         result = ORIGINAL_SUBPROCESS(
-                            ["make", "bootstrap", f"PYTHON={sys.executable}", f"DAY0_CONFIG={config}"],
+                            ["make", "bootstrap", f"PYTHON={PY}", f"DAY0_CONFIG={config}"],
                             cwd=ROOT, env={**env, "OK_LAB_HOME": str(self.mgmt)}, text=True, capture_output=True)
                     else:
-                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"],
                                                      cwd=self.mgmt, env=env, text=True, capture_output=True)
                     self.assertNotEqual(result.returncode, 0, target)
                     self.assertIn(reason, result.stderr, target)
@@ -3513,7 +3909,7 @@ class WorkspaceKinds(unittest.TestCase):
         config.unlink()
         config.write_bytes(original)
         config.chmod(0o644)                        # readable by others, changeable only by the owner
-        result = ORIGINAL_SUBPROCESS(["make", "bootstrap", f"PYTHON={sys.executable}"],
+        result = ORIGINAL_SUBPROCESS(["make", "bootstrap", f"PYTHON={PY}"],
                                      cwd=self.mgmt, env=env, text=True, capture_output=True)
         self.assertNotIn(reason, result.stderr)
 

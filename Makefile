@@ -22,9 +22,9 @@ init: export OKC_INIT_MODE = $(MANAGEMENT_MODE)
 init: export OKC_INIT_MANAGEMENT = $(MANAGEMENT)
 init: export OKC_INIT_PYTHON = $(PYTHON)
 init:
-	@set -eu; python="$${OKC_INIT_PYTHON:-}"; \
-	if [ -z "$$python" ] && [ -x .venv/bin/python ]; then python=./.venv/bin/python; fi; \
-	exec "$${python:-python3}" -I $(call quote_path,$(makefile_dir)/lib/day0.py) init
+	@set -eu; \
+	venv=$$("$${OKC_INIT_PYTHON:-python3}" -I $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) init); \
+	exec "$$venv" -I $(call quote_path,$(makefile_dir)/lib/day0.py) init
 
 retire-enrollments: export OKX_RETIRE_WITHOUT_BACKUP = $(RETIRE_WITHOUT_BACKUP)
 
@@ -73,8 +73,9 @@ define day0_run
 	fi; \
 	export OK_LAB_HOME="$$workspace"; \
 	if [ -z "$${OKC_PYTHON:-}" ]; then \
-		if [ -x "$$workspace/.venv/bin/python" ]; then OKC_PYTHON="$$workspace/.venv/bin/python"; \
-		else OKC_PYTHON=python3; fi; \
+		OKC_PYTHON="$$workspace/.venv/bin/python"; \
+		[ -x "$$OKC_PYTHON" ] || { echo 'STOP: the workspace has no .venv: run make init' >&2; exit 1; }; \
+		"$$OKC_PYTHON" -I $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) check-venv > /dev/null; \
 	fi; \
 	"$$OKC_PYTHON" -I -c 'import yaml' 2>/dev/null || { \
 		echo 'STOP: Python with PyYAML is required. Prepare .venv or pass PYTHON explicitly.' >&2; exit 1; }; \
