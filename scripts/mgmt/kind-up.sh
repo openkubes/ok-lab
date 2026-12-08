@@ -55,6 +55,7 @@ AUDIT_POLICY=$WORK/api-audit-policy.yaml
 AUDIT_LOG_DIR=$WORK/api-audit
 GW_TOOL=${OK_LAB_GW_TOOL:-/usr/local/sbin/ok-lab-gw}
 SYSCTL_CONF=${OK_LAB_SYSCTL_CONF:-/etc/sysctl.d/90-ok-lab-mgmt.conf}
+OS_RELEASE=${OK_LAB_OS_RELEASE:-/etc/os-release}
 CAPI_BUNDLE=${OK_LAB_CAPI_BUNDLE:-$WORK/capi-bundle}
 CAPI_LOCK_FILE=${OK_LAB_CAPI_LOCK:-$WORK/capi.lock}
 CC_HOME=$WORK/clusterctl
@@ -73,7 +74,7 @@ load_env() {   # KEY=VALUE data only, nothing evaluated (M7)
     [[ "$line" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || stop "$1: malformed line"
     k=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}
     if [[ "$v" =~ ^\"(.*)\"$ ]]; then v=${BASH_REMATCH[1]}; fi
-    [[ "$v" =~ ^[A-Za-z0-9.:/|=+_@\ -]*$ ]] || stop "$1: $k contains unexpected characters"
+    [[ "$v" =~ ^[A-Za-z0-9.:/|=+_@~\ -]*$ ]] || stop "$1: $k contains unexpected characters"
     printf -v "$k" '%s' "$v"
   done < "$1"
 }
@@ -110,16 +111,22 @@ install_tool() {   # install_tool NAME URL SHA256
   install -m 0755 "$tmp" "$BIN_DIR/$name"; rm -f "$tmp"; log "$name installed ($url)"
 }
 
+# Without "runtime", Docker may still be absent: direct bootstrap installs the pinned packages under the host lock.
 direct_host_ready() {
-  local api=$1 bind=${1#https://} cmd path
+  local api=$1 runtime=${2:-} bind=${1#https://} cmd path
   [[ "$api" =~ ^https://[0-9.]+:[1-9][0-9]{0,4}$ ]] || stop "invalid direct management API"
   [ "$(uname -s):$(uname -m)" = "Linux:x86_64" ] || stop "direct management requires an AMD64 Linux host"
-  for cmd in docker systemctl sysctl ip ss curl python3 sha256sum flock tar; do
+  for cmd in systemctl sysctl ip ss curl python3 sha256sum flock tar dpkg-query apt-get apt-mark; do
     command -v "$cmd" >/dev/null || stop "install $cmd on the management host before bootstrap"
   done
-  systemctl is-active -q docker || stop "start Docker on the management host before bootstrap"
-  [ "$(sysctl -n fs.inotify.max_user_watches)" -ge 524288 ] && [ "$(sysctl -n fs.inotify.max_user_instances)" -ge 512 ] ||
-    stop "set management host inotify limits to at least 524288 watches and 512 instances before bootstrap"
+  if [ -n "$runtime" ] || command -v docker >/dev/null; then
+    command -v docker >/dev/null || stop "install docker on the management host before bootstrap"
+    systemctl is-active -q docker || stop "start Docker on the management host before bootstrap"
+  fi
+  if [ -n "$runtime" ]; then
+    [ "$(sysctl -n fs.inotify.max_user_watches)" -ge 524288 ] && [ "$(sysctl -n fs.inotify.max_user_instances)" -ge 512 ] ||
+      stop "set management host inotify limits to at least 524288 watches and 512 instances before bootstrap"
+  fi
   ip -o -4 addr show | awk -v want="${bind%:*}" '$3=="inet" {split($4,a,"/"); if (a[1]==want) found=1} END{exit !found}' ||
     stop "assign the configured management API address ${bind%:*} to the installation host"
   [ ! -L "$WORK" ] || stop "$WORK must not be a symlink"
@@ -133,9 +140,58 @@ direct_host_ready() {
   done
 }
 
+# One KEY=VALUE pin from the verified staged tools.env: exactly one line, version characters only.
+host_pin() {
+  local values
+  values=$(sed -n "s/^$2=//p" "$1")
+  [[ "$values" =~ ^[0-9A-Za-z][0-9A-Za-z.+~:-]*$ ]] || stop "tools.env must pin exactly one $2"
+  printf '%s\n' "$values"
+}
+
+# Install the pinned distribution packages on a direct management host. Runs only under the direct host lock, after
+# the staged archive matched its approved digest. A package that is installed in another version, half-installed
+# or replaced by another runtime is never changed: the operator reconciles it. apt may not remove any package.
+direct_host_packages() {
+  local env=$1 os id version pkg key want status absent=() pins=()
+  os=$(host_pin "$env" MGMT_HOST_OS)
+  if [ ! -f "$OS_RELEASE" ] || [ -L "$OS_RELEASE" ]; then stop "cannot identify the management host OS"; fi
+  id=$(sed -n 's/^ID=//p' "$OS_RELEASE" | tr -d '"') version=$(sed -n 's/^VERSION_ID=//p' "$OS_RELEASE" | tr -d '"')
+  [ "$id-$version" = "$os" ] || stop "direct management requires $os (found ${id:-unknown}-${version:-unknown})"
+  for pkg in docker.io containerd runc; do
+    key=MGMT_$(printf '%s' "$pkg" | tr 'a-z.' 'A-Z_')_VERSION
+    want=$(host_pin "$env" "$key")
+    pins+=("$pkg=$want")
+    status=$(dpkg-query -W -f='${Status}|${Version}' "$pkg" 2>/dev/null) || status=""
+    case "$status" in
+      "install ok installed|$want"|"hold ok installed|$want") ;;
+      ""|"unknown ok not-installed|"|"deinstall ok config-files|"*) absent+=("$pkg=$want") ;;
+      *) stop "management host package $pkg is ${status/|/ } instead of the pinned $want; reconcile it manually" ;;
+    esac
+  done
+  if [ "${#absent[@]}" -gt 0 ]; then
+    for pkg in docker dockerd containerd runc; do
+      ! command -v "$pkg" >/dev/null || [ "${#absent[@]}" -lt 3 ] ||
+        stop "a container runtime ($pkg) not installed from the pinned packages exists; reconcile it manually"
+    done
+    log "install ${absent[*]}"
+    DEBIAN_FRONTEND=noninteractive apt-get -q update > /dev/null || stop "apt-get update failed on the management host"
+    DEBIAN_FRONTEND=noninteractive apt-get -q -y --no-install-recommends --no-remove \
+      -o Dpkg::Options::=--force-confold install "${absent[@]}" > /dev/null ||
+      stop "cannot install the pinned management host packages ${absent[*]}"
+  fi
+  for want in "${pins[@]}"; do
+    status=$(dpkg-query -W -f='${Status}|${Version}' "${want%%=*}" 2>/dev/null) || status=""
+    [[ "$status" = *"ok installed|${want#*=}" ]] || stop "management host package ${want%%=*} is not the pinned ${want#*=}"
+  done
+  apt-mark hold docker.io containerd runc > /dev/null || stop "cannot hold the pinned management host packages"
+  [ "$(apt-mark showhold docker.io containerd runc | sort | tr '\n' ' ')" = "containerd docker.io runc " ] ||
+    stop "the pinned management host packages are not held"
+  systemctl enable --now containerd.service docker.service > /dev/null 2>&1 || stop "cannot start Docker on the management host"
+}
+
 # Persist the Kind inotify minimums on a direct management host. Runs only under the direct host lock, from the
 # authenticated runner's constants; a higher current value is kept, never lowered.
-direct_host_prepare() {
+direct_host_sysctls() {
   local item key want have tmp body=""
   for item in fs.inotify.max_user_watches=524288 fs.inotify.max_user_instances=512; do
     key=${item%=*} want=${item#*=}
@@ -416,8 +472,13 @@ day0_discover() {
     direct_host_ready "$api"
     [ "$audit" != disabled ] || audit=""
   fi
-  containers=$(docker ps -a --filter label=io.x-k8s.kind.cluster --format '{{.Names}} {{.Label "io.x-k8s.kind.cluster"}}') ||
-    stop "Day-0 cannot enumerate management Kind containers"
+  # Kind needs Docker: a direct host without Docker has no management cluster yet.
+  if [ -z "$direct" ] || command -v docker > /dev/null; then
+    containers=$(docker ps -a --filter label=io.x-k8s.kind.cluster --format '{{.Names}} {{.Label "io.x-k8s.kind.cluster"}}') ||
+      stop "Day-0 cannot enumerate management Kind containers"
+  else
+    containers=""
+  fi
   if [ -z "$containers" ]; then
     local listening
     listening=$(ss -H -ltn "sport = :${api##*:}") || stop "Day-0 cannot inspect the management API listener"
@@ -722,9 +783,6 @@ direct_transaction() (
       [ "$#" = 6 ] || stop "direct installation requires the approved scope and pins"
       scope=$1; audit=$5; locked_direct_plan=$6
       [[ "$locked_direct_plan" =~ ^[a-f0-9]{64}$ ]] || stop "invalid direct bootstrap plan"
-      direct_host_prepare
-      live=$(day0_discover "$name" "$api" "$2" "$3" "$4" "$audit" "$locked_direct_plan") || exit 1
-      [ "$scope" = "$live" ] || stop "Day-0 management scope changed under the host lock"
       ;;
     guard)
       if [ "$#" = 5 ]; then
@@ -736,7 +794,7 @@ direct_transaction() (
       else
         [ "$#" = 2 ] || [ "$#" = 4 ] || stop "invalid direct Guard scope"
       fi
-      direct_host_ready "$api"
+      direct_host_ready "$api" runtime
       live=$(day0_identity "$api" "$name" "$standalone") || exit 1
       [[ "$(state_get DAY0_DIRECT_PLAN)" =~ ^[a-f0-9]{64}$ ]] &&
         [ "$(state_get CLUSTER)" = "$name" ] && [ "$(state_get STEP)" = byoh ] &&
@@ -755,6 +813,15 @@ direct_transaction() (
     stop "staged management archive does not match the approved bytes"
   fi
   tar -xf "$stage/input.tar" -C "$stage"
+
+  if [ "$operation" = install ]; then
+    # Host preparation uses the pins of the verified archive; scope is then rechecked on the prepared host.
+    direct_host_packages "$stage/tools.env"
+    direct_host_sysctls
+    direct_host_ready "$api" runtime
+    live=$(day0_discover "$name" "$api" "$2" "$3" "$4" "$audit" "$locked_direct_plan") || exit 1
+    [ "$scope" = "$live" ] || stop "Day-0 management scope changed under the host lock"
+  fi
 
   if [ "$operation" = guard ]; then
     OK_LAB_INPLACE_BUNDLE=$stage/inplace-bundle OK_LAB_INPLACE_GUARD_LOCK=$stage/inplace-guard.lock \

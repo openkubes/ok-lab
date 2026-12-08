@@ -3,6 +3,7 @@ import base64
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import copy
 from io import StringIO
+import io
 import json
 import os
 from pathlib import Path
@@ -129,6 +130,7 @@ class DeploymentDirectory(unittest.TestCase):
             "ip": 'echo "2: eth0 inet 192.0.2.15/24 scope global eth0"',
             "ss": 'echo "foreign listener"',
             "flock": "exit 0",
+            "dpkg-query": "exit 1", "apt-get": 'echo APT >> "$CALLS"; exit 23', "apt-mark": "exit 24",
             "python3": (
                 'case "${3:-}" in\n'
                 '  build-bootstrap-guard) mkdir -p "$8" ;;\n'
@@ -1407,10 +1409,25 @@ class Day0(unittest.TestCase):
         self.run.side_effect = ["fresh\n", None, f"resume:{uid}:{self.mock.ca}\n", None]
         inputs = {"target": {"host": "192.0.2.25", "api": "https://192.0.2.15:6443"},
                   "guardBundleSHA256": "b" * 64}
+        tools = dict(line.split("=", 1) for line in (d.MGMT / "tools.env").read_text().splitlines()
+                     if line and not line.startswith("#") and "=" in line)
+        self.mock.tools = {key: value for key, value in tools.items() if key != "MGMT_RUNC_VERSION"}
         with patch.object(d, "bootstrap_inputs", return_value=inputs), patch.dict(os.environ):
+            with self.assertRaisesRegex(d.Stop, "tools.env must pin the management host OS and packages"):
+                d.Deployment.bootstrap(self.mock)
+            self.assertEqual(len(self.run.call_args_list), 1)   # discovery only, nothing staged
+        self.run.reset_mock()
+        self.mock.prepare_guard_bundle.reset_mock()
+        self.run.side_effect = ["fresh\n", None, f"resume:{uid}:{self.mock.ca}\n", None]
+        self.mock.tools = tools
+        with patch.object(d, "bootstrap_inputs", return_value=inputs), patch.dict(os.environ), \
+                patch("sys.stdout", new_callable=io.StringIO) as shown:
             with self.assertRaisesRegex(d.Stop, "differs from the remote checkpoint"):
                 d.Deployment.bootstrap(self.mock)
             self.assertEqual(os.environ["OKC_DAY0_DIRECT_PLAN"], d.plan_digest(inputs))
+        self.assertIn(f"Prepare the ubuntu-24.04 management host under its lock: hold docker.io "
+                      f"{tools['MGMT_DOCKER_IO_VERSION']}, containerd {tools['MGMT_CONTAINERD_VERSION']} and runc "
+                      f"{tools['MGMT_RUNC_VERSION']}", shown.getvalue())
         self.mock.prepare_guard_bundle.assert_called_once_with()
         self.assertIn('"guardBundleSHA256"', self.run.call_args_list[1].kwargs["env"]["OKC_DAY0_BOOTSTRAP_INPUTS"])
         self.mock.providers.assert_not_called()

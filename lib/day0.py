@@ -1062,6 +1062,14 @@ class Deployment:
                 if fresh_intent is not None:
                     if bootstrap_inputs(guard_bundle_sha) != fresh_intent:
                         raise Stop("fresh bootstrap inputs changed during staging")
+                    if self.direct_management:
+                        host = [self.tools.get(key) for key in ("MGMT_HOST_OS", "MGMT_DOCKER_IO_VERSION",
+                                                                "MGMT_CONTAINERD_VERSION", "MGMT_RUNC_VERSION")]
+                        if not all(host):
+                            raise Stop("tools.env must pin the management host OS and packages")
+                        print(f"Prepare the {host[0]} management host under its lock: hold docker.io {host[1]}, "
+                              f"containerd {host[2]} and runc {host[3]} (installed only if absent) and persist "
+                              "the inotify limits.", flush=True)
                     if self.management_only:
                         print("Prepare management with pinned CAPI and BYOH, topology gates, global BYOH RBAC "
                               "hardening and the No-Replacement Guard with an empty registry.", flush=True)
