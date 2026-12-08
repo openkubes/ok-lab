@@ -71,6 +71,7 @@ st() { python3 "$FAKE" get "$1"; }
 calls() { grep -c -E "$1" "$FAKE_DIR/calls.log" 2> /dev/null || true; }
 changed() { calls '^KUBECTL (.* )?(label|annotate|patch|apply|create|scale|delete) '; }   # every write, dry runs included
 writes() { grep -E '^KUBECTL (.* )?(label|annotate|patch|apply|create|scale|delete) ' "$FAKE_DIR/calls.log" 2> /dev/null | grep -v -c -E -- '--dry-run=(server|client)|^KUBECTL create --raw /apis/authorization\.k8s\.io/v1/subjectaccessreviews -f -$' || true; }
+secret_denials_reported() { grep -Fxq 'PASS effective Secret get/list/watch denied in ha1' "$T/o"; }
 rphase() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json" phase; }
 pphase() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OK_LAB_HOME/workload-ha1/host-reuse/reprovision-state.json" phase; }
 do_reset() { printf 'RESET ha1\nDELETE CLUSTER ha1\n' | hr reset; }
@@ -516,7 +517,7 @@ scenario; do_reset; rc=$?
 [ $rc = 0 ] && grep -q "RESET DONE" "$T/o" && [ "$(rphase)" = released ] && [ "$(st cluster)" = null ] && [ "$(st ns_label)" = false ] &&
   [ "$(st guard.registry)" = '{"registrations": []}' ] && [ "$(st guard.managers)" = '["ok-lab-inplace"]' ] && [ "$(st hosts.ha1-w-1.role)" = quarantined-worker ] &&
   [ "$(calls 'KUBECTL apply --server-side --field-manager=ok-lab-inplace -f .*guard-bound.json')" = 1 ] &&
-  [ "$(calls 'GRANTS revoke-secrets')" = 1 ] && grep -q "PASS no host identity (user and groups byoh:hosts, system:authenticated) can read a Secret" "$T/o" &&
+  [ "$(calls 'GRANTS revoke-secrets')" = 1 ] && secret_denials_reported &&
   ok "reset: full run; guard applied server-side by ok-lab-inplace only; every host released; Secret access revoked and proven denied" || { ko "reset happy"; cat "$T/o"; }
 RESET_HOME=$FAKE_DIR   # kept for the cleanup tests below
 scenario; python3 "$FAKE" set stall '["ha1-cp-2"]'; python3 "$FAKE" set hosts.ha1-cp-2.lastReset '{"byoMachineUID": "an-older-byomachine", "time": "2026-11-01T00:00:00Z"}'; do_reset; rc=$?
@@ -654,16 +655,16 @@ rep_ready; rp; rc=$?
   [ "$(st kcp.replicas)$(st md.replicas)" = 32 ] && [ "$(st hosts.ha1-cp-1.approval)" = "" ] && [ "$(st hosts.ha1-w-1.role)" = worker ] &&
   [ "$(st cluster.uid)" = c2c2c2c2-0000-4000-8000-000000000002 ] && [ "$(st hosts.ha1-w-1.uid)" = "$(python3 "$FAKE" get hosts.ha1-w-1.uid)" ] &&
   ok "reprovision: 1 -> 3 control planes, then 0 -> 2 workers on the five registered hosts; stale approvals removed; gate passed" || { ko "reprovision happy"; cat "$T/o"; }
-[ "$(cat "$FAKE_DIR/grants.json")" = "{}" ] && [ "$(calls 'GRANTS revoke-secrets')" = 1 ] && grep -q "PASS no host identity (user and groups byoh:hosts, system:authenticated) can read a Secret of namespace ha1" "$T/o" && ! pgrep -f "fake_host_reuse.py grants watch" > /dev/null &&
+[ "$(cat "$FAKE_DIR/grants.json")" = "{}" ] && [ "$(calls 'GRANTS revoke-secrets')" = 1 ] && secret_denials_reported && ! pgrep -f "fake_host_reuse.py grants watch" > /dev/null &&
   ok "reprovision: the temporary Secret access is revoked at the end, the denial is proven per host and Secret, the watcher is gone" || { ko "reprovision secret access"; cat "$T/o"; }
 REP_HOME=$FAKE_DIR
 [ "$(modes() { python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$1"; }; modes "$OK_LAB_HOME/workload-ha1/kubeconfig")" = 600 ] &&
   [ -z "$(find "$OK_LAB_HOME/workload-ha1" -maxdepth 1 -name 'kubeconfig*' ! -perm 600)" ] && ok "reprovision: the new and the retained workload kubeconfig are private (600)" || ko "kubeconfig modes"
 rep_ready; python3 "$FAKE" set knobs.revoke_noop true; rp; rc=$?
-[ $rc != 0 ] && grep -q "the Role still carries a Secret rule" "$T/o" && grep -q "UNCLEAR, nothing is reported as revoked" "$T/o" && ! grep -q "PASS no host identity" "$T/o" && ! grep -q "REPROVISION DONE" "$T/o" &&
+[ $rc != 0 ] && grep -q "the Role still carries a Secret rule" "$T/o" && grep -q "UNCLEAR, nothing is reported as revoked" "$T/o" && ! secret_denials_reported && ! grep -q "REPROVISION DONE" "$T/o" &&
   ok "reprovision: a Secret rule that survives the revocation is found on the Role itself: unclear, no PASS, the run fails" || { ko "stale secret access"; cat "$T/o"; }
 rep_ready; echo 'once:KUBECTL .*scale kubeadmcontrolplanes' > "$FAKE_DIR/fail"; rp; rc=$?
-[ $rc != 0 ] && grep -q "the control plane was not scaled" "$T/o" && grep -q "interrupted: every grant writer has ended; revoking temporary Secret access" "$T/o" && grep -q "PASS no host identity" "$T/o" && [ "$(cat "$FAKE_DIR/grants.json")" = "{}" ] &&
+[ $rc != 0 ] && grep -q "the control plane was not scaled" "$T/o" && grep -q "interrupted: every grant writer has ended; revoking temporary Secret access" "$T/o" && secret_denials_reported && [ "$(cat "$FAKE_DIR/grants.json")" = "{}" ] &&
   [ "$(pphase)" = applied ] && ! pgrep -f "fake_host_reuse.py grants watch" > /dev/null && [ "$(st machines)" != "[]" ] &&
   ok "reprovision interrupted: watcher joined, Secret access revoked and verified, the partially built cluster is kept" || { ko "reprovision interrupt"; cat "$T/o"; }
 rp; rc=$?
@@ -781,7 +782,7 @@ rep_ready; export FAKE_GRANT_APPLY_DELAY=4; echo 'once:KUBECTL .*scale kubeadmco
   ok "revocation race on an interruption: the delayed apply is joined before the revocation there too; no grant reappears" || { ko "delayed grant apply on interruption"; cat "$T/o"; pkill -9 -f "fake-delayed-kubectl-apply"; }
 rep_ready; export FAKE_GRANT_APPLY_DELAY=30 OKX_WATCH_JOIN=2; rp; rc=$?; unset FAKE_GRANT_APPLY_DELAY OKX_WATCH_JOIN
 [ $rc != 0 ] && grep -q "the Secret access of the hosts is UNCLEAR and is not reported as revoked" "$T/o" && grep -q "explicit recovery: 1) make sure no process of group" "$T/o" && ! grep -q "REPROVISION DONE" "$T/o" &&
-  ! grep -q "PASS no host identity" "$T/o" && [ "$(calls 'GRANTS revoke-secrets')" = 0 ] && ! writers &&
+  ! secret_denials_reported && [ "$(calls 'GRANTS revoke-secrets')" = 0 ] && ! writers &&
   [ "$(python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OK_LAB_HOME/workload-ha1/host-reuse/reprovision-state.json" secretAccess)" = unclear ] &&
   ok "revocation race, writers still running at the bound: STOP, nothing is reported as revoked or verified, the writers are ended, explicit recovery is demanded and recorded" || { ko "unclear grant writers"; cat "$T/o"; pkill -9 -f "fake-delayed-kubectl-apply"; }
 echo '{"ha1-w-1": ["ha1-ca"]}' > "$FAKE_DIR/grants.json"; : > "$FAKE_DIR/calls.log"; rp; rc=$?
@@ -887,10 +888,10 @@ rep_ready; export FAKE_GRANT_LATE=1; rp; rc=$?; unset FAKE_GRANT_LATE
   ok "server-side race: a grant accepted before the revocation and completed after its verification is rejected; the same access check still says no" || { ko "late grant completion"; cat "$T/o"; }
 [ "$(python3 "$FAKE" complete-late unfenced)" = landed ] && [ "$(cat "$FAKE_DIR/grants.json")" != "{}" ] && ok "control: without the fence the same late write lands (the model reproduces the reviewed race)" || ko "control of the late grant"
 rep_ready; python3 "$FAKE" set knobs.revoke_no_epoch true; rp; rc=$?
-[ $rc != 0 ] && grep -q "the revocation reported no epoch" "$T/o" && grep -q "UNCLEAR" "$T/o" && ! grep -q "PASS no host identity" "$T/o" && ! grep -q "REPROVISION DONE" "$T/o" &&
+[ $rc != 0 ] && grep -q "the revocation reported no epoch" "$T/o" && grep -q "UNCLEAR" "$T/o" && ! secret_denials_reported && ! grep -q "REPROVISION DONE" "$T/o" &&
   ok "a revocation that does not fence earlier writes (no epoch) is an unclear state: STOP, no PASS" || { ko "revocation without epoch"; cat "$T/o"; }
 rep_ready; python3 "$FAKE" set knobs.revoke_partial true; rp; rc=$?
-[ $rc != 0 ] && grep -q "ha1-cp-1: the Role does not carry the epoch of this revocation" "$T/o" && ! grep -q "PASS no host identity" "$T/o" && ! grep -q "REPROVISION DONE" "$T/o" &&
+[ $rc != 0 ] && grep -q "ha1-cp-1: the Role does not carry the epoch of this revocation" "$T/o" && ! secret_denials_reported && ! grep -q "REPROVISION DONE" "$T/o" &&
   [ "$(python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OK_LAB_HOME/workload-ha1/host-reuse/reprovision-state.json" secretAccess)" = unclear ] &&
   ok "a Role without the new epoch stops the run and leaves a recorded unclear state for resume" || { ko "partial fence"; cat "$T/o"; }
 
