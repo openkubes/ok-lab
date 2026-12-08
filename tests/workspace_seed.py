@@ -4,8 +4,9 @@
 `make init` creates .venv with pip --require-hashes and downloads kubectl and kustomize against their tools.env pins.
 Offline tests seed the same layout instead: .venv runs the test interpreter with a copy of its own PyYAML 6.0.3
 distribution (the marker names the current lock), and bin/kubectl and bin/kustomize delegate to the PATH, recorded
-in bin/tools.json under the current pins. The seeded workspace passes the same checks (`workspace_tools.py
-check-venv`, `verify_tools`) as an initialized one.
+in bin/tools.json under the current archive pins. The seeded .venv passes the same check
+(`workspace_tools.py check-venv`) as an initialized one. The stand-ins cannot equal the version-controlled binary
+digests, so tests use `pins()` in process, and make-level tests that do not test the tools pass OK_LAB_KUBECTL.
 
   workspace_seed.py init   stands in for `workspace_tools.py init` (tests pass a PYTHON wrapper that routes here)
 """
@@ -49,6 +50,20 @@ def seed_venv(venv, interpreter=sys.executable):
     (venv / wt.MARKER).write_text(wt.requirements_digest() + "\n")
 
 
+def wrapper(name):
+    """The seeded stand-in for a tool: it runs the tool of that name from PATH (the test's fake)."""
+    return f'#!/bin/sh\nexec {name} "$@"\n'.encode()
+
+
+def pins(tools=None):
+    """The current tools.env pins of this platform with the binary digests of the seeded stand-ins. Only offline
+    tests use them, in process, in place of the real binary pins (the archives cannot be fetched offline)."""
+    return {name: (*pin[:4], wt.sha(wrapper(name))) for name, pin in TOOL_PINS(tools).items()}
+
+
+TOOL_PINS = wt.tool_pins
+
+
 def seed(home, interpreter=sys.executable):
     wt.private_dir(home)
     wt.check_makefile(home)
@@ -58,10 +73,10 @@ def seed(home, interpreter=sys.executable):
     bin_dir = home / "bin"
     wt.private_dir(bin_dir)
     record = {}
-    for name, (_, algorithm, expected, _) in wt.tool_pins().items():
+    for name, (_, algorithm, expected, _, _) in wt.tool_pins().items():
         binary = bin_dir / name
         if not binary.exists():
-            binary.write_text(f'#!/bin/sh\nPATH=$(printf %s "$PATH" | sed "s|{bin_dir}:||g") exec {name} "$@"\n')
+            binary.write_bytes(wrapper(name))
             binary.chmod(0o700)
         record[name] = {"archive": f"{algorithm}:{expected}", "sha256": wt.sha(binary.read_bytes())}
     (bin_dir / "tools.json").write_text(json.dumps(record, sort_keys=True))

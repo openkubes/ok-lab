@@ -40,9 +40,9 @@ _PYTHON_DIR = tempfile.mkdtemp()
 atexit.register(shutil.rmtree, _PYTHON_DIR, True)
 PY = Path(_PYTHON_DIR) / "python"
 PY.write_text(f"""#!/bin/sh
-if [ "$1 $2 $3" = "-I {ROOT}/lib/workspace_tools.py init" ]; then
-  exec {shlex.quote(sys.executable)} -I {shlex.quote(str(ROOT / "tests/workspace_seed.py"))} init
-fi
+case "$1 $2 $3" in "-I "*/lib/workspace_tools.py" init")
+  exec {shlex.quote(sys.executable)} -I {shlex.quote(str(ROOT / "tests/workspace_seed.py"))} init ;;
+esac
 exec {shlex.quote(sys.executable)} "$@"
 """)
 PY.chmod(0o755)
@@ -125,7 +125,12 @@ class DeploymentDirectory(unittest.TestCase):
         ):
             shutil.copyfile(ROOT / "docs/examples" / source, self.workspace / destination)
         workspace_seed.seed(self.workspace)
-        self.env = {"HOME": str(self.path), "PATH": os.environ["PATH"]}
+        # Make-level runs use the fake kubectl on PATH: offline stand-ins cannot equal the version-controlled
+        # binary digests. In-process runs take the default route with those digests replaced by the stand-ins'.
+        self.env = {"HOME": str(self.path), "PATH": os.environ["PATH"], "OK_LAB_KUBECTL": "kubectl"}
+        pins = patch.object(wt, "tool_pins", side_effect=workspace_seed.pins)
+        pins.start()
+        self.addCleanup(pins.stop)
 
     def make(self, *args):
         return ORIGINAL_SUBPROCESS(
@@ -2884,9 +2889,11 @@ class WorkspaceInit(unittest.TestCase):
         }
         self.pins = {
             "kubectl": ("https://dl.k8s.io/kubectl.tar.gz", "sha512",
-                        hashlib.sha512(self.archives["kubectl"]).hexdigest(), "kubernetes/client/bin/kubectl"),
+                        hashlib.sha512(self.archives["kubectl"]).hexdigest(), "kubernetes/client/bin/kubectl",
+                        hashlib.sha256(b"kubectl v1.36.4\n").hexdigest()),
             "kustomize": ("https://github.com/kustomize.tar.gz", "sha256",
-                          hashlib.sha256(self.archives["kustomize"]).hexdigest(), "kustomize"),
+                          hashlib.sha256(self.archives["kustomize"]).hexdigest(), "kustomize",
+                          hashlib.sha256(b"kustomize v5.7.0\n").hexdigest()),
         }
         self.fetched, self.calls, self.pip_fails = [], [], False
         for patcher in (patch.object(wt, "tool_pins", side_effect=lambda tools=None: dict(self.pins)),
@@ -2948,15 +2955,44 @@ class WorkspaceInit(unittest.TestCase):
         self.init()
         before = self.snapshot()
         self.pins["kubectl"] = (*self.pins["kubectl"][:2], hashlib.sha512(b"new pin").hexdigest(),
-                                self.pins["kubectl"][3])
+                                *self.pins["kubectl"][3:])
         with self.assertRaisesRegex(wt.Stop, "downloaded kubectl archive differs from its pinned sha512"):
             self.init()
         self.assertEqual(self.snapshot(), before)
 
+    def test_archive_with_another_binary_installs_nothing(self):
+        self.init()
+        before = self.snapshot()
+        # An archive that matches its pin but holds another binary (or a binary pin that no archive matches)
+        self.archives["kustomize"] = archive("kustomize", b"kustomize rebuilt\n")
+        self.pins["kustomize"] = (*self.pins["kustomize"][:2], hashlib.sha256(self.archives["kustomize"]).hexdigest(),
+                                  *self.pins["kustomize"][3:])
+        with self.assertRaisesRegex(wt.Stop, "kustomize binary in its pinned archive differs from its pinned sha256"):
+            self.init()
+        self.assertEqual(self.snapshot(), before)
+        self.pins["kustomize"] = (*self.pins["kustomize"][:4], hashlib.sha256(b"kustomize rebuilt\n").hexdigest())
+        self.init()   # with the matching binary pin the new binary is installed and verifies
+        self.assertEqual((self.home / "bin/kustomize").read_bytes(), b"kustomize rebuilt\n")
+        wt.verify_tools(self.home)
+
+    def test_init_reinstalls_a_binary_forged_together_with_its_record(self):
+        self.init()
+        record = json.loads((self.home / "bin/tools.json").read_text())
+        (self.home / "bin/kubectl").write_bytes(b"forged\n")
+        record["kubectl"]["sha256"] = hashlib.sha256(b"forged\n").hexdigest()
+        (self.home / "bin/tools.json").write_text(json.dumps(record))
+        with self.assertRaisesRegex(wt.Stop, "kubectl differs from its pin"):
+            wt.verify_tools(self.home)
+        fetched = len(self.fetched)
+        self.init()   # the record is not trusted: the pinned archive is fetched and verified again
+        self.assertEqual(self.fetched[fetched:], [self.pins["kubectl"][0]])
+        self.assertEqual((self.home / "bin/kubectl").read_bytes(), b"kubectl v1.36.4\n")
+        wt.verify_tools(self.home)
+
     def test_archive_without_the_pinned_member_installs_nothing(self):
         self.archives["kustomize"] = archive("kustomize/kustomize", b"elsewhere\n")
         self.pins["kustomize"] = (*self.pins["kustomize"][:2],
-                                  hashlib.sha256(self.archives["kustomize"]).hexdigest(), "kustomize")
+                                  hashlib.sha256(self.archives["kustomize"]).hexdigest(), *self.pins["kustomize"][3:])
         with self.assertRaises(KeyError):
             self.init()
         self.assertEqual(self.snapshot(), [])
@@ -2967,7 +3003,16 @@ class WorkspaceInit(unittest.TestCase):
         for label, change, message in (
             ("binary", lambda: (self.home / "bin/kubectl").write_bytes(b"replaced\n"), "kubectl differs from its pin"),
             ("writable", lambda: (self.home / "bin/kustomize").chmod(0o720), "kustomize differs from its pin"),
-            ("pin", lambda: self.pins.update(kubectl=(*self.pins["kubectl"][:2], "0" * 128, "x")),
+            ("pin", lambda: self.pins.update(kubectl=(*self.pins["kubectl"][:2], "0" * 128,
+                                                      *self.pins["kubectl"][3:])), "kubectl differs from its pin"),
+            ("binary pin", lambda: self.pins.update(kubectl=(*self.pins["kubectl"][:4], "0" * 64)),
+             "kubectl differs from its pin"),
+            # bin/tools.json is metadata: a binary and its record changed together still differ from tools.env
+            ("binary and record", lambda: ((self.home / "bin/kubectl").write_bytes(b"replaced\n"),
+                                           (self.home / "bin/tools.json").write_text(json.dumps(
+                                               {**record, "kubectl": {**record["kubectl"],
+                                                                      "sha256": hashlib.sha256(b"replaced\n")
+                                                                      .hexdigest()}}))),
              "kubectl differs from its pin"),
             ("record", lambda: (self.home / "bin/tools.json").unlink(), "no pinned operator tools: run make init"),
             ("extra", lambda: (self.home / "bin/tools.json").write_text(json.dumps({**record, "helm": {}})),
@@ -2985,21 +3030,33 @@ class WorkspaceInit(unittest.TestCase):
 
     def test_operator_tool_pins_cover_every_supported_platform(self):
         tools = wt.tools_env()
+        binaries = set()
         for system, machine in (("darwin", "arm64"), ("darwin", "x86_64"), ("linux", "x86_64"), ("linux", "aarch64")):
             with self.subTest(system=system, machine=machine), patch.object(wt.sys, "platform", system), \
                     patch.object(wt.platform, "machine", return_value=machine):
                 pins = TOOL_PINS(tools)
-                url, algorithm, digest, member = pins["kubectl"]
+                url, algorithm, digest, member, binary = pins["kubectl"]
                 self.assertRegex(url, rf"^https://dl\.k8s\.io/{tools['KUBECTL_VERSION']}/kubernetes-client-"
                                       rf"{system}-(arm64|amd64)\.tar\.gz$")
                 self.assertEqual((algorithm, member), ("sha512", "kubernetes/client/bin/kubectl"))
                 self.assertRegex(digest, r"^[0-9a-f]{128}$")
-                url, algorithm, digest, member = pins["kustomize"]
+                self.assertRegex(binary, r"^[0-9a-f]{64}$")
+                binaries.add(binary)
+                if (system, machine) == ("linux", "x86_64"):
+                    # the client archive's kubectl is the standalone release binary pinned since before WP-4
+                    self.assertEqual(binary, tools["KUBECTL_SHA256"])
+                url, algorithm, digest, member, binary = pins["kustomize"]
+                self.assertRegex(binary, r"^[0-9a-f]{64}$")
+                binaries.add(binary)
                 self.assertTrue(url.startswith("https://github.com/kubernetes-sigs/kustomize/releases/download/"))
                 self.assertEqual((algorithm, member), ("sha256", "kustomize"))
                 self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        self.assertEqual(len(binaries), 8)   # one distinct binary per tool and platform
         with patch.object(wt.sys, "platform", "freebsd14"), self.assertRaisesRegex(wt.Stop, "no pinned operator"):
             TOOL_PINS(tools)
+        with patch.object(wt.sys, "platform", "darwin"), patch.object(wt.platform, "machine", return_value="arm64"), \
+                self.assertRaisesRegex(wt.Stop, "tools.env has no pin KUBECTL_BINARY_SHA256_DARWIN_ARM64"):
+            TOOL_PINS({key: value for key, value in tools.items() if key != "KUBECTL_BINARY_SHA256_DARWIN_ARM64"})
         with patch.object(wt.sys, "platform", "linux"), patch.object(wt.platform, "machine", return_value="x86_64"), \
                 self.assertRaisesRegex(wt.Stop, "tools.env has no pin KUSTOMIZE_SHA256_LINUX_AMD64"):
             TOOL_PINS({key: value for key, value in tools.items() if key != "KUSTOMIZE_SHA256_LINUX_AMD64"})
@@ -3270,7 +3327,10 @@ class WorkspaceKinds(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name).resolve()
-        self.env = {"HOME": str(self.path), "PATH": os.environ["PATH"]}
+        self.env = {"HOME": str(self.path), "PATH": os.environ["PATH"], "OK_LAB_KUBECTL": "kubectl"}
+        pins = patch.object(wt, "tool_pins", side_effect=workspace_seed.pins)
+        pins.start()
+        self.addCleanup(pins.stop)
         self.mgmt = self.path / "operator mgmt"
         self.workload = self.path / "cluster-a"
 
@@ -3445,10 +3505,16 @@ class WorkspaceKinds(unittest.TestCase):
             ("no tools", lambda: (self.mgmt / "bin/tools.json").unlink(), "no pinned operator tools: run make init"),
             ("replaced kubectl", lambda: (self.mgmt / "bin/kubectl").write_text("#!/bin/sh\n"),
              "kubectl differs from its pin: run make init"),
+            # The default route: tools.json records the seeded stand-in, but only the version-controlled binary
+            # digest of tools.env counts, so the stand-in never runs.
+            ("recorded but unpinned kubectl", lambda: None, "kubectl differs from its pin: run make init"),
         ):
             with self.subTest(label):
                 change()
-                result = ORIGINAL_SUBPROCESS(["make", "bootstrap"], cwd=self.mgmt, env=self.env,
+                default_route = label in ("no tools", "replaced kubectl", "recorded but unpinned kubectl")
+                env = {key: value for key, value in self.env.items()
+                       if not (default_route and key == "OK_LAB_KUBECTL")}
+                result = ORIGINAL_SUBPROCESS(["make", "bootstrap"], cwd=self.mgmt, env=env,
                                              text=True, capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)

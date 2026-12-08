@@ -309,7 +309,8 @@ def download(url):
 
 
 def tool_pins(tools=None):
-    """The pinned archive for each operator tool on this platform: (url, digest algorithm, digest, member)."""
+    """For each operator tool on this platform: (archive url, archive digest algorithm, archive digest, member,
+    binary sha256). Both digests are version-controlled in tools.env and independent of the workspace."""
     tools = tools or tools_env()
     system, machine = platform_key()
     os_name, arch = system.lower(), machine.lower()
@@ -317,17 +318,19 @@ def tool_pins(tools=None):
         kubectl, kustomize = tools["KUBECTL_VERSION"], tools["KUSTOMIZE_VERSION"]
         return {
             "kubectl": (f"https://dl.k8s.io/{kubectl}/kubernetes-client-{os_name}-{arch}.tar.gz", "sha512",
-                        tools[f"KUBECTL_CLIENT_SHA512_{system}_{machine}"], "kubernetes/client/bin/kubectl"),
+                        tools[f"KUBECTL_CLIENT_SHA512_{system}_{machine}"], "kubernetes/client/bin/kubectl",
+                        tools[f"KUBECTL_BINARY_SHA256_{system}_{machine}"]),
             "kustomize": (f"https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F{kustomize}/"
                           f"kustomize_{kustomize}_{os_name}_{arch}.tar.gz", "sha256",
-                          tools[f"KUSTOMIZE_SHA256_{system}_{machine}"], "kustomize"),
+                          tools[f"KUSTOMIZE_SHA256_{system}_{machine}"], "kustomize",
+                          tools[f"KUSTOMIZE_BINARY_SHA256_{system}_{machine}"]),
         }
     except KeyError as error:
         raise Stop(f"tools.env has no pin {error.args[0]}") from None
 
 
 def stage_tool(staging, name, pin, fetch=download):
-    url, algorithm, expected, member = pin
+    url, algorithm, expected, member, binary = pin
     archive = fetch(url)
     if sha(archive, algorithm) != expected:
         raise Stop(f"the downloaded {name} archive differs from its pinned {algorithm}")
@@ -336,6 +339,8 @@ def stage_tool(staging, name, pin, fetch=download):
         if not entry.isfile():
             raise Stop(f"the pinned {name} archive has no regular {member}")
         data = tar.extractfile(entry).read()
+    if sha(data) != binary:
+        raise Stop(f"the {name} binary in its pinned archive differs from its pinned sha256")
     staged = staging / name
     staged.write_bytes(data)
     staged.chmod(0o700)
@@ -343,7 +348,8 @@ def stage_tool(staging, name, pin, fetch=download):
 
 
 def verify_tools(home):
-    """bin/tools.json names the current pins and bin/ holds exactly the recorded binaries."""
+    """Before any tool runs: each binary equals its version-controlled sha256 in tools.env. bin/tools.json is
+    installation metadata only; it must name the current pins so that a pin change asks for make init."""
     bin_dir = home / "bin"
     owner_only_dir(bin_dir)
     record = bin_dir / "tools.json"
@@ -353,11 +359,10 @@ def verify_tools(home):
     pins = tool_pins()
     if set(installed) != set(pins):
         raise Stop("the workspace operator tools differ from tools.env: run make init")
-    for name, (_, algorithm, expected, _) in pins.items():
+    for name, (_, algorithm, expected, _, digest) in pins.items():
         binary = bin_dir / name
         if (installed[name].get("archive") != f"{algorithm}:{expected}"
-                or not owner_controlled(binary, stat.S_ISREG)
-                or sha(binary.read_bytes()) != installed[name].get("sha256")):
+                or not owner_controlled(binary, stat.S_ISREG) or sha(binary.read_bytes()) != digest):
             raise Stop(f"the workspace {name} differs from its pin: run make init")
     return {name: bin_dir / name for name in pins}
 
@@ -369,8 +374,8 @@ def stage_tools(home, staging, fetch=download):
     staged = {}
     for name, pin in tool_pins().items():
         binary, current = home / "bin" / name, installed.get(name, {})
-        if (current.get("archive") != f"{pin[1]}:{pin[2]}" or not owner_controlled(binary, stat.S_ISREG)
-                or sha(binary.read_bytes()) != current.get("sha256")):
+        if (current.get("archive") != f"{pin[1]}:{pin[2]}" or current.get("sha256") != pin[4]
+                or not owner_controlled(binary, stat.S_ISREG) or sha(binary.read_bytes()) != pin[4]):
             staged[name] = stage_tool(staging, name, pin, fetch)
     return staged, installed
 

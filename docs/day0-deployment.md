@@ -113,7 +113,12 @@ prepares the rest of the workspace:
 - `bin/kubectl` and `bin/kustomize` for this machine, each downloaded and
   accepted only if its archive matches the digest in `scripts/mgmt/tools.env`
   (kubectl: the SHA-512 published in the Kubernetes changelog; kustomize: the
-  SHA-256 from its release checksums), recorded in `bin/tools.json`.
+  SHA-256 from its release checksums) and the extracted binary matches its
+  version-controlled SHA-256 there (`KUBECTL_BINARY_SHA256_*`,
+  `KUSTOMIZE_BINARY_SHA256_*`, derived from those verified archives for each
+  supported platform). Before any tool runs, every Make target compares the
+  installed binaries with these `tools.env` digests; `bin/tools.json` only
+  records the installation.
 
 Every Make target first checks `.venv` with your own base interpreter
 (`python3` on PATH, or `PYTHON`), before anything inside `.venv` runs: every
