@@ -77,7 +77,8 @@ release_dependencies() {
   else
     python3 -I "$root/lib/capi_bundle.py" verify "$root/scripts/mgmt/capi-v1.14.4.lock" "$artifacts/capi-v1.14.4" ||
       { echo "REQUIRED: verified CAPI bundle" >&2; missing=1; }
-    python3 -I "$root/lib/byoh_bundle.py" verify "$root/scripts/mgmt/byoh-15b668d.lock" "$artifacts/byoh-15b668d" ||
+    # This verifier imports capi_bundle from the source tree before the source scan.
+    python3 -B -I "$root/lib/byoh_bundle.py" verify "$root/scripts/mgmt/byoh-15b668d.lock" "$artifacts/byoh-15b668d" ||
       { echo "REQUIRED: verified BYOH bundle" >&2; missing=1; }
     for file in cilium-1.20.5.tgz cilium-1.21.0-pre.4.tgz; do
       [ -r "$artifacts/$file" ] || { echo "REQUIRED: $file" >&2; missing=1; }

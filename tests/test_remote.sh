@@ -493,7 +493,12 @@ GUARD_LOCK=$(sed -n 's/^INPLACE_GUARD_LOCK=//p' "$G/scripts/mgmt/tools.env")
 EXTENSION_LOCK=$(sed -n 's/^INPLACE_EXTENSION_LOCK=//p' "$G/scripts/mgmt/tools.env")
 cp "$R/scripts/mgmt/inplace-up.sh" "$R/scripts/mgmt/$GUARD_LOCK" "$R/scripts/mgmt/$EXTENSION_LOCK" "$G/scripts/mgmt/" 2>/dev/null
 g add -A; g commit -qm "inplace"
-IB=$OK_LAB_HOME/mgmt/artifacts/inplace-${GUARD_LOCK#byoh-guard-}; IB=${IB%.lock}-ha1; IUID=99999999-0000-4000-8000-000000000001
+guard_rev=${GUARD_LOCK#byoh-guard-}; guard_rev=${guard_rev%.lock}
+extension_rev=${EXTENSION_LOCK#byoh-extension-}; extension_rev=${extension_rev%.lock}
+bundle_rev=$guard_rev
+[ "$guard_rev" = "$extension_rev" ] || bundle_rev=$guard_rev-$extension_rev
+IB=$OK_LAB_HOME/mgmt/artifacts/inplace-$bundle_rev-ha1
+IUID=99999999-0000-4000-8000-000000000001
 : > "$FAKE_LOG"; remote inplace ha1 everything > "$T/o" 2>&1; grep -q "usage: inplace" "$T/o" && ! grep -qE '^(SSH|SCP|KUBECTL)' "$FAKE_LOG" && ok "inplace: unknown actions are refused" || { ko "inplace usage"; cat "$T/o"; }
 : > "$FAKE_LOG"; echo "INPLACE GUARD ha1" | remote inplace ha1 guard > "$T/o" 2>&1
 grep -q "in-place bundle not ready" "$T/o" && ! grep -qE '^(SSH|SCP)' "$FAKE_LOG" && ok "inplace: a step without a verified bundle is refused before any contact with the gateway" || { ko "inplace no bundle"; cat "$T/o" "$FAKE_LOG"; }

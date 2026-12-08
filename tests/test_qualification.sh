@@ -17,12 +17,13 @@ if grep -q '^######## ' "$T/missing.log"; then
 fi
 echo "PASS | release mode stops before the suites when prerequisites are missing"
 
-# Copy the runner and replace only its preflight and first-suite command in
-# this synthetic harness. The real classifier and aggregate exit logic run.
+# Copy the runner with a stub preflight and a synthetic suite. Keep the real
+# classifier and aggregate exit logic.
 mkdir -p "$T/snapshot/tests" "$T/snapshot/scripts"
 cp "$R/tests/qualification.sh" "$T/snapshot/tests/"
 printf '\nrelease_dependencies() { return 0; }\n' >> "$T/snapshot/tests/qualification.sh"
 awk '
+  /^run_test source_secrets / { next }
   /^step "OpenTofu"/ { print "run_test byoh_agent cat \"$QUALIFICATION_FIXTURE\""; drop=1 }
   !drop || /^echo "QUALIFICATION:/ { drop=0; print }
 ' "$R/tests/run.sh" > "$T/snapshot/tests/run.sh"
@@ -62,8 +63,7 @@ cp "$R/scripts/check-secrets.sh" "$T/snapshot/scripts/"
 cp "$R/.gitignore" "$T/snapshot/"
 awk '
   /^step "OpenTofu"/ { drop=1 }
-  /^step "secrets"/ { drop=0 }
-  /^run_test secret_negative / { next }
+  /^echo "QUALIFICATION:/ { drop=0 }
   !drop { print }
 ' "$R/tests/run.sh" > "$T/snapshot/tests/run.sh"
 

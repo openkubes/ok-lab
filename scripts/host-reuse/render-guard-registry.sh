@@ -27,9 +27,10 @@ COMMIT=$(lock "$GLOCK" meta source_commit 3); TREE=$(lock "$GLOCK" meta source_t
 [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || stop "the guard lock names no source commit"
 EXT_COMMIT=$(lock "$ELOCK" meta source_commit 3)
 [[ "$EXT_COMMIT" =~ ^[0-9a-f]{40}$ ]] || stop "the extension lock names no source commit"
-[ "$(git -C "$REPO" rev-parse "$EXT_COMMIT^{tree}")" = "$(lock "$ELOCK" meta source_tree 3)" ] &&
-	git -C "$REPO" merge-base --is-ancestor "$EXT_COMMIT" origin/main ||
+if [ "$(git -C "$REPO" rev-parse "$EXT_COMMIT^{tree}")" != "$(lock "$ELOCK" meta source_tree 3)" ] ||
+   ! git -C "$REPO" merge-base --is-ancestor "$EXT_COMMIT" origin/main; then
 	stop "the BYOH repository does not hold the reviewed extension tree on origin/main"
+fi
 GREF=$(lock "$GLOCK" image "" 2); GDIG=$(lock "$GLOCK" image "" 4)
 EREF=$(lock "$ELOCK" image "" 2); EDIG=$(lock "$ELOCK" image "" 4)
 [[ "$GDIG" =~ ^sha256:[0-9a-f]{64}$ ]] && [[ "$EDIG" =~ ^sha256:[0-9a-f]{64}$ ]] || stop "a lock has no linux/amd64 image digest"

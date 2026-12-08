@@ -28,7 +28,7 @@
 #     tests/fake_host_reuse.py); the guard field ownership also against a real API server when envtest binaries exist
 # 3l. in-place upgrade orchestration: scripts/upgrade against a model of the lab with the real Python helpers of the
 #     BYOH tooling (tests/test_upgrade.sh, tests/fake_upgrade.py; the flows are skipped without the BYOH repository)
-# 4. shellcheck, secret check of the tree, secret-check negative test
+# Source secret check before suite-generated files, then ShellCheck and the secret-check negative test.
 set -uo pipefail
 R=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd -P) || exit 1
 MIRROR=${TOFU_MIRROR:-$R/.tools/tofu-mirror}
@@ -70,6 +70,9 @@ run_test() {
     res "$status" "$suite"
   fi
 }
+
+step "source secrets"
+run_test source_secrets scan_source_secrets "$R"
 
 step "OpenTofu"
 v=$(tofu version 2>/dev/null | head -1); echo "$v"
@@ -144,8 +147,7 @@ if command -v shellcheck >/dev/null; then
   (cd "$R" && shellcheck -x bin/lab scripts/*.sh scripts/*/*.sh tests/*.sh); res $? "shellcheck"
 else echo "shellcheck not installed"; res 1 "shellcheck"; fi
 
-step "secrets"
-run_test source_secrets scan_source_secrets "$R"
+step "negative secret check"
 run_test secret_negative bash "$R/tests/test_secrets.sh"
 
 echo "QUALIFICATION: mode=$MODE skips=$SKIPPED"
