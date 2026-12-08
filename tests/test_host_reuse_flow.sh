@@ -768,7 +768,13 @@ hr reset < /dev/null; rc=$?
 rep_ready; python3 "$FAKE" set knobs.group_grant true; rp; rc=$?
 [ $rc != 0 ] && grep -q "may get secret/" "$T/o" && [ "$(calls '^SECRET_REVIEW byoh:host:ha1:\S+ byoh:hosts system:authenticated get [^*]')" -ge 1 ] && ! grep -q "REPROVISION DONE" "$T/o" &&
   ok "Secret check: a right bound to the group byoh:hosts is found (the check uses the agent's user and groups)" || { ko "group-based secret access"; cat "$T/o"; }
-[ "$(grep -c 'get secrets' "$REP_HOME/calls.log")" -ge 1 ] && ! grep 'get secrets' "$REP_HOME/calls.log" | grep -v -q -- '-o name' && ok "Secret check: the Secrets are listed by name only (no content is fetched)" || ko "secret contents fetched"
+# The fake proxy accepts the audit's Secret listing only with the metadata-only media type.
+rep_calls=$REP_HOME/calls.log
+grep -Eq '^KUBECTL proxy --unix-socket /tmp/oklab-secret-[^ /]+/api\.sock --accept-paths \^/api/v1/namespaces/ha1/secrets\$ ' "$rep_calls" &&
+  grep -Eq '^SECRET_REVIEW byoh:host:ha1:[^ ]+ byoh:hosts system:authenticated get ha1-ca$' "$rep_calls" &&
+  grep -Eq '^SECRET_REVIEW byoh:host:ha1:[^ ]+ byoh:hosts system:authenticated get ha1-kubeconfig$' "$rep_calls" &&
+  ! grep -Eq '^KUBECTL (.* )?get (secrets?(\.v1)?( -|$)|--raw /api/v1(/namespaces/[^ /]+)?/secrets([?/ ]|$))' "$rep_calls" &&
+  ok "Secret check: the access audit lists metadata only and reviews permissions for both Secret names" || ko "Secret audit did not use metadata only"
 ! grep '"\$KUBECTL" ' "$HRS" | grep -v -q -- '--request-timeout=30s' && grep -q '"--request-timeout=30s"\]' "$R/lib/byoh_grants.py" &&
   ok "every kubectl call of the workflow and of the grants tool carries a request timeout" || ko "a kubectl call has no timeout"
 # the review's remaining case: a 'kubectl apply' of the watch that is slow and outlives the watch must not land after the
