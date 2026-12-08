@@ -2,15 +2,18 @@
 """Test fixture: an initialized workspace without network access.
 
 `make init` creates .venv with pip --require-hashes and downloads kubectl and kustomize against their tools.env pins.
-Offline tests seed the same layout instead: .venv uses the test interpreter (the marker names the current lock) and
-bin/kubectl and bin/kustomize delegate to the PATH, recorded in bin/tools.json under the current pins. The seeded
-workspace passes the same checks (`workspace_tools.py check-venv`, `verify_tools`) as an initialized one.
+Offline tests seed the same layout instead: .venv runs the test interpreter with a copy of its own PyYAML 6.0.3
+distribution (the marker names the current lock), and bin/kubectl and bin/kustomize delegate to the PATH, recorded
+in bin/tools.json under the current pins. The seeded workspace passes the same checks (`workspace_tools.py
+check-venv`, `verify_tools`) as an initialized one.
 
   workspace_seed.py init   stands in for `workspace_tools.py init` (tests pass a PYTHON wrapper that routes here)
 """
+import importlib.metadata
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,15 +22,39 @@ sys.path.insert(0, str(ROOT / "lib"))
 import workspace_tools as wt  # noqa: E402
 
 
+def seed_venv(venv, interpreter=sys.executable):
+    """The layout of `python -m venv` plus `pip install` of the locked PyYAML, copied from the test interpreter's
+    own PyYAML distribution (installed with its RECORD, as pip does)."""
+    version = sys.version_info
+    site = venv / f"lib/python{version.major}.{version.minor}/site-packages"
+    site.mkdir(parents=True)
+    venv.chmod(0o700)
+    (venv / "bin").mkdir()
+    (venv / "bin/python").symlink_to(interpreter)
+    (venv / "pyvenv.cfg").write_text(
+        f"home = {Path(os.path.realpath(interpreter)).parent}\ninclude-system-site-packages = false\n"
+        f"version = {version.major}.{version.minor}.{version.micro}\n")
+    distribution = importlib.metadata.distribution("PyYAML")
+    assert distribution.version == wt.PYYAML, "the test interpreter needs PyYAML " + wt.PYYAML
+    for entry in distribution.files:
+        source = Path(distribution.locate_file(entry))
+        if entry.parts[0] == ".." or not source.is_file():
+            continue
+        target = site / entry
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    for path in [venv, *venv.rglob("*")]:
+        if not path.is_symlink():
+            path.chmod(0o700 if path == venv else 0o755 if path.is_dir() else 0o644)
+    (venv / wt.MARKER).write_text(wt.requirements_digest() + "\n")
+
+
 def seed(home, interpreter=sys.executable):
     wt.private_dir(home)
     wt.check_makefile(home)
     venv = home / ".venv"
     if not venv.exists():
-        wt.private_dir(venv)
-        wt.private_dir(venv / "bin")
-        (venv / "bin/python").symlink_to(interpreter)
-        (venv / wt.MARKER).write_text(wt.requirements_digest() + "\n")
+        seed_venv(venv, interpreter)
     bin_dir = home / "bin"
     wt.private_dir(bin_dir)
     record = {}

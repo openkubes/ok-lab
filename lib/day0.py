@@ -52,7 +52,10 @@ APPROVAL = "Day0OperatorApproved"
 ENROLLMENT_VALIDITY = 30 * 60
 RESET_OPERATIONS = ("native-reset", "hard-reset", "verify-clean", "reset-recover")
 BYOH_SOURCE_URL = "https://github.com/openkubes/ok-baremetal-byoh"
-SOURCE_OPERATIONS = ("bootstrap", "enroll", "register-guard", "install-reset-guard", "upgrade")
+# Operations that build bundles or render the Guard registry from the locked BYOH source (host-reuse.sh renders it
+# in protect, reset and reset-recover, including the recovery trap of an interrupted reset).
+SOURCE_OPERATIONS = ("bootstrap", "enroll", "register-guard", "install-reset-guard", "upgrade", "protect",
+                     "native-reset", "hard-reset", "reset-recover")
 
 
 def digest(data):
@@ -522,6 +525,7 @@ class Deployment:
         config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment",
                            "kind", "lab", "hostPool", "management", "apiAudit", "artifacts")
         self.artifacts = artifact_selection(config)
+        self.kind = config.get("kind")
         self.api_audit_sha256 = api_audit.policy_digest(config)
         self.management_only = management_only(config)
         self.management = object_at(config.get("management"), "management", "mode", "kubeconfig", "context",
@@ -566,6 +570,7 @@ class Deployment:
                 raise Stop("fresh bootstrap uses the workspace known_hosts file")
             if self.direct_management:
                 host, api = self.direct_management
+                self.require_workspace_venv()   # before the first write of this workspace
                 self.trust_host(host, self.management.get("sshFingerprint"), "management.sshFingerprint")
                 os.environ.update(OKC_DAY0_MANAGEMENT_HOST=host, OKC_DAY0_MANAGEMENT_API=api,
                                   OKC_DAY0_MANAGEMENT_PIN=enroll.pinned_fingerprint(host, self.known))
@@ -598,10 +603,16 @@ class Deployment:
                     or gateway_api.path or gateway_api.query or gateway_api.fragment):
                 raise Stop("gateway contract needs an exact kind API host:port")
             os.environ["OK_LAB_MGMT_CONTRACT"] = str(contract)
+        self.require_workspace_venv()
         self.k = [os.environ.get("OK_LAB_KUBECTL", "kubectl"), "--kubeconfig", self.kubeconfig,
                   "--context", self.context, "--request-timeout=30s"]
         self.remote = MGMT / "remote.sh"
         self.demo = None
+
+    def require_workspace_venv(self):
+        """A workspace kind runs only in the .venv that make verified with the base interpreter before it ran."""
+        if self.kind in ("management", "workload") and Path(sys.prefix).resolve() != (self.home / ".venv").resolve():
+            raise Stop("this workspace runs only in the .venv that make init prepared: run make init")
 
     def trust_host(self, host, fingerprint, source):
         """Pin host's key from the fingerprint the operator read independently (console) and recorded in YAML,

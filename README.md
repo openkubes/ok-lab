@@ -4,7 +4,7 @@ OpenKubes OK Lab uses Cluster API (CAPI) and Bring Your Own Host (BYOH) to opera
 
 ## Start with an offline plan
 
-Install Git, Make, Bash, and Python 3.12 or newer. From the source checkout:
+Install Git, Make, Bash, and Python 3.12, 3.13 or 3.14. From the source checkout:
 
 ```sh
 make init WORKSPACE="$HOME/ok-lab-demo" MANAGEMENT_MODE=existing

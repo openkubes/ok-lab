@@ -9,6 +9,8 @@
 Filesystem trust (owner, mode, ACLs, symlinks, ancestors) is shared with lib/day0.py. Downloads are accepted only
 when their digest equals the pin in scripts/mgmt/tools.env; bin/tools.json records the installed binaries.
 """
+import base64
+import csv
 import ctypes
 import errno
 import hashlib
@@ -17,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -33,6 +36,8 @@ from byoh_enroll import Stop  # noqa: E402
 TOOLS = ROOT / "scripts/mgmt/tools.env"
 REQUIREMENTS = ROOT / "lib/requirements.lock"
 MARKER = "ok-lab-requirements.sha256"
+PYYAML = "6.0.3"
+SUPPORTED_PYTHON = ((3, 12), (3, 13), (3, 14))   # the CPython releases of the wheels in the lock
 DOWNLOAD_TIMEOUT = 120
 
 DARWIN_ACL_TYPE_EXTENDED, DARWIN_ACL_FIRST_ENTRY, DARWIN_ACL_NEXT_ENTRY, DARWIN_ACL_EXTENDED_DENY = 0x100, 0, -1, 2
@@ -180,52 +185,122 @@ def venv_python(home):
     return home / ".venv/bin/python"
 
 
+def check_python(version=None):
+    """lib/requirements.lock pins binary wheels for exactly these CPython releases."""
+    version = tuple((version or sys.version_info)[:2])
+    if version not in SUPPORTED_PYTHON:
+        supported = ", ".join(f"{major}.{minor}" for major, minor in SUPPORTED_PYTHON)
+        raise Stop(f"Python {version[0]}.{version[1]} is not supported: lib/requirements.lock pins wheels for "
+                   f"CPython {supported}; pass PYTHON=<one of them> to make init")
+
+
+def record_digest(data):
+    """The sha256 notation of a wheel RECORD entry."""
+    return "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+
+
+def trusted_interpreter(path):
+    """The interpreter a .venv runs: the trusted base interpreter that checks it, or else a regular file of root or
+    this user that no other user can change or replace."""
+    real = Path(os.path.realpath(path))
+    if real == Path(os.path.realpath(sys.executable)):
+        return real
+    info = os.lstat(real)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022
+            or acl_grants(real)):
+        raise Stop(f"the .venv interpreter {real} must be a file that only root or you can change")
+    trusted_ancestors(real)
+    return real
+
+
 def verify_venv(home):
-    """The workspace .venv is a private directory that `make init` populated from the current lock."""
+    """Read-only, run by the trusted base interpreter before the workspace .venv executes anything: every entry of
+    .venv is yours and not writable by others, its interpreter is trusted, it sees no system site-packages and
+    runs no .pth or customization code, PyYAML matches its RECORD, and make init built it from the current lock."""
     venv = home / ".venv"
     owner_only_dir(venv)
+    for directory, directories, files in os.walk(venv):
+        for name in directories + files:
+            path = Path(directory) / name
+            relative = path.relative_to(venv).as_posix()
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode):
+                if not (relative == "lib64" or re.fullmatch(r"bin/python(3(\.\d+)?)?", relative)) or acl_grants(path):
+                    raise Stop(f"{path}: the .venv may link only its interpreter")
+                continue
+            kind = stat.S_ISDIR if stat.S_ISDIR(info.st_mode) else stat.S_ISREG
+            if not owner_controlled(path, kind, mask=0o022):
+                raise Stop(f"{path} must be yours and not writable by others: run make init")
+            if name.endswith(".pth"):
+                raise Stop(f"{path}: the .venv must not run .pth code")
     marker = venv / MARKER
     if not owner_controlled(marker, stat.S_ISREG, mask=0o022) or marker.read_text().strip() != requirements_digest():
         raise Stop("the workspace .venv was not prepared from lib/requirements.lock: run make init")
+    config = dict(line.split("=", 1) for line in (venv / "pyvenv.cfg").read_text().splitlines() if "=" in line)
+    config = {key.strip(): value.strip() for key, value in config.items()}
+    if config.get("include-system-site-packages") != "false":
+        raise Stop("the workspace .venv must not use system site-packages: run make init")
+    match = re.fullmatch(r"(\d+)\.(\d+)\.\d+.*", config.get("version", ""))
+    if not match:
+        raise Stop("the workspace .venv names no Python version: run make init")
+    check_python((int(match[1]), int(match[2])))
     interpreter = venv_python(home)
-    if not os.access(interpreter, os.X_OK):
-        raise Stop("the workspace .venv has no Python interpreter: run make init")
+    trusted_interpreter(interpreter)
+    site = venv / f"lib/python{match[1]}.{match[2]}/site-packages"
+    dists = [name for name in os.listdir(site) if name.lower() == f"pyyaml-{PYYAML}.dist-info"]
+    if len(dists) != 1:
+        raise Stop(f"the workspace .venv has no PyYAML {PYYAML}: run make init")
+    recorded = {}
+    with open(site / dists[0] / "RECORD", newline="") as handle:
+        for row in csv.reader(handle):
+            recorded[row[0]] = row[1]
+    for top in os.listdir(site):
+        if top in ("yaml", "_yaml", dists[0]):
+            for directory, _, files in os.walk(site / top):
+                for name in files:
+                    relative = (Path(directory) / name).relative_to(site).as_posix()
+                    expected = recorded.get(relative)
+                    if expected is None:
+                        # The interpreter's own bytecode of a recorded module (pip records none); its ownership
+                        # was checked above like every other entry.
+                        cached = re.fullmatch(r"(.+)/__pycache__/(\w+)\.cpython-3\d+\.pyc", relative)
+                        if cached and f"{cached[1]}/{cached[2]}.py" in recorded:
+                            continue
+                        raise Stop(f"{site / relative} is not part of PyYAML {PYYAML}: run make init")
+                    if expected and record_digest((site / relative).read_bytes()) != expected:
+                        raise Stop(f"{site / relative} differs from the installed PyYAML {PYYAML}: run make init")
+        elif not (top == "pip" or top.startswith("pip-") and top.endswith(".dist-info")):
+            raise Stop(f"{site / top}: the workspace .venv holds only pip and PyYAML: run make init")
+    for relative in recorded:
+        if not relative.startswith("../") and not (site / relative).is_file():
+            raise Stop(f"{site / relative} of PyYAML {PYYAML} is missing: run make init")
     return interpreter
 
 
-def prepare_venv(home, base=sys.executable):
-    """Create .venv from the hash-locked requirements, or replace one that an earlier init created."""
+def stage_venv(home, staging, base=sys.executable):
+    """None if the current .venv verifies; otherwise a complete hash-locked replacement built in staging."""
     venv = home / ".venv"
-    if venv.is_symlink():
-        venv.unlink()   # an earlier init linked the invoking environment; replaced by a hash-locked one
-    marker = venv / MARKER
-    if venv.exists():
-        if not owner_controlled(marker, stat.S_ISREG, mask=0o022):
+    if venv.is_dir() and not venv.is_symlink():
+        if not owner_controlled(venv / MARKER, stat.S_ISREG, mask=0o022):
             raise Stop(f"{venv} was not created by make init: move it aside, then rerun make init")
-        if marker.read_text().strip() == requirements_digest():
-            return verify_venv(home)
-    if sys.version_info < (3, 12):
-        raise Stop("make init requires Python 3.12 or newer")
-    # Built beside .venv and renamed only when complete, so an interrupted init leaves no half environment.
-    staging = Path(tempfile.mkdtemp(prefix=".venv.", dir=home))
-    try:
-        subprocess.run([base, "-I", "-m", "venv", str(staging)], check=True)
-        subprocess.run([str(staging / "bin/python"), "-I", "-m", "pip", "install", "--quiet",
-                        "--disable-pip-version-check", "--no-input", "--require-hashes", "--only-binary", ":all:",
-                        "--no-deps", "-r", str(REQUIREMENTS)], check=True)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    (staging / MARKER).write_text(requirements_digest() + "\n")
-    (staging / MARKER).chmod(0o644)
-    if venv.exists():
-        previous = Path(tempfile.mkdtemp(prefix=".venv-previous.", dir=home))
-        os.rename(venv, previous / "venv")
-        os.rename(staging, venv)
-        shutil.rmtree(previous)
-    else:
-        os.rename(staging, venv)
-    return verify_venv(home)
+        try:
+            verify_venv(home)
+            return None
+        except Stop:
+            pass   # an environment that make init built from another lock or that changed since: rebuilt
+    elif venv.exists() or venv.is_symlink():
+        if not venv.is_symlink():
+            raise Stop(f"{venv} was not created by make init: move it aside, then rerun make init")
+        # an earlier init linked the invoking environment: replaced only once its successor is complete
+    built = staging / "venv"
+    subprocess.run([base, "-I", "-m", "venv", str(built)], check=True)
+    subprocess.run([str(built / "bin/python"), "-I", "-m", "pip", "install", "--quiet",
+                    "--disable-pip-version-check", "--no-input", "--require-hashes", "--only-binary", ":all:",
+                    "--no-deps", "-r", str(REQUIREMENTS)], check=True)
+    (built / MARKER).write_text(requirements_digest() + "\n")
+    (built / MARKER).chmod(0o644)
+    built.chmod(0o700)
+    return built
 
 
 def download(url):
@@ -251,7 +326,7 @@ def tool_pins(tools=None):
         raise Stop(f"tools.env has no pin {error.args[0]}") from None
 
 
-def install_tool(bin_dir, name, pin, fetch=download):
+def stage_tool(staging, name, pin, fetch=download):
     url, algorithm, expected, member = pin
     archive = fetch(url)
     if sha(archive, algorithm) != expected:
@@ -261,11 +336,10 @@ def install_tool(bin_dir, name, pin, fetch=download):
         if not entry.isfile():
             raise Stop(f"the pinned {name} archive has no regular {member}")
         data = tar.extractfile(entry).read()
-    with tempfile.NamedTemporaryFile(dir=bin_dir, delete=False) as handle:
-        handle.write(data)
-    os.chmod(handle.name, 0o700)
-    os.replace(handle.name, bin_dir / name)
-    return {"archive": f"{algorithm}:{expected}", "sha256": sha(data)}
+    staged = staging / name
+    staged.write_bytes(data)
+    staged.chmod(0o700)
+    return staged, {"archive": f"{algorithm}:{expected}", "sha256": sha(data)}
 
 
 def verify_tools(home):
@@ -288,32 +362,62 @@ def verify_tools(home):
     return {name: bin_dir / name for name in pins}
 
 
-def prepare_tools(home, fetch=download):
-    bin_dir = home / "bin"
-    private_dir(bin_dir)
-    record = bin_dir / "tools.json"
+def stage_tools(home, staging, fetch=download):
+    """The tools whose recorded installation does not verify, downloaded and checked against their pins."""
+    record = home / "bin/tools.json"
     installed = json.loads(record.read_text()) if owner_controlled(record, stat.S_ISREG) else {}
+    staged = {}
     for name, pin in tool_pins().items():
-        binary = bin_dir / name
-        current = installed.get(name, {})
-        if (current.get("archive") == f"{pin[1]}:{pin[2]}" and owner_controlled(binary, stat.S_ISREG)
-                and sha(binary.read_bytes()) == current.get("sha256")):
-            continue
-        installed[name] = install_tool(bin_dir, name, pin, fetch)
-    with tempfile.NamedTemporaryFile("w", dir=bin_dir, delete=False) as handle:
-        json.dump(installed, handle, sort_keys=True)
-    os.replace(handle.name, record)
-    return verify_tools(home)
+        binary, current = home / "bin" / name, installed.get(name, {})
+        if (current.get("archive") != f"{pin[1]}:{pin[2]}" or not owner_controlled(binary, stat.S_ISREG)
+                or sha(binary.read_bytes()) != current.get("sha256")):
+            staged[name] = stage_tool(staging, name, pin, fetch)
+    return staged, installed
+
+
+def initialize(home, fetch=download, base=sys.executable):
+    """Everything is downloaded, verified and built in a private staging directory first. The workspace changes only
+    after all of it succeeded, so a failed init leaves .venv (including a legacy link) and bin/ as they were."""
+    check_python()
+    created = not home.exists()
+    private_dir(home)
+    try:
+        check_makefile(home)   # nothing is written into a workspace of another checkout
+        staging = Path(tempfile.mkdtemp(prefix=".init.", dir=home))
+    except BaseException:
+        if created:
+            home.rmdir()
+        raise
+    try:
+        built = stage_venv(home, staging, base)
+        tools, installed = stage_tools(home, staging, fetch)
+        if built is not None:
+            venv = home / ".venv"
+            if venv.exists() or venv.is_symlink():
+                os.rename(venv, staging / "previous-venv")
+            os.rename(built, venv)
+        if tools:
+            private_dir(home / "bin")
+            for name, (staged, entry) in tools.items():
+                os.replace(staged, home / "bin" / name)
+                installed[name] = entry
+            record = staging / "tools.json"
+            record.write_text(json.dumps(installed, sort_keys=True))
+            record.chmod(0o600)
+            os.replace(record, home / "bin/tools.json")
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+        if created and not any(home.iterdir()):
+            home.rmdir()
+    verify_tools(home)
+    return verify_venv(home)
 
 
 def main(argv):
     [operation] = argv
     home = workspace()
     if operation == "init":
-        private_dir(home)
-        check_makefile(home)   # nothing is written into a workspace of another checkout
-        interpreter = prepare_venv(home)
-        prepare_tools(home)
+        interpreter = initialize(home)
     elif operation == "check-venv":
         owner_only_dir(home)
         interpreter = verify_venv(home)

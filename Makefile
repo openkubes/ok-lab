@@ -63,6 +63,8 @@ upgrade-run: export OKX_APPLICATION_URL = $(APPLICATION_URL)
 upgrade-run: export OKX_APPLICATION_BODY_SHA256 = $(APPLICATION_BODY_SHA256)
 upgrade-close-recover: export OKX_CLOSE_RUN_ID = $(RUN_ID)
 
+# The base interpreter (PYTHON, else python3 on PATH) verifies the workspace .venv before anything in it runs
+# (lib/workspace_tools.py check-venv); without .venv, Day-0 runs in the base interpreter and refuses workspace kinds.
 define day0_run
 	@set -eu; workspace=$$(pwd -P); \
 	if [ -n "$${OK_LAB_HOME:-}" ] && [ "$$(cd "$$OK_LAB_HOME" && pwd -P)" != "$$workspace" ]; then \
@@ -72,13 +74,14 @@ define day0_run
 		echo 'STOP: the current deployment directory requires day0.yaml' >&2; exit 1; \
 	fi; \
 	export OK_LAB_HOME="$$workspace"; \
-	if [ -z "$${OKC_PYTHON:-}" ]; then \
-		OKC_PYTHON="$$workspace/.venv/bin/python"; \
-		[ -x "$$OKC_PYTHON" ] || { echo 'STOP: the workspace has no .venv: run make init' >&2; exit 1; }; \
-		"$$OKC_PYTHON" -I $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) check-venv > /dev/null; \
+	base="$${OKC_PYTHON:-python3}"; \
+	if [ -e "$$workspace/.venv" ] || [ -L "$$workspace/.venv" ]; then \
+		OKC_PYTHON=$$("$$base" -I $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) check-venv); \
+	else \
+		OKC_PYTHON=$$base; \
 	fi; \
 	"$$OKC_PYTHON" -I -c 'import yaml' 2>/dev/null || { \
-		echo 'STOP: Python with PyYAML is required. Prepare .venv or pass PYTHON explicitly.' >&2; exit 1; }; \
+		echo 'STOP: Python with PyYAML is required: run make init' >&2; exit 1; }; \
 	export OKC_PYTHON; \
 	exec "$$OKC_PYTHON" -I $(call quote_path,$(makefile_dir)/lib/day0.py) $(1)
 endef

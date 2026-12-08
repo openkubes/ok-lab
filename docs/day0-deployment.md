@@ -104,7 +104,9 @@ Management mode determines these additional prerequisites:
   mismatched prerequisites before namespace or grant writes.
 
 On the operator machine, install Bash, Make, Git, OpenSSH, OpenSSL and
-Python 3.12 or newer. `make init` prepares the rest of the workspace:
+CPython 3.12, 3.13 or 3.14 (the releases with wheels in the lock; Python 3.12, 3.13 or 3.14 only,
+`make init` refuses any other version before it changes anything). `make init`
+prepares the rest of the workspace:
 
 - `.venv`, created with `pip install --require-hashes --only-binary :all:`
   from `lib/requirements.lock` (PyYAML, every distribution hash-pinned);
@@ -113,8 +115,14 @@ Python 3.12 or newer. `make init` prepares the rest of the workspace:
   (kubectl: the SHA-512 published in the Kubernetes changelog; kustomize: the
   SHA-256 from its release checksums), recorded in `bin/tools.json`.
 
-Every Make target uses only these, checks them first and stops with `run make
-init` if they are missing or changed. Python's `urllib` must trust the
+Every Make target first checks `.venv` with your own base interpreter
+(`python3` on PATH, or `PYTHON`), before anything inside `.venv` runs: every
+entry must be yours and not writable by others, its interpreter trusted, no
+system site-packages, `.pth` or customization code, PyYAML equal to its
+installation record, and the marker equal to the current lock. A workspace
+with `kind` runs only in that `.venv`; one without `kind` and without `.venv`
+keeps using the base interpreter. Day-0 then checks the recorded tools and
+stops with `run make init` if anything is missing or changed. Python's `urllib` must trust the
 download hosts; on macOS run the Python installer's `Install Certificates`
 step once if HTTPS verification fails.
 
@@ -133,7 +141,8 @@ Make keeps a private source cache in `mgmt/sources/`. It fetches `main`,
 requires the commit to be on it, and points the cache's `origin/main` at that
 commit. The existing bundle verifiers then accept only locked commits with
 their locked trees that are on the reviewed commit. Bootstrap, enrollment,
-Guard registration and upgrade print `ARTIFACTS DEVELOPMENT …`; so does
+Guard registration, protection, reset, reset recovery and upgrade print
+`ARTIFACTS DEVELOPMENT …` before their first write; so does
 `make lifecycle-status`. This is development evidence, not GA evidence.
 `artifacts.release` is reserved for the BYOH release packaging and stops until
 that packaging is available. A workload workspace takes `artifacts` from its
@@ -154,8 +163,8 @@ verification and control sockets. Supply SSH authentication through an agent
 or default identity file and use directly reachable addresses.
 
 From the reviewed checkout, initialize a private deployment workspace with
-Python 3.12 or newer on PATH (or supplied through `PYTHON`) and network access
-to PyPI, dl.k8s.io and GitHub:
+Python 3.12, 3.13 or 3.14 on PATH (or supplied through `PYTHON`) and network
+access to PyPI, dl.k8s.io and GitHub:
 
 ```sh
 make init WORKSPACE=/absolute/private/operator MANAGEMENT_MODE=fresh
@@ -163,8 +172,11 @@ make init WORKSPACE=/absolute/private/operator MANAGEMENT_MODE=fresh
 
 Use `MANAGEMENT_MODE=existing` for administrator-managed Kubernetes. The
 initializer copies the existing examples, links the reviewed Makefile and
-prepares `.venv` and `bin/` as described above. A `.venv` link from an earlier
-initialization is replaced; a `.venv` that `make init` did not create stops. It preserves
+prepares `.venv` and `bin/` as described above. It downloads, verifies and
+builds everything in a private staging directory first and changes the
+workspace only when all of it succeeded, so a failed `make init` leaves the
+workspace as it was. A `.venv` link from an earlier initialization is replaced
+only then; a `.venv` that `make init` did not create stops. It preserves
 existing inputs and does not generate credentials, enroll hosts or contact
 infrastructure. Replace the example values and establish SSH trust before
 bootstrap. Keep the checkout and link pinned for the lifetime of the deployment.

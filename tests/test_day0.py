@@ -859,6 +859,8 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
         self.assertIn("current deployment directory requires day0.yaml", result.stderr)
 
     def test_linked_make_routes_lifecycle_and_upgrade_parameters(self):
+        # A workspace without kind and without .venv runs the explicit base interpreter, here a recorder.
+        shutil.rmtree(self.workspace / ".venv")
         recorder = self.workspace / "record-python"
         recorder.write_text(
             "#!/bin/sh\n"
@@ -922,13 +924,28 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
                 getattr(selected, method).assert_called_once_with(*positional, **keywords)
 
 
+    def test_guard_rendering_operations_select_the_source_before_their_engine_runs(self):
+        selected = Mock(lab="example-ha", directory=self.workspace, management_only=True,
+                        artifacts={"url": d.BYOH_SOURCE_URL, "commit": SOURCE_COMMIT})
+        selected.artifact_source.side_effect = d.Stop("OK_LAB_BYOH_REPO conflicts with artifacts in day0.yaml")
+        for args in (["protect", ""], ["native-reset", ""], ["hard-reset", ""], ["reset-recover", ""]):
+            with self.subTest(args=args), patch.dict(os.environ, {"OK_LAB_HOME": str(self.workspace)}, clear=True), \
+                    patch.object(d, "Deployment", return_value=selected), patch.object(sys, "argv", ["day0.py", *args]), \
+                    redirect_stderr(StringIO()) as errors:
+                selected.reset_mock()
+                self.assertEqual(d.main(), 1)
+                self.assertIn("OK_LAB_BYOH_REPO conflicts", errors.getvalue())
+                self.assertEqual([call[0] for call in selected.method_calls], ["artifact_source"])
+
     def test_only_source_operations_use_the_development_source_cache(self):
         selected = Mock(lab="example-ha", directory=self.workspace, management_only=True,
                         artifacts={"url": d.BYOH_SOURCE_URL, "commit": SOURCE_COMMIT})
         for args, uses in ((["bootstrap"], True), (["enroll"], True), (["register-guard", ""], True),
                            (["install-reset-guard", ""], True), (["upgrade", "", "run"], True),
+                           (["protect", ""], True), (["native-reset", ""], True), (["hard-reset", ""], True),
+                           (["reset-recover", ""], True),
                            (["upgrade", "", "monitor"], False), (["lifecycle-status", ""], False),
-                           (["native-reset", ""], False), (["protect", ""], False)):
+                           (["verify-clean", ""], False), (["handoff-check", ""], False), (["provision"], False)):
             with self.subTest(args=args), patch.dict(os.environ, {"OK_LAB_HOME": str(self.workspace)}, clear=True), \
                     patch.object(d, "Deployment", return_value=selected), patch.object(sys, "argv", ["day0.py", *args]), \
                     redirect_stdout(StringIO()) as shown:
@@ -2851,13 +2868,15 @@ def archive(member, data):
     return buffer.getvalue()
 
 
-class WorkspaceToolPins(unittest.TestCase):
-    """OK-241 WP-4 (T-06): pinned operator tools and their mismatches."""
+class WorkspaceInit(unittest.TestCase):
+    """OK-241 WP-4 (T-06) and WP-4-R1: make init is transactional, installs only pinned tools and the hash-locked
+    .venv, and migrates a legacy .venv link without ever losing it."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.home = Path(temp.name).resolve() / "workspace"
+        self.path = Path(temp.name).resolve()
+        self.home = self.path / "workspace"
         wt.private_dir(self.home)
         self.archives = {
             "kubectl": archive("kubernetes/client/bin/kubectl", b"kubectl v1.36.4\n"),
@@ -2869,43 +2888,81 @@ class WorkspaceToolPins(unittest.TestCase):
             "kustomize": ("https://github.com/kustomize.tar.gz", "sha256",
                           hashlib.sha256(self.archives["kustomize"]).hexdigest(), "kustomize"),
         }
-        self.fetched = []
-        pins = patch.object(wt, "tool_pins", side_effect=lambda tools=None: dict(self.pins))
-        pins.start()
-        self.addCleanup(pins.stop)
+        self.fetched, self.calls, self.pip_fails = [], [], False
+        for patcher in (patch.object(wt, "tool_pins", side_effect=lambda tools=None: dict(self.pins)),
+                        patch.object(wt.subprocess, "run", side_effect=self.fake_run)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def fetch(self, url):
         self.fetched.append(url)
         return self.archives["kubectl" if "kubectl" in url else "kustomize"]
 
+    def fake_run(self, args, check):
+        """python -m venv and pip install: the layout they produce, from the test interpreter's PyYAML."""
+        self.calls.append(args)
+        if args[1:4] == ["-I", "-m", "venv"]:
+            workspace_seed.seed_venv(Path(args[4]))
+        elif self.pip_fails:
+            raise subprocess.CalledProcessError(1, args)
+
+    def init(self, home=None):
+        return wt.initialize(home or self.home, self.fetch)
+
+    def snapshot(self, home=None):
+        home = home or self.home
+        if not home.exists():
+            return None
+        return sorted((str(path.relative_to(home)), path.is_symlink() and os.readlink(path),
+                       path.is_file() and not path.is_symlink() and path.read_bytes())
+                      for path in home.rglob("*"))
+
+    def legacy(self):
+        """A workspace that the accepted baseline initialized: .venv links the invoking environment."""
+        invoking = self.path / "invoking-venv"
+        invoking.mkdir()
+        (invoking / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        (self.home / ".venv").symlink_to(invoking, target_is_directory=True)
+        (self.home / "day0.yaml").write_text("lab: example\n")
+        return invoking
+
+    # ---- tools ----
+
     def test_pinned_archives_install_once_and_verify(self):
-        tools = wt.prepare_tools(self.home, self.fetch)
+        interpreter = self.init()
+        self.assertEqual(interpreter, self.home / ".venv/bin/python")
+        tools = wt.verify_tools(self.home)
         self.assertEqual(tools, {"kubectl": self.home / "bin/kubectl", "kustomize": self.home / "bin/kustomize"})
         self.assertEqual((self.home / "bin/kubectl").read_bytes(), b"kubectl v1.36.4\n")
         self.assertEqual(stat.S_IMODE((self.home / "bin/kubectl").stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((self.home / "bin/tools.json").stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((self.home / ".venv").stat().st_mode), 0o700)
         self.assertEqual(len(self.fetched), 2)
-        wt.prepare_tools(self.home, self.fetch)
-        self.assertEqual(len(self.fetched), 2)   # a verified installation is not downloaded again
-        self.assertEqual(wt.verify_tools(self.home), tools)
+        before, calls = self.snapshot(), len(self.calls)
+        self.assertEqual(self.init(), interpreter)
+        self.assertEqual((len(self.fetched), len(self.calls)), (2, calls))   # nothing downloaded or rebuilt
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(sorted(path.name for path in self.home.iterdir()), [".venv", "bin"])   # no staging left
 
     def test_archive_digest_mismatch_installs_nothing(self):
-        self.archives["kubectl"] = archive("kubernetes/client/bin/kubectl", b"substituted\n")
+        self.init()
+        before = self.snapshot()
+        self.pins["kubectl"] = (*self.pins["kubectl"][:2], hashlib.sha512(b"new pin").hexdigest(),
+                                self.pins["kubectl"][3])
         with self.assertRaisesRegex(wt.Stop, "downloaded kubectl archive differs from its pinned sha512"):
-            wt.prepare_tools(self.home, self.fetch)
-        self.assertEqual(sorted(path.name for path in (self.home / "bin").iterdir()), [])
+            self.init()
+        self.assertEqual(self.snapshot(), before)
 
     def test_archive_without_the_pinned_member_installs_nothing(self):
         self.archives["kustomize"] = archive("kustomize/kustomize", b"elsewhere\n")
-        self.pins["kustomize"] = (*self.pins["kustomize"][:2], hashlib.sha256(self.archives["kustomize"]).hexdigest(),
-                                  "kustomize")
+        self.pins["kustomize"] = (*self.pins["kustomize"][:2],
+                                  hashlib.sha256(self.archives["kustomize"]).hexdigest(), "kustomize")
         with self.assertRaises(KeyError):
-            wt.prepare_tools(self.home, self.fetch)
-        self.assertFalse((self.home / "bin/kustomize").exists())
-        self.assertFalse((self.home / "bin/tools.json").exists())
+            self.init()
+        self.assertEqual(self.snapshot(), [])
 
     def test_runtime_refuses_changed_binaries_pins_or_records(self):
-        wt.prepare_tools(self.home, self.fetch)
+        self.init()
         record = json.loads((self.home / "bin/tools.json").read_text())
         for label, change, message in (
             ("binary", lambda: (self.home / "bin/kubectl").write_bytes(b"replaced\n"), "kubectl differs from its pin"),
@@ -2917,16 +2974,14 @@ class WorkspaceToolPins(unittest.TestCase):
              "differ from tools.env: run make init"),
         ):
             with self.subTest(label):
-                saved_pins = dict(self.pins)
+                saved = dict(self.pins)
                 change()
-                (self.home / "bin/tools.json").exists() and (self.home / "bin/tools.json").chmod(0o600)
                 with self.assertRaisesRegex(wt.Stop, message):
                     wt.verify_tools(self.home)
                 self.pins.clear()
-                self.pins.update(saved_pins)
-                for path in (self.home / "bin").iterdir():
-                    path.unlink()
-                wt.prepare_tools(self.home, self.fetch)
+                self.pins.update(saved)
+                shutil.rmtree(self.home / "bin")
+                self.init()
 
     def test_operator_tool_pins_cover_every_supported_platform(self):
         tools = wt.tools_env()
@@ -2949,107 +3004,153 @@ class WorkspaceToolPins(unittest.TestCase):
                 self.assertRaisesRegex(wt.Stop, "tools.env has no pin KUSTOMIZE_SHA256_LINUX_AMD64"):
             TOOL_PINS({key: value for key, value in tools.items() if key != "KUSTOMIZE_SHA256_LINUX_AMD64"})
 
-
-TOOL_PINS = wt.tool_pins   # the unpatched function
-
-
-class WorkspaceVenv(unittest.TestCase):
-    """OK-241 WP-4 (T-06): the hash-locked workspace .venv."""
-
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.home = Path(temp.name).resolve() / "workspace"
-        wt.private_dir(self.home)
-        self.calls = []
-
-    def fake_run(self, args, check):
-        """python -m venv creates bin/python; pip records its arguments."""
-        self.calls.append(args)
-        if args[1:4] == ["-I", "-m", "venv"]:
-            staging = Path(args[4])
-            (staging / "bin").mkdir(parents=True)
-            (staging / "bin/python").symlink_to(sys.executable)
-        elif self.pip_fails:
-            raise subprocess.CalledProcessError(1, args)
-
-    def prepare(self, pip_fails=False):
-        self.pip_fails = pip_fails
-        with patch.object(wt.subprocess, "run", side_effect=self.fake_run):
-            return wt.prepare_venv(self.home)
+    # ---- .venv ----
 
     def test_lock_pins_every_requirement_by_hash(self):
         text = wt.REQUIREMENTS.read_text()
         requirements = [line for line in text.splitlines() if line and not line.startswith(("#", " "))]
-        self.assertEqual(requirements, ["PyYAML==6.0.3 \\"])
+        self.assertEqual(requirements, [f"PyYAML=={wt.PYYAML} \\"])
         hashes = re.findall(r"--hash=sha256:([0-9a-f]{64})", text)
-        self.assertGreaterEqual(len(hashes), 30)
+        self.assertEqual(len(hashes), 38)
         self.assertEqual(len(hashes), len(set(hashes)))
+        self.assertEqual(wt.SUPPORTED_PYTHON, ((3, 12), (3, 13), (3, 14)))
+        self.assertIn("CPython 3.12-3.14", text)
+        self.assertIn("Python 3.12, 3.13 or 3.14", (ROOT / "docs/day0-deployment.md").read_text())
+        self.assertIn("Python 3.12, 3.13 or 3.14", (ROOT / "README.md").read_text())
 
     def test_init_installs_only_hashed_binary_requirements_and_marks_the_lock(self):
-        interpreter = self.prepare()
-        self.assertEqual(interpreter, self.home / ".venv/bin/python")
+        self.init()
         [venv, pip] = self.calls
+        self.assertEqual(venv[:4], [sys.executable, "-I", "-m", "venv"])
         self.assertEqual(pip[1:], ["-I", "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
                                    "--no-input", "--require-hashes", "--only-binary", ":all:", "--no-deps",
                                    "-r", str(wt.REQUIREMENTS)])
         self.assertEqual((self.home / ".venv" / wt.MARKER).read_text().strip(), wt.requirements_digest())
-        self.assertEqual(stat.S_IMODE((self.home / ".venv").stat().st_mode), 0o700)
-        self.calls.clear()
-        self.assertEqual(self.prepare(), interpreter)
-        self.assertEqual(self.calls, [])   # a current .venv is verified, not rebuilt
+
+    def test_unsupported_python_stops_before_any_write_and_keeps_a_legacy_link(self):
+        invoking = self.legacy()
+        before = self.snapshot()
+        for version in ((3, 15, 2, "final", 0), (3, 11, 9, "final", 0)):
+            with self.subTest(version=version[:2]), patch.object(wt.sys, "version_info", version), \
+                    self.assertRaisesRegex(wt.Stop, rf"Python {version[0]}\.{version[1]} is not supported: "
+                                                     r"lib/requirements.lock pins wheels for CPython 3.12, 3.13, 3.14"):
+                self.init()
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(os.readlink(self.home / ".venv"), str(invoking))
+        self.assertEqual((self.calls, self.fetched), ([], []))
+        fresh = self.path / "fresh"
+        with patch.object(wt.sys, "version_info", (3, 15, 2, "final", 0)), self.assertRaises(wt.Stop):
+            self.init(fresh)
+        self.assertFalse(fresh.exists())
+
+    def test_failed_migration_keeps_the_legacy_link_and_all_files(self):
+        invoking = self.legacy()
+        before = self.snapshot()
+        self.pip_fails = True
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.init()
+        self.assertEqual(self.snapshot(), before)
+        self.pip_fails = False
+        self.archives["kubectl"] = b"not the pinned archive"
+        with self.assertRaisesRegex(wt.Stop, "differs from its pinned"):
+            self.init()   # the environment was built, but nothing is committed without the tools
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(os.readlink(self.home / ".venv"), str(invoking))
+        self.assertTrue((invoking / "pyvenv.cfg").is_file())
+
+    def test_linked_environment_is_replaced_and_never_trusted(self):
+        invoking = self.legacy()
+        with self.assertRaisesRegex(wt.Stop, "must be an owner-only directory"):
+            wt.verify_venv(self.home)
+        self.init()
+        self.assertFalse((self.home / ".venv").is_symlink())
+        self.assertEqual(wt.verify_venv(self.home), self.home / ".venv/bin/python")
+        self.assertEqual((invoking / "pyvenv.cfg").read_text(), "home = /usr/bin\n")
+        self.assertEqual((self.home / "day0.yaml").read_text(), "lab: example\n")
 
     def test_failed_install_leaves_no_environment(self):
+        fresh = self.path / "fresh"
+        self.pip_fails = True
         with self.assertRaises(subprocess.CalledProcessError):
-            self.prepare(pip_fails=True)
-        self.assertEqual(list(self.home.iterdir()), [])
+            self.init(fresh)
+        self.assertFalse(fresh.exists())
+
+    def test_group_access_to_the_environment_stops(self):
+        self.init()
+        (self.home / ".venv").chmod(0o750)
+        with self.assertRaisesRegex(wt.Stop, "must be an owner-only directory"):
+            wt.verify_venv(self.home)
 
     def test_stale_marker_rebuilds_and_foreign_environment_stops(self):
-        self.prepare()
+        self.init()
         (self.home / ".venv" / wt.MARKER).write_text("0" * 64 + "\n")
         with self.assertRaisesRegex(wt.Stop, "not prepared from lib/requirements.lock"):
             wt.verify_venv(self.home)
-        self.prepare()
-        self.assertEqual(sorted(path.name for path in self.home.iterdir()), [".venv"])
+        self.init()
         wt.verify_venv(self.home)
         (self.home / ".venv" / wt.MARKER).unlink()
+        before = self.snapshot()
         with self.assertRaisesRegex(wt.Stop, "was not created by make init: move it aside"):
-            self.prepare()
-        self.assertTrue((self.home / ".venv/bin/python").exists())
+            self.init()
+        self.assertEqual(self.snapshot(), before)
 
-    def test_linked_environment_is_replaced_and_never_trusted(self):
-        elsewhere = self.home.parent / "shared-venv"
-        elsewhere.mkdir()
-        (self.home / ".venv").symlink_to(elsewhere, target_is_directory=True)
-        with self.assertRaisesRegex(wt.Stop, "must be an owner-only directory"):
-            wt.verify_venv(self.home)
-        self.prepare()
-        self.assertFalse((self.home / ".venv").is_symlink())
-        self.assertTrue(elsewhere.is_dir())   # only the link is removed
+    def test_environment_is_trusted_only_if_no_other_user_could_have_changed_what_it_runs(self):
+        self.init()
+        venv = self.home / ".venv"
+        site = next(venv.glob("lib/python3.*/site-packages"))
+        decoy = self.path / "decoy-python"
+        decoy.write_text("#!/bin/sh\n")
+        decoy.chmod(0o775)
+        cases = (
+            ("group access", lambda: venv.chmod(0o750), "must be an owner-only directory"),
+            ("writable module", lambda: (site / "yaml/__init__.py").chmod(0o664), "not writable by others"),
+            ("changed module", lambda: (site / "yaml/__init__.py").write_text("raise SystemExit\n"),
+             "differs from the installed PyYAML"),
+            ("added module", lambda: (site / "yaml/extra.py").write_text(""), "is not part of PyYAML"),
+            ("removed module", lambda: (site / "yaml/nodes.py").unlink(), "is missing"),
+            ("startup code", lambda: (site / "evil.pth").write_text("import os\n"), "must not run .pth code"),
+            ("customization", lambda: (site / "sitecustomize.py").write_text(""), "holds only pip and PyYAML"),
+            ("system packages", lambda: (venv / "pyvenv.cfg").write_text(
+                (venv / "pyvenv.cfg").read_text().replace("= false", "= true")), "must not use system site-packages"),
+            ("unsupported version", lambda: (venv / "pyvenv.cfg").write_text(
+                re.sub(r"version = [\d.]+", "version = 3.15.2", (venv / "pyvenv.cfg").read_text())),
+             "Python 3.15 is not supported"),
+            ("foreign link", lambda: (site / "yaml.link").symlink_to(site / "yaml"), "may link only its interpreter"),
+            ("untrusted interpreter", lambda: ((venv / "bin/python").unlink(), (venv / "bin/python").symlink_to(decoy)),
+             "must be a file that only root or you can change"),
+            ("linked environment", lambda: (venv.rename(self.path / "moved"), venv.symlink_to(self.path / "moved")),
+             "must be an owner-only directory"),
+        )
+        for label, change, message in cases:
+            with self.subTest(label):
+                change()
+                with self.assertRaisesRegex(wt.Stop, message):
+                    wt.verify_venv(self.home)
+                for leftover in (venv, self.path / "moved"):
+                    if leftover.is_symlink():
+                        leftover.unlink()
+                    elif leftover.exists():
+                        shutil.rmtree(leftover)
+                self.init()
+                wt.verify_venv(self.home)
 
     def test_init_entry_refuses_a_workspace_of_another_checkout_before_writing(self):
         (self.home / "Makefile").write_text("# foreign\n")
         with patch.dict(os.environ, {"OKC_INIT_WORKSPACE": str(self.home)}), \
-                patch.object(wt, "prepare_venv") as venv, patch.object(wt, "prepare_tools") as tools, \
                 self.assertRaisesRegex(wt.Stop, "workspace Makefile does not link"):
             wt.main(["init"])
-        venv.assert_not_called()
-        tools.assert_not_called()
+        self.assertEqual((self.calls, self.fetched), ([], []))
         self.assertEqual([path.name for path in self.home.iterdir()], ["Makefile"])
         (self.home / "Makefile").unlink()
         with patch.dict(os.environ, {"OKC_INIT_WORKSPACE": str(self.home)}), \
-                patch.object(wt, "prepare_venv", return_value=self.home / ".venv/bin/python") as venv, \
-                patch.object(wt, "prepare_tools") as tools, redirect_stdout(StringIO()) as shown:
+                patch.object(wt, "initialize", return_value=self.home / ".venv/bin/python") as initialize, \
+                redirect_stdout(StringIO()) as shown:
             self.assertEqual(wt.main(["init"]), 0)
-        venv.assert_called_once_with(self.home)
-        tools.assert_called_once_with(self.home)
+        initialize.assert_called_once_with(self.home)
         self.assertEqual(shown.getvalue(), f"{self.home / '.venv/bin/python'}\n")
 
-    def test_group_access_to_the_environment_stops(self):
-        self.prepare()
-        (self.home / ".venv").chmod(0o750)
-        with self.assertRaisesRegex(wt.Stop, "must be an owner-only directory"):
-            wt.verify_venv(self.home)
+
+TOOL_PINS = wt.tool_pins   # the unpatched function
 
 
 class ArtifactSource(unittest.TestCase):
@@ -3278,6 +3379,45 @@ class WorkspaceKinds(unittest.TestCase):
         refused = self.init(self.workload, f"MANAGEMENT={self.path}")
         self.assertNotEqual(refused.returncode, 0)
 
+    def test_base_interpreter_verifies_the_environment_before_anything_in_it_runs(self):
+        self.management()
+        venv = self.mgmt / ".venv"
+        site = next(venv.glob("lib/python3.*/site-packages"))
+        ran = self.path / "workspace-python-ran"
+        spy = f'#!/bin/sh\ntouch {shlex.quote(str(ran))}\nexec {shlex.quote(sys.executable)} "$@"\n'
+        outside = self.path / "group-writable-python"
+        outside.write_text(spy)
+        outside.chmod(0o775)
+
+        def inside_spy():
+            (venv / "bin/python").unlink()
+            (venv / "bin/python").write_text(spy)
+            (venv / "bin/python").chmod(0o755)
+
+        for label, change, message in (
+            ("untrusted interpreter", lambda: ((venv / "bin/python").unlink(), (venv / "bin/python").symlink_to(outside)),
+             "must be a file that only root or you can change"),
+            ("startup code", lambda: (inside_spy(), (site / "evil.pth").write_text("import os\n")),
+             "must not run .pth code"),
+            ("changed PyYAML", lambda: (inside_spy(), (site / "yaml/__init__.py").write_text("")),
+             "differs from the installed PyYAML"),
+            ("group access", lambda: (inside_spy(), venv.chmod(0o750)), "must be an owner-only directory"),
+        ):
+            for explicit in ([], [f"PYTHON={PY}"]):
+                with self.subTest(label, explicit=bool(explicit)):
+                    change()
+                    result = ORIGINAL_SUBPROCESS(["make", "bootstrap", *explicit], cwd=self.mgmt, env=self.env,
+                                                 text=True, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
+                    self.assertFalse(ran.exists(), "a workspace interpreter ran before verification")
+                    shutil.rmtree(venv)
+                    workspace_seed.seed(self.mgmt)
+        inside_spy()   # an owner-only interpreter inside a verified .venv is the workspace's own
+        result = ORIGINAL_SUBPROCESS(["make", "lifecycle-status"], cwd=self.mgmt, env=self.env,
+                                     text=True, capture_output=True)
+        self.assertTrue(ran.exists(), result.stderr)
+
     def test_workload_artifacts_stay_those_of_the_management_workspace(self):
         self.management()
         self.assertEqual(self.init(self.workload, f"MANAGEMENT={self.mgmt}").returncode, 0)
@@ -3296,7 +3436,7 @@ class WorkspaceKinds(unittest.TestCase):
         self.management()
         for label, change, message in (
             ("no environment", lambda: (self.mgmt / ".venv").rename(self.path / "moved"),
-             "the workspace has no .venv: run make init"),
+             "this workspace runs only in the .venv that make init prepared: run make init"),
             ("stale lock", lambda: (self.mgmt / ".venv" / wt.MARKER).write_text("0" * 64),
              "not prepared from lib/requirements.lock"),
             ("linked environment", lambda: ((self.mgmt / ".venv").rename(self.path / "moved"),
