@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,19 +23,16 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import workspace_tools as wt  # noqa: E402
 
+RUN = subprocess.run   # bound before a test patches subprocess.run
+
 
 def seed_venv(venv, interpreter=sys.executable):
-    """The layout of `python -m venv` plus `pip install` of the locked PyYAML, copied from the test interpreter's
-    own PyYAML distribution (installed with its RECORD, as pip does)."""
+    """A real `python -m venv` of the test interpreter (so every interpreter alias of that CPython release is
+    present), plus the locked PyYAML copied from the test interpreter's own distribution (installed with its
+    RECORD, as pip does) in place of `pip install`, which needs the network."""
+    RUN([interpreter, "-I", "-m", "venv", "--without-pip", str(venv)], check=True)
     version = sys.version_info
     site = venv / f"lib/python{version.major}.{version.minor}/site-packages"
-    site.mkdir(parents=True)
-    venv.chmod(0o700)
-    (venv / "bin").mkdir()
-    (venv / "bin/python").symlink_to(interpreter)
-    (venv / "pyvenv.cfg").write_text(
-        f"home = {Path(os.path.realpath(interpreter)).parent}\ninclude-system-site-packages = false\n"
-        f"version = {version.major}.{version.minor}.{version.micro}\n")
     distribution = importlib.metadata.distribution("PyYAML")
     assert distribution.version == wt.PYYAML, "the test interpreter needs PyYAML " + wt.PYYAML
     for entry in distribution.files:
@@ -85,5 +83,10 @@ def seed(home, interpreter=sys.executable):
 
 
 if __name__ == "__main__":
-    assert sys.argv[1:] == ["init"]
-    print(seed(wt.workspace()))
+    # Stands in for `workspace_tools.py init` of the checkout that make invoked: seed, then its Day-0 scaffolding.
+    [operation, entry] = sys.argv[1:]
+    assert operation == "init"
+    home = wt.workspace()
+    interpreter = seed(home)
+    sys.exit(subprocess.run([str(interpreter), "-I", str(Path(entry).parent / "day0.py"), "init"],
+                            env={**os.environ, "OKC_INIT_WORKSPACE": str(home)}).returncode)

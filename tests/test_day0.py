@@ -41,7 +41,7 @@ atexit.register(shutil.rmtree, _PYTHON_DIR, True)
 PY = Path(_PYTHON_DIR) / "python"
 PY.write_text(f"""#!/bin/sh
 case "$1 $2 $3" in "-I "*/lib/workspace_tools.py" init")
-  exec {shlex.quote(sys.executable)} -I {shlex.quote(str(ROOT / "tests/workspace_seed.py"))} init ;;
+  exec {shlex.quote(sys.executable)} -I {shlex.quote(str(ROOT / "tests/workspace_seed.py"))} init "$2" ;;
 esac
 exec {shlex.quote(sys.executable)} "$@"
 """)
@@ -2874,8 +2874,9 @@ def archive(member, data):
 
 
 class WorkspaceInit(unittest.TestCase):
-    """OK-241 WP-4 (T-06) and WP-4-R1: make init is transactional, installs only pinned tools and the hash-locked
-    .venv, and migrates a legacy .venv link without ever losing it."""
+    """OK-241 WP-4 (T-06), WP-4-R1 and WP-4-R3: make init is one transaction up to and including the Day-0
+    scaffolding, installs only pinned tools and the hash-locked .venv, and migrates a legacy .venv link without ever
+    losing it."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -2896,6 +2897,8 @@ class WorkspaceInit(unittest.TestCase):
                           hashlib.sha256(b"kustomize v5.7.0\n").hexdigest()),
         }
         self.fetched, self.calls, self.pip_fails = [], [], False
+        # The Day-0 scaffolding that make init runs last with the new .venv: recorded, run for real, or failed.
+        self.scaffolded, self.scaffold_runs, self.scaffold_fails = [], False, None
         for patcher in (patch.object(wt, "tool_pins", side_effect=lambda tools=None: dict(self.pins)),
                         patch.object(wt.subprocess, "run", side_effect=self.fake_run)):
             patcher.start()
@@ -2905,8 +2908,17 @@ class WorkspaceInit(unittest.TestCase):
         self.fetched.append(url)
         return self.archives["kubectl" if "kubectl" in url else "kustomize"]
 
-    def fake_run(self, args, check):
-        """python -m venv and pip install: the layout they produce, from the test interpreter's PyYAML."""
+    def fake_run(self, args, check, **options):
+        """python -m venv and pip install: the layout they produce, from the test interpreter's PyYAML. The Day-0
+        scaffolding runs for real with the published .venv, unless a test makes it fail."""
+        if args[2:4] == [str(ROOT / "lib/day0.py"), "init"]:
+            self.scaffolded.append(args[0])
+            if self.scaffold_fails:
+                self.scaffold_fails(Path(options["env"]["OKC_INIT_WORKSPACE"]))
+                raise subprocess.CalledProcessError(1, args)
+            if self.scaffold_runs:
+                workspace_seed.RUN(args, check=check, **options)
+            return
         self.calls.append(args)
         if args[1:4] == ["-I", "-m", "venv"]:
             workspace_seed.seed_venv(Path(args[4]))
@@ -3204,7 +3216,191 @@ class WorkspaceInit(unittest.TestCase):
                 redirect_stdout(StringIO()) as shown:
             self.assertEqual(wt.main(["init"]), 0)
         initialize.assert_called_once_with(self.home)
-        self.assertEqual(shown.getvalue(), f"{self.home / '.venv/bin/python'}\n")
+        self.assertEqual(shown.getvalue(), "")   # the Day-0 scaffolding reports; init is the whole of make init
+
+
+    def as_python(self, venv, minor):
+        """The layout `python3.N -m venv` leaves (CPython Lib/venv/__init__.py, EnvBuilder.setup_python): python,
+        python3 and python3.N, plus 𝜋thon from CPython 3.14 under a UTF-8 filesystem encoding. Made from the test
+        interpreter's real .venv, whichever supported version that is."""
+        os.rename(venv / f"lib/python3.{sys.version_info.minor}", venv / f"lib/python3.{minor}")
+        config = venv / "pyvenv.cfg"
+        config.write_text(re.sub(r"(?m)^version = [\d.]+", f"version = 3.{minor}.10", config.read_text()))
+        for name in ("python", "python3", f"python3.{sys.version_info.minor}", "\U0001d70bthon"):
+            (venv / "bin" / name).unlink(missing_ok=True)
+        (venv / f"bin/python3.{minor}").symlink_to(os.path.realpath(sys.executable))
+        for name in ("python", "python3", *(["\U0001d70bthon"] if minor == 14 else [])):
+            (venv / "bin" / name).symlink_to(f"python3.{minor}")
+
+    def test_cpython_314_interpreter_alias_is_accepted_only_as_the_venv_interpreter(self):
+        """WP-4-R3 A: CPython 3.14 adds bin/𝜋thon. It is accepted in a 3.14 .venv when it resolves to the very
+        interpreter of bin/python, and in no other case; no other link, name or Unicode alias is."""
+        self.init()
+        venv = self.home / ".venv"
+        self.as_python(venv, 14)
+        self.assertEqual(wt.verify_venv(self.home), venv / "bin/python")   # positive: the real 3.14 layout
+        decoy = self.path / "decoy-python"
+        decoy.write_text("#!/bin/sh\n")
+        decoy.chmod(0o755)
+        trusted_elsewhere = Path(os.path.realpath(shutil.which("sh")))   # trusted, but not the .venv interpreter
+        alias = venv / "bin/\U0001d70bthon"
+
+        def relink(path, target):
+            path.unlink(missing_ok=True)
+            path.symlink_to(target)
+
+        cases = (
+            ("alias to an untrusted file", lambda: relink(alias, decoy)),
+            ("alias to another trusted program", lambda: relink(alias, trusted_elsewhere)),
+            ("python3 to another trusted program", lambda: relink(venv / "bin/python3", trusted_elsewhere)),
+            ("alias of another minor version", lambda: relink(venv / "bin/python3.13", "python3.14")),
+            ("Greek pi alias", lambda: relink(venv / "bin/πthon", "python3.14")),
+            ("another mathematical alias", lambda: relink(venv / "bin/\U0001d70b", "python3.14")),
+            ("alias outside bin", lambda: relink(venv / "\U0001d70bthon", "bin/python3.14")),
+            ("alias in a subdirectory", lambda: (venv / "bin/sub").mkdir() or relink(
+                venv / "bin/sub/\U0001d70bthon", "../python3.14")),
+            ("lib64 elsewhere", lambda: relink(venv / "lib64", self.path)),
+        )
+        saved = {name: os.readlink(venv / name) for name in ("bin/\U0001d70bthon", "bin/python3")}
+        for label, change in cases:
+            with self.subTest(label):
+                change()
+                with self.assertRaisesRegex(wt.Stop, "may link only its interpreter"):
+                    wt.verify_venv(self.home)
+                for name in ("bin/πthon", "bin/\U0001d70b", "\U0001d70bthon", "bin/python3.13", "lib64"):
+                    if (venv / name).is_symlink() and not (name == "lib64" and os.readlink(venv / name) == "lib"):
+                        (venv / name).unlink()
+                shutil.rmtree(venv / "bin/sub", ignore_errors=True)
+                for name, target in saved.items():
+                    relink(venv / name, target)
+                wt.verify_venv(self.home)
+
+    def test_interpreter_alias_of_cpython_314_is_refused_in_other_versions(self):
+        self.init()
+        venv = self.home / ".venv"
+        for minor in (12, 13):
+            with self.subTest(minor=minor):
+                self.as_python(venv, minor)
+                wt.verify_venv(self.home)
+                (venv / "bin/\U0001d70bthon").symlink_to(f"python3.{minor}")
+                with self.assertRaisesRegex(wt.Stop, "may link only its interpreter"):
+                    wt.verify_venv(self.home)
+                (venv / "bin/\U0001d70bthon").unlink()
+                (venv / f"bin/python3.{minor}").unlink()
+                os.rename(venv / f"lib/python3.{minor}", venv / f"lib/python3.{sys.version_info.minor}")
+        self.assertEqual(wt.interpreter_links((3, 13)), {"bin/python", "bin/python3", "bin/python3.13"})
+        self.assertEqual(wt.interpreter_links((3, 14)),
+                         {"bin/python", "bin/python3", "bin/python3.14", "bin/\U0001d70bthon"})
+
+    def scaffold(self, home):
+        """A Day-0 scaffolding that wrote part of the workspace before it failed. Like lib/day0.py init it only
+        adds missing entries and never changes an existing one."""
+        if not (home / "day0.yaml").exists():
+            (home / "day0.yaml").write_text("deployment: partial\n")
+        (home / "Makefile").symlink_to(ROOT / "Makefile")
+
+    def legacy_with_tools(self):
+        """A legacy workspace (.venv links the invoking environment) with earlier tools and configuration."""
+        invoking = self.legacy()
+        (invoking / "lib").mkdir()
+        (invoking / "lib/kept.py").write_text("kept = True\n")
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir(mode=0o700)
+        (bin_dir / "kubectl").write_bytes(b"earlier kubectl\n")
+        (bin_dir / "kubectl").chmod(0o700)
+        (bin_dir / "tools.json").write_text(json.dumps({"kubectl": {
+            "archive": "sha512:" + "0" * 128, "sha256": hashlib.sha256(b"earlier kubectl\n").hexdigest()}}))
+        (bin_dir / "tools.json").chmod(0o600)
+        (bin_dir / "helper").write_text("kept\n")
+        (self.home / "inventory.yaml").write_text("hosts: []\n")
+        return invoking
+
+    def test_failed_scaffolding_after_preparation_restores_a_fresh_workspace(self):
+        """WP-4-R3 B: the last phase of make init fails after .venv and tools were published: nothing is left."""
+        for label, home in (("new directory", self.path / "fresh"), ("empty directory", self.home)):
+            with self.subTest(label):
+                before = self.snapshot(home)
+                self.scaffolded.clear()
+                self.scaffold_fails = self.scaffold
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.init(home)
+                self.assertEqual(self.scaffolded, [str(home / ".venv/bin/python")])   # it ran after preparation
+                self.assertEqual(self.snapshot(home), before)
+                self.assertEqual(home.exists(), label == "empty directory")
+
+    def test_failed_scaffolding_keeps_the_legacy_link_its_target_tools_and_configuration(self):
+        invoking = self.legacy_with_tools()
+        before, target = self.snapshot(), sorted(map(str, invoking.rglob("*")))
+        self.scaffold_fails = self.scaffold
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.init()
+        self.assertEqual(len(self.scaffolded), 1)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(os.readlink(self.home / ".venv"), str(invoking))
+        self.assertEqual(sorted(map(str, invoking.rglob("*"))), target)
+        self.assertEqual((invoking / "lib/kept.py").read_text(), "kept = True\n")
+        self.assertEqual(stat.S_IMODE((self.home / "bin/kubectl").stat().st_mode), 0o700)
+        self.assertEqual(sorted(path.name for path in self.home.iterdir()),
+                         [".venv", "bin", "day0.yaml", "inventory.yaml"])   # no staging left
+
+    def test_interrupted_or_unverifiable_final_phase_restores_the_workspace(self):
+        invoking = self.legacy_with_tools()
+        before = self.snapshot()
+
+        def interrupted(home, interpreter):
+            raise KeyboardInterrupt
+
+        def tampering(home, interpreter):   # the scaffolding succeeded but changed what was verified
+            (home / ".venv/lib" / f"python3.{sys.version_info.minor}" / "site-packages/evil.pth").write_text("")
+
+        for label, finish, error in (("interrupted", interrupted, KeyboardInterrupt),
+                                     ("changed .venv", tampering, wt.Stop)):
+            with self.subTest(label), self.assertRaises(error):
+                wt.initialize(self.home, self.fetch, finish=finish)
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(os.readlink(self.home / ".venv"), str(invoking))
+
+    def test_staged_environment_is_verified_before_anything_is_published(self):
+        invoking = self.legacy_with_tools()
+        before = self.snapshot()
+        seed = workspace_seed.seed_venv
+
+        def foreign_link(venv, interpreter=sys.executable):
+            seed(venv, interpreter)
+            (venv / "bin/python2").symlink_to("python")
+
+        with patch.object(workspace_seed, "seed_venv", foreign_link), \
+                self.assertRaisesRegex(wt.Stop, "may link only its interpreter"):
+            self.init()
+        self.assertEqual((self.fetched, self.scaffolded), ([], []))   # stopped before tools and scaffolding
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(os.readlink(self.home / ".venv"), str(invoking))
+
+    def test_complete_init_runs_the_scaffolding_with_the_new_environment_and_is_repeatable(self):
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(ROOT)
+        invoking = self.legacy_with_tools()
+        (self.home / "day0.yaml").unlink()   # the scaffolding adds the missing configuration from its template
+        self.scaffold_fails = self.scaffold
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.init()   # a failed attempt first: the next one starts from the unchanged workspace
+        self.assertFalse((self.home / "day0.yaml").exists())
+        self.scaffold_fails, self.scaffold_runs = None, True
+        with patch.dict(os.environ, {"OKC_INIT_MODE": "", "OKC_INIT_MANAGEMENT": ""}), \
+                redirect_stdout(StringIO()):
+            interpreter = self.init()
+            self.assertEqual(interpreter, self.home / ".venv/bin/python")
+            self.assertEqual(os.readlink(self.home / "Makefile"), str(ROOT / "Makefile"))
+            self.assertTrue((self.home / "day0.yaml").is_file())
+            self.assertEqual((self.home / "inventory.yaml").read_text(), "hosts: []\n")   # never replaced
+            self.assertEqual((self.home / "bin/helper").read_text(), "kept\n")
+            self.assertEqual((invoking / "lib/kept.py").read_text(), "kept = True\n")   # the old target stays
+            wt.verify_tools(self.home)
+            before, calls = self.snapshot(), len(self.calls)
+            self.assertEqual(self.init(), interpreter)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(len(self.calls), calls)
+        self.assertEqual(self.scaffolded, [str(interpreter)] * 3)
 
 
 TOOL_PINS = wt.tool_pins   # the unpatched function
@@ -3449,10 +3645,14 @@ class WorkspaceKinds(unittest.TestCase):
         outside.write_text(spy)
         outside.chmod(0o775)
 
-        def inside_spy():
+        def inside_spy():   # the .venv interpreter itself becomes the spy; its other names link to it
+            aliases = [path for path in (venv / "bin").iterdir() if path.is_symlink() and path.name != "python"]
             (venv / "bin/python").unlink()
             (venv / "bin/python").write_text(spy)
             (venv / "bin/python").chmod(0o755)
+            for alias in aliases:
+                alias.unlink()
+                alias.symlink_to("python")
 
         for label, change, message in (
             ("untrusted interpreter", lambda: ((venv / "bin/python").unlink(), (venv / "bin/python").symlink_to(outside)),

@@ -122,7 +122,9 @@ prepares the rest of the workspace:
 
 Every Make target first checks `.venv` with your own base interpreter
 (`python3` on PATH, or `PYTHON`), before anything inside `.venv` runs: every
-entry must be yours and not writable by others, its interpreter trusted, no
+entry must be yours and not writable by others, its interpreter trusted, the
+only links its interpreter names (`python`, `python3`, `python3.N`, and `𝜋thon`,
+which CPython 3.14 adds) all resolving to that interpreter, no
 system site-packages, `.pth` or customization code, PyYAML equal to its
 installation record, and the marker equal to the current lock. A workspace
 with `kind` runs only in that `.venv`; one without `kind` and without `.venv`
@@ -177,15 +179,19 @@ make init WORKSPACE=/absolute/private/operator MANAGEMENT_MODE=fresh
 
 Use `MANAGEMENT_MODE=existing` for administrator-managed Kubernetes. The
 initializer copies the existing examples, links the reviewed Makefile and
-prepares `.venv` and `bin/` as described above. It downloads, verifies and
-builds everything in a private staging directory first and changes the
-workspace only when all of it succeeded, so a failed `make init` leaves the
-workspace as it was. A `.venv` link from an earlier initialization is replaced
-only then; a `.venv` that `make init` did not create stops. It preserves
-existing inputs and does not generate credentials, enroll hosts or contact
-infrastructure. Replace the example values and establish SSH trust before
-bootstrap. Keep the checkout and link pinned for the lifetime of the deployment.
-Rerun `make init` after an interrupted initialization. It restores missing
+prepares `.venv` and `bin/` as described above. `make init` is one
+transaction: it downloads, verifies and builds everything in a private staging
+directory first, verifies the new `.venv` there, then publishes `.venv` and the
+tools, adds the missing example files and the Makefile link with the new
+`.venv`, and verifies the result. If any step fails or is interrupted, it puts
+back what it replaced (a `.venv` link from an earlier initialization, its
+target untouched, and earlier tools) and removes what it added, so a failed
+`make init` leaves the workspace exactly as it was and reports a `STOP`; a
+directory it created is removed again. A `.venv` that `make init` did not
+create stops. It preserves existing inputs and does not generate credentials,
+enroll hosts or contact infrastructure. Replace the example values and
+establish SSH trust before bootstrap. Keep the checkout and link pinned for the
+lifetime of the deployment. `make init` is repeatable: a rerun restores missing
 example files, including the default gateway contract when `day0.yaml`
 references it. Supply any missing custom contract separately. An explicit
 absolute `make -f "/path with spaces/Makefile" init` also works from the

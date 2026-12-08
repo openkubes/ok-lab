@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Workspace prerequisites that run before PyYAML exists (standard library only).
 
-  workspace_tools.py init     resolve the workspace like `make init`, require a trusted private directory, then
-                              prepare .venv (pip --require-hashes from lib/requirements.lock) and the pinned
-                              kubectl and kustomize in bin/; prints the .venv interpreter for the Day-0 entry point
+  workspace_tools.py init     `make init` as one transaction: resolve the workspace, require a trusted private
+                              directory, prepare .venv (pip --require-hashes from lib/requirements.lock) and the
+                              pinned kubectl and kustomize in bin/, then run the Day-0 scaffolding with that .venv;
+                              any failure restores the workspace as it was
   workspace_tools.py check-venv  read-only: the workspace .venv was prepared from the current lock (every Make target)
 
 Filesystem trust (owner, mode, ACLs, symlinks, ancestors) is shared with lib/day0.py. Downloads are accepted only
@@ -213,19 +214,48 @@ def trusted_interpreter(path):
     return real
 
 
-def verify_venv(home):
+def interpreter_links(version):
+    """The interpreter names that `python -m venv` of this CPython release links in bin/: python, python3 and
+    python3.N, plus the alias 𝜋thon that CPython 3.14 adds under a UTF-8 filesystem encoding
+    (Lib/venv/__init__.py, EnvBuilder.setup_python). Every one must resolve to the .venv interpreter."""
+    names = {"bin/python", "bin/python3", f"bin/python{version[0]}.{version[1]}"}
+    if tuple(version) == (3, 14):
+        names.add("bin/\U0001d70bthon")
+    return names
+
+
+def verify_venv(home, venv=None):
     """Read-only, run by the trusted base interpreter before the workspace .venv executes anything: every entry of
-    .venv is yours and not writable by others, its interpreter is trusted, it sees no system site-packages and
-    runs no .pth or customization code, PyYAML matches its RECORD, and make init built it from the current lock."""
-    venv = home / ".venv"
+    .venv is yours and not writable by others, its interpreter is trusted and every interpreter name links to it,
+    it sees no system site-packages and runs no .pth or customization code, PyYAML matches its RECORD, and make init
+    built it from the current lock. `venv` checks an environment staged by make init before it is published."""
+    venv = venv or home / ".venv"
     owner_only_dir(venv)
+    settings = venv / "pyvenv.cfg"
+    if not owner_controlled(settings, stat.S_ISREG, mask=0o022):
+        raise Stop(f"{settings} must be yours and not writable by others: run make init")
+    config = dict(line.split("=", 1) for line in settings.read_text().splitlines() if "=" in line)
+    config = {key.strip(): value.strip() for key, value in config.items()}
+    if config.get("include-system-site-packages") != "false":
+        raise Stop("the workspace .venv must not use system site-packages: run make init")
+    match = re.fullmatch(r"(\d+)\.(\d+)\.\d+.*", config.get("version", ""))
+    if not match:
+        raise Stop("the workspace .venv names no Python version: run make init")
+    version = (int(match[1]), int(match[2]))
+    check_python(version)
+    interpreter = venv / "bin/python"
+    real = trusted_interpreter(interpreter)
+    links = interpreter_links(version)
     for directory, directories, files in os.walk(venv):
         for name in directories + files:
             path = Path(directory) / name
             relative = path.relative_to(venv).as_posix()
             info = os.lstat(path)
             if stat.S_ISLNK(info.st_mode):
-                if not (relative == "lib64" or re.fullmatch(r"bin/python(3(\.\d+)?)?", relative)) or acl_grants(path):
+                target = Path(os.path.realpath(path))
+                if acl_grants(path) or not (
+                        relative in links and target == real
+                        or relative == "lib64" and target == Path(os.path.realpath(venv / "lib"))):
                     raise Stop(f"{path}: the .venv may link only its interpreter")
                 continue
             kind = stat.S_ISDIR if stat.S_ISDIR(info.st_mode) else stat.S_ISREG
@@ -236,16 +266,6 @@ def verify_venv(home):
     marker = venv / MARKER
     if not owner_controlled(marker, stat.S_ISREG, mask=0o022) or marker.read_text().strip() != requirements_digest():
         raise Stop("the workspace .venv was not prepared from lib/requirements.lock: run make init")
-    config = dict(line.split("=", 1) for line in (venv / "pyvenv.cfg").read_text().splitlines() if "=" in line)
-    config = {key.strip(): value.strip() for key, value in config.items()}
-    if config.get("include-system-site-packages") != "false":
-        raise Stop("the workspace .venv must not use system site-packages: run make init")
-    match = re.fullmatch(r"(\d+)\.(\d+)\.\d+.*", config.get("version", ""))
-    if not match:
-        raise Stop("the workspace .venv names no Python version: run make init")
-    check_python((int(match[1]), int(match[2])))
-    interpreter = venv_python(home)
-    trusted_interpreter(interpreter)
     site = venv / f"lib/python{match[1]}.{match[2]}/site-packages"
     dists = [name for name in os.listdir(site) if name.lower() == f"pyyaml-{PYYAML}.dist-info"]
     if len(dists) != 1:
@@ -380,12 +400,39 @@ def stage_tools(home, staging, fetch=download):
     return staged, installed
 
 
-def initialize(home, fetch=download, base=sys.executable):
-    """Everything is downloaded, verified and built in a private staging directory first. The workspace changes only
-    after all of it succeeded, so a failed init leaves .venv (including a legacy link) and bin/ as they were."""
+def scaffold(home, interpreter):
+    """The Day-0 part of make init (templates and the Makefile link), run by the new, verified .venv."""
+    subprocess.run([str(interpreter), "-I", str(ROOT / "lib/day0.py"), "init"], check=True,
+                   env={**os.environ, "OKC_INIT_WORKSPACE": str(home)})
+
+
+def publish(target, new, staging, published):
+    """Replace target by new; the previous entry is kept in staging until the whole init succeeded."""
+    previous = None
+    if target.exists() or target.is_symlink():
+        previous = staging / f"previous-{len(published)}"
+        os.rename(target, previous)
+    published.append((target, previous))
+    os.rename(new, target)
+
+
+def remove(path):
+    if path.is_symlink() or not path.is_dir():
+        path.unlink()
+    else:
+        shutil.rmtree(path)
+
+
+def initialize(home, fetch=download, base=sys.executable, finish=scaffold):
+    """make init as one transaction. Everything is downloaded, verified and built in a private staging directory
+    first; the new .venv is verified there before it is published. After publication the Day-0 scaffolding runs
+    with it and both are verified again. If any step fails or is interrupted, every published entry is put back
+    (a legacy .venv link, earlier tools and their record included) and every entry that init created is removed,
+    so the workspace is exactly as before, and a workspace directory that init created is removed again."""
     check_python()
     created = not home.exists()
     private_dir(home)
+    before = set(os.listdir(home))
     try:
         check_makefile(home)   # nothing is written into a workspace of another checkout
         staging = Path(tempfile.mkdtemp(prefix=".init.", dir=home))
@@ -393,42 +440,54 @@ def initialize(home, fetch=download, base=sys.executable):
         if created:
             home.rmdir()
         raise
+    published = []
     try:
         built = stage_venv(home, staging, base)
+        if built is not None:
+            verify_venv(home, built)   # before publication
         tools, installed = stage_tools(home, staging, fetch)
         if built is not None:
-            venv = home / ".venv"
-            if venv.exists() or venv.is_symlink():
-                os.rename(venv, staging / "previous-venv")
-            os.rename(built, venv)
+            publish(home / ".venv", built, staging, published)
         if tools:
             private_dir(home / "bin")
             for name, (staged, entry) in tools.items():
-                os.replace(staged, home / "bin" / name)
+                publish(home / "bin" / name, staged, staging, published)
                 installed[name] = entry
-            record = staging / "tools.json"
+            record = staging / "tools.json.new"
             record.write_text(json.dumps(installed, sort_keys=True))
             record.chmod(0o600)
-            os.replace(record, home / "bin/tools.json")
+            publish(home / "bin/tools.json", record, staging, published)
+        verify_tools(home)
+        interpreter = verify_venv(home)
+        finish(home, interpreter)
+        verify_tools(home)   # the scaffolding did not change what was verified
+        interpreter = verify_venv(home)
+    except BaseException:
+        for target, previous in reversed(published):
+            if target.exists() or target.is_symlink():
+                remove(target)
+            if previous is not None:
+                os.rename(previous, target)
+        for name in set(os.listdir(home)) - before - {staging.name}:
+            remove(home / name)
+        raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-        if created and not any(home.iterdir()):
+        if created and home.exists() and not any(home.iterdir()):
             home.rmdir()
-    verify_tools(home)
-    return verify_venv(home)
+    return interpreter
 
 
 def main(argv):
     [operation] = argv
     home = workspace()
     if operation == "init":
-        interpreter = initialize(home)
+        initialize(home)   # prints the Day-0 scaffolding message
     elif operation == "check-venv":
         owner_only_dir(home)
-        interpreter = verify_venv(home)
+        print(verify_venv(home))
     else:
         raise Stop("expected init or check-venv")
-    print(interpreter)
     return 0
 
 

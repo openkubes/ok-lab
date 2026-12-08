@@ -22,9 +22,7 @@ init: export OKC_INIT_MODE = $(MANAGEMENT_MODE)
 init: export OKC_INIT_MANAGEMENT = $(MANAGEMENT)
 init: export OKC_INIT_PYTHON = $(PYTHON)
 init:
-	@set -eu; \
-	venv=$$("$${OKC_INIT_PYTHON:-python3}" -I $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) init); \
-	exec "$$venv" -I $(call quote_path,$(makefile_dir)/lib/day0.py) init
+	@exec "$${OKC_INIT_PYTHON:-python3}" -I $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) init
 
 retire-enrollments: export OKX_RETIRE_WITHOUT_BACKUP = $(RETIRE_WITHOUT_BACKUP)
 
