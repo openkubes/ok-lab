@@ -79,6 +79,7 @@ do_reset() { printf 'RESET ha1\nDELETE CLUSTER ha1\n' | hr reset; }
 day0_workspace() {
   chmod 700 "$OK_LAB_HOME" "$OK_LAB_HOME/workload-ha1"
   mkdir -m 700 "$OK_LAB_HOME/workload-ha1/day0"
+  python3 "$R/tests/workspace_seed.py" tools "$OK_LAB_HOME" "$B/kubectl" "$KZ"   # the stand-ins $RP pins
   local fp
   fp=$(ssh-keygen -lf "$T/nodekey.pub" | awk '{print $2}')
   python3 - "$R" "$fp" <<'PYDAY0'
@@ -175,7 +176,7 @@ PYNATIVE
 
 day0_make() {
   FAKE_DAY0_RESET=1 OK_LAB_BIN="$T/no-infrastructure-resolver" \
-    make -C "$R" LAB=ha1 DAY0_CONFIG="$OK_LAB_HOME/day0.yaml" PYTHON="$(command -v python3)" "$@" > "$T/o" 2>&1
+    make -C "$RP" LAB=ha1 DAY0_CONFIG="$OK_LAB_HOME/day0.yaml" PYTHON="$(command -v python3)" "$@" > "$T/o" 2>&1
 }
 
 day0_linked_reset() {
@@ -187,6 +188,12 @@ if [ -z "$BYOH" ] || [ ! -x "${OK_LAB_KUSTOMIZE:-$BYOH/bin/kustomize-v5.7.0}" ] 
   echo "SKIP | flow tests: the BYOH repository with the locked commit and its kustomize are needed to render the guard objects"
   echo "RESULT: $PASS passed, $FAIL failed"; exit 0
 fi
+# Day-0 runs only the workspace's pinned kubectl and kustomize (OK-241 WP-5: no override). The Day-0 targets therefore
+# run from a copy of this checkout whose tools.env pins the stand-ins that day0_workspace installs, which run the fake
+# kubectl and the real kustomize.
+KZ=${OK_LAB_KUSTOMIZE:-$BYOH/bin/kustomize-v5.7.0}
+RP=$T/pinned-checkout
+python3 "$R/tests/workspace_seed.py" checkout "$RP" "$B/kubectl" "$KZ"
 printf '%s\n' "$OLDREG" > "$T/oldreg.json"
 bash "$R/scripts/host-reuse/render-guard-registry.sh" "$R/scripts/mgmt/$(tv INPLACE_GUARD_LOCK)" "$R/scripts/mgmt/$(tv INPLACE_EXTENSION_LOCK)" ha1 "$T/oldreg.json" "$T/oldrender" > /dev/null 2>&1
 OLDCM=$(sed -n 's/^  name: \(okx-no-replacement-registry-.*\)$/\1/p' "$T/oldrender/guard-registry.yaml" | head -1)
@@ -212,7 +219,7 @@ day0_make verify-clean "INVENTORY=$OK_LAB_HOME/inventory.json" HOST=ha1-w-1; rc=
   ok "Day-0 verify-clean accepts an explicit JSON inventory and remains read-only" || { ko "Day-0 verify-clean"; cat "$T/o"; }
 
 scenario; day0_workspace; native_checkpoint; rm "$SNAP" "$SNAP.sha256"
-ln -s "$R/Makefile" "$OK_LAB_HOME/Makefile"
+ln -s "$RP/Makefile" "$OK_LAB_HOME/Makefile"
 day0_linked_reset <<< no; rc=$?
 [ "$rc" != 0 ] && [ "$(writes)" = 0 ] && grep -q 'DATA LOSS:' "$T/o" &&
   grep -q 'RESET FAIL: ha1 (native-reset,' "$T/o" && ! grep -q '^RESET PASS:' "$T/o" &&

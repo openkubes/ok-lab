@@ -1,7 +1,8 @@
 """Targeted offline Day-0 contracts. All management and host actions are faked."""
 import atexit
+import ast
 import base64
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import copy
 import errno
 from io import StringIO
@@ -25,7 +26,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = CHECKOUT = Path(__file__).resolve().parents[1]   # ROOT: the checkout a test runs; CHECKOUT: this one
 sys.path.insert(0, str(ROOT / "lib"))
 import day0 as d
 
@@ -43,11 +44,27 @@ atexit.register(shutil.rmtree, _PYTHON_DIR, True)
 PY = Path(_PYTHON_DIR) / "python"
 PY.write_text(f"""#!/bin/sh
 case "$1 $2 $3" in "-I "*/lib/workspace_tools.py" init")
-  exec {shlex.quote(sys.executable)} -I {shlex.quote(str(ROOT / "tests/workspace_seed.py"))} init "$2" ;;
+  seed="$(dirname "$(dirname "$2")")/tests/workspace_seed.py"   # the fixture of the checkout that make runs
+  [ -f "$seed" ] || seed={shlex.quote(str(CHECKOUT / "tests/workspace_seed.py"))}
+  exec {shlex.quote(sys.executable)} -I "$seed" init "$2" ;;
 esac
 exec {shlex.quote(sys.executable)} "$@"
 """)
 PY.chmod(0o755)
+# Make-level runs use a copy of this checkout whose tools.env pins the seeded stand-ins: Day-0 always runs only the
+# pinned tools (OK-241 WP-5), and the stand-ins cannot equal the version-controlled digests of the real binaries.
+PINNED = workspace_seed.pinned_checkout(Path(_PYTHON_DIR) / "checkout")
+
+
+def use_pinned_checkout(test):
+    """In-process code of a make-level test sees the checkout that its workspaces link to: the pinned copy."""
+    for module, name, value in ((sys.modules[__name__], "ROOT", PINNED), (d, "ROOT", PINNED),
+                                (d, "MGMT", PINNED / "scripts/mgmt"), (wt, "ROOT", PINNED),
+                                (wt, "TOOLS", PINNED / "scripts/mgmt/tools.env"),
+                                (wt, "REQUIREMENTS", PINNED / "lib/requirements.lock")):
+        patcher = patch.object(module, name, value)
+        patcher.start()
+        test.addCleanup(patcher.stop)
 
 LAB, HOST = "example-ha", "cp-a"
 SOURCE_COMMIT = "7d434d63e5a7249f1e86e06f31e8e29e4c5cdeae"   # a reviewed main commit of the BYOH source (fixture)
@@ -119,7 +136,8 @@ class DeploymentDirectory(unittest.TestCase):
         self.path = Path(temp.name).resolve()
         self.workspace = self.path / "private deployment"
         self.workspace.mkdir(mode=0o700)
-        (self.workspace / "Makefile").symlink_to(ROOT / "Makefile")
+        use_pinned_checkout(self)
+        (self.workspace / "Makefile").symlink_to(PINNED / "Makefile")
         for source, destination in (
             ("day0-existing.yaml", "day0.yaml"),
             ("day0-inventory.yaml", "inventory.yaml"),
@@ -127,9 +145,9 @@ class DeploymentDirectory(unittest.TestCase):
         ):
             shutil.copyfile(ROOT / "docs/examples" / source, self.workspace / destination)
         workspace_seed.seed(self.workspace)
-        # Make-level runs use the fake kubectl on PATH: offline stand-ins cannot equal the version-controlled
-        # binary digests. In-process runs take the default route with those digests replaced by the stand-ins'.
-        self.env = {"HOME": str(self.path), "PATH": os.environ["PATH"], "OK_LAB_KUBECTL": "kubectl"}
+        # Make-level runs link to the pinned checkout copy; its stand-ins run the fake kubectl on PATH. In-process
+        # runs replace the binary digests with the stand-ins' (workspace_seed.pins).
+        self.env = {"HOME": str(self.path), "PATH": os.environ["PATH"]}
         pins = patch.object(wt, "tool_pins", side_effect=workspace_seed.pins)
         pins.start()
         self.addCleanup(pins.stop)
@@ -312,8 +330,8 @@ class DeploymentDirectory(unittest.TestCase):
             (self.workspace / name).unlink()
         config.write_text(json.dumps(data))
         for args, reason in (
-            (("bootstrap", "INVENTORY=unexpected.yaml"), "does not accept LAB or INVENTORY"),
-            (("bootstrap", "LAB=unexpected"), "does not accept LAB or INVENTORY"),
+            (("bootstrap", "INVENTORY=unexpected.yaml"), "a management workspace takes no lab or inventory"),
+            (("bootstrap", "LAB=unexpected"), "a management workspace takes no lab or inventory"),
             (("enroll",), "use a workload workspace"),
         ):
             rejected = self.make(*args)
@@ -354,10 +372,10 @@ class DeploymentDirectory(unittest.TestCase):
             with self.subTest(mode=mode):
                 home = target / mode
                 args = ["make", "init", f"WORKSPACE={home}", f"MANAGEMENT_MODE={mode}", f"PYTHON={PY}"]
-                result = ORIGINAL_SUBPROCESS(args, cwd=ROOT, env=self.env, text=True, capture_output=True)
+                result = ORIGINAL_SUBPROCESS(args, cwd=PINNED, env=self.env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(home.stat().st_mode & 0o777, 0o700)
-                self.assertEqual((home / "Makefile").resolve(), ROOT / "Makefile")
+                self.assertEqual((home / "Makefile").resolve(), PINNED / "Makefile")
                 self.assertTrue((home / "cluster.yaml").is_file())
                 self.assertFalse((home / "known_hosts").exists())
                 self.assertEqual((home / "gateway-contract.json").exists(), mode == "fresh")
@@ -367,7 +385,7 @@ class DeploymentDirectory(unittest.TestCase):
                     self.assertEqual(config["gatewayContract"], str(home / "gateway-contract.json"))
                 (home / "inventory.yaml").rename(home / "inventory.yml")
                 (home / "cluster.yaml").write_text("# operator data\n")
-                again = ORIGINAL_SUBPROCESS(args, cwd=ROOT, env=self.env, text=True, capture_output=True)
+                again = ORIGINAL_SUBPROCESS(args, cwd=PINNED, env=self.env, text=True, capture_output=True)
                 self.assertEqual(again.returncode, 0, again.stderr)
                 self.assertEqual((home / "cluster.yaml").read_text(), "# operator data\n")
                 self.assertFalse((home / "inventory.yaml").exists())
@@ -379,7 +397,7 @@ class DeploymentDirectory(unittest.TestCase):
         (target / "Makefile").write_text("# foreign\n")
         result = ORIGINAL_SUBPROCESS(
             ["make", "init", f"WORKSPACE={target}", f"PYTHON={PY}"],
-            cwd=ROOT, env=self.env, text=True, capture_output=True)
+            cwd=PINNED, env=self.env, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("workspace Makefile does not link", result.stderr)
         self.assertEqual([f.name for f in target.iterdir()], ["Makefile"])
@@ -527,7 +545,8 @@ elif mode != 'check':
     sys.exit(1)
 """)
         ssh.chmod(0o700)
-        self.env.update(OK_LAB_KUBECTL=str(kubectl), OK_LAB_SSH=str(ssh), PATH=f"{bin_dir}:{self.env['PATH']}")
+        self.kubectl = str(kubectl)   # on PATH: the workspace stand-in runs it
+        self.env.update(OK_LAB_SSH=str(ssh), PATH=f"{bin_dir}:{self.env['PATH']}")
         return work, ssh_log, reset
 
     def wp2_closure(self, work, reset, outcome, *, other_ca=False, decoded_hash=False, corrupt_field=""):
@@ -575,7 +594,7 @@ seal "$1"
             cwd=self.workspace, text=True, capture_output=True, check=True, env={
                 **self.env, "PATH": f"{Path(sys.executable).parent}:{self.env['PATH']}",
                 "TMPD": str(self.path), "UPDIR": str(updir), "STATE": str(updir / "state.json"), "AUTH_ID": run_id,
-                "KUBECTL": self.env["OK_LAB_KUBECTL"], "KC": str(config), "KCTX": "management",
+                "KUBECTL": self.kubectl, "KC": str(config), "KCTX": "management",
                 "HRJUDGE": str(ROOT / "scripts/host-reuse/host_reuse_judge.py"),
                 "OKC_DAY0_SCOPE": "fixture", "OKC_MGMT_API": "https://management.example.test:6444",
                 "OKC_MGMT_CA_SHA256": d.digest(ca), "P_UID": reset["clusterUID"],
@@ -851,9 +870,9 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
         (self.workspace / "other.yaml").write_text(
             (self.workspace / "day0.yaml").read_text().replace("example-ha", "wrong-lab"))
         for argument, error in (
-            (f"OK_LAB_HOME={self.path}", "OK_LAB_HOME conflicts"),
-            ("DAY0_CONFIG=other.yaml", "DAY0_CONFIG conflicts"),
-            ("LAB=wrong-lab", "LAB differs"),
+            (f"OK_LAB_HOME={self.path}", "the environment selects another deployment directory"),
+            ("DAY0_CONFIG=other.yaml", "the selected configuration conflicts"),
+            ("LAB=wrong-lab", "the requested lab differs"),
         ):
             with self.subTest(argument=argument):
                 result = self.make("bootstrap", argument)
@@ -1966,7 +1985,7 @@ day0_scope -
         flow.lockfile = Mock(return_value=lock)
         flow.get = Mock()
         flow.byoh_provider = Mock()
-        with self.assertRaisesRegex(d.Stop, "qualified BYOH_LOCK"):
+        with self.assertRaisesRegex(d.Stop, "qualified BYOH lock"):
             flow.verify_placement_provider({"namespaceUID": "sealed"})
         flow.get.assert_not_called()
         flow.byoh_provider.assert_not_called()
@@ -3970,7 +3989,7 @@ class ArtifactSource(unittest.TestCase):
         self.assertEqual(ORIGINAL_SUBPROCESS(["git", "-C", str(cache), "rev-parse", "-q", "--verify",
                                               "refs/remotes/origin/main"], capture_output=True).returncode, 1)
         with patch.dict(os.environ, {"OK_LAB_BYOH_REPO": str(self.upstream)}), \
-                self.assertRaisesRegex(d.Stop, "OK_LAB_BYOH_REPO conflicts with artifacts"):
+                self.assertRaisesRegex(d.Stop, "an external BYOH checkout conflicts with artifacts"):
             d.Deployment.artifact_source(self.flow(self.commits["reviewed"]))
 
     def test_cache_directory_must_stay_private(self):
@@ -3999,14 +4018,15 @@ class WorkspaceKinds(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name).resolve()
-        self.env = {"HOME": str(self.path), "PATH": os.environ["PATH"], "OK_LAB_KUBECTL": "kubectl"}
+        self.env = {"HOME": str(self.path), "PATH": os.environ["PATH"]}   # nothing else, as under env -i
+        use_pinned_checkout(self)
         pins = patch.object(wt, "tool_pins", side_effect=workspace_seed.pins)
         pins.start()
         self.addCleanup(pins.stop)
         self.mgmt = self.path / "operator mgmt"
         self.workload = self.path / "cluster-a"
 
-    def init(self, workspace, *args, cwd=ROOT):
+    def init(self, workspace, *args, cwd=PINNED):
         return ORIGINAL_SUBPROCESS(
             ["make", "init", f"WORKSPACE={workspace}", f"PYTHON={PY}", *args],
             cwd=cwd, env=self.env, text=True, capture_output=True)
@@ -4029,7 +4049,7 @@ class WorkspaceKinds(unittest.TestCase):
         result = self.init(self.mgmt)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.mgmt.stat().st_mode & 0o777, 0o700)
-        self.assertEqual((self.mgmt / "Makefile").resolve(), ROOT / "Makefile")
+        self.assertEqual((self.mgmt / "Makefile").resolve(), PINNED / "Makefile")
         config = d.doc(self.mgmt / "day0.yaml", "deployment")
         self.assertEqual(config["kind"], "management")
         self.assertTrue(config["apiAudit"])
@@ -4181,16 +4201,17 @@ class WorkspaceKinds(unittest.TestCase):
             ("no tools", lambda: (self.mgmt / "bin/tools.json").unlink(), "no pinned operator tools: run make init"),
             ("replaced kubectl", lambda: (self.mgmt / "bin/kubectl").write_text("#!/bin/sh\n"),
              "kubectl differs from its pin: run make init"),
-            # The default route: tools.json records the seeded stand-in, but only the version-controlled binary
-            # digest of tools.env counts, so the stand-in never runs.
-            ("recorded but unpinned kubectl", lambda: None, "kubectl differs from its pin: run make init"),
+            # tools.json records the seeded stand-in, but only the version-controlled binary digest of tools.env
+            # counts: run by this checkout, whose tools.env pins the real binaries, the stand-in never runs. An
+            # inherited kubectl from the environment changes nothing (OK-241 WP-5: no override).
+            ("recorded but unpinned kubectl", lambda: ((self.mgmt / "Makefile").unlink(),
+                                                       (self.mgmt / "Makefile").symlink_to(CHECKOUT / "Makefile")),
+             "kubectl differs from its pin: run make init"),
         ):
             with self.subTest(label):
                 change()
-                default_route = label in ("no tools", "replaced kubectl", "recorded but unpinned kubectl")
-                env = {key: value for key, value in self.env.items()
-                       if not (default_route and key == "OK_LAB_KUBECTL")}
-                result = ORIGINAL_SUBPROCESS(["make", "bootstrap"], cwd=self.mgmt, env=env,
+                result = ORIGINAL_SUBPROCESS(["make", "bootstrap"], cwd=self.mgmt,
+                                             env={**self.env, "OK_LAB_KUBECTL": "kubectl"},
                                              text=True, capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
@@ -4199,6 +4220,8 @@ class WorkspaceKinds(unittest.TestCase):
                         leftover.unlink()
                     elif leftover.exists():
                         shutil.rmtree(leftover)
+                (self.mgmt / "Makefile").unlink()
+                (self.mgmt / "Makefile").symlink_to(PINNED / "Makefile")
                 workspace_seed.seed(self.mgmt)
 
     def test_changed_pins_or_receipt_stop_before_any_management_access(self):
@@ -4233,6 +4256,210 @@ class WorkspaceKinds(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0, target)
                     self.assertRegex(result.stderr, "differ from the management")
                 self.assertFalse(calls.exists())
+
+    # ---- OK-241 WP-5 (T-08): every operator input from the workspace files; nothing from the environment ----
+
+    VARIABLE = re.compile(r"\b(?:OKC|OKX|OK_LAB|WP917)_[A-Z0-9_]+\b|\b(?:"
+                          + "|".join(sorted(d.MAKE_SETTINGS, key=len, reverse=True)) + r")\b")
+
+    def handed_over(self, settings=""):
+        """A workload workspace handed over from the completed management bootstrap, plus day0.yaml settings, and
+        a recording kubectl, ssh and scp on PATH that fail: no target in these tests may reach management."""
+        self.management()
+        result = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = self.workload / "day0.yaml"
+        config.write_text(config.read_text() + settings)
+        bin_dir, self.calls = self.path / "bin", self.path / "calls"
+        bin_dir.mkdir(exist_ok=True)
+        for name in ("kubectl", "ssh", "scp"):
+            (bin_dir / name).write_text(f'#!/bin/sh\necho {name} >> "{self.calls}"\nexit 9\n')
+            (bin_dir / name).chmod(0o755)
+        return {"HOME": str(self.path), "PATH": f"{bin_dir}:{self.env['PATH']}"}   # exactly env -i PATH HOME
+
+    def listing(self, *roots):
+        return sorted(str(path) for root in roots for path in root.rglob("*"))
+
+    def test_workspace_targets_refuse_make_settings_without_naming_a_variable(self):
+        """T-08: a management or workload workspace takes no input from make or the environment. The STOP comes
+        before anything is read or written and names no variable."""
+        env = self.handed_over()
+        before = self.listing(self.mgmt, self.workload)
+        for target, setting, meaning in (
+                ("reserve", "RESERVATION_AUTHORITY=/tmp/authority.json", "the reservation authority"),
+                ("reserve", "RESERVATION_AUTHORITY_SHA256=" + "a" * 64, "the reservation authority"),
+                ("lifecycle-status", "LAB=cluster-a", "the lab"),
+                ("provision", "CLUSTER=other.yaml", "the Cluster intent file"),
+                ("enroll", "INVENTORY=other.yaml", "the inventory file"),
+                ("bootstrap", "DAY0_CONFIG=other.yaml", "the configuration file"),
+                ("enroll", "AGENT_DIR=/tmp/agent", "the agent bundle"),
+                ("reset", "VERIFY_RESET_BACKUP=1", "the reset backup check"),
+                ("retire-enrollments", "RETIRE_WITHOUT_BACKUP=1", "the retirement backup decision"),
+                ("scale", "SCALE_ADDITION=addition.json", "a protected scale addition"),
+                ("upgrade-check", "K8S_VERSION=v1.36.7", "upgrade settings"),
+                ("upgrade-run", "APPROVAL_MODE=automatic", "upgrade settings"),
+                ("upgrade-run", "RUN_AUTH=token", "benchmark settings"),
+                ("lifecycle-status", "MGMT_API=https://192.0.2.99:6443", "management pins")):
+            for origin in ("command line", "environment"):
+                with self.subTest(target=target, setting=setting, origin=origin):
+                    name, value = setting.split("=", 1)
+                    args = ["make", target, f"PYTHON={PY}"] + ([setting] if origin == "command line" else [])
+                    result = ORIGINAL_SUBPROCESS(args, cwd=self.workload, text=True, capture_output=True,
+                                                 env={**env, **({name: value} if origin == "environment" else {})})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("workspace targets take no settings from make or the environment", result.stderr)
+                    self.assertIn(meaning, result.stderr)
+                    self.assertIsNone(self.VARIABLE.search(result.stderr), result.stderr)
+        result = ORIGINAL_SUBPROCESS(["make", "bootstrap", f"PYTHON={PY}", "LAB=cluster-a"], cwd=self.mgmt,
+                                     env=env, text=True, capture_output=True)
+        self.assertIn("workspace targets take no settings from make or the environment (the lab)", result.stderr)
+        self.assertEqual(self.listing(self.mgmt, self.workload), before)
+        self.assertFalse(self.calls.exists())
+
+    def test_workload_targets_under_env_i_take_their_inputs_only_from_day0_yaml(self):
+        """T-08: under env -i the targets need nothing but the workspace. Missing settings stop with the day0.yaml
+        key to set; no message names a variable. Inherited internal inputs are never used."""
+        env = self.handed_over()
+        for target, message in (
+                ("reservation-plan", "no reservation authority: set reservation.sha256 in day0.yaml"),
+                ("upgrade-check", "set upgrade.kubernetesVersion in day0.yaml"),
+                ("upgrade-run", "set upgrade.kubernetesVersion in day0.yaml")):
+            with self.subTest(target=target):
+                result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"], cwd=self.workload, env=env,
+                                             text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertIsNone(self.VARIABLE.search(result.stderr), result.stderr)
+        # An environment that still carries the engines' internal inputs changes nothing: they are replaced.
+        polluted = {**env, "OKX_RESERVATION_AUTHORITY": str(self.path / "evil.json"),
+                    "OKX_RESERVATION_AUTHORITY_SHA256": "e" * 64, "WP917_ADMIN_BINDING": str(self.path / "evil"),
+                    "OK_LAB_KUBECTL": str(self.path / "evil"), "OK_LAB_BYOH_REPO": str(self.path / "evil")}
+        result = ORIGINAL_SUBPROCESS(["make", "reservation-plan", f"PYTHON={PY}"], cwd=self.workload,
+                                     env=polluted, text=True, capture_output=True)
+        self.assertIn("no reservation authority: set reservation.sha256 in day0.yaml", result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_day0_yaml_settings_become_the_internal_inputs_of_the_engines(self):
+        """The workload settings map onto the unchanged engines: the authority file named by the management
+        workspace with the workload's own independently verified digest, the administrator binding the management
+        administrator issued for this lab, retirement, reset and upgrade decisions, and the shared slot."""
+        self.handed_over()
+        authority = b'{"assets": {}}'
+        (self.mgmt / "authority.json").write_bytes(authority)
+        (self.mgmt / "authority.json").chmod(0o600)
+        management = d.doc(self.mgmt / "day0.yaml", "deployment")
+        management["reservation"] = {"authority": "authority.json", "sha256": d.digest(authority)}
+        (self.mgmt / "day0.yaml").write_text(json.dumps(management))
+        config = d.doc(self.workload / "day0.yaml", "deployment")
+        settings = {"reservation": {"sha256": d.digest(authority)}, "administrator": {"sha256": "b" * 64},
+                    "retirement": {"withoutBackup": True}, "reset": {"verifyBackup": True},
+                    "upgrade": {"kubernetesVersion": "v1.36.7", "ciliumPrerelease": "1.21.0-pre.4", "windowHours": 4,
+                                "networkCheckConcurrency": 2, "approval": "automatic"}}
+        inherited = {"OKX_SCALE_ADDITION": "x", "OKC_AGENT_DIR": "/x", "OK_LAB_BYOH_REPO": "/x",
+                     "OK_LAB_MGMT_CONTRACT": "/x", "WP917_ADMIN_BINDING": "/x", "OKX_RAW_AUTH": "x"}
+        with patch.dict(os.environ, inherited):
+            d.workspace_inputs({**config, **settings}, self.workload, "check")
+            self.assertEqual({key: os.environ.get(key) for key in d.WORKSPACE_INPUTS if key in os.environ}, {
+                "WP917_DEMO": "1",
+                "OKX_RESERVATION_AUTHORITY": str(self.mgmt / "authority.json"),
+                "OKX_RESERVATION_AUTHORITY_SHA256": d.digest(authority),
+                "WP917_ADMIN_BINDING": str(self.mgmt / "admin" / f"{config['lab']}.json"),
+                "WP917_ADMIN_BINDING_SHA256": "b" * 64,
+                "OKX_RETIRE_WITHOUT_BACKUP": "1", "OKX_VERIFY_RESET_BACKUP": "1",
+                "K8S_VERSION": "v1.36.7", "CILIUM_PRERELEASE": "1.21.0-pre.4", "UPGRADE_WINDOW_HOURS": "4",
+                "OKX_NETCHECK_CONCURRENCY": "2", "OKX_APPROVAL_MODE": "automatic"})
+            self.assertEqual(d.Deployment.reservation_authority(None), ({"assets": {}}, d.digest(authority)))
+            d.workspace_inputs(config, self.workload)   # nothing set: the defaults, still the shared slot
+            self.assertEqual({key: os.environ.get(key) for key in d.WORKSPACE_INPUTS if key in os.environ}, {
+                "WP917_DEMO": "1", "UPGRADE_WINDOW_HOURS": "6", "OKX_NETCHECK_CONCURRENCY": "1"})
+            with self.assertRaisesRegex(d.Stop, "no administrator binding: set administrator.sha256 in day0.yaml"):
+                d.Deployment.demo_admin_binding(None)
+            with self.assertRaisesRegex(d.Stop, "no reservation authority: set reservation.sha256 in day0.yaml"):
+                d.Deployment.reservation_authority(None)
+            d.workspace_inputs(management, self.mgmt)   # management: no shared slot, no workload settings
+            self.assertFalse(set(d.WORKSPACE_INPUTS) & os.environ.keys())
+        for label, change, reason in (
+                ("digest", {"reservation": {"sha256": "short"}}, "reservation.sha256 must be an independently"),
+                ("unknown", {"upgrade": {"version": "v1.36.7"}}, "unsupported field"),
+                ("version", {"upgrade": {"kubernetesVersion": "1.36.7"}}, "upgrade.kubernetesVersion must be vX.Y.Z"),
+                ("window", {"upgrade": {"windowHours": 25}}, "upgrade.windowHours must be 1..24"),
+                ("concurrency", {"upgrade": {"networkCheckConcurrency": "2"}}, "networkCheckConcurrency must be"),
+                ("approval", {"upgrade": {"approval": "yes"}}, "upgrade.approval must be manual or automatic"),
+                ("flag", {"retirement": {"withoutBackup": "yes"}}, "retirement.withoutBackup must be true or false"),
+                ("prerelease", {"upgrade": {"ciliumPrerelease": "1.21.0"}}, "ciliumPrerelease must be a pre-release")):
+            with self.subTest(label), patch.dict(os.environ):
+                with self.assertRaisesRegex((d.Stop, ValueError), reason):
+                    d.workspace_inputs({**config, **change}, self.workload)
+        for name in ("../authority.json", "/etc/authority.json", ""):
+            management["reservation"]["authority"] = name
+            with self.subTest(authority=name), patch.dict(os.environ), \
+                    self.assertRaisesRegex(d.Stop, "must name reservation.authority, a file inside it"):
+                d.workspace_inputs(management, self.mgmt)
+        management["reservation"]["authority"] = "authority.json"
+        with patch.dict(os.environ), self.assertRaisesRegex(d.Stop, "configures reservation only"):
+            d.workspace_inputs({**management, "upgrade": {}}, self.mgmt)
+
+    def test_workspace_settings_belong_to_workspaces_created_by_make_init(self):
+        legacy = self.path / "legacy"
+        legacy.mkdir(mode=0o700)
+        config = legacy / "day0.yaml"
+        config.write_text((ROOT / "docs/examples/day0-existing.yaml").read_text() + "retirement: {withoutBackup: true}\n")
+        config.chmod(0o600)
+        with patch.dict(os.environ, {"OKC_DAY0_CONFIG": str(config), "OK_LAB_HOME": str(legacy)}), \
+                self.assertRaisesRegex(d.Stop, "belong to workspaces created by make init"):
+            d.Deployment()
+
+    def test_the_shared_slot_and_the_pinned_tools_are_the_default_of_a_workload(self):
+        """Without any variable: enroll, provision and protect of a workload run under the shared lifecycle slot,
+        and the tools are the workspace's pinned kubectl and kustomize, whatever the environment names."""
+        self.handed_over()
+        seen = []
+        directory = self.workload / "workload-cluster-a/day0"
+        directory.mkdir(parents=True, mode=0o700)
+
+        class Recording:
+            def __init__(self):
+                self.lab, self.management_only, self.artifacts = "cluster-a", False, None
+                self.directory = directory
+
+            def __getattr__(self, name):
+                return lambda *args: seen.append((name, *args))
+
+            @contextmanager
+            def demo_operation(self, operation):
+                seen.append(("shared slot", operation, os.environ.get("WP917_DEMO"), os.environ["OK_LAB_KUBECTL"]))
+                yield
+
+        for operation in ("enroll", "provision", "protect"):
+            seen.clear()
+            with self.subTest(operation=operation), patch.object(d, "Deployment", Recording), \
+                    patch.object(sys, "argv", ["day0.py", operation, ""]), \
+                    patch.dict(os.environ, {"OK_LAB_HOME": str(self.workload), "OK_LAB_KUBECTL": "/evil/kubectl",
+                                            "WP917_DEMO": ""}, clear=False), \
+                    redirect_stderr(StringIO()):
+                self.assertEqual(d.main(), 0)
+                self.assertIn(("shared slot", operation, "1", str(self.workload / "bin/kubectl")), seen)
+
+    def test_no_stop_message_names_a_variable(self):
+        """T-08, statically: no STOP of Day-0, of the workspace tools or of the Makefile names an environment or
+        Make variable. The documented arguments of `make init` (WORKSPACE, MANAGEMENT, MANAGEMENT_MODE, PYTHON)
+        are its contract and remain."""
+        init_arguments = {"WORKSPACE", "MANAGEMENT", "MANAGEMENT_MODE", "PYTHON"}
+        found = []
+        for source in (CHECKOUT / "lib/day0.py", CHECKOUT / "lib/workspace_tools.py"):
+            for node in ast.walk(ast.parse(source.read_text())):
+                if (isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call)
+                        and getattr(node.exc.func, "id", getattr(node.exc.func, "attr", None)) == "Stop"):
+                    text = " ".join(part.value for arg in node.exc.args for part in ast.walk(arg)
+                                    if isinstance(part, ast.Constant) and isinstance(part.value, str))
+                    found += [(source.name, node.lineno, name) for name in self.VARIABLE.findall(text)]
+                    found += [(source.name, node.lineno, name) for name in re.findall(r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b|"
+                              r"\b(?:WORKSPACE|MANAGEMENT|PYTHON|CLUSTER|INVENTORY|HOST|LAB)\b", text)
+                              if name not in init_arguments and not self.VARIABLE.fullmatch(name)]
+        for number, line in enumerate((CHECKOUT / "Makefile").read_text().splitlines(), 1):
+            if "STOP:" in line:
+                found += [("Makefile", number, name) for name in self.VARIABLE.findall(line.split("STOP:", 1)[1])]
+        self.assertEqual(found, [])
 
     def test_existing_management_uid_is_checked_against_the_live_cluster(self):
         flow = Mock()
@@ -4298,7 +4525,7 @@ class WorkspaceKinds(unittest.TestCase):
             "fresh direct": "mode: fresh\n  sshHost: mgmt.example.test\n  api: https://192.0.2.15:6443\n",
         }
         self.workload.mkdir(mode=0o700)
-        os.symlink(ROOT / "Makefile", self.workload / "Makefile")
+        os.symlink(PINNED / "Makefile", self.workload / "Makefile")
         for label, block in cases.items():
             with self.subTest(label=label):
                 (self.workload / "day0.yaml").write_text(
@@ -4759,7 +4986,7 @@ class WorkspaceKinds(unittest.TestCase):
         def group_writable():
             config.chmod(0o664)
 
-        reason = "DAY0_CONFIG must be a regular file, not a symlink, that only its owner can change"
+        reason = "day0.yaml must be a regular file, not a symlink, that only its owner can change"
         for label, change in (("symlink into a writable directory", link_into(shared)),
                               ("symlink into a private directory", link_into(safe)),
                               ("group-writable file", group_writable)):
@@ -4774,7 +5001,7 @@ class WorkspaceKinds(unittest.TestCase):
                         # The explicit DAY0_CONFIG entry point of the reviewed checkout.
                         result = ORIGINAL_SUBPROCESS(
                             ["make", "bootstrap", f"PYTHON={PY}", f"DAY0_CONFIG={config}"],
-                            cwd=ROOT, env={**env, "OK_LAB_HOME": str(self.mgmt)}, text=True, capture_output=True)
+                            cwd=PINNED, env={**env, "OK_LAB_HOME": str(self.mgmt)}, text=True, capture_output=True)
                     else:
                         result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"],
                                                      cwd=self.mgmt, env=env, text=True, capture_output=True)
@@ -4802,7 +5029,7 @@ class WorkspaceKinds(unittest.TestCase):
         result = ORIGINAL_SUBPROCESS([sys.executable, "-I", str(ROOT / "lib/day0.py"), "lifecycle-status", ""],
                                      env=self.env, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("set OK_LAB_HOME explicitly", result.stderr)
+        self.assertIn("run Day-0 targets from a deployment workspace", result.stderr)
         self.assertFalse((legacy_home / "workload-example-ha").exists())
 
 if __name__ == "__main__":

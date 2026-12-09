@@ -68,7 +68,7 @@ def doc(path, label):
 
 def resolved_lab(requested, configured):
     if requested and requested != configured:
-        raise Stop("explicit LAB differs from Day-0 configuration")
+        raise Stop("the requested lab differs from Day-0 configuration")
     return configured
 
 
@@ -122,7 +122,7 @@ def init_workspace():
     home = Path(target)
     configured_home = os.environ.get("OK_LAB_HOME")
     if configured_home and Path(configured_home).resolve() != home.resolve():
-        raise Stop("WORKSPACE conflicts with OK_LAB_HOME")
+        raise Stop("WORKSPACE conflicts with the workspace selected in the environment")
     if home.resolve().is_relative_to(ROOT):
         raise Stop("the deployment workspace must be outside the checkout")
     if invoked_from != ROOT and home.resolve() != invoked_from:
@@ -340,6 +340,121 @@ def check_host_tools_authorization(lab, host, address, machine_id, expected_dige
     print(receipt["expires"])
 
 
+# OK-241 WP-5: the operator-facing Make settings. The Makefile reports those the operator set (on the command line
+# or in the environment); a management or workload workspace refuses them. A STOP shows only their meaning.
+MAKE_SETTINGS = {
+    "LAB": "the lab", "DAY0_CONFIG": "the configuration file", "INVENTORY": "the inventory file",
+    "CLUSTER": "the Cluster intent file", "KNOWN_HOSTS": "the SSH trust file", "AGENT_DIR": "the agent bundle",
+    "MGMT_KUBECONFIG": "management pins", "MGMT_CONTEXT": "management pins", "MGMT_API": "management pins",
+    "MGMT_CA_SHA256": "management pins",
+    "RESERVATION_AUTHORITY": "the reservation authority", "RESERVATION_AUTHORITY_SHA256": "the reservation authority",
+    "SCALE_ADDITION": "a protected scale addition", "SCALE_ADDITION_SHA256": "a protected scale addition",
+    "SCALE_CLUSTER": "a protected scale addition", "CHECK_SCALE_CLOSURE": "a protected scale addition",
+    "RETIRE_WITHOUT_BACKUP": "the retirement backup decision", "VERIFY_RESET_BACKUP": "the reset backup check",
+    "K8S_VERSION": "upgrade settings", "CILIUM_PRERELEASE": "upgrade settings", "UPGRADE_WINDOW_HOURS": "upgrade settings",
+    "NETCHECK_CONCURRENCY": "upgrade settings", "APPROVAL_MODE": "upgrade settings",
+    "RUN_AUTH": "benchmark settings", "VERIFICATION_PROFILE": "benchmark settings",
+    "APPLICATION_URL": "benchmark settings", "APPLICATION_BODY_SHA256": "benchmark settings",
+}
+# Internal inputs of the engines that a workspace sets only from its own files; anything inherited is replaced.
+WORKSPACE_INPUTS = ("WP917_DEMO", "WP917_ADMIN_BINDING", "WP917_ADMIN_BINDING_SHA256", "OKX_RESERVATION_AUTHORITY",
+                    "OKX_RESERVATION_AUTHORITY_SHA256", "OKX_RETIRE_WITHOUT_BACKUP", "OKX_VERIFY_RESET_BACKUP",
+                    "K8S_VERSION", "CILIUM_PRERELEASE", "UPGRADE_WINDOW_HOURS", "OKX_NETCHECK_CONCURRENCY",
+                    "OKX_APPROVAL_MODE", "OKX_SCALE_ADDITION", "OKX_SCALE_ADDITION_SHA256", "OKX_SCALE_CLUSTER",
+                    "OKX_CHECK_SCALE_CLOSURE", "OKX_RAW_AUTH", "OKX_VERIFICATION_PROFILE", "OKX_APPLICATION_URL",
+                    "OKX_APPLICATION_BODY_SHA256", "OKC_AGENT_DIR", "OK_LAB_BYOH_REPO", "OK_LAB_MGMT_CONTRACT",
+                    "OK_LAB_GW_VIA")
+WORKSPACE_KEYS = ("reservation", "administrator", "retirement", "reset", "upgrade")
+
+
+def flag(value, label):
+    if value is None:
+        return ""
+    if not isinstance(value, bool):
+        raise Stop(f"{label} must be true or false")
+    return "1" if value else ""
+
+
+def workspace_inputs(config, home, action=None):
+    """A management or workload workspace takes every input from its own files (OK-241 WP-5): Make settings stop,
+    and day0.yaml supplies what the unchanged engines read. A workload uses the shared lifecycle slot."""
+    refuse_make_settings()
+    inputs = dict.fromkeys(WORKSPACE_INPUTS, "")
+    if config.get("kind") == "management":
+        reservation = object_at(config.get("reservation", {}), "reservation", "authority", "sha256")
+        if reservation:
+            management_reservation(home, config)
+        if set(WORKSPACE_KEYS[1:]) & config.keys():
+            raise Stop("a management workspace configures reservation only; the other settings belong to workloads")
+    else:
+        lab = config["lab"]
+        management = Path(config["management"]["workspace"])
+        reservation = object_at(config.get("reservation", {}), "reservation", "sha256")
+        administrator = object_at(config.get("administrator", {}), "administrator", "sha256")
+        retirement = object_at(config.get("retirement", {}), "retirement", "withoutBackup")
+        reset = object_at(config.get("reset", {}), "reset", "verifyBackup")
+        upgrade = object_at(config.get("upgrade", {}), "upgrade", "kubernetesVersion", "ciliumPrerelease",
+                            "windowHours", "networkCheckConcurrency", "approval")
+        inputs["WP917_DEMO"] = "1"   # the shared lifecycle slot is the default path of a workload
+        if reservation:
+            inputs.update(OKX_RESERVATION_AUTHORITY=str(management_reservation(management)),
+                          OKX_RESERVATION_AUTHORITY_SHA256=sha256_value(reservation.get("sha256"), "reservation.sha256"))
+        if administrator:
+            inputs.update(WP917_ADMIN_BINDING=str(management / "admin" / f"{lab}.json"),
+                          WP917_ADMIN_BINDING_SHA256=sha256_value(administrator.get("sha256"), "administrator.sha256"))
+        inputs["OKX_RETIRE_WITHOUT_BACKUP"] = flag(retirement.get("withoutBackup"), "retirement.withoutBackup")
+        inputs["OKX_VERIFY_RESET_BACKUP"] = flag(reset.get("verifyBackup"), "reset.verifyBackup")
+        version = upgrade.get("kubernetesVersion", "")
+        cilium = upgrade.get("ciliumPrerelease", "")
+        window = upgrade.get("windowHours", 6)
+        concurrency = upgrade.get("networkCheckConcurrency", 1)
+        approval = upgrade.get("approval", "manual")
+        if not isinstance(version, str) or not re.fullmatch(r"(v[0-9]+\.[0-9]+\.[0-9]+)?", version):
+            raise Stop("upgrade.kubernetesVersion must be vX.Y.Z")
+        if not isinstance(cilium, str) or not re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+-[a-z0-9.]+)?", cilium):
+            raise Stop("upgrade.ciliumPrerelease must be a pre-release version like 1.21.0-pre.4")
+        if type(window) is not int or not 1 <= window <= 24:
+            raise Stop("upgrade.windowHours must be 1..24")
+        if type(concurrency) is not int or not 1 <= concurrency <= 16:
+            raise Stop("upgrade.networkCheckConcurrency must be 1..16")
+        if approval not in ("manual", "automatic"):
+            raise Stop("upgrade.approval must be manual or automatic")
+        if action in ("check", "prepare", "start", "run", "host") and not version:
+            raise Stop("set upgrade.kubernetesVersion in day0.yaml to the one target version")
+        inputs.update(K8S_VERSION=version, CILIUM_PRERELEASE=cilium, UPGRADE_WINDOW_HOURS=str(window),
+                      OKX_NETCHECK_CONCURRENCY=str(concurrency),
+                      OKX_APPROVAL_MODE="" if approval == "manual" else approval)
+    os.environ.update(inputs)
+    for key, value in inputs.items():   # an empty input is absent, as the engines expect
+        if not value:
+            os.environ.pop(key)
+
+
+def refuse_make_settings():
+    given = os.environ.get("OKX_MAKE_SETTINGS", "").split()
+    if given:
+        labels = sorted({MAKE_SETTINGS.get(name, "unknown settings") for name in given})
+        raise Stop(f"workspace targets take no settings from make or the environment ({', '.join(labels)}); "
+                   "day0.yaml and the workspace files hold them")
+
+
+def sha256_value(value, label):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value):
+        raise Stop(f"{label} must be an independently verified sha256 digest")
+    return value
+
+
+def management_reservation(home, config=None):
+    """The reservation authority file named in the management workspace day0.yaml, inside that workspace."""
+    config = config if config is not None else doc(home / "day0.yaml", "deployment")
+    reservation = config.get("reservation") if isinstance(config.get("reservation"), dict) else {}
+    name = reservation.get("authority")
+    if not isinstance(name, str) or not name or Path(name).is_absolute() or ".." in Path(name).parts:
+        raise Stop("the management workspace day0.yaml must name reservation.authority, a file inside it")
+    sha256_value(reservation.get("sha256"), "the management reservation.sha256")
+    return home / name
+
+
 def direct_management(management):
     if "sshHost" not in management:
         return None
@@ -523,7 +638,10 @@ class Deployment:
 
     def __init__(self):
         config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment",
-                           "kind", "lab", "hostPool", "management", "apiAudit", "artifacts")
+                           "kind", "lab", "hostPool", "management", "apiAudit", "artifacts", *WORKSPACE_KEYS)
+        if config.get("kind") not in ("management", "workload") and set(WORKSPACE_KEYS) & config.keys():
+            raise Stop("reservation, administrator, retirement, reset and upgrade settings belong to workspaces "
+                       "created by make init")
         self.artifacts = artifact_selection(config)
         self.kind = config.get("kind")
         self.api_audit_sha256 = api_audit.policy_digest(config)
@@ -536,7 +654,7 @@ class Deployment:
             raise Stop("management.mode must be existing or fresh")
         self.home = Path(os.environ["OK_LAB_HOME"])
         if not self.home.is_absolute():
-            raise Stop("set OK_LAB_HOME to an absolute private workspace path")
+            raise Stop("the deployment workspace must be an absolute private path")
         private_dir(self.home)
         if self.management_only:
             if "sshHost" not in self.management:
@@ -715,7 +833,7 @@ class Deployment:
             print("ARTIFACTS UNMANAGED: OK_LAB_BYOH_REPO, as configured by the operator", flush=True)
             return
         if os.environ.get("OK_LAB_BYOH_REPO"):
-            raise Stop("OK_LAB_BYOH_REPO conflicts with artifacts in day0.yaml")
+            raise Stop("an external BYOH checkout conflicts with artifacts in day0.yaml")
         commit = self.artifacts["commit"]
         cache = self.home / "mgmt/sources/ok-baremetal-byoh.git"
         private_dir(cache.parent)
@@ -903,6 +1021,9 @@ class Deployment:
         return original
 
     def demo_admin_binding(self):
+        if not os.environ.get("WP917_ADMIN_BINDING") or not os.environ.get("WP917_ADMIN_BINDING_SHA256"):
+            raise Stop("no administrator binding: set administrator.sha256 in day0.yaml to the digest of the "
+                       "binding that the management administrator issued for this workload")
         path = Path(os.environ["WP917_ADMIN_BINDING"])
         binding = read_record(path)
         if (not binding or plan_digest(binding) != os.environ["WP917_ADMIN_BINDING_SHA256"]
@@ -1380,7 +1501,8 @@ class Deployment:
         source = os.environ.get("OKX_RESERVATION_AUTHORITY", "")
         expected = os.environ.get("OKX_RESERVATION_AUTHORITY_SHA256", "")
         if not source or not re.fullmatch(r"[a-f0-9]{64}", expected):
-            raise Stop("set RESERVATION_AUTHORITY and its independently verified RESERVATION_AUTHORITY_SHA256")
+            raise Stop("no reservation authority: set reservation.sha256 in day0.yaml to its independently verified "
+                       "digest (the management workspace names the file)")
         with open(source, "rb", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as handle:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -2259,7 +2381,7 @@ class Deployment:
         authority, expected = self.reservation_authority()
         scope = self.checked_scope(allow_protected=True)
         if not os.environ.get("OKC_CLUSTER"):
-            raise Stop("set CLUSTER or provide cluster.yaml for reservation verification")
+            raise Stop("reservation verification needs cluster.yaml in the deployment directory")
         cluster_path = Path(os.environ["OKC_CLUSTER"])
         inventory = doc(self.inventory, "inventory")
         eligible = {name: host for name, host in host_inventory(inventory, self.pool).items() if host["eligible"]}
@@ -2911,7 +3033,7 @@ class Deployment:
         lock = self.lockfile("BYOH_LOCK").read_text().splitlines()
         capability = [line.split()[2:] for line in lock if line.split()[:2] == ["meta", "placement_contract"]]
         if capability != [["native-v1"]]:
-            raise Stop("explicit placement requires a qualified BYOH_LOCK with placement_contract native-v1")
+            raise Stop("explicit placement requires a qualified BYOH lock with placement_contract native-v1")
         self.byoh_provider()
         namespace, _, _, _ = self.byoh_pin()
         resource = f"validatingwebhookconfiguration/{namespace.removesuffix('-system')}-validating-webhook-configuration"
@@ -3092,7 +3214,7 @@ class Deployment:
     def retirement_recovery(self, reset, scope):
         without_backup = os.environ.get("OKX_RETIRE_WITHOUT_BACKUP", "")
         if without_backup not in ("", "1"):
-            raise Stop("RETIRE_WITHOUT_BACKUP must be 1 or omitted")
+            raise Stop("retirement without a backup must be enabled explicitly or omitted")
         recovery = reset.get("recoveryBackup")
         if without_backup:
             if ("recoveryBackup" not in reset or recovery is not None or reset.get("snapshot") != ""
@@ -3201,7 +3323,7 @@ class Deployment:
         for key, value in pins.items():
             key = "OKC_" + key
             if key != "OKC_KNOWN_HOSTS" and os.environ.get(key) not in (None, "", value):
-                raise Stop(f"explicit {key[4:]} does not match Day-0 configuration")
+                raise Stop("explicit management pins do not match Day-0 configuration")
             inputs[key] = value
         contract = Path(known_hosts).with_name("day0-scope.json")
         data = {
@@ -3590,12 +3712,12 @@ def main():
             check_host_tools_authorization(*sys.argv[2:])
             return 0
         if not os.environ.get("OK_LAB_HOME"):
-            raise Stop("run Day-0 targets from a deployment workspace, or set OK_LAB_HOME explicitly")
+            raise Stop("run Day-0 targets from a deployment workspace")
         home = Path(os.environ["OK_LAB_HOME"])
-        if not os.environ.get("OK_LAB_KUBECTL"):
-            # The kubectl and kustomize that make init installed from their tools.env pins, never one from PATH.
-            tools = workspace_tools.verify_tools(home)
-            os.environ.update(OK_LAB_KUBECTL=str(tools["kubectl"]), OK_LAB_KUSTOMIZE=str(tools["kustomize"]))
+        # Always the kubectl and kustomize that make init installed from their tools.env pins (OK-241 WP-4, T-08):
+        # never one from PATH or from the environment.
+        tools = workspace_tools.verify_tools(home)
+        os.environ.update(OK_LAB_KUBECTL=str(tools["kubectl"]), OK_LAB_KUSTOMIZE=str(tools["kustomize"]))
         config = home / "day0.yaml"
         explicit_inventory = os.environ.get("OKC_INVENTORY")
         for key, paths in {
@@ -3609,28 +3731,34 @@ def main():
                         os.environ[key] = str(candidate)
                         break
         if not os.environ.get("OKC_DAY0_CONFIG"):
-            raise Stop("set DAY0_CONFIG")
+            raise Stop("the deployment directory has no day0.yaml")
         operation = sys.argv[1]
         selected_config = Path(os.environ["OKC_DAY0_CONFIG"])
         owner_only_dir(home)                 # before any workspace content is read
+        if (os.environ.get("OKX_MAKE_SETTINGS") and owner_controlled(config, stat.S_ISREG, mask=0o022)
+                and doc(config, "deployment").get("kind") in ("management", "workload")):
+            refuse_make_settings()           # before a setting selects anything
         trusted_ancestors(selected_config)
         if not owner_controlled(selected_config, stat.S_ISREG, mask=0o022):   # the leaf, without following it
-            raise Stop("DAY0_CONFIG must be a regular file, not a symlink, that only its owner can change")
-        standalone = management_only(doc(selected_config, "deployment"))
+            raise Stop("day0.yaml must be a regular file, not a symlink, that only its owner can change")
+        configured = doc(selected_config, "deployment")
+        standalone = management_only(configured)
+        if configured.get("kind") in ("management", "workload"):
+            workspace_inputs(configured, home, sys.argv[3] if operation == "upgrade" and len(sys.argv) > 3 else None)
         if standalone:
             if operation not in ("bootstrap", "check-bootstrap-guard-scope"):
                 raise Stop("use a workload workspace for this target")
             if explicit_inventory or os.environ.get("OKX_EXPLICIT_LAB"):
-                raise Stop("standalone bootstrap does not accept LAB or INVENTORY overrides")
+                raise Stop("a management workspace takes no lab or inventory")
             # Internal approval readbacks must not pick up a discovered inventory.
             os.environ.pop("OKC_INVENTORY", None)
         elif not os.environ.get("OKC_INVENTORY"):
-            raise Stop("set INVENTORY")
+            raise Stop("the deployment directory has no inventory.yaml")
         if operation in ("provision", "provision-plan", "reservation-plan", "reserve", "scale", "handoff-check") and not os.environ.get("OKC_CLUSTER"):
-            raise Stop("set CLUSTER or provide cluster.yaml in the Day-0 workspace")
+            raise Stop("the deployment directory has no cluster.yaml")
         if (Path.cwd() == home.resolve() and config.exists() and selected_config.resolve() != config.resolve()
                 and doc(selected_config, "deployment") != doc(config, "deployment")):
-            raise Stop("explicit DAY0_CONFIG conflicts with the current deployment directory")
+            raise Stop("the selected configuration conflicts with the day0.yaml of the current deployment directory")
         explicit_lab = os.environ.get("OKX_EXPLICIT_LAB")
         if explicit_lab or operation == "provision-plan":
             configured = doc(selected_config, "deployment")
@@ -3716,7 +3844,7 @@ def main():
                     if action == "run" and mode == "automatic":
                         action = "automatic-run"
                     elif action == "run" and mode not in ("", "manual"):
-                        raise Stop("APPROVAL_MODE must be manual or automatic")
+                        raise Stop("the upgrade approval must be manual or automatic")
                     deployment.lifecycle(action, resolved_lab(lab, deployment.lab), upgrade=True)
                 elif operation == "protected-scale-plan":
                     lab = resolved_lab(sys.argv[2], deployment.lab)

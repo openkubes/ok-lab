@@ -236,6 +236,39 @@ versions, per-host selections and recovery run IDs where required.
 and lifecycle identity checks still run. The original repository-root
 invocation remains available for explicit workspaces and legacy workflows.
 
+### Workspace inputs: files only
+
+A management or workload workspace (`make init WORKSPACE=…`, `make init
+WORKSPACE=… MANAGEMENT=…`) takes every input from its own files: `day0.yaml`,
+`inventory.yaml` and `cluster.yaml`. Its targets need nothing from the
+environment and also run under `env -i PATH="$PATH" HOME="$HOME"`. The Make
+settings of the legacy workflow (lab, configuration, inventory, Cluster intent,
+known-hosts file, management pins, agent bundle, reservation authority,
+protected scale addition, reset and retirement backup decisions, upgrade and
+benchmark settings) stop before anything is read or written. The selectors of
+the granular recovery targets (`HOST`, `RUN_ID`) remain. Day-0 always runs the
+kubectl and kustomize that `make init` installed against their `tools.env`
+pins; there is no override.
+
+A workload sets in `day0.yaml`:
+
+```yaml
+reservation: {sha256: <digest>}     # the independently verified digest of the reservation authority
+administrator: {sha256: <digest>}   # the digest of the binding the management administrator issued for this lab
+retirement: {withoutBackup: false}  # retirement after a native reset without a recovery backup
+reset: {verifyBackup: false}        # verify the recovery backup during reset
+upgrade: {kubernetesVersion: v1.36.7, approval: manual}   # optional: ciliumPrerelease, windowHours, networkCheckConcurrency
+```
+
+The management workspace names the reservation authority file inside it,
+`reservation: {authority: authority.json, sha256: <digest>}`. The
+administrator places the binding for a workload at `admin/<lab>.json` in the
+management workspace. A workload checks both files against its own digests.
+Enrollment, provisioning and protection of a workload use the shared lifecycle
+slot of the management cluster; there is no separate switch. Protected
+scale-out and the benchmark options are not workspace inputs; `make scale-out`
+follows separately.
+
 ### Fresh management on a dedicated host
 
 For a standalone installation, create a management workspace from the

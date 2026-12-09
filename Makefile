@@ -41,6 +41,14 @@ help:
 day0_targets := bootstrap enroll provision-plan protected-scale-plan demo-commission reservation-plan reserve provision scale register-guard protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
 day0_upgrades := upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover
 .PHONY: $(day0_targets) $(day0_upgrades)
+# Operator-facing settings that a management or workload workspace refuses (OK-241 WP-5): Day-0 learns which of them
+# the operator set on the command line or in the environment, never their values.
+operator_settings := LAB DAY0_CONFIG INVENTORY CLUSTER KNOWN_HOSTS AGENT_DIR MGMT_KUBECONFIG MGMT_CONTEXT MGMT_API \
+	MGMT_CA_SHA256 RESERVATION_AUTHORITY RESERVATION_AUTHORITY_SHA256 SCALE_ADDITION SCALE_ADDITION_SHA256 SCALE_CLUSTER \
+	CHECK_SCALE_CLOSURE RETIRE_WITHOUT_BACKUP VERIFY_RESET_BACKUP K8S_VERSION CILIUM_PRERELEASE UPGRADE_WINDOW_HOURS \
+	NETCHECK_CONCURRENCY APPROVAL_MODE RUN_AUTH VERIFICATION_PROFILE APPLICATION_URL APPLICATION_BODY_SHA256
+$(day0_targets) $(day0_upgrades): export OKX_MAKE_SETTINGS = $(strip $(foreach setting,$(operator_settings),$(if \
+	$(and $(filter command line environment environment override,$(origin $(setting))),$($(setting))),$(setting))))
 $(day0_targets) $(day0_upgrades): export OKC_DAY0_CONFIG = $(DAY0_CONFIG)
 $(day0_targets) $(day0_upgrades): export OKC_INVENTORY = $(INVENTORY)
 $(day0_targets) $(day0_upgrades): export OKC_CLUSTER = $(CLUSTER)
@@ -66,7 +74,7 @@ upgrade-close-recover: export OKX_CLOSE_RUN_ID = $(RUN_ID)
 define day0_run
 	@set -eu; workspace=$$(pwd -P); \
 	if [ -n "$${OK_LAB_HOME:-}" ] && [ "$$(cd "$$OK_LAB_HOME" && pwd -P)" != "$$workspace" ]; then \
-		echo 'STOP: OK_LAB_HOME conflicts with the current deployment directory' >&2; exit 1; \
+		echo 'STOP: the environment selects another deployment directory than the current one' >&2; exit 1; \
 	fi; \
 	if [ ! -f "$$workspace/day0.yaml" ]; then \
 		echo 'STOP: the current deployment directory requires day0.yaml' >&2; exit 1; \
