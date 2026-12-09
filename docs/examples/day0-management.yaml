@@ -7,3 +7,9 @@ management:
   # make bootstrap pins it in the workspace known_hosts only if the scanned key matches.
   sshFingerprint: "SHA256:<from-the-host-console>"
   api: https://192.0.2.15:6443
+# Development builds only: the reviewed main commit of the BYOH source. Make keeps a private source cache in
+# mgmt/sources and builds and verifies the locked artifacts from it. Release locks replace this for GA.
+artifacts:
+  developmentSource:
+    url: https://github.com/openkubes/ok-baremetal-byoh
+    commit: "<full reviewed main commit>"

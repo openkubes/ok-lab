@@ -4,14 +4,15 @@ OpenKubes OK Lab uses Cluster API (CAPI) and Bring Your Own Host (BYOH) to opera
 
 ## Start with an offline plan
 
-Install Git, Make, Bash, and Python 3.12 or newer with PyYAML. From the source checkout:
+Install Git, Make, Bash, and Python 3.12, 3.13 or 3.14. From the source checkout:
 
 ```sh
-python3 -m venv "$HOME/ok-lab-venv"
-"$HOME/ok-lab-venv/bin/python" -m pip install PyYAML
-make init WORKSPACE="$HOME/ok-lab-demo" MANAGEMENT_MODE=existing PYTHON="$HOME/ok-lab-venv/bin/python"
+make init WORKSPACE="$HOME/ok-lab-demo" MANAGEMENT_MODE=existing
 make -C "$HOME/ok-lab-demo" provision-plan
 ```
+
+`make init` creates the workspace `.venv` from the hash-locked `lib/requirements.lock` and installs the pinned
+kubectl and kustomize into the workspace `bin/` (see [Day-0 deployment](docs/day0-deployment.md)).
 
 The example uses a synthetic inventory. The plan checks the requested topology and prints the intended objects without contacting a cluster or enrolling hosts. Replace the sample values in the private workspace before operating a deployment. The workspace links to this checkout, so keep the checkout available.
 

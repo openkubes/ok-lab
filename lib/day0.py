@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Day-zero entry points over the existing management, enrollment and topology helpers."""
 import base64
-import ctypes
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from io import StringIO
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
-import errno
 import fcntl
 import hashlib
 import json
@@ -41,6 +39,8 @@ from host_reuse_judge import (TOPOLOGY_GROUP_LABEL, cmd_topology_kubeconfig, cmd
                               day0_contract, endpoint_url, owned_by, strict_workload_kubeconfig,
                               provider_placement_patch, scoped_byohosts, topology_management)
 from inplace_bundle import SCALE_ACTORS, SYSTEM_NS, Stop as BundleStop, register_in_registry, registry_entries
+import workspace_tools
+from workspace_tools import owner_controlled, owner_only_dir, private_dir, trusted_ancestors
 from provision_inputs import (address, cluster_scope, dns_label, host_inventory, object_at,
                               PROFILE, UniqueKeyLoader, placement_hosts, protected_scale_plan, provision_plan, read_documents, reservation_keys, single_object)
 
@@ -51,6 +51,11 @@ BKC = f"bootstrapkubeconfigs.{enroll.INFRA}"
 APPROVAL = "Day0OperatorApproved"
 ENROLLMENT_VALIDITY = 30 * 60
 RESET_OPERATIONS = ("native-reset", "hard-reset", "verify-clean", "reset-recover")
+BYOH_SOURCE_URL = "https://github.com/openkubes/ok-baremetal-byoh"
+# Operations that build bundles or render the Guard registry from the locked BYOH source (host-reuse.sh renders it
+# in protect, reset and reset-recover, including the recovery trap of an interrupted reset).
+SOURCE_OPERATIONS = ("bootstrap", "enroll", "register-guard", "install-reset-guard", "upgrade", "protect",
+                     "native-reset", "hard-reset", "reset-recover")
 
 
 def digest(data):
@@ -97,106 +102,6 @@ def run(*args, capture=False, progress=None, **kwargs):
 def confirm(plan):
     if not okay(plan):
         raise Stop("authorization declined")
-
-
-DARWIN_ACL_TYPE_EXTENDED, DARWIN_ACL_FIRST_ENTRY, DARWIN_ACL_NEXT_ENTRY, DARWIN_ACL_EXTENDED_DENY = 0x100, 0, -1, 2
-
-
-def acl_grants(path):
-    """True if an extended ACL on the path itself may grant access beyond its mode bits (native interfaces)."""
-    if sys.platform == "darwin":
-        # macOS ACLs are independent of the mode bits; only deny entries are harmless.
-        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-        libc.acl_get_link_np.restype = ctypes.c_void_p
-        libc.acl_get_link_np.argtypes = (ctypes.c_char_p, ctypes.c_int)
-        libc.acl_get_entry.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
-        libc.acl_get_tag_type.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))
-        libc.acl_free.argtypes = (ctypes.c_void_p,)
-        acl = libc.acl_get_link_np(os.fsencode(path), DARWIN_ACL_TYPE_EXTENDED)
-        if not acl:
-            if ctypes.get_errno() == errno.ENOENT:
-                return False
-            raise Stop(f"cannot read the access control list of {path}")
-        try:
-            entry, tag, which = ctypes.c_void_p(), ctypes.c_int(), DARWIN_ACL_FIRST_ENTRY
-            while libc.acl_get_entry(acl, which, ctypes.byref(entry)) == 0:
-                if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0 or tag.value != DARWIN_ACL_EXTENDED_DENY:
-                    return True
-                which = DARWIN_ACL_NEXT_ENTRY
-            return False
-        finally:
-            libc.acl_free(acl)
-    if sys.platform.startswith("linux"):
-        try:
-            names = os.listxattr(path, follow_symlinks=False)
-        except OSError as error:
-            if error.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
-                return False   # no extended attributes, hence no ACLs, on this filesystem
-            raise Stop(f"cannot read the access control list of {path}") from error
-        return any(name.startswith(("system.posix_acl_", "system.nfs4", "system.richacl")) for name in names)
-    raise Stop("filesystem trust checks support only Linux and macOS")
-
-
-def owner_controlled(path, kind, mask=0o077):
-    """Read-only: the path is of the given lstat kind, owned by this user, without mask bits or ACL grants."""
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        return False
-    return (kind(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & mask
-            and not acl_grants(path))
-
-
-def trusted_ancestors(path):
-    """No other user can replace the path or retarget it: resolve it component by component, as the
-    kernel does, and require every directory and symlink passed on the way to be root- or user-owned
-    and without ACL grants, and every directory not to be writable by others unless sticky."""
-    pending, current, hops = list(Path(path).absolute().parts[1:]), Path("/"), 0
-    while True:
-        info = os.lstat(current)
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid())
-                or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX) or acl_grants(current)):
-            raise Stop(f"{current} lets other users replace {path}")
-        while pending and pending[0] in ("", "."):
-            pending.pop(0)
-        if len(pending) <= 1:
-            return   # the caller checks the final component itself without following it
-        part = pending.pop(0)
-        if part == "..":
-            current = current.parent
-            continue
-        candidate = current / part
-        try:
-            info = os.lstat(candidate)
-        except FileNotFoundError:
-            if ".." in pending:
-                raise Stop(f"{path} leaves its verified directory through '..' below a missing component")
-            return   # the rest is created by the operator inside the verified directory
-        if stat.S_ISLNK(info.st_mode):
-            hops += 1
-            if hops > 40 or info.st_uid not in (0, os.getuid()) or acl_grants(candidate):
-                raise Stop(f"{candidate} lets other users retarget {path}")
-            target = Path(os.readlink(candidate))
-            if target.is_absolute():
-                current, pending = Path("/"), list(target.parts[1:]) + pending
-            else:
-                pending = list(target.parts) + pending
-            continue
-        current = candidate
-
-
-def owner_only_dir(path):
-    """Read-only check: a real directory owned by this user, with no group, other or ACL access,
-    below ancestors that no other user can change."""
-    if not owner_controlled(path, stat.S_ISDIR):
-        raise Stop(f"{path} must be an owner-only directory")
-    trusted_ancestors(path)
-
-
-def private_dir(path):
-    trusted_ancestors(path)   # before anything is created through the path
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    owner_only_dir(path)
 
 
 def publish_file(path, content):
@@ -257,14 +162,17 @@ def init_workspace():
                    "pin the host key, then run make bootstrap.")
     elif kind == "workload":
         source = requested_management or configured["management"]["workspace"]
-        pins, audit = management_pins(source)
+        pins, audit, artifacts = management_pins(source)
         if configured is not None:
             if requested_management and Path(requested_management) != Path(pins["workspace"]):
                 raise Stop("MANAGEMENT differs from the management workspace in day0.yaml")
             if configured.get("management") != pins:
                 raise Stop("management pins in day0.yaml differ from the management receipt; reconcile first")
+            if configured.get("artifacts") != artifacts:
+                raise Stop("artifacts in day0.yaml differ from the management workspace; reconcile first")
         else:
-            settings = yaml.safe_dump({"apiAudit": audit, "management": pins}, sort_keys=False)
+            settings = yaml.safe_dump({"apiAudit": audit, "management": pins, "artifacts": artifacts},
+                                      sort_keys=False)
             templates["day0.yaml"] = (examples / "day0-workload.yaml").read_text() + settings
         if not any(path.exists() for path in inventories):
             templates["inventory.yaml"] = (examples / "day0-inventory.yaml").read_text()
@@ -308,9 +216,6 @@ def init_workspace():
             publish_file(path, content)
     if not makefile.is_symlink():
         makefile.symlink_to(ROOT / "Makefile")
-    virtualenv = home / ".venv"
-    if sys.prefix != sys.base_prefix and not virtualenv.exists() and not virtualenv.is_symlink():
-        virtualenv.symlink_to(Path(sys.prefix), target_is_directory=True)
     print(message)
 
 
@@ -449,6 +354,28 @@ def direct_management(management):
     return host, api
 
 
+def artifact_selection(config):
+    """The artifact source of a workspace: None for configurations without workspace kinds (OK_LAB_BYOH_REPO),
+    otherwise the development source; release locks wait for the BYOH release packaging."""
+    artifacts = config.get("artifacts")
+    if artifacts is None:
+        if config.get("kind") in ("management", "workload"):
+            raise Stop("day0.yaml must select artifacts.developmentSource (or, once available, artifacts.release)")
+        return None
+    artifacts = object_at(artifacts, "artifacts", "release", "developmentSource")
+    if len(artifacts) != 1:
+        raise Stop("artifacts selects exactly one of release or developmentSource")
+    if "release" in artifacts:
+        object_at(artifacts["release"], "artifacts.release", "lock", "sha256")
+        raise Stop("artifacts.release requires the BYOH release packaging (ok-baremetal-byoh PR #48), "
+                   "which is not available yet; select artifacts.developmentSource")
+    source = object_at(artifacts["developmentSource"], "artifacts.developmentSource", "url", "commit")
+    if (set(source) != {"url", "commit"} or source["url"] != BYOH_SOURCE_URL
+            or not re.fullmatch(r"[0-9a-f]{40}", str(source["commit"]))):
+        raise Stop(f"artifacts.developmentSource requires url {BYOH_SOURCE_URL} and the full reviewed main commit")
+    return source
+
+
 def management_only(config):
     management = config.get("management")
     standalone = isinstance(management, dict) and management.get("mode") == "fresh"
@@ -512,7 +439,7 @@ def management_pins(workspace):
     pins = {"mode": "existing", "workspace": str(home), "kubeconfig": str(kubeconfig),
             "context": f"kind-{tools['KIND_CLUSTER_NAME']}", "api": scope["api"],
             "caSHA256": scope["caSHA256"], "managementUID": scope["managementUID"]}
-    return pins, scope["apiAuditSHA256"] is not None
+    return pins, scope["apiAuditSHA256"] is not None, config.get("artifacts")
 
 
 def bootstrap_inputs(guard_bundle_sha=None):
@@ -596,7 +523,9 @@ class Deployment:
 
     def __init__(self):
         config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment",
-                           "kind", "lab", "hostPool", "management", "apiAudit")
+                           "kind", "lab", "hostPool", "management", "apiAudit", "artifacts")
+        self.artifacts = artifact_selection(config)
+        self.kind = config.get("kind")
         self.api_audit_sha256 = api_audit.policy_digest(config)
         self.management_only = management_only(config)
         self.management = object_at(config.get("management"), "management", "mode", "kubeconfig", "context",
@@ -641,6 +570,7 @@ class Deployment:
                 raise Stop("fresh bootstrap uses the workspace known_hosts file")
             if self.direct_management:
                 host, api = self.direct_management
+                self.require_workspace_venv()   # before the first write of this workspace
                 self.trust_host(host, self.management.get("sshFingerprint"), "management.sshFingerprint")
                 os.environ.update(OKC_DAY0_MANAGEMENT_HOST=host, OKC_DAY0_MANAGEMENT_API=api,
                                   OKC_DAY0_MANAGEMENT_PIN=enroll.pinned_fingerprint(host, self.known))
@@ -650,8 +580,11 @@ class Deployment:
         else:
             if config.get("kind") == "workload":
                 # Pins handed over by `make init MANAGEMENT=...` stay bound to the original receipt.
-                if self.management != management_pins(self.management["workspace"])[0]:
+                pins, _, artifacts = management_pins(self.management["workspace"])
+                if self.management != pins:
                     raise Stop("management pins differ from the management workspace receipt")
+                if config.get("artifacts") != artifacts:
+                    raise Stop("artifacts differ from the management workspace")
                 self.management_uid = self.management["managementUID"]
             elif set(self.management) - {"gatewayContract"} != {"mode", "kubeconfig", "context", "api", "caSHA256"}:
                 raise Stop("existing management requires kubeconfig, context, api and caSHA256")
@@ -670,10 +603,16 @@ class Deployment:
                     or gateway_api.path or gateway_api.query or gateway_api.fragment):
                 raise Stop("gateway contract needs an exact kind API host:port")
             os.environ["OK_LAB_MGMT_CONTRACT"] = str(contract)
+        self.require_workspace_venv()
         self.k = [os.environ.get("OK_LAB_KUBECTL", "kubectl"), "--kubeconfig", self.kubeconfig,
                   "--context", self.context, "--request-timeout=30s"]
         self.remote = MGMT / "remote.sh"
         self.demo = None
+
+    def require_workspace_venv(self):
+        """A workspace kind runs only in the .venv that make verified with the base interpreter before it ran."""
+        if self.kind in ("management", "workload") and Path(sys.prefix).resolve() != (self.home / ".venv").resolve():
+            raise Stop("this workspace runs only in the .venv that make init prepared: run make init")
 
     def trust_host(self, host, fingerprint, source):
         """Pin host's key from the fingerprint the operator read independently (console) and recorded in YAML,
@@ -768,6 +707,32 @@ class Deployment:
         if pins["binary"] is None:
             raise Stop("retirement requires a reproduced agent pin")
         return pins["binary"], pins["unit"]
+
+    def artifact_source(self):
+        """Development only: the bundle builders read the locked BYOH commits from a private source cache whose
+        origin/main is the reviewed commit, after checking that the commit is on the fetched main."""
+        if self.artifacts is None:
+            print("ARTIFACTS UNMANAGED: OK_LAB_BYOH_REPO, as configured by the operator", flush=True)
+            return
+        if os.environ.get("OK_LAB_BYOH_REPO"):
+            raise Stop("OK_LAB_BYOH_REPO conflicts with artifacts in day0.yaml")
+        commit = self.artifacts["commit"]
+        cache = self.home / "mgmt/sources/ok-baremetal-byoh.git"
+        private_dir(cache.parent)
+        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
+        if not cache.exists() and not cache.is_symlink():
+            private_dir(cache)
+            run("git", "init", "-q", "--bare", str(cache), env=env)
+        owner_only_dir(cache)
+        git = ("git", "-C", str(cache), "-c", "core.hooksPath=/dev/null")
+        run(*git, "fetch", "-q", "--no-tags", BYOH_SOURCE_URL, "+refs/heads/main:refs/remotes/upstream/main",
+            env=env, progress="fetch the BYOH development source")
+        if subprocess.run([*git, "merge-base", "--is-ancestor", commit, "refs/remotes/upstream/main"],
+                          env=env, capture_output=True).returncode:
+            raise Stop(f"artifacts.developmentSource.commit {commit} is not on main of {BYOH_SOURCE_URL}")
+        run(*git, "update-ref", "refs/remotes/origin/main", commit, env=env)
+        os.environ["OK_LAB_BYOH_REPO"] = str(cache)
+        print(f"ARTIFACTS DEVELOPMENT {BYOH_SOURCE_URL}@{commit} (source cache; not GA evidence)", flush=True)
 
     def bundle(self, helper, key, directory=None):
         lock = self.lockfile(key)
@@ -3627,6 +3592,10 @@ def main():
         if not os.environ.get("OK_LAB_HOME"):
             raise Stop("run Day-0 targets from a deployment workspace, or set OK_LAB_HOME explicitly")
         home = Path(os.environ["OK_LAB_HOME"])
+        if not os.environ.get("OK_LAB_KUBECTL"):
+            # The kubectl and kustomize that make init installed from their tools.env pins, never one from PATH.
+            tools = workspace_tools.verify_tools(home)
+            os.environ.update(OK_LAB_KUBECTL=str(tools["kubectl"]), OK_LAB_KUSTOMIZE=str(tools["kustomize"]))
         config = home / "day0.yaml"
         explicit_inventory = os.environ.get("OKC_INVENTORY")
         for key, paths in {
@@ -3715,6 +3684,12 @@ def main():
                 if not deployment.management_only and operation in (
                         "bootstrap", "reservation-plan", "reserve", "enroll", "provision", "scale"):
                     deployment.trust_inventory()
+                if operation in SOURCE_OPERATIONS and not observer:
+                    deployment.artifact_source()
+                elif operation == "lifecycle-status":
+                    print("ARTIFACTS " + (f"DEVELOPMENT {BYOH_SOURCE_URL}@{deployment.artifacts['commit']}"
+                                          " (source cache; not GA evidence)" if deployment.artifacts
+                                          else "UNMANAGED: OK_LAB_BYOH_REPO"), flush=True)
                 if operation in RESET_OPERATIONS:
                     lab, *host = sys.argv[2:]
                     deployment.reset(operation, resolved_lab(lab, deployment.lab), *host)

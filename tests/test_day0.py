@@ -1,17 +1,23 @@
 """Targeted offline Day-0 contracts. All management and host actions are faked."""
+import atexit
 import base64
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import copy
+import errno
 from io import StringIO
 import io
+import tarfile
+import hashlib
 import json
 import os
 from pathlib import Path
 import pty
 import re
+import stat
 import subprocess
 import shutil
 import shlex
+import signal
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -23,11 +29,28 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import day0 as d
 
+import workspace_tools as wt
+sys.path.insert(0, str(ROOT / "tests"))
+import workspace_seed
+
 ORIGINAL_RUN = d.run
 ORIGINAL_SSH = d.enroll.ssh
 ORIGINAL_SUBPROCESS = subprocess.run
 
+# PYTHON for make: `make init` seeds the workspace offline (tests/workspace_seed.py) instead of downloading.
+_PYTHON_DIR = tempfile.mkdtemp()
+atexit.register(shutil.rmtree, _PYTHON_DIR, True)
+PY = Path(_PYTHON_DIR) / "python"
+PY.write_text(f"""#!/bin/sh
+case "$1 $2 $3" in "-I "*/lib/workspace_tools.py" init")
+  exec {shlex.quote(sys.executable)} -I {shlex.quote(str(ROOT / "tests/workspace_seed.py"))} init "$2" ;;
+esac
+exec {shlex.quote(sys.executable)} "$@"
+""")
+PY.chmod(0o755)
+
 LAB, HOST = "example-ha", "cp-a"
+SOURCE_COMMIT = "7d434d63e5a7249f1e86e06f31e8e29e4c5cdeae"   # a reviewed main commit of the BYOH source (fixture)
 IDENTITY = {"address": "192.0.2.11", "machineID": "0" * 31 + "1"}
 CERT = b"issued certificate"
 
@@ -103,13 +126,13 @@ class DeploymentDirectory(unittest.TestCase):
             ("day0-cluster.yaml", "cluster.yaml"),
         ):
             shutil.copyfile(ROOT / "docs/examples" / source, self.workspace / destination)
-        interpreter = self.workspace / ".venv/bin/python"
-        if sys.prefix != sys.base_prefix:
-            (self.workspace / ".venv").symlink_to(sys.prefix, target_is_directory=True)
-        else:
-            interpreter.parent.mkdir(parents=True)
-            interpreter.symlink_to(sys.executable)
-        self.env = {"HOME": str(self.path), "PATH": os.environ["PATH"]}
+        workspace_seed.seed(self.workspace)
+        # Make-level runs use the fake kubectl on PATH: offline stand-ins cannot equal the version-controlled
+        # binary digests. In-process runs take the default route with those digests replaced by the stand-ins'.
+        self.env = {"HOME": str(self.path), "PATH": os.environ["PATH"], "OK_LAB_KUBECTL": "kubectl"}
+        pins = patch.object(wt, "tool_pins", side_effect=workspace_seed.pins)
+        pins.start()
+        self.addCleanup(pins.stop)
 
     def make(self, *args):
         return ORIGINAL_SUBPROCESS(
@@ -319,7 +342,7 @@ class DeploymentDirectory(unittest.TestCase):
         original = json.dumps(data)
         config.write_text(original)
         (self.workspace / "inventory.yaml").unlink()
-        result = self.make("init", f"PYTHON={sys.executable}")
+        result = self.make("init", f"PYTHON={PY}")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(config.read_text(), original)
         self.assertTrue((self.workspace / "inventory.yaml").is_file())
@@ -330,7 +353,7 @@ class DeploymentDirectory(unittest.TestCase):
         for mode in ("fresh", "existing"):
             with self.subTest(mode=mode):
                 home = target / mode
-                args = ["make", "init", f"WORKSPACE={home}", f"MANAGEMENT_MODE={mode}", f"PYTHON={sys.executable}"]
+                args = ["make", "init", f"WORKSPACE={home}", f"MANAGEMENT_MODE={mode}", f"PYTHON={PY}"]
                 result = ORIGINAL_SUBPROCESS(args, cwd=ROOT, env=self.env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(home.stat().st_mode & 0o777, 0o700)
@@ -355,7 +378,7 @@ class DeploymentDirectory(unittest.TestCase):
         target.mkdir(mode=0o700)
         (target / "Makefile").write_text("# foreign\n")
         result = ORIGINAL_SUBPROCESS(
-            ["make", "init", f"WORKSPACE={target}", f"PYTHON={sys.executable}"],
+            ["make", "init", f"WORKSPACE={target}", f"PYTHON={PY}"],
             cwd=ROOT, env=self.env, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("workspace Makefile does not link", result.stderr)
@@ -370,7 +393,7 @@ class DeploymentDirectory(unittest.TestCase):
         shutil.copytree(ROOT / "docs/examples", checkout / "docs/examples")
         (checkout / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
         makefile = checkout / "Makefile"
-        first = self.make("-f", str(makefile), "init", f"PYTHON={sys.executable}")
+        first = self.make("-f", str(makefile), "init", f"PYTHON={PY}")
         self.assertNotEqual(first.returncode, 0)
         self.assertIn("workspace Makefile does not link", first.stderr)
         (self.workspace / "Makefile").unlink()
@@ -379,7 +402,7 @@ class DeploymentDirectory(unittest.TestCase):
             "/absolute/private/operator/gateway-contract.json", "gateway-contract.json") + "# operator comment\n")
         (self.workspace / "cluster.yaml").unlink()
         original = config.read_bytes()
-        result = self.make("-f", str(makefile), "init", f"PYTHON={sys.executable}")
+        result = self.make("-f", str(makefile), "init", f"PYTHON={PY}")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(config.read_bytes(), original)
         self.assertEqual((self.workspace / "Makefile").resolve(), makefile)
@@ -796,7 +819,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
         (self.workspace / "inventory.yaml").rename(self.workspace / "inventory.yml")
         (self.workspace / "cluster.yaml").rename(self.workspace / "desired.yaml")
         explicit = self.make(
-            "provision-plan", "CLUSTER=desired.yaml", f"PYTHON={sys.executable}",
+            "provision-plan", "CLUSTER=desired.yaml", f"PYTHON={PY}",
             f"OK_LAB_HOME={self.workspace}", "LAB=example-ha")
         self.assertEqual(explicit.returncode, 0, explicit.stderr)
         self.assertEqual(json.loads(explicit.stdout), plan)
@@ -843,6 +866,8 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
         self.assertIn("current deployment directory requires day0.yaml", result.stderr)
 
     def test_linked_make_routes_lifecycle_and_upgrade_parameters(self):
+        # A workspace without kind and without .venv runs the explicit base interpreter, here a recorder.
+        shutil.rmtree(self.workspace / ".venv")
         recorder = self.workspace / "record-python"
         recorder.write_text(
             "#!/bin/sh\n"
@@ -888,7 +913,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
         self.assertEqual(result.stdout.strip(), "scripts/host-reuse/host-reuse.sh legacy-fixture reset")
 
     def test_day0_dispatch_uses_the_verified_lab_for_lifecycle(self):
-        selected = Mock(lab="example-ha", directory=self.workspace)
+        selected = Mock(lab="example-ha", directory=self.workspace, artifacts=None)
         for args, env, expected in (
             (["native-reset", ""], {}, ("reset", ("native-reset", "example-ha"), {})),
             (["lifecycle-status", ""], {}, ("lifecycle", ("lifecycle-status", "example-ha"), {})),
@@ -904,6 +929,38 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
                 self.assertEqual(d.main(), 0)
                 method, positional, keywords = expected
                 getattr(selected, method).assert_called_once_with(*positional, **keywords)
+
+
+    def test_guard_rendering_operations_select_the_source_before_their_engine_runs(self):
+        selected = Mock(lab="example-ha", directory=self.workspace, management_only=True,
+                        artifacts={"url": d.BYOH_SOURCE_URL, "commit": SOURCE_COMMIT})
+        selected.artifact_source.side_effect = d.Stop("OK_LAB_BYOH_REPO conflicts with artifacts in day0.yaml")
+        for args in (["protect", ""], ["native-reset", ""], ["hard-reset", ""], ["reset-recover", ""]):
+            with self.subTest(args=args), patch.dict(os.environ, {"OK_LAB_HOME": str(self.workspace)}, clear=True), \
+                    patch.object(d, "Deployment", return_value=selected), patch.object(sys, "argv", ["day0.py", *args]), \
+                    redirect_stderr(StringIO()) as errors:
+                selected.reset_mock()
+                self.assertEqual(d.main(), 1)
+                self.assertIn("OK_LAB_BYOH_REPO conflicts", errors.getvalue())
+                self.assertEqual([call[0] for call in selected.method_calls], ["artifact_source"])
+
+    def test_only_source_operations_use_the_development_source_cache(self):
+        selected = Mock(lab="example-ha", directory=self.workspace, management_only=True,
+                        artifacts={"url": d.BYOH_SOURCE_URL, "commit": SOURCE_COMMIT})
+        for args, uses in ((["bootstrap"], True), (["enroll"], True), (["register-guard", ""], True),
+                           (["install-reset-guard", ""], True), (["upgrade", "", "run"], True),
+                           (["protect", ""], True), (["native-reset", ""], True), (["hard-reset", ""], True),
+                           (["reset-recover", ""], True),
+                           (["upgrade", "", "monitor"], False), (["lifecycle-status", ""], False),
+                           (["verify-clean", ""], False), (["handoff-check", ""], False), (["provision"], False)):
+            with self.subTest(args=args), patch.dict(os.environ, {"OK_LAB_HOME": str(self.workspace)}, clear=True), \
+                    patch.object(d, "Deployment", return_value=selected), patch.object(sys, "argv", ["day0.py", *args]), \
+                    redirect_stdout(StringIO()) as shown:
+                selected.reset_mock()
+                self.assertEqual(d.main(), 0)
+                self.assertEqual(selected.artifact_source.call_count, int(uses))
+                if args[0] == "lifecycle-status":
+                    self.assertIn(f"ARTIFACTS DEVELOPMENT {d.BYOH_SOURCE_URL}@{SOURCE_COMMIT}", shown.getvalue())
 
 
 class Day0(unittest.TestCase):
@@ -2809,6 +2866,1130 @@ OKC_PYTHON=reject_drift
 ORIGINAL_REVOKE = d.enroll.revoke
 
 
+def archive(member, data):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        info = tarfile.TarInfo(member)
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+class WorkspaceInit(unittest.TestCase):
+    """OK-241 WP-4 (T-06), WP-4-R1 and WP-4-R3: make init is one transaction up to and including the Day-0
+    scaffolding, installs only pinned tools and the hash-locked .venv, and migrates a legacy .venv link without ever
+    losing it."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name).resolve()
+        self.home = self.path / "workspace"
+        wt.private_dir(self.home)
+        self.archives = {
+            "kubectl": archive("kubernetes/client/bin/kubectl", b"kubectl v1.36.4\n"),
+            "kustomize": archive("kustomize", b"kustomize v5.7.0\n"),
+        }
+        self.pins = {
+            "kubectl": ("https://dl.k8s.io/kubectl.tar.gz", "sha512",
+                        hashlib.sha512(self.archives["kubectl"]).hexdigest(), "kubernetes/client/bin/kubectl",
+                        hashlib.sha256(b"kubectl v1.36.4\n").hexdigest()),
+            "kustomize": ("https://github.com/kustomize.tar.gz", "sha256",
+                          hashlib.sha256(self.archives["kustomize"]).hexdigest(), "kustomize",
+                          hashlib.sha256(b"kustomize v5.7.0\n").hexdigest()),
+        }
+        self.fetched, self.calls, self.pip_fails = [], [], False
+        # The Day-0 scaffolding that make init runs last with the new .venv: recorded, run for real, or failed.
+        self.scaffolded, self.scaffold_runs, self.scaffold_fails, self.scaffold_writes = [], False, None, False
+        for patcher in (patch.object(wt, "tool_pins", side_effect=lambda tools=None: dict(self.pins)),
+                        patch.object(wt.subprocess, "run", side_effect=self.fake_run)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fetch(self, url):
+        self.fetched.append(url)
+        return self.archives["kubectl" if "kubectl" in url else "kustomize"]
+
+    def fake_run(self, args, check, **options):
+        """python -m venv and pip install: the layout they produce, from the test interpreter's PyYAML. The Day-0
+        scaffolding runs for real with the published .venv, unless a test makes it fail."""
+        if args[2:4] == [str(ROOT / "lib/day0.py"), "init"]:
+            self.scaffolded.append(args[0])
+            if self.scaffold_fails:
+                self.scaffold_fails(Path(options["env"]["OKC_INIT_WORKSPACE"]))
+                raise subprocess.CalledProcessError(1, args)
+            if self.scaffold_runs:
+                return workspace_seed.RUN(args, check=check, **options)
+            if self.scaffold_writes:   # adds the missing entries, as lib/day0.py init does
+                self.scaffold(Path(options["env"]["OKC_INIT_WORKSPACE"]))
+            return subprocess.CompletedProcess(args, 0, stdout=b"Workspace prepared (test).\n")
+        self.calls.append(args)
+        if args[1:4] == ["-I", "-m", "venv"]:
+            workspace_seed.seed_venv(Path(args[4]))
+        elif self.pip_fails:
+            raise subprocess.CalledProcessError(1, args)
+
+    def init(self, home=None):
+        return wt.initialize(home or self.home, self.fetch)
+
+    def snapshot(self, home=None):
+        home = home or self.home
+        if not home.exists():
+            return None
+        return sorted((str(path.relative_to(home)), path.is_symlink() and os.readlink(path),
+                       path.is_file() and not path.is_symlink() and path.read_bytes())
+                      for path in home.rglob("*"))
+
+    def legacy(self):
+        """A workspace that the accepted baseline initialized: .venv links the invoking environment."""
+        invoking = self.path / "invoking-venv"
+        invoking.mkdir()
+        (invoking / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        (self.home / ".venv").symlink_to(invoking, target_is_directory=True)
+        (self.home / "day0.yaml").write_text("lab: example\n")
+        return invoking
+
+    # ---- tools ----
+
+    def test_pinned_archives_install_once_and_verify(self):
+        interpreter = self.init()
+        self.assertEqual(interpreter, self.home / ".venv/bin/python")
+        tools = wt.verify_tools(self.home)
+        self.assertEqual(tools, {"kubectl": self.home / "bin/kubectl", "kustomize": self.home / "bin/kustomize"})
+        self.assertEqual((self.home / "bin/kubectl").read_bytes(), b"kubectl v1.36.4\n")
+        self.assertEqual(stat.S_IMODE((self.home / "bin/kubectl").stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.home / "bin/tools.json").stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((self.home / ".venv").stat().st_mode), 0o700)
+        self.assertEqual(len(self.fetched), 2)
+        before, calls = self.snapshot(), len(self.calls)
+        self.assertEqual(self.init(), interpreter)
+        self.assertEqual((len(self.fetched), len(self.calls)), (2, calls))   # nothing downloaded or rebuilt
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(sorted(path.name for path in self.home.iterdir()), [".venv", "bin"])   # no staging left
+
+    def test_archive_digest_mismatch_installs_nothing(self):
+        self.init()
+        before = self.snapshot()
+        self.pins["kubectl"] = (*self.pins["kubectl"][:2], hashlib.sha512(b"new pin").hexdigest(),
+                                *self.pins["kubectl"][3:])
+        with self.assertRaisesRegex(wt.Stop, "downloaded kubectl archive differs from its pinned sha512"):
+            self.init()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_archive_with_another_binary_installs_nothing(self):
+        self.init()
+        before = self.snapshot()
+        # An archive that matches its pin but holds another binary (or a binary pin that no archive matches)
+        self.archives["kustomize"] = archive("kustomize", b"kustomize rebuilt\n")
+        self.pins["kustomize"] = (*self.pins["kustomize"][:2], hashlib.sha256(self.archives["kustomize"]).hexdigest(),
+                                  *self.pins["kustomize"][3:])
+        with self.assertRaisesRegex(wt.Stop, "kustomize binary in its pinned archive differs from its pinned sha256"):
+            self.init()
+        self.assertEqual(self.snapshot(), before)
+        self.pins["kustomize"] = (*self.pins["kustomize"][:4], hashlib.sha256(b"kustomize rebuilt\n").hexdigest())
+        self.init()   # with the matching binary pin the new binary is installed and verifies
+        self.assertEqual((self.home / "bin/kustomize").read_bytes(), b"kustomize rebuilt\n")
+        wt.verify_tools(self.home)
+
+    def test_init_reinstalls_a_binary_forged_together_with_its_record(self):
+        self.init()
+        record = json.loads((self.home / "bin/tools.json").read_text())
+        (self.home / "bin/kubectl").write_bytes(b"forged\n")
+        record["kubectl"]["sha256"] = hashlib.sha256(b"forged\n").hexdigest()
+        (self.home / "bin/tools.json").write_text(json.dumps(record))
+        with self.assertRaisesRegex(wt.Stop, "kubectl differs from its pin"):
+            wt.verify_tools(self.home)
+        fetched = len(self.fetched)
+        self.init()   # the record is not trusted: the pinned archive is fetched and verified again
+        self.assertEqual(self.fetched[fetched:], [self.pins["kubectl"][0]])
+        self.assertEqual((self.home / "bin/kubectl").read_bytes(), b"kubectl v1.36.4\n")
+        wt.verify_tools(self.home)
+
+    def test_archive_without_the_pinned_member_installs_nothing(self):
+        self.archives["kustomize"] = archive("kustomize/kustomize", b"elsewhere\n")
+        self.pins["kustomize"] = (*self.pins["kustomize"][:2],
+                                  hashlib.sha256(self.archives["kustomize"]).hexdigest(), *self.pins["kustomize"][3:])
+        with self.assertRaises(KeyError):
+            self.init()
+        self.assertEqual(self.snapshot(), [])
+
+    def test_runtime_refuses_changed_binaries_pins_or_records(self):
+        self.init()
+        record = json.loads((self.home / "bin/tools.json").read_text())
+        for label, change, message in (
+            ("binary", lambda: (self.home / "bin/kubectl").write_bytes(b"replaced\n"), "kubectl differs from its pin"),
+            ("writable", lambda: (self.home / "bin/kustomize").chmod(0o720), "kustomize differs from its pin"),
+            ("pin", lambda: self.pins.update(kubectl=(*self.pins["kubectl"][:2], "0" * 128,
+                                                      *self.pins["kubectl"][3:])), "kubectl differs from its pin"),
+            ("binary pin", lambda: self.pins.update(kubectl=(*self.pins["kubectl"][:4], "0" * 64)),
+             "kubectl differs from its pin"),
+            # bin/tools.json is metadata: a binary and its record changed together still differ from tools.env
+            ("binary and record", lambda: ((self.home / "bin/kubectl").write_bytes(b"replaced\n"),
+                                           (self.home / "bin/tools.json").write_text(json.dumps(
+                                               {**record, "kubectl": {**record["kubectl"],
+                                                                      "sha256": hashlib.sha256(b"replaced\n")
+                                                                      .hexdigest()}}))),
+             "kubectl differs from its pin"),
+            ("record", lambda: (self.home / "bin/tools.json").unlink(), "no pinned operator tools: run make init"),
+            ("extra", lambda: (self.home / "bin/tools.json").write_text(json.dumps({**record, "helm": {}})),
+             "differ from tools.env: run make init"),
+        ):
+            with self.subTest(label):
+                saved = dict(self.pins)
+                change()
+                with self.assertRaisesRegex(wt.Stop, message):
+                    wt.verify_tools(self.home)
+                self.pins.clear()
+                self.pins.update(saved)
+                shutil.rmtree(self.home / "bin")
+                self.init()
+
+    def test_operator_tool_pins_cover_every_supported_platform(self):
+        tools = wt.tools_env()
+        binaries = set()
+        for system, machine in (("darwin", "arm64"), ("darwin", "x86_64"), ("linux", "x86_64"), ("linux", "aarch64")):
+            with self.subTest(system=system, machine=machine), patch.object(wt.sys, "platform", system), \
+                    patch.object(wt.platform, "machine", return_value=machine):
+                pins = TOOL_PINS(tools)
+                url, algorithm, digest, member, binary = pins["kubectl"]
+                self.assertRegex(url, rf"^https://dl\.k8s\.io/{tools['KUBECTL_VERSION']}/kubernetes-client-"
+                                      rf"{system}-(arm64|amd64)\.tar\.gz$")
+                self.assertEqual((algorithm, member), ("sha512", "kubernetes/client/bin/kubectl"))
+                self.assertRegex(digest, r"^[0-9a-f]{128}$")
+                self.assertRegex(binary, r"^[0-9a-f]{64}$")
+                binaries.add(binary)
+                if (system, machine) == ("linux", "x86_64"):
+                    # the client archive's kubectl is the standalone release binary pinned since before WP-4
+                    self.assertEqual(binary, tools["KUBECTL_SHA256"])
+                url, algorithm, digest, member, binary = pins["kustomize"]
+                self.assertRegex(binary, r"^[0-9a-f]{64}$")
+                binaries.add(binary)
+                self.assertTrue(url.startswith("https://github.com/kubernetes-sigs/kustomize/releases/download/"))
+                self.assertEqual((algorithm, member), ("sha256", "kustomize"))
+                self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        self.assertEqual(len(binaries), 8)   # one distinct binary per tool and platform
+        with patch.object(wt.sys, "platform", "freebsd14"), self.assertRaisesRegex(wt.Stop, "no pinned operator"):
+            TOOL_PINS(tools)
+        with patch.object(wt.sys, "platform", "darwin"), patch.object(wt.platform, "machine", return_value="arm64"), \
+                self.assertRaisesRegex(wt.Stop, "tools.env has no pin KUBECTL_BINARY_SHA256_DARWIN_ARM64"):
+            TOOL_PINS({key: value for key, value in tools.items() if key != "KUBECTL_BINARY_SHA256_DARWIN_ARM64"})
+        with patch.object(wt.sys, "platform", "linux"), patch.object(wt.platform, "machine", return_value="x86_64"), \
+                self.assertRaisesRegex(wt.Stop, "tools.env has no pin KUSTOMIZE_SHA256_LINUX_AMD64"):
+            TOOL_PINS({key: value for key, value in tools.items() if key != "KUSTOMIZE_SHA256_LINUX_AMD64"})
+
+    # ---- .venv ----
+
+    def test_lock_pins_every_requirement_by_hash(self):
+        text = wt.REQUIREMENTS.read_text()
+        requirements = [line for line in text.splitlines() if line and not line.startswith(("#", " "))]
+        self.assertEqual(requirements, [f"PyYAML=={wt.PYYAML} \\"])
+        hashes = re.findall(r"--hash=sha256:([0-9a-f]{64})", text)
+        self.assertEqual(len(hashes), 38)
+        self.assertEqual(len(hashes), len(set(hashes)))
+        self.assertEqual(wt.SUPPORTED_PYTHON, ((3, 12), (3, 13), (3, 14)))
+        self.assertIn("CPython 3.12-3.14", text)
+        self.assertIn("Python 3.12, 3.13 or 3.14", (ROOT / "docs/day0-deployment.md").read_text())
+        self.assertIn("Python 3.12, 3.13 or 3.14", (ROOT / "README.md").read_text())
+
+    def test_init_installs_only_hashed_binary_requirements_and_marks_the_lock(self):
+        self.init()
+        [venv, pip] = self.calls
+        self.assertEqual(venv[:4], [sys.executable, "-I", "-m", "venv"])
+        self.assertEqual(pip[1:], ["-I", "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+                                   "--no-input", "--require-hashes", "--only-binary", ":all:", "--no-deps",
+                                   "-r", str(wt.REQUIREMENTS)])
+        self.assertEqual((self.home / ".venv" / wt.MARKER).read_text().strip(), wt.requirements_digest())
+
+    def test_unsupported_python_stops_before_any_write_and_keeps_a_legacy_link(self):
+        invoking = self.legacy()
+        before = self.snapshot()
+        for version in ((3, 15, 2, "final", 0), (3, 11, 9, "final", 0)):
+            with self.subTest(version=version[:2]), patch.object(wt.sys, "version_info", version), \
+                    self.assertRaisesRegex(wt.Stop, rf"Python {version[0]}\.{version[1]} is not supported: "
+                                                     r"lib/requirements.lock pins wheels for CPython 3.12, 3.13, 3.14"):
+                self.init()
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(os.readlink(self.home / ".venv"), str(invoking))
+        self.assertEqual((self.calls, self.fetched), ([], []))
+        fresh = self.path / "fresh"
+        with patch.object(wt.sys, "version_info", (3, 15, 2, "final", 0)), self.assertRaises(wt.Stop):
+            self.init(fresh)
+        self.assertFalse(fresh.exists())
+
+    def test_failed_migration_keeps_the_legacy_link_and_all_files(self):
+        invoking = self.legacy()
+        before = self.snapshot()
+        self.pip_fails = True
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.init()
+        self.assertEqual(self.snapshot(), before)
+        self.pip_fails = False
+        self.archives["kubectl"] = b"not the pinned archive"
+        with self.assertRaisesRegex(wt.Stop, "differs from its pinned"):
+            self.init()   # the environment was built, but nothing is committed without the tools
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(os.readlink(self.home / ".venv"), str(invoking))
+        self.assertTrue((invoking / "pyvenv.cfg").is_file())
+
+    def test_linked_environment_is_replaced_and_never_trusted(self):
+        invoking = self.legacy()
+        with self.assertRaisesRegex(wt.Stop, "must be an owner-only directory"):
+            wt.verify_venv(self.home)
+        self.init()
+        self.assertFalse((self.home / ".venv").is_symlink())
+        self.assertEqual(wt.verify_venv(self.home), self.home / ".venv/bin/python")
+        self.assertEqual((invoking / "pyvenv.cfg").read_text(), "home = /usr/bin\n")
+        self.assertEqual((self.home / "day0.yaml").read_text(), "lab: example\n")
+
+    def test_failed_install_leaves_no_environment(self):
+        fresh = self.path / "fresh"
+        self.pip_fails = True
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.init(fresh)
+        self.assertFalse(fresh.exists())
+
+    def test_group_access_to_the_environment_stops(self):
+        self.init()
+        (self.home / ".venv").chmod(0o750)
+        with self.assertRaisesRegex(wt.Stop, "must be an owner-only directory"):
+            wt.verify_venv(self.home)
+
+    def test_stale_marker_rebuilds_and_foreign_environment_stops(self):
+        self.init()
+        (self.home / ".venv" / wt.MARKER).write_text("0" * 64 + "\n")
+        with self.assertRaisesRegex(wt.Stop, "not prepared from lib/requirements.lock"):
+            wt.verify_venv(self.home)
+        self.init()
+        wt.verify_venv(self.home)
+        (self.home / ".venv" / wt.MARKER).unlink()
+        before = self.snapshot()
+        with self.assertRaisesRegex(wt.Stop, "was not created by make init: move it aside"):
+            self.init()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_environment_is_trusted_only_if_no_other_user_could_have_changed_what_it_runs(self):
+        self.init()
+        venv = self.home / ".venv"
+        site = next(venv.glob("lib/python3.*/site-packages"))
+        decoy = self.path / "decoy-python"
+        decoy.write_text("#!/bin/sh\n")
+        decoy.chmod(0o775)
+        cases = (
+            ("group access", lambda: venv.chmod(0o750), "must be an owner-only directory"),
+            ("writable module", lambda: (site / "yaml/__init__.py").chmod(0o664), "not writable by others"),
+            ("changed module", lambda: (site / "yaml/__init__.py").write_text("raise SystemExit\n"),
+             "differs from the installed PyYAML"),
+            ("added module", lambda: (site / "yaml/extra.py").write_text(""), "is not part of PyYAML"),
+            ("removed module", lambda: (site / "yaml/nodes.py").unlink(), "is missing"),
+            ("startup code", lambda: (site / "evil.pth").write_text("import os\n"), "must not run .pth code"),
+            ("customization", lambda: (site / "sitecustomize.py").write_text(""), "holds only pip and PyYAML"),
+            ("system packages", lambda: (venv / "pyvenv.cfg").write_text(
+                (venv / "pyvenv.cfg").read_text().replace("= false", "= true")), "must not use system site-packages"),
+            ("unsupported version", lambda: (venv / "pyvenv.cfg").write_text(
+                re.sub(r"version = [\d.]+", "version = 3.15.2", (venv / "pyvenv.cfg").read_text())),
+             "Python 3.15 is not supported"),
+            ("foreign link", lambda: (site / "yaml.link").symlink_to(site / "yaml"), "may link only its interpreter"),
+            ("untrusted interpreter", lambda: ((venv / "bin/python").unlink(), (venv / "bin/python").symlink_to(decoy)),
+             "must be a file that only root or you can change"),
+            ("linked environment", lambda: (venv.rename(self.path / "moved"), venv.symlink_to(self.path / "moved")),
+             "must be an owner-only directory"),
+        )
+        for label, change, message in cases:
+            with self.subTest(label):
+                change()
+                with self.assertRaisesRegex(wt.Stop, message):
+                    wt.verify_venv(self.home)
+                for leftover in (venv, self.path / "moved"):
+                    if leftover.is_symlink():
+                        leftover.unlink()
+                    elif leftover.exists():
+                        shutil.rmtree(leftover)
+                self.init()
+                wt.verify_venv(self.home)
+
+    def test_init_entry_refuses_a_workspace_of_another_checkout_before_writing(self):
+        (self.home / "Makefile").write_text("# foreign\n")
+        with patch.dict(os.environ, {"OKC_INIT_WORKSPACE": str(self.home)}), \
+                self.assertRaisesRegex(wt.Stop, "workspace Makefile does not link"):
+            wt.main(["init"])
+        self.assertEqual((self.calls, self.fetched), ([], []))
+        self.assertEqual([path.name for path in self.home.iterdir()], ["Makefile"])
+        (self.home / "Makefile").unlink()
+        with patch.dict(os.environ, {"OKC_INIT_WORKSPACE": str(self.home)}), \
+                patch.object(wt, "initialize", return_value=self.home / ".venv/bin/python") as initialize, \
+                redirect_stdout(StringIO()) as shown:
+            self.assertEqual(wt.main(["init"]), 0)
+        [call] = initialize.call_args_list
+        self.assertEqual(call.args, (self.home,))
+        # the entry point keeps deferring interruptions until it exits, so that nothing interrupts its report
+        self.assertFalse(call.kwargs["interruptions"].restore)
+        self.assertEqual(shown.getvalue(), "")   # the Day-0 scaffolding reports; init is the whole of make init
+
+
+    def as_python(self, venv, minor):
+        """The layout `python3.N -m venv` leaves (CPython Lib/venv/__init__.py, EnvBuilder.setup_python): python,
+        python3 and python3.N, plus 𝜋thon from CPython 3.14 under a UTF-8 filesystem encoding. Made from the test
+        interpreter's real .venv, whichever supported version that is."""
+        os.rename(venv / f"lib/python3.{sys.version_info.minor}", venv / f"lib/python3.{minor}")
+        config = venv / "pyvenv.cfg"
+        config.write_text(re.sub(r"(?m)^version = [\d.]+", f"version = 3.{minor}.10", config.read_text()))
+        for name in ("python", "python3", f"python3.{sys.version_info.minor}", "\U0001d70bthon"):
+            (venv / "bin" / name).unlink(missing_ok=True)
+        (venv / f"bin/python3.{minor}").symlink_to(os.path.realpath(sys.executable))
+        for name in ("python", "python3", *(["\U0001d70bthon"] if minor == 14 else [])):
+            (venv / "bin" / name).symlink_to(f"python3.{minor}")
+
+    def test_cpython_314_interpreter_alias_is_accepted_only_as_the_venv_interpreter(self):
+        """WP-4-R3 A: CPython 3.14 adds bin/𝜋thon. It is accepted in a 3.14 .venv when it resolves to the very
+        interpreter of bin/python, and in no other case; no other link, name or Unicode alias is."""
+        self.init()
+        venv = self.home / ".venv"
+        self.as_python(venv, 14)
+        self.assertEqual(wt.verify_venv(self.home), venv / "bin/python")   # positive: the real 3.14 layout
+        decoy = self.path / "decoy-python"
+        decoy.write_text("#!/bin/sh\n")
+        decoy.chmod(0o755)
+        trusted_elsewhere = Path(os.path.realpath(shutil.which("sh")))   # trusted, but not the .venv interpreter
+        alias = venv / "bin/\U0001d70bthon"
+
+        def relink(path, target):
+            path.unlink(missing_ok=True)
+            path.symlink_to(target)
+
+        cases = (
+            ("alias to an untrusted file", lambda: relink(alias, decoy)),
+            ("alias to another trusted program", lambda: relink(alias, trusted_elsewhere)),
+            ("python3 to another trusted program", lambda: relink(venv / "bin/python3", trusted_elsewhere)),
+            ("alias of another minor version", lambda: relink(venv / "bin/python3.13", "python3.14")),
+            ("Greek pi alias", lambda: relink(venv / "bin/πthon", "python3.14")),
+            ("another mathematical alias", lambda: relink(venv / "bin/\U0001d70b", "python3.14")),
+            ("alias outside bin", lambda: relink(venv / "\U0001d70bthon", "bin/python3.14")),
+            ("alias in a subdirectory", lambda: (venv / "bin/sub").mkdir() or relink(
+                venv / "bin/sub/\U0001d70bthon", "../python3.14")),
+            ("lib64 elsewhere", lambda: relink(venv / "lib64", self.path)),
+        )
+        saved = {name: os.readlink(venv / name) for name in ("bin/\U0001d70bthon", "bin/python3")}
+        for label, change in cases:
+            with self.subTest(label):
+                change()
+                with self.assertRaisesRegex(wt.Stop, "may link only its interpreter"):
+                    wt.verify_venv(self.home)
+                for name in ("bin/πthon", "bin/\U0001d70b", "\U0001d70bthon", "bin/python3.13", "lib64"):
+                    if (venv / name).is_symlink() and not (name == "lib64" and os.readlink(venv / name) == "lib"):
+                        (venv / name).unlink()
+                shutil.rmtree(venv / "bin/sub", ignore_errors=True)
+                for name, target in saved.items():
+                    relink(venv / name, target)
+                wt.verify_venv(self.home)
+
+    def test_interpreter_alias_of_cpython_314_is_refused_in_other_versions(self):
+        self.init()
+        venv = self.home / ".venv"
+        for minor in (12, 13):
+            with self.subTest(minor=minor):
+                self.as_python(venv, minor)
+                wt.verify_venv(self.home)
+                (venv / "bin/\U0001d70bthon").symlink_to(f"python3.{minor}")
+                with self.assertRaisesRegex(wt.Stop, "may link only its interpreter"):
+                    wt.verify_venv(self.home)
+                (venv / "bin/\U0001d70bthon").unlink()
+                (venv / f"bin/python3.{minor}").unlink()
+                os.rename(venv / f"lib/python3.{minor}", venv / f"lib/python3.{sys.version_info.minor}")
+        self.assertEqual(wt.interpreter_links((3, 13)), {"bin/python", "bin/python3", "bin/python3.13"})
+        self.assertEqual(wt.interpreter_links((3, 14)),
+                         {"bin/python", "bin/python3", "bin/python3.14", "bin/\U0001d70bthon"})
+
+    def scaffold(self, home):
+        """A Day-0 scaffolding that wrote part of the workspace before it failed. Like lib/day0.py init it only
+        adds missing entries and never changes an existing one."""
+        if not (home / "day0.yaml").exists():
+            (home / "day0.yaml").write_text("deployment: partial\n")
+        if not (home / "Makefile").is_symlink():
+            (home / "Makefile").symlink_to(ROOT / "Makefile")
+
+    def legacy_with_tools(self):
+        """A legacy workspace (.venv links the invoking environment) with earlier tools and configuration."""
+        invoking = self.legacy()
+        (invoking / "lib").mkdir()
+        (invoking / "lib/kept.py").write_text("kept = True\n")
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir(mode=0o700)
+        (bin_dir / "kubectl").write_bytes(b"earlier kubectl\n")
+        (bin_dir / "kubectl").chmod(0o700)
+        (bin_dir / "tools.json").write_text(json.dumps({"kubectl": {
+            "archive": "sha512:" + "0" * 128, "sha256": hashlib.sha256(b"earlier kubectl\n").hexdigest()}}))
+        (bin_dir / "tools.json").chmod(0o600)
+        (bin_dir / "helper").write_text("kept\n")
+        (self.home / "inventory.yaml").write_text("hosts: []\n")
+        return invoking
+
+    def test_failed_scaffolding_after_preparation_restores_a_fresh_workspace(self):
+        """WP-4-R3 B: the last phase of make init fails after .venv and tools were published: nothing is left."""
+        for label, home in (("new directory", self.path / "fresh"), ("empty directory", self.home)):
+            with self.subTest(label):
+                before = self.snapshot(home)
+                self.scaffolded.clear()
+                self.scaffold_fails = self.scaffold
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.init(home)
+                self.assertEqual(self.scaffolded, [str(home / ".venv/bin/python")])   # it ran after preparation
+                self.assertEqual(self.snapshot(home), before)
+                self.assertEqual(home.exists(), label == "empty directory")
+
+    def test_failed_scaffolding_keeps_the_legacy_link_its_target_tools_and_configuration(self):
+        invoking = self.legacy_with_tools()
+        before, target = self.snapshot(), sorted(map(str, invoking.rglob("*")))
+        self.scaffold_fails = self.scaffold
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.init()
+        self.assertEqual(len(self.scaffolded), 1)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(os.readlink(self.home / ".venv"), str(invoking))
+        self.assertEqual(sorted(map(str, invoking.rglob("*"))), target)
+        self.assertEqual((invoking / "lib/kept.py").read_text(), "kept = True\n")
+        self.assertEqual(stat.S_IMODE((self.home / "bin/kubectl").stat().st_mode), 0o700)
+        self.assertEqual(sorted(path.name for path in self.home.iterdir()),
+                         [".venv", "bin", "day0.yaml", "inventory.yaml"])   # no staging left
+
+    def test_interrupted_or_unverifiable_final_phase_restores_the_workspace(self):
+        invoking = self.legacy_with_tools()
+        before = self.snapshot()
+
+        def interrupted(home, interpreter):
+            raise KeyboardInterrupt
+
+        def tampering(home, interpreter):   # the scaffolding succeeded but changed what was verified
+            (home / ".venv/lib" / f"python3.{sys.version_info.minor}" / "site-packages/evil.pth").write_text("")
+
+        for label, finish, error in (("interrupted", interrupted, KeyboardInterrupt),
+                                     ("changed .venv", tampering, wt.Stop)):
+            with self.subTest(label), self.assertRaises(error):
+                wt.initialize(self.home, self.fetch, finish=finish)
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(os.readlink(self.home / ".venv"), str(invoking))
+
+    def test_staged_environment_is_verified_before_anything_is_published(self):
+        invoking = self.legacy_with_tools()
+        before = self.snapshot()
+        seed = workspace_seed.seed_venv
+
+        def foreign_link(venv, interpreter=sys.executable):
+            seed(venv, interpreter)
+            (venv / "bin/python2").symlink_to("python")
+
+        with patch.object(workspace_seed, "seed_venv", foreign_link), \
+                self.assertRaisesRegex(wt.Stop, "may link only its interpreter"):
+            self.init()
+        self.assertEqual((self.fetched, self.scaffolded), ([], []))   # stopped before tools and scaffolding
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(os.readlink(self.home / ".venv"), str(invoking))
+
+    def test_complete_init_runs_the_scaffolding_with_the_new_environment_and_is_repeatable(self):
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(ROOT)
+        invoking = self.legacy_with_tools()
+        (self.home / "day0.yaml").unlink()   # the scaffolding adds the missing configuration from its template
+        self.scaffold_fails = self.scaffold
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.init()   # a failed attempt first: the next one starts from the unchanged workspace
+        self.assertFalse((self.home / "day0.yaml").exists())
+        self.scaffold_fails, self.scaffold_runs = None, True
+        with patch.dict(os.environ, {"OKC_INIT_MODE": "", "OKC_INIT_MANAGEMENT": ""}), \
+                redirect_stdout(StringIO()):
+            interpreter = self.init()
+            self.assertEqual(interpreter, self.home / ".venv/bin/python")
+            self.assertEqual(os.readlink(self.home / "Makefile"), str(ROOT / "Makefile"))
+            self.assertTrue((self.home / "day0.yaml").is_file())
+            self.assertEqual((self.home / "inventory.yaml").read_text(), "hosts: []\n")   # never replaced
+            self.assertEqual((self.home / "bin/helper").read_text(), "kept\n")
+            self.assertEqual((invoking / "lib/kept.py").read_text(), "kept = True\n")   # the old target stays
+            wt.verify_tools(self.home)
+            before, calls = self.snapshot(), len(self.calls)
+            self.assertEqual(self.init(), interpreter)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(len(self.calls), calls)
+        self.assertEqual(self.scaffolded, [str(interpreter)] * 3)
+
+
+    # ---- WP-4-R4: interruption-safe publication, nested rollback, late success message ----
+
+    def state(self):
+        """Everything below the test directory: workspace, its parents, a legacy link target. Inodes show that an
+        entry was put back, not recreated."""
+        return sorted((str(path.relative_to(self.path)), stat.S_IFMT(os.lstat(path).st_mode),
+                       stat.S_IMODE(os.lstat(path).st_mode), os.lstat(path).st_ino,
+                       os.readlink(path) if path.is_symlink() else
+                       path.read_bytes() if path.is_file() else None)
+                      for path in self.path.rglob("*"))
+
+    def stale_tools(self):
+        """A workspace whose .venv is valid and current and whose kubectl no longer matches its pin."""
+        with redirect_stdout(StringIO()):
+            self.init()
+        (self.home / "bin/kubectl").chmod(0o700)
+        (self.home / "bin/kubectl").write_bytes(b"changed kubectl\n")
+        (self.home / "bin/kubectl").chmod(0o500)
+        self.scaffolded.clear()
+
+    SCENARIOS = {
+        "fresh, nested": lambda self: self.path / "absent parent/absent child/workspace",
+        "fresh, empty directory": lambda self: self.home,
+        "legacy .venv link with tools and configuration": lambda self: self.legacy_with_tools() and self.home,
+        "valid .venv, stale tool": lambda self: self.stale_tools() or self.home,
+    }
+
+    def boundaries(self, home, mode, when, at, storm=False, signum=signal.SIGINT, fail=False):
+        """Run make init with one fault at the `at`-th filesystem mutation of the transaction (rename, replace,
+        mkdir, rmdir, unlink, symlink, link, chmod), before or after it: a real signal (`mode` "signal"; `storm`
+        signals at that and every later mutation, rollback included) or an OSError ("error", forward phase only).
+        Mutations inside the .venv being built or removed are not boundaries of their own; the steps around them
+        are. Returns (outcome, mutations, stdout, stderr)."""
+        mutations, rolling = [], []
+
+        def wrap(name, real):
+            def mutate(*args, **options):
+                path = os.fspath(args[1] if name in ("symlink", "link") else args[0])   # what changes
+                counted = ("dir_fd" not in options and not re.search(r"/\.init\.[^/]+/venv/", path)
+                           and not re.search(r"/(\.venv|previous-\d+)/.", path))
+                index = len(mutations)
+                if counted:
+                    mutations.append(f"{name} {os.path.relpath(path, self.path)}")
+                fires = counted and (index == at or storm and index > at)
+
+                def fault():
+                    if mode == "signal":
+                        signal.raise_signal(signum)
+                    elif not rolling:
+                        raise OSError(errno.EIO, f"injected {when} {name}", path)
+                if fires and when == "before":
+                    fault()
+                try:
+                    return real(*args, **options)
+                finally:   # also after a mutation that raised, such as mkdir of an existing directory
+                    if fires and when == "after":
+                        fault()
+            return mutate
+
+        roll_back = wt.roll_back
+
+        def rolling_back(*args):
+            rolling.append(True)
+            return roll_back(*args)
+
+        if fail:
+            self.scaffold_fails = self.scaffold
+        self.scaffold_writes = True
+        stdout, stderr = StringIO(), StringIO()
+        with ExitStack() as stack:
+            for name in ("rename", "replace", "mkdir", "rmdir", "unlink", "symlink", "link", "chmod"):
+                stack.enter_context(patch.object(os, name, wrap(name, getattr(os, name))))
+            stack.enter_context(patch.object(wt, "roll_back", rolling_back))
+            stack.enter_context(redirect_stdout(stdout))
+            stack.enter_context(redirect_stderr(stderr))
+            try:
+                self.init(home)
+                outcome = "completed"
+            except KeyboardInterrupt:
+                outcome = "interrupted"
+            except (OSError, subprocess.CalledProcessError):
+                outcome = "failed"
+        self.scaffold_fails, self.scaffold_writes = None, False
+        return outcome, mutations, stdout.getvalue(), stderr.getvalue()
+
+    def matrix(self, scenario, mode, when, storm=False, signum=signal.SIGINT, fail=False):
+        """Every boundary of one scenario. The workspace must be exactly as before, unless the fault fell after the
+        commit point (only the removal of staging follows it); then make init completed and says so."""
+        rows = []
+        for at in range(1000):
+            with self.subTest(scenario=scenario, mode=mode, when=when, storm=storm, at=at), \
+                    tempfile.TemporaryDirectory() as temp:
+                self.path = Path(temp).resolve()
+                self.home = self.path / "workspace"
+                wt.private_dir(self.home)
+                home = self.SCENARIOS[scenario](self)
+                before = self.state()
+                outcome, mutations, stdout, stderr = self.boundaries(home, mode, when, at, storm, signum, fail)
+                if at >= len(mutations):
+                    self.assertEqual(outcome, "failed" if fail else "completed")
+                    return rows   # no boundary left
+                rows.append((at, when, mutations[at], outcome))
+                committed = re.fullmatch(r"rmdir .*/\.init\.[^/]+", mutations[at])   # staging, after the commit
+                if outcome == "completed":
+                    if mode == "signal":   # after the commit point: make init completed and says so
+                        self.assertTrue(committed, mutations[at])
+                        self.assertIn("had already completed", stderr)
+                    else:   # pathlib treats any error of mkdir as "exists" once the directory is there
+                        self.assertTrue(mutations[at].startswith("mkdir ") and (self.path / mutations[at][6:]).is_dir(),
+                                        mutations[at])
+                    self.assertEqual(stdout, "Workspace prepared (test).\n")
+                    wt.verify_tools(home)
+                    wt.verify_venv(home)
+                    continue
+                self.assertEqual(outcome, "interrupted" if mode == "signal" else "failed", mutations[at])
+                self.assertEqual(self.state(), before, mutations[at])
+                self.assertEqual(stdout, "", "no success indication for a failed make init")
+        self.fail("unbounded")
+
+    def test_every_publication_boundary_restores_the_workspace_on_a_controlled_interruption(self):
+        """WP-4-R4 1: a real SIGINT before or after each filesystem mutation, in every scenario, including the one
+        Codex observed (after the legacy link was moved into staging)."""
+        report = []
+        for scenario in self.SCENARIOS:
+            for when in ("before", "after"):
+                rows = self.matrix(scenario, "signal", when)
+                self.assertGreater(len(rows), 3)
+                report += [(scenario, *row) for row in rows]
+        observed = [row for row in report if row[0].startswith("legacy") and row[2] == "after"
+                    and row[3] == "rename workspace/.venv"]
+        self.assertEqual([row[4] for row in observed], ["interrupted"])   # Codex's boundary
+        BOUNDARY_REPORT.extend(report)
+
+    def test_repeated_interruptions_and_other_signals_never_reach_the_rollback(self):
+        """A signal at a boundary and at every later mutation, the rollback's own included; SIGTERM and SIGHUP are
+        controlled interruptions as well."""
+        for scenario in self.SCENARIOS:
+            for when in ("before", "after"):
+                self.matrix(scenario, "signal", when, storm=True)
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            for when in ("before", "after"):
+                self.matrix("legacy .venv link with tools and configuration", "signal", when, signum=signum)
+
+    def test_interruptions_during_a_rollback_do_not_stop_it(self):
+        """The final phase fails, then a signal arrives at each mutation of the forward phase or of the rollback."""
+        for scenario in self.SCENARIOS:
+            for when in ("before", "after"):
+                for storm in (False, True):
+                    for at, *_, outcome in self.matrix(scenario, "signal", when, storm=storm, fail=True):
+                        self.assertEqual(outcome, "interrupted")
+
+    def test_a_failing_mutation_at_any_boundary_restores_the_workspace(self):
+        """An OSError instead of each mutation (before) or right after it succeeded (after)."""
+        for scenario in self.SCENARIOS:
+            for when in ("before", "after"):
+                self.matrix(scenario, "error", when)
+
+    def test_rollback_that_cannot_finish_keeps_the_replaced_entries_and_says_where(self):
+        invoking = self.legacy_with_tools()
+        self.scaffold_fails = self.scaffold
+        real = os.rename
+
+        def rename(source, target, *args, **options):
+            if Path(source).name.startswith("previous-"):
+                raise OSError(errno.EIO, "injected", str(source))
+            return real(source, target, *args, **options)
+
+        with patch.object(os, "rename", rename), \
+                self.assertRaisesRegex(wt.Stop, "replaced entries are kept in") as stop:
+            self.init()
+        staging = Path(str(stop.exception).rsplit(" ", 1)[1])
+        self.assertTrue(staging.name.startswith(".init."))
+        kept = sorted(path for path in staging.iterdir() if path.name.startswith("previous-"))
+        self.assertIn(str(invoking), [os.readlink(path) for path in kept if path.is_symlink()])
+
+    def test_failed_init_removes_the_parents_it_created_and_nothing_else(self):
+        """WP-4-R4 2: directories created only by the failed transaction go, deepest first; existing ones stay."""
+        existing = self.path / "existing parent"
+        existing.mkdir()
+        (existing / "unrelated").write_text("kept\n")
+        for label, home, gone, kept in (
+                ("two new parents", self.path / "new a/new b/workspace", self.path / "new a", self.path),
+                ("existing parent", existing / "new/workspace", existing / "new", existing)):
+            with self.subTest(label):
+                before = self.state()
+                self.scaffold_fails = self.scaffold
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.init(home)
+                self.assertFalse(gone.exists())
+                self.assertTrue(kept.is_dir())
+                self.assertEqual(self.state(), before)
+        with self.subTest("content that make init did not create"):
+            home = self.path / "new c/workspace"
+
+            def foreign(workspace):
+                self.scaffold(workspace)
+                (workspace.parent / "someone else's").write_text("kept\n")
+
+            self.scaffold_fails = foreign
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.init(home)
+            self.assertFalse(home.exists())
+            self.assertEqual((self.path / "new c/someone else's").read_text(), "kept\n")
+
+    def test_an_interruption_after_the_commit_point_undoes_nothing_and_is_reported(self):
+        invoking = self.legacy_with_tools()
+        rmtree = shutil.rmtree
+
+        def discard(path, *args, **options):   # removing the replaced entries is all that follows the commit
+            if Path(path).name.startswith(".init."):
+                signal.raise_signal(signal.SIGINT)
+            return rmtree(path, *args, **options)
+
+        stdout, stderr = StringIO(), StringIO()
+        with patch.object(shutil, "rmtree", discard), redirect_stdout(stdout), redirect_stderr(stderr):
+            self.assertEqual(self.init(), self.home / ".venv/bin/python")
+        self.assertEqual(stdout.getvalue(), "Workspace prepared (test).\n")
+        self.assertIn("make init had already completed when SIGINT arrived; nothing was undone", stderr.getvalue())
+        wt.verify_tools(self.home)
+        self.assertFalse((self.home / ".venv").is_symlink())
+        self.assertTrue((invoking / "lib/kept.py").is_file())
+        self.assertEqual([path.name for path in self.home.iterdir() if path.name.startswith(".init.")], [])
+
+    def test_a_child_stopped_by_the_same_interruption_is_reported_as_an_interruption(self):
+        """Ctrl-C reaches the whole process group: the Day-0 scaffolding fails because of it, and make init says
+        that it was interrupted rather than that the scaffolding failed."""
+        invoking = self.legacy_with_tools()
+        before = self.state()
+
+        def interrupted(home, interpreter):
+            signal.raise_signal(signal.SIGINT)
+            raise subprocess.CalledProcessError(-signal.SIGINT, ["python"])
+
+        with self.assertRaisesRegex(KeyboardInterrupt, r"make init was interrupted \(SIGINT\)"):
+            wt.initialize(self.home, self.fetch, finish=interrupted)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(os.readlink(self.home / ".venv"), str(invoking))
+
+    def test_success_is_shown_only_after_the_transaction_completed(self):
+        """WP-4-R4 3: the Day-0 message appears once, after the final verification; never on failure."""
+        shown = []
+        verify = wt.verify_venv
+
+        def verified(home, venv=None):   # what was printed when the final verification ran
+            shown.append(stdout.getvalue())
+            return verify(home, venv)
+
+        stdout = StringIO()
+        with redirect_stdout(stdout), patch.object(wt, "verify_venv", verified):
+            self.init()
+        self.assertEqual(stdout.getvalue(), "Workspace prepared (test).\n")
+        self.assertEqual(set(shown), {""})
+        for label, failure in (("scaffolding fails", "scaffold"), ("final verification fails", "verify"),
+                               ("interrupted", "signal")):
+            with self.subTest(label), tempfile.TemporaryDirectory() as temp:
+                home = Path(temp) / "workspace"
+                stdout, stderr = StringIO(), StringIO()
+
+                def finish(workspace, interpreter):
+                    message = wt.scaffold(workspace, interpreter)
+                    if failure == "verify":
+                        (workspace / "bin/tools.json").write_text("{}\n")
+                    elif failure == "signal":
+                        signal.raise_signal(signal.SIGINT)
+                    elif failure == "scaffold":
+                        raise subprocess.CalledProcessError(1, ["python"])
+                    return message
+
+                initialize = wt.initialize
+                with redirect_stdout(stdout), redirect_stderr(stderr), \
+                        patch.object(wt, "workspace", return_value=home), \
+                        patch.object(wt, "initialize", lambda home, interruptions: initialize(
+                            home, self.fetch, finish=finish, interruptions=wt.Interruptions())):
+                    status = wt.run(["init"])   # the command line, as make init runs it
+                self.assertNotIn("prepared", stdout.getvalue())
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn("STOP:", stderr.getvalue())
+                self.assertEqual(status, 130 if failure == "signal" else 1)
+                self.assertFalse(home.exists())
+                if failure == "signal":
+                    self.assertIn("make init was interrupted (SIGINT); the workspace is as before", stderr.getvalue())
+
+
+
+    # ---- WP-4-R5: a rollback that cannot remove what it created says so ----
+
+    def cli(self, home, finish, faults=()):
+        """`workspace_tools.py init` as make runs it (wt.run), with the Day-0 scaffolding replaced by `finish` and an
+        EIO for rmdir of each path in `faults`. Returns (status, stdout, stderr)."""
+        initialize, rmdir = wt.initialize, os.rmdir
+
+        def failing(path, *args, **options):
+            if Path(path) in faults and options.get("dir_fd") is None:
+                raise OSError(errno.EIO, "injected I/O error", str(path))
+            return rmdir(path, *args, **options)
+
+        stdout, stderr = StringIO(), StringIO()
+        self.scaffold_writes = True
+        with redirect_stdout(stdout), redirect_stderr(stderr), patch.object(os, "rmdir", failing), \
+                patch.object(wt, "workspace", return_value=home), \
+                patch.object(wt, "initialize", lambda home, interruptions: initialize(
+                    home, self.fetch, finish=finish, interruptions=wt.Interruptions())):
+            status = wt.run(["init"])
+        self.scaffold_writes = False
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    @staticmethod
+    def interrupted(home, interpreter):   # Codex's scenario: real scaffolding, then a SIGINT
+        message = wt.scaffold(home, interpreter)
+        signal.raise_signal(signal.SIGINT)
+        return message
+
+    @staticmethod
+    def refused(home, interpreter):   # the scaffolding fails after writing part of the workspace
+        wt.scaffold(home, interpreter)
+        raise subprocess.CalledProcessError(1, [str(interpreter)])
+
+    def test_complete_directory_cleanup_is_reported_as_complete(self):
+        existing = self.path / "existing"
+        existing.mkdir()
+        (existing / "unrelated").write_text("kept\n")
+        home = existing / "new parent/workspace"
+        before = self.state()
+        status, stdout, stderr = self.cli(home, self.interrupted)
+        self.assertEqual(status, 130)
+        self.assertEqual(stdout, "")
+        self.assertIn("STOP: make init was interrupted (SIGINT); the workspace is as before", stderr)
+        self.assertEqual(self.state(), before)
+
+    def test_an_error_removing_the_created_workspace_is_reported_as_an_incomplete_rollback(self):
+        """WP-4-R5: Codex's supplemental scenario and its failing variant: EIO on rmdir of the workspace directory
+        that make init created, inside a parent that it created as well."""
+        existing = self.path / "existing"
+        existing.mkdir()
+        (existing / "unrelated").write_text("kept\n")
+        for label, finish, reason in (("interrupted", self.interrupted, "make init was interrupted (SIGINT); "),
+                                      ("scaffolding failed", self.refused, "failed (exit 1); ")):
+            with self.subTest(label):
+                parent = existing / f"new parent {label}"
+                home = parent / "workspace"
+                status, stdout, stderr = self.cli(home, finish, faults={home})
+                self.assertEqual(status, 1)
+                self.assertEqual(stdout, "", "no success indication")
+                self.assertNotIn("as before", stderr)
+                self.assertNotIn("prepared", stderr)
+                self.assertIn(reason, stderr)
+                self.assertIn(f"make init failed and could not restore {home} completely: could not remove {home},"
+                              f" which it had created: [Errno {errno.EIO}] injected I/O error", stderr)
+                self.assertIn(f"left behind: {home}, {parent}", stderr)
+                # what is left is exactly the two empty directories that make init created; nothing else moved
+                self.assertEqual(sorted(parent.rglob("*")), [home])
+                self.assertEqual(list(home.iterdir()), [])
+                self.assertEqual((existing / "unrelated").read_text(), "kept\n")
+
+    def test_an_error_removing_a_created_parent_is_reported_as_an_incomplete_rollback(self):
+        outer = self.path / "new outer"
+        inner = outer / "new inner"
+        home = inner / "workspace"
+        status, stdout, stderr = self.cli(home, self.interrupted, faults={inner})
+        self.assertEqual(status, 1)
+        self.assertEqual(stdout, "")
+        self.assertNotIn("as before", stderr)
+        self.assertIn(f"could not remove {inner}, which it had created: [Errno {errno.EIO}]", stderr)
+        self.assertIn(f"left behind: {inner}, {outer}", stderr)
+        self.assertFalse(home.exists())   # removed before the failing parent
+        self.assertEqual(sorted(outer.rglob("*")), [inner])
+        self.assertEqual(sorted(self.path.iterdir()), [outer, self.home])   # nothing else appeared
+
+    def test_unrelated_content_in_a_created_directory_is_kept_and_said(self):
+        """Expected, not a failure: someone else's file in a directory that make init created. It stays, the
+        directory and its created parent stay, and make init does not claim that the workspace is as before."""
+        parent = self.path / "new parent"
+        home = parent / "workspace"
+
+        def foreign(workspace, interpreter):
+            (parent / "someone else's").write_text("kept\n")
+            return self.interrupted(workspace, interpreter)
+
+        status, stdout, stderr = self.cli(home, foreign)
+        self.assertEqual(status, 130)
+        self.assertEqual(stdout, "")
+        self.assertIn(f"make init kept {parent}, which it had created: they now hold entries that make init did"
+                      " not create", stderr)
+        self.assertIn("STOP: make init was interrupted (SIGINT); everything else that make init created or replaced"
+                      " was undone", stderr)
+        self.assertNotIn("as before", stderr)
+        self.assertEqual((parent / "someone else's").read_text(), "kept\n")
+        self.assertFalse(home.exists())
+
+    def test_an_incomplete_journal_rollback_keeps_and_names_the_original_entries(self):
+        """Adjacent path, through the command line: the legacy link cannot be put back. It is kept, its location
+        named, the status is non-zero and nothing claims a restored workspace."""
+        invoking = self.legacy_with_tools()
+        rename = os.rename
+
+        def failing(source, target, *args, **options):
+            if Path(source).name.startswith("previous-"):
+                raise OSError(errno.EIO, "injected I/O error", str(source))
+            return rename(source, target, *args, **options)
+
+        with patch.object(os, "rename", failing):
+            status, stdout, stderr = self.cli(self.home, self.interrupted)
+        self.assertEqual(status, 1)
+        self.assertEqual(stdout, "")
+        self.assertNotIn("as before", stderr)
+        staging = Path(stderr.strip().rsplit(" ", 1)[1])
+        self.assertIn("make init was interrupted (SIGINT); make init failed and could not restore", stderr)
+        self.assertIn(f"the replaced entries are kept in {staging}", stderr)
+        self.assertIn(str(invoking), [os.readlink(path) for path in staging.iterdir() if path.is_symlink()])
+        self.assertTrue((invoking / "lib/kept.py").is_file())
+
+    def test_staging_that_cannot_be_removed_after_success_is_reported(self):
+        """Adjacent path: after the commit point, staging that cannot be removed is named, not ignored."""
+        self.legacy_with_tools()
+        rmtree = shutil.rmtree
+
+        def stuck(path, *args, **options):
+            if Path(path).name.startswith(".init."):
+                return None   # as if every removal failed (ignore_errors)
+            return rmtree(path, *args, **options)
+
+        with patch.object(shutil, "rmtree", stuck):
+            status, stdout, stderr = self.cli(self.home, wt.scaffold)
+        self.assertEqual(status, 0)
+        self.assertEqual(stdout, "Workspace prepared (test).\n")
+        [staging] = self.home.glob(".init.*")
+        self.assertIn(f"WARNING: make init completed, but could not remove {staging} (it is still there); it holds"
+                      " only entries that make init replaced", stderr)
+        self.assertNotIn("STOP", stderr)
+        wt.verify_tools(self.home)
+
+    def test_staging_whose_removal_cannot_be_confirmed_after_success_is_a_warning(self):
+        """WP-4-R6: Codex's probe. After the commit, cleanup of staging starts and every stat of it fails with EIO.
+        make init has succeeded: the workspace and the residual staging stay, a WARNING names both the path and the
+        error, the Day-0 message is shown and the status is 0."""
+        invoking = self.legacy_with_tools()
+        rmtree, lstat, stat_ = shutil.rmtree, os.lstat, os.stat
+        failing = []
+
+        def cleanup(path, *args, **options):
+            if Path(path).name.startswith(".init.") and options.get("ignore_errors"):
+                failing.append(Path(path))
+            return rmtree(path, *args, **options)
+
+        def metadata(real):
+            def call(path, *args, **options):
+                if failing and isinstance(path, (str, os.PathLike)) and Path(path) == failing[0]:
+                    raise OSError(errno.EIO, "injected metadata error", os.fspath(path))
+                return real(path, *args, **options)
+            return call
+
+        with patch.object(shutil, "rmtree", cleanup), patch.object(os, "lstat", metadata(lstat)), \
+                patch.object(os, "stat", metadata(stat_)):
+            status, stdout, stderr = self.cli(self.home, wt.scaffold)
+        [staging] = failing
+        self.assertEqual(status, 0)
+        self.assertEqual(stdout, "Workspace prepared (test).\n")
+        self.assertNotIn("STOP", stderr)
+        self.assertIn(f"WARNING: make init completed, but could not remove {staging} (its removal cannot be"
+                      f" confirmed: [Errno {errno.EIO}] injected metadata error", stderr)
+        kept = [path for path in staging.iterdir() if path.is_symlink()]
+        self.assertIn(str(invoking), [os.readlink(path) for path in kept])
+        wt.verify_tools(self.home)
+        self.assertEqual(wt.verify_venv(self.home), self.home / ".venv/bin/python")
+
+
+
+TOOL_PINS = wt.tool_pins   # the unpatched function
+BOUNDARY_REPORT = []   # WP-4-R4 evidence: the publication-boundary matrix
+
+
+class ArtifactSource(unittest.TestCase):
+    """OK-241 WP-4 (T-06): artifact selection and the development source cache."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name).resolve()
+        self.env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                    "GIT_COMMITTER_EMAIL": "t@t"}
+        self.upstream = self.path / "upstream"
+        self.git("init", "-q", "-b", "main", str(self.upstream), cwd=self.path)
+        self.commits = {}
+        for name in ("reviewed", "later"):
+            (self.upstream / "file").write_text(name)
+            self.git("add", "file")
+            self.git("commit", "-q", "-m", name)
+            self.commits[name] = self.git("rev-parse", "HEAD").strip()
+        self.git("checkout", "-q", "-b", "side", self.commits["reviewed"])
+        (self.upstream / "file").write_text("unreviewed")
+        self.git("commit", "-q", "-am", "unreviewed")
+        self.commits["unreviewed"] = self.git("rev-parse", "HEAD").strip()
+        self.home = self.path / "workspace"
+        wt.private_dir(self.home)
+        for patcher in (patch.object(d, "BYOH_SOURCE_URL", str(self.upstream)),
+                        patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": "/dev/null"})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        os.environ.pop("OK_LAB_BYOH_REPO", None)
+
+    def git(self, *args, cwd=None):
+        return ORIGINAL_SUBPROCESS(["git", *args], cwd=cwd or self.upstream, env=self.env, check=True,
+                                   capture_output=True, text=True).stdout
+
+    def flow(self, commit):
+        return SimpleNamespace(home=self.home, artifacts={"url": d.BYOH_SOURCE_URL, "commit": commit})
+
+    def tree(self, commit):
+        return self.git("rev-parse", commit + "^{tree}").strip()
+
+    def test_selection_requires_one_valid_source_for_workspace_kinds(self):
+        source = {"url": d.BYOH_SOURCE_URL, "commit": SOURCE_COMMIT}
+        self.assertIsNone(d.artifact_selection({"management": {}}))
+        self.assertEqual(d.artifact_selection({"kind": "workload", "artifacts": {"developmentSource": source}}),
+                         source)
+        for label, config, message in (
+            ("missing", {"kind": "management"}, "must select artifacts.developmentSource"),
+            ("release", {"artifacts": {"release": {"lock": "byoh-v1.0.0.lock", "sha256": "a" * 64}}},
+             "requires the BYOH release packaging"),
+            ("both", {"artifacts": {"release": {}, "developmentSource": source}}, "exactly one"),
+            ("other url", {"artifacts": {"developmentSource": {**source, "url": "https://github.com/fork/byoh"}}},
+             "requires url"),
+            ("short commit", {"artifacts": {"developmentSource": {**source, "commit": SOURCE_COMMIT[:12]}}},
+             "full reviewed main commit"),
+            ("extra field", {"artifacts": {"developmentSource": {**source, "ref": "main"}}}, "unsupported field"),
+        ):
+            with self.subTest(label), self.assertRaisesRegex((d.Stop, ValueError), message):
+                d.artifact_selection(config)
+
+    def test_cache_pins_origin_main_to_the_reviewed_commit_for_the_bundle_verifiers(self):
+        import byoh_bundle
+        with redirect_stdout(StringIO()) as shown:
+            d.Deployment.artifact_source(self.flow(self.commits["reviewed"]))
+        cache = self.home / "mgmt/sources/ok-baremetal-byoh.git"
+        self.assertEqual(os.environ["OK_LAB_BYOH_REPO"], str(cache))
+        self.assertIn(f"ARTIFACTS DEVELOPMENT {self.upstream}@{self.commits['reviewed']}", shown.getvalue())
+        self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o700)
+        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main", cwd=cache).strip(),
+                         self.commits["reviewed"])
+        meta = {"source_commit": self.commits["reviewed"], "source_tree": self.tree(self.commits["reviewed"])}
+        byoh_bundle.export_source(str(cache), meta, str(self.path / "src"))
+        self.assertEqual((self.path / "src/file").read_text(), "reviewed")
+        # A later main commit is not reviewed: the verifiers refuse locks that name it.
+        later = {"source_commit": self.commits["later"], "source_tree": self.tree(self.commits["later"])}
+        with self.assertRaisesRegex(byoh_bundle.Stop, "not on origin/main"):
+            byoh_bundle.export_source(str(cache), later, str(self.path / "later"))
+        with self.assertRaisesRegex(byoh_bundle.Stop, "another tree"):
+            byoh_bundle.export_source(str(cache), {**meta, "source_tree": later["source_tree"]},
+                                      str(self.path / "tree"))
+
+    def test_commit_off_main_or_a_conflicting_checkout_stops_before_the_verifiers_use_it(self):
+        with self.assertRaisesRegex(d.Stop, "is not on main of"):
+            d.Deployment.artifact_source(self.flow(self.commits["unreviewed"]))
+        self.assertNotIn("OK_LAB_BYOH_REPO", os.environ)
+        cache = self.home / "mgmt/sources/ok-baremetal-byoh.git"
+        self.assertEqual(ORIGINAL_SUBPROCESS(["git", "-C", str(cache), "rev-parse", "-q", "--verify",
+                                              "refs/remotes/origin/main"], capture_output=True).returncode, 1)
+        with patch.dict(os.environ, {"OK_LAB_BYOH_REPO": str(self.upstream)}), \
+                self.assertRaisesRegex(d.Stop, "OK_LAB_BYOH_REPO conflicts with artifacts"):
+            d.Deployment.artifact_source(self.flow(self.commits["reviewed"]))
+
+    def test_cache_directory_must_stay_private(self):
+        with redirect_stdout(StringIO()):
+            d.Deployment.artifact_source(self.flow(self.commits["reviewed"]))
+        os.environ.pop("OK_LAB_BYOH_REPO")
+        cache = self.home / "mgmt/sources/ok-baremetal-byoh.git"
+        cache.chmod(0o750)
+        with self.assertRaisesRegex(d.Stop, "must be an owner-only directory"):
+            d.Deployment.artifact_source(self.flow(self.commits["reviewed"]))
+        self.assertNotIn("OK_LAB_BYOH_REPO", os.environ)
+
+    def test_unmanaged_selection_is_reported_and_left_to_the_operator(self):
+        with redirect_stdout(StringIO()) as shown:
+            d.Deployment.artifact_source(SimpleNamespace(artifacts=None))
+        self.assertIn("ARTIFACTS UNMANAGED", shown.getvalue())
+        self.assertNotIn("OK_LAB_BYOH_REPO", os.environ)
+
+
 class WorkspaceKinds(unittest.TestCase):
     """OK-241 WP-1: explicit management and workload workspaces with receipt-bound pins."""
     UID = "64151acf-55a1-4564-af42-afd7659ab23f"
@@ -2818,18 +3999,23 @@ class WorkspaceKinds(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name).resolve()
-        self.env = {"HOME": str(self.path), "PATH": os.environ["PATH"]}
+        self.env = {"HOME": str(self.path), "PATH": os.environ["PATH"], "OK_LAB_KUBECTL": "kubectl"}
+        pins = patch.object(wt, "tool_pins", side_effect=workspace_seed.pins)
+        pins.start()
+        self.addCleanup(pins.stop)
         self.mgmt = self.path / "operator mgmt"
         self.workload = self.path / "cluster-a"
 
     def init(self, workspace, *args, cwd=ROOT):
         return ORIGINAL_SUBPROCESS(
-            ["make", "init", f"WORKSPACE={workspace}", f"PYTHON={sys.executable}", *args],
+            ["make", "init", f"WORKSPACE={workspace}", f"PYTHON={PY}", *args],
             cwd=cwd, env=self.env, text=True, capture_output=True)
 
     def management(self, *, ready=True, audit=True):
         self.assertEqual(self.init(self.mgmt).returncode, 0)
         config = d.doc(self.mgmt / "day0.yaml", "deployment")
+        config["artifacts"]["developmentSource"]["commit"] = SOURCE_COMMIT
+        (self.mgmt / "day0.yaml").write_text(json.dumps(config))
         (self.mgmt / "mgmt").mkdir(mode=0o700)
         policy = d.api_audit.policy_digest(config) if audit else None
         d.save_record(self.mgmt / "mgmt/management.json", {"ready": ready, "scope": {
@@ -2852,7 +4038,7 @@ class WorkspaceKinds(unittest.TestCase):
         for name in ("inventory.yaml", "cluster.yaml", "gateway-contract.json", "known_hosts", "mgmt"):
             self.assertFalse((self.mgmt / name).exists(), name)
         original = (self.mgmt / "day0.yaml").read_bytes()
-        again = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={sys.executable}"], cwd=self.mgmt,
+        again = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={PY}"], cwd=self.mgmt,
                                     env=self.env, text=True, capture_output=True)
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertEqual((self.mgmt / "day0.yaml").read_bytes(), original)
@@ -2913,15 +4099,107 @@ class WorkspaceKinds(unittest.TestCase):
             "mode": "existing", "workspace": str(self.mgmt), "kubeconfig": str(self.mgmt / "mgmt/kubeconfig"),
             "context": f"kind-{tools['KIND_CLUSTER_NAME']}", "api": "https://192.0.2.15:6443",
             "caSHA256": self.CA, "managementUID": self.UID})
+        self.assertEqual(config["artifacts"], {"developmentSource": {
+            "url": d.BYOH_SOURCE_URL, "commit": SOURCE_COMMIT}})
         for name in ("inventory.yaml", "cluster.yaml"):
             self.assertTrue((self.workload / name).is_file())
         self.assertFalse((self.workload / "known_hosts").exists())
         self.assertFalse((self.workload / "gateway-contract.json").exists())
-        again = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={sys.executable}"], cwd=self.workload,
+        again = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={PY}"], cwd=self.workload,
                                     env=self.env, text=True, capture_output=True)
         self.assertEqual(again.returncode, 0, again.stderr)
         refused = self.init(self.workload, f"MANAGEMENT={self.path}")
         self.assertNotEqual(refused.returncode, 0)
+
+    def test_base_interpreter_verifies_the_environment_before_anything_in_it_runs(self):
+        self.management()
+        venv = self.mgmt / ".venv"
+        site = next(venv.glob("lib/python3.*/site-packages"))
+        ran = self.path / "workspace-python-ran"
+        spy = f'#!/bin/sh\ntouch {shlex.quote(str(ran))}\nexec {shlex.quote(sys.executable)} "$@"\n'
+        outside = self.path / "group-writable-python"
+        outside.write_text(spy)
+        outside.chmod(0o775)
+
+        def inside_spy():   # the .venv interpreter itself becomes the spy; its other names link to it
+            aliases = [path for path in (venv / "bin").iterdir() if path.is_symlink() and path.name != "python"]
+            (venv / "bin/python").unlink()
+            (venv / "bin/python").write_text(spy)
+            (venv / "bin/python").chmod(0o755)
+            for alias in aliases:
+                alias.unlink()
+                alias.symlink_to("python")
+
+        for label, change, message in (
+            ("untrusted interpreter", lambda: ((venv / "bin/python").unlink(), (venv / "bin/python").symlink_to(outside)),
+             "must be a file that only root or you can change"),
+            ("startup code", lambda: (inside_spy(), (site / "evil.pth").write_text("import os\n")),
+             "must not run .pth code"),
+            ("changed PyYAML", lambda: (inside_spy(), (site / "yaml/__init__.py").write_text("")),
+             "differs from the installed PyYAML"),
+            ("group access", lambda: (inside_spy(), venv.chmod(0o750)), "must be an owner-only directory"),
+        ):
+            for explicit in ([], [f"PYTHON={PY}"]):
+                with self.subTest(label, explicit=bool(explicit)):
+                    change()
+                    result = ORIGINAL_SUBPROCESS(["make", "bootstrap", *explicit], cwd=self.mgmt, env=self.env,
+                                                 text=True, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
+                    self.assertFalse(ran.exists(), "a workspace interpreter ran before verification")
+                    shutil.rmtree(venv)
+                    workspace_seed.seed(self.mgmt)
+        inside_spy()   # an owner-only interpreter inside a verified .venv is the workspace's own
+        result = ORIGINAL_SUBPROCESS(["make", "lifecycle-status"], cwd=self.mgmt, env=self.env,
+                                     text=True, capture_output=True)
+        self.assertTrue(ran.exists(), result.stderr)
+
+    def test_workload_artifacts_stay_those_of_the_management_workspace(self):
+        self.management()
+        self.assertEqual(self.init(self.workload, f"MANAGEMENT={self.mgmt}").returncode, 0)
+        path = self.workload / "day0.yaml"
+        config = d.doc(path, "deployment")
+        config["artifacts"]["developmentSource"]["commit"] = "1" * 40
+        path.write_text(json.dumps(config))
+        again = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={PY}"], cwd=self.workload,
+                                    env=self.env, text=True, capture_output=True)
+        self.assertIn("artifacts in day0.yaml differ from the management workspace", again.stderr)
+        status = ORIGINAL_SUBPROCESS(["make", "lifecycle-status", f"PYTHON={PY}"], cwd=self.workload,
+                                     env=self.env, text=True, capture_output=True)
+        self.assertIn("artifacts differ from the management workspace", status.stderr)
+
+    def test_make_targets_require_the_initialized_environment_and_tools(self):
+        self.management()
+        for label, change, message in (
+            ("no environment", lambda: (self.mgmt / ".venv").rename(self.path / "moved"),
+             "this workspace runs only in the .venv that make init prepared: run make init"),
+            ("stale lock", lambda: (self.mgmt / ".venv" / wt.MARKER).write_text("0" * 64),
+             "not prepared from lib/requirements.lock"),
+            ("linked environment", lambda: ((self.mgmt / ".venv").rename(self.path / "moved"),
+                                            (self.mgmt / ".venv").symlink_to(self.path / "moved")),
+             "must be an owner-only directory"),
+            ("no tools", lambda: (self.mgmt / "bin/tools.json").unlink(), "no pinned operator tools: run make init"),
+            ("replaced kubectl", lambda: (self.mgmt / "bin/kubectl").write_text("#!/bin/sh\n"),
+             "kubectl differs from its pin: run make init"),
+            # The default route: tools.json records the seeded stand-in, but only the version-controlled binary
+            # digest of tools.env counts, so the stand-in never runs.
+            ("recorded but unpinned kubectl", lambda: None, "kubectl differs from its pin: run make init"),
+        ):
+            with self.subTest(label):
+                change()
+                default_route = label in ("no tools", "replaced kubectl", "recorded but unpinned kubectl")
+                env = {key: value for key, value in self.env.items()
+                       if not (default_route and key == "OK_LAB_KUBECTL")}
+                result = ORIGINAL_SUBPROCESS(["make", "bootstrap"], cwd=self.mgmt, env=env,
+                                             text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                for leftover in (self.mgmt / ".venv", self.mgmt / "bin", self.path / "moved"):
+                    if leftover.is_symlink() or leftover.is_file():
+                        leftover.unlink()
+                    elif leftover.exists():
+                        shutil.rmtree(leftover)
+                workspace_seed.seed(self.mgmt)
 
     def test_changed_pins_or_receipt_stop_before_any_management_access(self):
         self.management()
@@ -2950,7 +4228,7 @@ class WorkspaceKinds(unittest.TestCase):
                 d.save_record(receipt, original_receipt)
                 mutate()
                 for target in ("init", "lifecycle-status", "bootstrap"):
-                    result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                    result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"],
                                                  cwd=self.workload, env=env, text=True, capture_output=True)
                     self.assertNotEqual(result.returncode, 0, target)
                     self.assertRegex(result.stderr, "differ from the management")
@@ -3026,7 +4304,7 @@ class WorkspaceKinds(unittest.TestCase):
                 (self.workload / "day0.yaml").write_text(
                     f"kind: workload\nlab: cluster-a\nhostPool: pool-a\nmanagement:\n  {block}")
                 for target in ("init", "lifecycle-status", "bootstrap", "reserve"):
-                    result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                    result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"],
                                                  cwd=self.workload, env=env, text=True, capture_output=True)
                     self.assertNotEqual(result.returncode, 0, target)
                     self.assertIn("requires the management pins from make init MANAGEMENT", result.stderr, target)
@@ -3035,7 +4313,7 @@ class WorkspaceKinds(unittest.TestCase):
                     self.assertFalse((self.workload / name).exists(), name)
         (self.workload / "day0.yaml").write_text(
             "lab: cluster-a\nhostPool: pool-a\nmanagement:\n  " + legacy + "  " + uid + f"  workspace: {self.mgmt}\n")
-        result = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={sys.executable}"],
+        result = ORIGINAL_SUBPROCESS(["make", "init", f"PYTHON={PY}"],
                                      cwd=self.workload, env=env, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("require kind: workload", result.stderr)
@@ -3105,7 +4383,7 @@ class WorkspaceKinds(unittest.TestCase):
                 escape()
                 try:
                     for target in ("init", "lifecycle-status", "bootstrap"):
-                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"],
                                                      cwd=self.workload, env=env, text=True, capture_output=True)
                         self.assertNotEqual(result.returncode, 0, target)
                         self.assertIn(reason, result.stderr, target)
@@ -3134,7 +4412,7 @@ class WorkspaceKinds(unittest.TestCase):
                 directory.chmod(0o750)
                 try:
                     for target in ("init", "lifecycle-status", "bootstrap"):
-                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"],
                                                      cwd=self.workload, env=env, text=True, capture_output=True)
                         self.assertNotEqual(result.returncode, 0, target)
                         self.assertIn(f"{directory} must be an owner-only directory", result.stderr, target)
@@ -3196,12 +4474,12 @@ class WorkspaceKinds(unittest.TestCase):
             def _acl_get_link_np(self, path, kind):
                 self.request = (path, kind)
                 if self.link_errno is not None:
-                    d.ctypes.set_errno(self.link_errno)
+                    wt.ctypes.set_errno(self.link_errno)
                     return None
                 return 4242
 
             def _acl_get_entry(self, acl, which, entry):
-                self.position = 0 if which == d.DARWIN_ACL_FIRST_ENTRY else self.position + 1
+                self.position = 0 if which == wt.DARWIN_ACL_FIRST_ENTRY else self.position + 1
                 if self.position >= len(self.tags):
                     return -1
                 entry._obj.value = 100 + self.position
@@ -3214,24 +4492,24 @@ class WorkspaceKinds(unittest.TestCase):
             def _acl_free(self, acl):
                 self.freed.append(acl)
 
-        allow, deny = 1, d.DARWIN_ACL_EXTENDED_DENY
+        allow, deny = 1, wt.DARWIN_ACL_EXTENDED_DENY
         for label, libc, expected in (
-            ("no extended ACL", Libc([], link_errno=d.errno.ENOENT), False),
+            ("no extended ACL", Libc([], link_errno=wt.errno.ENOENT), False),
             ("deny entries only", Libc([deny, deny]), False),
             ("allow entry", Libc([deny, allow]), True),
             ("unreadable tag", Libc([deny], tag_status=-1), True),
             ("unknown tag", Libc([7]), True),
         ):
             with self.subTest(darwin=label), patch.object(d.sys, "platform", "darwin"), \
-                    patch.object(d.ctypes, "CDLL", return_value=libc) as loader:
-                self.assertIs(d.acl_grants(self.path / "x"), expected)
+                    patch.object(wt.ctypes, "CDLL", return_value=libc) as loader:
+                self.assertIs(wt.acl_grants(self.path / "x"), expected)
                 loader.assert_called_once_with("/usr/lib/libSystem.B.dylib", use_errno=True)
-                self.assertEqual(libc.request, (os.fsencode(self.path / "x"), d.DARWIN_ACL_TYPE_EXTENDED))
+                self.assertEqual(libc.request, (os.fsencode(self.path / "x"), wt.DARWIN_ACL_TYPE_EXTENDED))
                 self.assertEqual(libc.freed, [] if libc.link_errno else [4242])
         with patch.object(d.sys, "platform", "darwin"), \
-                patch.object(d.ctypes, "CDLL", return_value=Libc([], link_errno=d.errno.EACCES)), \
+                patch.object(wt.ctypes, "CDLL", return_value=Libc([], link_errno=wt.errno.EACCES)), \
                 self.assertRaisesRegex(d.Stop, "cannot read the access control list"):
-            d.acl_grants(self.path)
+            wt.acl_grants(self.path)
 
         def listing(result):
             def listxattr(path, follow_symlinks=True):
@@ -3249,19 +4527,19 @@ class WorkspaceKinds(unittest.TestCase):
                 for names, expected in (([], False), (["user.note", "security.selinux"], False),
                                         (["system.posix_acl_access"], True), (["system.posix_acl_default"], True),
                                         (["system.nfs4_acl"], True), (["system.richacl"], True),
-                                        (d.errno.ENOTSUP, False)):
+                                        (wt.errno.ENOTSUP, False)):
                     with self.subTest(linux=names, without_listxattr=without_listxattr), \
                             patch.object(d.sys, "platform", "linux"), \
                             patch.object(d.os, "listxattr", listing(names), create=True):
-                        self.assertIs(d.acl_grants(self.path), expected)
+                        self.assertIs(wt.acl_grants(self.path), expected)
                 with patch.object(d.sys, "platform", "linux"), \
-                        patch.object(d.os, "listxattr", listing(d.errno.EACCES), create=True), \
+                        patch.object(d.os, "listxattr", listing(wt.errno.EACCES), create=True), \
                         self.assertRaisesRegex(d.Stop, "cannot read the access control list"):
-                    d.acl_grants(self.path)
+                    wt.acl_grants(self.path)
                 self.assertEqual(hasattr(d.os, "listxattr"), present and not without_listxattr)
         self.assertEqual(hasattr(d.os, "listxattr"), present)
         with patch.object(d.sys, "platform", "freebsd14"), self.assertRaisesRegex(d.Stop, "only Linux and macOS"):
-            d.acl_grants(self.path)
+            wt.acl_grants(self.path)
 
     def native_acl(self, path, grant=True):
         """Grant another principal access through the platform's own ACL tool, leaving mode bits private."""
@@ -3317,7 +4595,7 @@ class WorkspaceKinds(unittest.TestCase):
                 self.native_acl(path)
                 try:
                     for target in ("lifecycle-status", "bootstrap"):
-                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"],
                                                      cwd=self.workload, env=env, text=True, capture_output=True)
                         self.assertNotEqual(result.returncode, 0, target)
                         self.assertIn(reason, result.stderr, target)
@@ -3495,10 +4773,10 @@ class WorkspaceKinds(unittest.TestCase):
                     if target == "explicit-config":
                         # The explicit DAY0_CONFIG entry point of the reviewed checkout.
                         result = ORIGINAL_SUBPROCESS(
-                            ["make", "bootstrap", f"PYTHON={sys.executable}", f"DAY0_CONFIG={config}"],
+                            ["make", "bootstrap", f"PYTHON={PY}", f"DAY0_CONFIG={config}"],
                             cwd=ROOT, env={**env, "OK_LAB_HOME": str(self.mgmt)}, text=True, capture_output=True)
                     else:
-                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={sys.executable}"],
+                        result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"],
                                                      cwd=self.mgmt, env=env, text=True, capture_output=True)
                     self.assertNotEqual(result.returncode, 0, target)
                     self.assertIn(reason, result.stderr, target)
@@ -3513,7 +4791,7 @@ class WorkspaceKinds(unittest.TestCase):
         config.unlink()
         config.write_bytes(original)
         config.chmod(0o644)                        # readable by others, changeable only by the owner
-        result = ORIGINAL_SUBPROCESS(["make", "bootstrap", f"PYTHON={sys.executable}"],
+        result = ORIGINAL_SUBPROCESS(["make", "bootstrap", f"PYTHON={PY}"],
                                      cwd=self.mgmt, env=env, text=True, capture_output=True)
         self.assertNotIn(reason, result.stderr)
 

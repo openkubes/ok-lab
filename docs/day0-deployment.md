@@ -103,12 +103,60 @@ Management mode determines these additional prerequisites:
   before bootstrap. Day-0 checks the running guard and reports missing or
   mismatched prerequisites before namespace or grant writes.
 
-On the operator machine, install Bash, Make, Git, OpenSSH, OpenSSL, kubectl
-and Python 3.12 or newer with PyYAML. Fresh artifact builds also need registry,
-source and module access, cosign for the CAPI bundle, and a usable Docker context
-for BYOH binary reproduction. Set `OK_LAB_BYOH_REPO` to a
-[public BYOH checkout](https://github.com/openkubes/ok-baremetal-byoh) that
-contains the locked source. Set `OK_LAB_DOCKER_CONTEXT` when the existing
+On the operator machine, install Bash, Make, Git, OpenSSH, OpenSSL and
+CPython 3.12, 3.13 or 3.14 (the releases with wheels in the lock; Python 3.12, 3.13 or 3.14 only,
+`make init` refuses any other version before it changes anything). `make init`
+prepares the rest of the workspace:
+
+- `.venv`, created with `pip install --require-hashes --only-binary :all:`
+  from `lib/requirements.lock` (PyYAML, every distribution hash-pinned);
+- `bin/kubectl` and `bin/kustomize` for this machine, each downloaded and
+  accepted only if its archive matches the digest in `scripts/mgmt/tools.env`
+  (kubectl: the SHA-512 published in the Kubernetes changelog; kustomize: the
+  SHA-256 from its release checksums) and the extracted binary matches its
+  version-controlled SHA-256 there (`KUBECTL_BINARY_SHA256_*`,
+  `KUSTOMIZE_BINARY_SHA256_*`, derived from those verified archives for each
+  supported platform). Before any tool runs, every Make target compares the
+  installed binaries with these `tools.env` digests; `bin/tools.json` only
+  records the installation.
+
+Every Make target first checks `.venv` with your own base interpreter
+(`python3` on PATH, or `PYTHON`), before anything inside `.venv` runs: every
+entry must be yours and not writable by others, its interpreter trusted, the
+only links its interpreter names (`python`, `python3`, `python3.N`, and `𝜋thon`,
+which CPython 3.14 adds) all resolving to that interpreter, no
+system site-packages, `.pth` or customization code, PyYAML equal to its
+installation record, and the marker equal to the current lock. A workspace
+with `kind` runs only in that `.venv`; one without `kind` and without `.venv`
+keeps using the base interpreter. Day-0 then checks the recorded tools and
+stops with `run make init` if anything is missing or changed. Python's `urllib` must trust the
+download hosts; on macOS run the Python installer's `Install Certificates`
+step once if HTTPS verification fails.
+
+Fresh artifact builds also need registry, source and module access, cosign for
+the CAPI bundle, and a usable Docker context for BYOH binary reproduction.
+A management or workload workspace selects the BYOH source in `day0.yaml`:
+
+```yaml
+artifacts:
+  developmentSource:
+    url: https://github.com/openkubes/ok-baremetal-byoh
+    commit: <full reviewed main commit>
+```
+
+Make keeps a private source cache in `mgmt/sources/`. It fetches `main`,
+requires the commit to be on it, and points the cache's `origin/main` at that
+commit. The existing bundle verifiers then accept only locked commits with
+their locked trees that are on the reviewed commit. Bootstrap, enrollment,
+Guard registration, protection, reset, reset recovery and upgrade print
+`ARTIFACTS DEVELOPMENT …` before their first write; so does
+`make lifecycle-status`. This is development evidence, not GA evidence.
+`artifacts.release` is reserved for the BYOH release packaging and stops until
+that packaging is available. A workload workspace takes `artifacts` from its
+management workspace at `make init MANAGEMENT=…` and stops if they differ
+later. Configurations without a workspace kind keep using `OK_LAB_BYOH_REPO`
+and report `ARTIFACTS UNMANAGED`; `OK_LAB_BYOH_REPO` together with `artifacts`
+stops. Set `OK_LAB_DOCKER_CONTEXT` when the existing
 default is unsuitable. Previously verified bundles can be staged in
 `$OK_LAB_HOME/mgmt/artifacts/`; a present but invalid bundle blocks rather
 than being replaced. No OpenTofu initialization is required.
@@ -122,7 +170,8 @@ verification and control sockets. Supply SSH authentication through an agent
 or default identity file and use directly reachable addresses.
 
 From the reviewed checkout, initialize a private deployment workspace with
-Python 3.12 or newer and PyYAML available on PATH or supplied through `PYTHON`:
+Python 3.12, 3.13 or 3.14 on PATH (or supplied through `PYTHON`) and network
+access to PyPI, dl.k8s.io and GitHub:
 
 ```sh
 make init WORKSPACE=/absolute/private/operator MANAGEMENT_MODE=fresh
@@ -130,11 +179,34 @@ make init WORKSPACE=/absolute/private/operator MANAGEMENT_MODE=fresh
 
 Use `MANAGEMENT_MODE=existing` for administrator-managed Kubernetes. The
 initializer copies the existing examples, links the reviewed Makefile and
-reuses the invoking virtual environment when one is active. It preserves
-existing inputs and does not generate credentials, enroll hosts or contact
-infrastructure. Replace the example values and establish SSH trust before
-bootstrap. Keep the checkout and link pinned for the lifetime of the deployment.
-Rerun `make init` after an interrupted initialization. It restores missing
+prepares `.venv` and `bin/` as described above. `make init` is one
+transaction: it downloads, verifies and builds everything in a private staging
+directory first, verifies the new `.venv` there, then publishes `.venv` and the
+tools, adds the missing example files and the Makefile link with the new
+`.venv`, and verifies the result. If any step fails or is interrupted, it puts
+back what it replaced (a `.venv` link from an earlier initialization, its
+target untouched, and earlier tools) and removes what it added, so a failed
+`make init` leaves the workspace exactly as it was and reports a `STOP` with a
+non-zero status (130 when interrupted); the workspace directory and any parent
+directories it created are removed again, an existing directory never. If the
+restore cannot finish, for example on a filesystem error, the `STOP` says so,
+names what is left and where any replaced entry is kept, and never claims that
+the workspace is as before; a directory it created that now holds someone
+else's files is kept and named. The
+Day-0 message ("workspace prepared") appears only after all of this succeeded.
+A controlled interruption (Ctrl-C/SIGINT, SIGTERM or SIGHUP) takes effect only
+at the next safe point and never during the restore. One that arrives after
+`make init` completed undoes nothing and is reported; so is a
+staging directory it cannot remove after success, with a `WARNING` that names it
+(the init still succeeded). The transaction assumes
+that nothing else changes the workspace meanwhile. It does not cover SIGKILL, a
+crash of the process or the machine, or a power loss: after one of those,
+inspect the workspace, where an unfinished `.init.*` directory holds the
+replaced entries, before running `make init` again. A `.venv` that `make init`
+did not create stops. It preserves existing inputs and does not generate credentials,
+enroll hosts or contact infrastructure. Replace the example values and
+establish SSH trust before bootstrap. Keep the checkout and link pinned for the
+lifetime of the deployment. `make init` is repeatable: a rerun restores missing
 example files, including the default gateway contract when `day0.yaml`
 references it. Supply any missing custom contract separately. An explicit
 absolute `make -f "/path with spaces/Makefile" init` also works from the

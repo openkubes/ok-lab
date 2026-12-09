@@ -22,9 +22,7 @@ init: export OKC_INIT_MODE = $(MANAGEMENT_MODE)
 init: export OKC_INIT_MANAGEMENT = $(MANAGEMENT)
 init: export OKC_INIT_PYTHON = $(PYTHON)
 init:
-	@set -eu; python="$${OKC_INIT_PYTHON:-}"; \
-	if [ -z "$$python" ] && [ -x .venv/bin/python ]; then python=./.venv/bin/python; fi; \
-	exec "$${python:-python3}" -I $(call quote_path,$(makefile_dir)/lib/day0.py) init
+	@exec "$${OKC_INIT_PYTHON:-python3}" -I $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) init
 
 retire-enrollments: export OKX_RETIRE_WITHOUT_BACKUP = $(RETIRE_WITHOUT_BACKUP)
 
@@ -63,6 +61,8 @@ upgrade-run: export OKX_APPLICATION_URL = $(APPLICATION_URL)
 upgrade-run: export OKX_APPLICATION_BODY_SHA256 = $(APPLICATION_BODY_SHA256)
 upgrade-close-recover: export OKX_CLOSE_RUN_ID = $(RUN_ID)
 
+# The base interpreter (PYTHON, else python3 on PATH) verifies the workspace .venv before anything in it runs
+# (lib/workspace_tools.py check-venv); without .venv, Day-0 runs in the base interpreter and refuses workspace kinds.
 define day0_run
 	@set -eu; workspace=$$(pwd -P); \
 	if [ -n "$${OK_LAB_HOME:-}" ] && [ "$$(cd "$$OK_LAB_HOME" && pwd -P)" != "$$workspace" ]; then \
@@ -72,12 +72,14 @@ define day0_run
 		echo 'STOP: the current deployment directory requires day0.yaml' >&2; exit 1; \
 	fi; \
 	export OK_LAB_HOME="$$workspace"; \
-	if [ -z "$${OKC_PYTHON:-}" ]; then \
-		if [ -x "$$workspace/.venv/bin/python" ]; then OKC_PYTHON="$$workspace/.venv/bin/python"; \
-		else OKC_PYTHON=python3; fi; \
+	base="$${OKC_PYTHON:-python3}"; \
+	if [ -e "$$workspace/.venv" ] || [ -L "$$workspace/.venv" ]; then \
+		OKC_PYTHON=$$("$$base" -I $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) check-venv); \
+	else \
+		OKC_PYTHON=$$base; \
 	fi; \
 	"$$OKC_PYTHON" -I -c 'import yaml' 2>/dev/null || { \
-		echo 'STOP: Python with PyYAML is required. Prepare .venv or pass PYTHON explicitly.' >&2; exit 1; }; \
+		echo 'STOP: Python with PyYAML is required: run make init' >&2; exit 1; }; \
 	export OKC_PYTHON; \
 	exec "$$OKC_PYTHON" -I $(call quote_path,$(makefile_dir)/lib/day0.py) $(1)
 endef
