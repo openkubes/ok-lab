@@ -186,9 +186,18 @@ tools, adds the missing example files and the Makefile link with the new
 `.venv`, and verifies the result. If any step fails or is interrupted, it puts
 back what it replaced (a `.venv` link from an earlier initialization, its
 target untouched, and earlier tools) and removes what it added, so a failed
-`make init` leaves the workspace exactly as it was and reports a `STOP`; a
-directory it created is removed again. A `.venv` that `make init` did not
-create stops. It preserves existing inputs and does not generate credentials,
+`make init` leaves the workspace exactly as it was and reports a `STOP` with a
+non-zero status (130 when interrupted); the workspace directory and any parent
+directories it created are removed again, an existing directory never. The
+Day-0 message ("workspace prepared") appears only after all of this succeeded.
+A controlled interruption (Ctrl-C/SIGINT, SIGTERM or SIGHUP) takes effect only
+at the next safe point and never during the restore. One that arrives after
+`make init` completed undoes nothing and is reported. The transaction assumes
+that nothing else changes the workspace meanwhile. It does not cover SIGKILL, a
+crash of the process or the machine, or a power loss: after one of those,
+inspect the workspace, where an unfinished `.init.*` directory holds the
+replaced entries, before running `make init` again. A `.venv` that `make init`
+did not create stops. It preserves existing inputs and does not generate credentials,
 enroll hosts or contact infrastructure. Replace the example values and
 establish SSH trust before bootstrap. Keep the checkout and link pinned for the
 lifetime of the deployment. `make init` is repeatable: a rerun restores missing

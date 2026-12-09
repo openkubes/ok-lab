@@ -4,7 +4,7 @@
   workspace_tools.py init     `make init` as one transaction: resolve the workspace, require a trusted private
                               directory, prepare .venv (pip --require-hashes from lib/requirements.lock) and the
                               pinned kubectl and kustomize in bin/, then run the Day-0 scaffolding with that .venv;
-                              any failure restores the workspace as it was
+                              any failure or controlled interruption restores the workspace as it was
   workspace_tools.py check-venv  read-only: the workspace .venv was prepared from the current lock (every Make target)
 
 Filesystem trust (owner, mode, ACLs, symlinks, ancestors) is shared with lib/day0.py. Downloads are accepted only
@@ -22,6 +22,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -400,20 +401,45 @@ def stage_tools(home, staging, fetch=download):
     return staged, installed
 
 
+# Controlled interruption: SIGINT (Ctrl-C), SIGTERM and SIGHUP. While make init runs, they are only recorded and take
+# effect at the next checkpoint, so an interruption can never fall between a filesystem change and its record in the
+# journal, nor into the rollback. SIGKILL, a crash or a power loss cannot be handled this way and are not covered.
+INTERRUPTS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+class Interruptions:
+    """Defers controlled interruptions while installed: `checkpoint()` raises KeyboardInterrupt if one arrived.
+    `restore=False` keeps deferring them until the process exits, so that nothing interrupts the report of a
+    make init that has already succeeded or failed."""
+
+    def __init__(self, restore=True):
+        self.received, self.restore = [], restore
+
+    def __enter__(self):
+        self.handlers = {number: signal.signal(number, self.record) for number in INTERRUPTS}
+        return self
+
+    def __exit__(self, *exception):
+        for number, handler in self.handlers.items() if self.restore else ():
+            signal.signal(number, handler)
+
+    def record(self, number, frame):
+        self.received.append(signal.Signals(number).name)
+
+    def checkpoint(self):
+        if self.received:
+            raise KeyboardInterrupt(f"make init was interrupted ({self.received[0]})")
+
+
 def scaffold(home, interpreter):
-    """The Day-0 part of make init (templates and the Makefile link), run by the new, verified .venv."""
-    subprocess.run([str(interpreter), "-I", str(ROOT / "lib/day0.py"), "init"], check=True,
-                   env={**os.environ, "OKC_INIT_WORKSPACE": str(home)})
+    """The Day-0 part of make init (templates and the Makefile link), run by the new, verified .venv. Its message is
+    returned, not shown: make init shows it only once the whole transaction succeeded."""
+    return subprocess.run([str(interpreter), "-I", str(ROOT / "lib/day0.py"), "init"], check=True,
+                          stdout=subprocess.PIPE, env={**os.environ, "OKC_INIT_WORKSPACE": str(home)}).stdout
 
 
-def publish(target, new, staging, published):
-    """Replace target by new; the previous entry is kept in staging until the whole init succeeded."""
-    previous = None
-    if target.exists() or target.is_symlink():
-        previous = staging / f"previous-{len(published)}"
-        os.rename(target, previous)
-    published.append((target, previous))
-    os.rename(new, target)
+def exists(path):
+    return path.exists() or path.is_symlink()
 
 
 def remove(path):
@@ -423,58 +449,115 @@ def remove(path):
         shutil.rmtree(path)
 
 
-def initialize(home, fetch=download, base=sys.executable, finish=scaffold):
+def absent_directories(home):
+    """The workspace directory and its missing parents, deepest first: what make init creates and removes again."""
+    missing = []
+    while not exists(home):
+        missing.append(home)
+        home = home.parent
+    return missing
+
+
+def publish(target, new, staging, journal, interruptions):
+    """Replace target by new. The journal entry is written before anything moves, and the replaced entry stays in
+    staging until the whole init succeeded; the rollback reads the filesystem to see how far a step got."""
+    previous = staging / f"previous-{len(journal)}" if exists(target) else None
+    journal.append((target, previous, new))
+    interruptions.checkpoint()
+    if previous is not None:
+        os.rename(target, previous)
+        interruptions.checkpoint()
+    os.rename(new, target)
+    interruptions.checkpoint()
+
+
+def roll_back(home, staging, journal, before, missing):
+    """Undo make init from what the filesystem shows. Idempotent for every journal entry, whether its step had not
+    started, was half done or was complete. Runs while interruptions are deferred. If it cannot finish, the replaced
+    entries stay in staging and make init says where."""
+    try:
+        for target, previous, new in reversed(journal):
+            if previous is not None and exists(previous):   # the replaced entry was moved aside: put it back
+                if exists(target):
+                    remove(target)
+                os.rename(previous, target)
+            elif previous is None and exists(target) and not exists(new):   # published where nothing was
+                remove(target)
+            # otherwise the replaced entry never moved and the new one is still in staging
+        if before is not None:
+            for name in set(os.listdir(home)) - before - ({staging.name} if staging else set()):
+                remove(home / name)
+        if staging is not None and exists(staging):
+            shutil.rmtree(staging)
+    except OSError as error:
+        kept = f"; the replaced entries are kept in {staging}" if staging is not None and exists(staging) else ""
+        raise Stop(f"make init failed and could not restore {home}: {error}{kept}") from error
+    for directory in missing:   # deepest first, the reverse of their creation; only empty ones
+        try:
+            directory.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            break   # not empty: content that make init did not create; it and its parents stay
+
+
+def initialize(home, fetch=download, base=sys.executable, finish=scaffold, interruptions=None):
     """make init as one transaction. Everything is downloaded, verified and built in a private staging directory
     first; the new .venv is verified there before it is published. After publication the Day-0 scaffolding runs
-    with it and both are verified again. If any step fails or is interrupted, every published entry is put back
-    (a legacy .venv link, earlier tools and their record included) and every entry that init created is removed,
-    so the workspace is exactly as before, and a workspace directory that init created is removed again."""
+    with it and both are verified again. If any step fails or a controlled interruption arrives, every published
+    entry is put back (a legacy .venv link, earlier tools and their record included), every entry that init created
+    is removed, and so are the workspace directory and the parents it had to create; the workspace is exactly as
+    before. Only then is the Day-0 message shown."""
     check_python()
-    created = not home.exists()
-    private_dir(home)
-    before = set(os.listdir(home))
-    try:
-        check_makefile(home)   # nothing is written into a workspace of another checkout
-        staging = Path(tempfile.mkdtemp(prefix=".init.", dir=home))
-    except BaseException:
-        if created:
-            home.rmdir()
-        raise
-    published = []
-    try:
-        built = stage_venv(home, staging, base)
-        if built is not None:
-            verify_venv(home, built)   # before publication
-        tools, installed = stage_tools(home, staging, fetch)
-        if built is not None:
-            publish(home / ".venv", built, staging, published)
-        if tools:
-            private_dir(home / "bin")
-            for name, (staged, entry) in tools.items():
-                publish(home / "bin" / name, staged, staging, published)
-                installed[name] = entry
-            record = staging / "tools.json.new"
-            record.write_text(json.dumps(installed, sort_keys=True))
-            record.chmod(0o600)
-            publish(home / "bin/tools.json", record, staging, published)
-        verify_tools(home)
-        interpreter = verify_venv(home)
-        finish(home, interpreter)
-        verify_tools(home)   # the scaffolding did not change what was verified
-        interpreter = verify_venv(home)
-    except BaseException:
-        for target, previous in reversed(published):
-            if target.exists() or target.is_symlink():
-                remove(target)
-            if previous is not None:
-                os.rename(previous, target)
-        for name in set(os.listdir(home)) - before - {staging.name}:
-            remove(home / name)
-        raise
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
-        if created and home.exists() and not any(home.iterdir()):
-            home.rmdir()
+    missing = absent_directories(home)
+    staging, journal, before = None, [], None
+    with interruptions or Interruptions() as interruptions:
+        try:
+            interruptions.checkpoint()
+            private_dir(home)
+            interruptions.checkpoint()
+            before = set(os.listdir(home))
+            check_makefile(home)   # nothing is written into a workspace of another checkout
+            staging = Path(tempfile.mkdtemp(prefix=".init.", dir=home))
+            interruptions.checkpoint()
+            built = stage_venv(home, staging, base)
+            interruptions.checkpoint()
+            if built is not None:
+                verify_venv(home, built)   # before publication
+            tools, installed = stage_tools(home, staging, fetch)
+            interruptions.checkpoint()
+            if built is not None:
+                publish(home / ".venv", built, staging, journal, interruptions)
+            if tools:
+                private_dir(home / "bin")
+                interruptions.checkpoint()
+                for name, (staged, entry) in tools.items():
+                    publish(home / "bin" / name, staged, staging, journal, interruptions)
+                    installed[name] = entry
+                record = staging / "tools.json.new"
+                record.write_text(json.dumps(installed, sort_keys=True))
+                record.chmod(0o600)
+                publish(home / "bin/tools.json", record, staging, journal, interruptions)
+            verify_tools(home)
+            interpreter = verify_venv(home)
+            interruptions.checkpoint()
+            message = finish(home, interpreter)
+            interruptions.checkpoint()
+            verify_tools(home)   # the scaffolding did not change what was verified
+            interpreter = verify_venv(home)
+            interruptions.checkpoint()   # the commit point: after it make init has succeeded
+        except BaseException as error:
+            roll_back(home, staging, journal, before, missing)
+            if interruptions.received and not isinstance(error, KeyboardInterrupt):
+                interruptions.checkpoint()   # a child stopped by the same interruption reports it as one
+            raise
+        shutil.rmtree(staging, ignore_errors=True)   # the replaced entries are no longer needed
+        late = interruptions.received
+    if message:
+        sys.stdout.write(message.decode() if isinstance(message, bytes) else message)
+        sys.stdout.flush()
+    if late:
+        print(f"make init had already completed when {late[0]} arrived; nothing was undone", file=sys.stderr)
     return interpreter
 
 
@@ -482,7 +565,7 @@ def main(argv):
     [operation] = argv
     home = workspace()
     if operation == "init":
-        initialize(home)   # prints the Day-0 scaffolding message
+        initialize(home, interruptions=Interruptions(restore=False))   # shows the Day-0 message on success
     elif operation == "check-venv":
         owner_only_dir(home)
         print(verify_venv(home))
@@ -491,11 +574,19 @@ def main(argv):
     return 0
 
 
-if __name__ == "__main__":
+def run(argv):
+    """The command line: STOP and a non-zero status for every failure; 130 for a controlled interruption."""
     try:
-        sys.exit(main(sys.argv[1:]))
+        return main(argv)
     except (Stop, OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
         if isinstance(error, subprocess.CalledProcessError):
             error = f"{Path(error.cmd[0]).name} failed (exit {error.returncode})"
         print(f"STOP: {error}", file=sys.stderr)
-        sys.exit(1)
+        return 1
+    except KeyboardInterrupt as interruption:
+        print(f"STOP: {interruption or 'make init was interrupted'}; the workspace is as before", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(run(sys.argv[1:]))

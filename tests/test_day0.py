@@ -3,6 +3,7 @@ import atexit
 import base64
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import copy
+import errno
 from io import StringIO
 import io
 import tarfile
@@ -16,6 +17,7 @@ import stat
 import subprocess
 import shutil
 import shlex
+import signal
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -2898,7 +2900,7 @@ class WorkspaceInit(unittest.TestCase):
         }
         self.fetched, self.calls, self.pip_fails = [], [], False
         # The Day-0 scaffolding that make init runs last with the new .venv: recorded, run for real, or failed.
-        self.scaffolded, self.scaffold_runs, self.scaffold_fails = [], False, None
+        self.scaffolded, self.scaffold_runs, self.scaffold_fails, self.scaffold_writes = [], False, None, False
         for patcher in (patch.object(wt, "tool_pins", side_effect=lambda tools=None: dict(self.pins)),
                         patch.object(wt.subprocess, "run", side_effect=self.fake_run)):
             patcher.start()
@@ -2917,8 +2919,10 @@ class WorkspaceInit(unittest.TestCase):
                 self.scaffold_fails(Path(options["env"]["OKC_INIT_WORKSPACE"]))
                 raise subprocess.CalledProcessError(1, args)
             if self.scaffold_runs:
-                workspace_seed.RUN(args, check=check, **options)
-            return
+                return workspace_seed.RUN(args, check=check, **options)
+            if self.scaffold_writes:   # adds the missing entries, as lib/day0.py init does
+                self.scaffold(Path(options["env"]["OKC_INIT_WORKSPACE"]))
+            return subprocess.CompletedProcess(args, 0, stdout=b"Workspace prepared (test).\n")
         self.calls.append(args)
         if args[1:4] == ["-I", "-m", "venv"]:
             workspace_seed.seed_venv(Path(args[4]))
@@ -3215,7 +3219,10 @@ class WorkspaceInit(unittest.TestCase):
                 patch.object(wt, "initialize", return_value=self.home / ".venv/bin/python") as initialize, \
                 redirect_stdout(StringIO()) as shown:
             self.assertEqual(wt.main(["init"]), 0)
-        initialize.assert_called_once_with(self.home)
+        [call] = initialize.call_args_list
+        self.assertEqual(call.args, (self.home,))
+        # the entry point keeps deferring interruptions until it exits, so that nothing interrupts its report
+        self.assertFalse(call.kwargs["interruptions"].restore)
         self.assertEqual(shown.getvalue(), "")   # the Day-0 scaffolding reports; init is the whole of make init
 
 
@@ -3297,7 +3304,8 @@ class WorkspaceInit(unittest.TestCase):
         adds missing entries and never changes an existing one."""
         if not (home / "day0.yaml").exists():
             (home / "day0.yaml").write_text("deployment: partial\n")
-        (home / "Makefile").symlink_to(ROOT / "Makefile")
+        if not (home / "Makefile").is_symlink():
+            (home / "Makefile").symlink_to(ROOT / "Makefile")
 
     def legacy_with_tools(self):
         """A legacy workspace (.venv links the invoking environment) with earlier tools and configuration."""
@@ -3403,7 +3411,292 @@ class WorkspaceInit(unittest.TestCase):
         self.assertEqual(self.scaffolded, [str(interpreter)] * 3)
 
 
+    # ---- WP-4-R4: interruption-safe publication, nested rollback, late success message ----
+
+    def state(self):
+        """Everything below the test directory: workspace, its parents, a legacy link target. Inodes show that an
+        entry was put back, not recreated."""
+        return sorted((str(path.relative_to(self.path)), stat.S_IFMT(os.lstat(path).st_mode),
+                       stat.S_IMODE(os.lstat(path).st_mode), os.lstat(path).st_ino,
+                       os.readlink(path) if path.is_symlink() else
+                       path.read_bytes() if path.is_file() else None)
+                      for path in self.path.rglob("*"))
+
+    def stale_tools(self):
+        """A workspace whose .venv is valid and current and whose kubectl no longer matches its pin."""
+        with redirect_stdout(StringIO()):
+            self.init()
+        (self.home / "bin/kubectl").chmod(0o700)
+        (self.home / "bin/kubectl").write_bytes(b"changed kubectl\n")
+        (self.home / "bin/kubectl").chmod(0o500)
+        self.scaffolded.clear()
+
+    SCENARIOS = {
+        "fresh, nested": lambda self: self.path / "absent parent/absent child/workspace",
+        "fresh, empty directory": lambda self: self.home,
+        "legacy .venv link with tools and configuration": lambda self: self.legacy_with_tools() and self.home,
+        "valid .venv, stale tool": lambda self: self.stale_tools() or self.home,
+    }
+
+    def boundaries(self, home, mode, when, at, storm=False, signum=signal.SIGINT, fail=False):
+        """Run make init with one fault at the `at`-th filesystem mutation of the transaction (rename, replace,
+        mkdir, rmdir, unlink, symlink, link, chmod), before or after it: a real signal (`mode` "signal"; `storm`
+        signals at that and every later mutation, rollback included) or an OSError ("error", forward phase only).
+        Mutations inside the .venv being built or removed are not boundaries of their own; the steps around them
+        are. Returns (outcome, mutations, stdout, stderr)."""
+        mutations, rolling = [], []
+
+        def wrap(name, real):
+            def mutate(*args, **options):
+                path = os.fspath(args[1] if name in ("symlink", "link") else args[0])   # what changes
+                counted = ("dir_fd" not in options and not re.search(r"/\.init\.[^/]+/venv/", path)
+                           and not re.search(r"/(\.venv|previous-\d+)/.", path))
+                index = len(mutations)
+                if counted:
+                    mutations.append(f"{name} {os.path.relpath(path, self.path)}")
+                fires = counted and (index == at or storm and index > at)
+
+                def fault():
+                    if mode == "signal":
+                        signal.raise_signal(signum)
+                    elif not rolling:
+                        raise OSError(errno.EIO, f"injected {when} {name}", path)
+                if fires and when == "before":
+                    fault()
+                try:
+                    return real(*args, **options)
+                finally:   # also after a mutation that raised, such as mkdir of an existing directory
+                    if fires and when == "after":
+                        fault()
+            return mutate
+
+        roll_back = wt.roll_back
+
+        def rolling_back(*args):
+            rolling.append(True)
+            return roll_back(*args)
+
+        if fail:
+            self.scaffold_fails = self.scaffold
+        self.scaffold_writes = True
+        stdout, stderr = StringIO(), StringIO()
+        with ExitStack() as stack:
+            for name in ("rename", "replace", "mkdir", "rmdir", "unlink", "symlink", "link", "chmod"):
+                stack.enter_context(patch.object(os, name, wrap(name, getattr(os, name))))
+            stack.enter_context(patch.object(wt, "roll_back", rolling_back))
+            stack.enter_context(redirect_stdout(stdout))
+            stack.enter_context(redirect_stderr(stderr))
+            try:
+                self.init(home)
+                outcome = "completed"
+            except KeyboardInterrupt:
+                outcome = "interrupted"
+            except (OSError, subprocess.CalledProcessError):
+                outcome = "failed"
+        self.scaffold_fails, self.scaffold_writes = None, False
+        return outcome, mutations, stdout.getvalue(), stderr.getvalue()
+
+    def matrix(self, scenario, mode, when, storm=False, signum=signal.SIGINT, fail=False):
+        """Every boundary of one scenario. The workspace must be exactly as before, unless the fault fell after the
+        commit point (only the removal of staging follows it); then make init completed and says so."""
+        rows = []
+        for at in range(1000):
+            with self.subTest(scenario=scenario, mode=mode, when=when, storm=storm, at=at), \
+                    tempfile.TemporaryDirectory() as temp:
+                self.path = Path(temp).resolve()
+                self.home = self.path / "workspace"
+                wt.private_dir(self.home)
+                home = self.SCENARIOS[scenario](self)
+                before = self.state()
+                outcome, mutations, stdout, stderr = self.boundaries(home, mode, when, at, storm, signum, fail)
+                if at >= len(mutations):
+                    self.assertEqual(outcome, "failed" if fail else "completed")
+                    return rows   # no boundary left
+                rows.append((at, when, mutations[at], outcome))
+                committed = re.fullmatch(r"rmdir .*/\.init\.[^/]+", mutations[at])   # staging, after the commit
+                if outcome == "completed":
+                    if mode == "signal":   # after the commit point: make init completed and says so
+                        self.assertTrue(committed, mutations[at])
+                        self.assertIn("had already completed", stderr)
+                    else:   # pathlib treats any error of mkdir as "exists" once the directory is there
+                        self.assertTrue(mutations[at].startswith("mkdir ") and (self.path / mutations[at][6:]).is_dir(),
+                                        mutations[at])
+                    self.assertEqual(stdout, "Workspace prepared (test).\n")
+                    wt.verify_tools(home)
+                    wt.verify_venv(home)
+                    continue
+                self.assertEqual(outcome, "interrupted" if mode == "signal" else "failed", mutations[at])
+                self.assertEqual(self.state(), before, mutations[at])
+                self.assertEqual(stdout, "", "no success indication for a failed make init")
+        self.fail("unbounded")
+
+    def test_every_publication_boundary_restores_the_workspace_on_a_controlled_interruption(self):
+        """WP-4-R4 1: a real SIGINT before or after each filesystem mutation, in every scenario, including the one
+        Codex observed (after the legacy link was moved into staging)."""
+        report = []
+        for scenario in self.SCENARIOS:
+            for when in ("before", "after"):
+                rows = self.matrix(scenario, "signal", when)
+                self.assertGreater(len(rows), 3)
+                report += [(scenario, *row) for row in rows]
+        observed = [row for row in report if row[0].startswith("legacy") and row[2] == "after"
+                    and row[3] == "rename workspace/.venv"]
+        self.assertEqual([row[4] for row in observed], ["interrupted"])   # Codex's boundary
+        BOUNDARY_REPORT.extend(report)
+
+    def test_repeated_interruptions_and_other_signals_never_reach_the_rollback(self):
+        """A signal at a boundary and at every later mutation, the rollback's own included; SIGTERM and SIGHUP are
+        controlled interruptions as well."""
+        for scenario in self.SCENARIOS:
+            for when in ("before", "after"):
+                self.matrix(scenario, "signal", when, storm=True)
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            for when in ("before", "after"):
+                self.matrix("legacy .venv link with tools and configuration", "signal", when, signum=signum)
+
+    def test_interruptions_during_a_rollback_do_not_stop_it(self):
+        """The final phase fails, then a signal arrives at each mutation of the forward phase or of the rollback."""
+        for scenario in self.SCENARIOS:
+            for when in ("before", "after"):
+                for storm in (False, True):
+                    for at, *_, outcome in self.matrix(scenario, "signal", when, storm=storm, fail=True):
+                        self.assertEqual(outcome, "interrupted")
+
+    def test_a_failing_mutation_at_any_boundary_restores_the_workspace(self):
+        """An OSError instead of each mutation (before) or right after it succeeded (after)."""
+        for scenario in self.SCENARIOS:
+            for when in ("before", "after"):
+                self.matrix(scenario, "error", when)
+
+    def test_rollback_that_cannot_finish_keeps_the_replaced_entries_and_says_where(self):
+        invoking = self.legacy_with_tools()
+        self.scaffold_fails = self.scaffold
+        real = os.rename
+
+        def rename(source, target, *args, **options):
+            if Path(source).name.startswith("previous-"):
+                raise OSError(errno.EIO, "injected", str(source))
+            return real(source, target, *args, **options)
+
+        with patch.object(os, "rename", rename), \
+                self.assertRaisesRegex(wt.Stop, "replaced entries are kept in") as stop:
+            self.init()
+        staging = Path(str(stop.exception).rsplit(" ", 1)[1])
+        self.assertTrue(staging.name.startswith(".init."))
+        kept = sorted(path for path in staging.iterdir() if path.name.startswith("previous-"))
+        self.assertIn(str(invoking), [os.readlink(path) for path in kept if path.is_symlink()])
+
+    def test_failed_init_removes_the_parents_it_created_and_nothing_else(self):
+        """WP-4-R4 2: directories created only by the failed transaction go, deepest first; existing ones stay."""
+        existing = self.path / "existing parent"
+        existing.mkdir()
+        (existing / "unrelated").write_text("kept\n")
+        for label, home, gone, kept in (
+                ("two new parents", self.path / "new a/new b/workspace", self.path / "new a", self.path),
+                ("existing parent", existing / "new/workspace", existing / "new", existing)):
+            with self.subTest(label):
+                before = self.state()
+                self.scaffold_fails = self.scaffold
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.init(home)
+                self.assertFalse(gone.exists())
+                self.assertTrue(kept.is_dir())
+                self.assertEqual(self.state(), before)
+        with self.subTest("content that make init did not create"):
+            home = self.path / "new c/workspace"
+
+            def foreign(workspace):
+                self.scaffold(workspace)
+                (workspace.parent / "someone else's").write_text("kept\n")
+
+            self.scaffold_fails = foreign
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.init(home)
+            self.assertFalse(home.exists())
+            self.assertEqual((self.path / "new c/someone else's").read_text(), "kept\n")
+
+    def test_an_interruption_after_the_commit_point_undoes_nothing_and_is_reported(self):
+        invoking = self.legacy_with_tools()
+        rmtree = shutil.rmtree
+
+        def discard(path, *args, **options):   # removing the replaced entries is all that follows the commit
+            if Path(path).name.startswith(".init."):
+                signal.raise_signal(signal.SIGINT)
+            return rmtree(path, *args, **options)
+
+        stdout, stderr = StringIO(), StringIO()
+        with patch.object(shutil, "rmtree", discard), redirect_stdout(stdout), redirect_stderr(stderr):
+            self.assertEqual(self.init(), self.home / ".venv/bin/python")
+        self.assertEqual(stdout.getvalue(), "Workspace prepared (test).\n")
+        self.assertIn("make init had already completed when SIGINT arrived; nothing was undone", stderr.getvalue())
+        wt.verify_tools(self.home)
+        self.assertFalse((self.home / ".venv").is_symlink())
+        self.assertTrue((invoking / "lib/kept.py").is_file())
+        self.assertEqual([path.name for path in self.home.iterdir() if path.name.startswith(".init.")], [])
+
+    def test_a_child_stopped_by_the_same_interruption_is_reported_as_an_interruption(self):
+        """Ctrl-C reaches the whole process group: the Day-0 scaffolding fails because of it, and make init says
+        that it was interrupted rather than that the scaffolding failed."""
+        invoking = self.legacy_with_tools()
+        before = self.state()
+
+        def interrupted(home, interpreter):
+            signal.raise_signal(signal.SIGINT)
+            raise subprocess.CalledProcessError(-signal.SIGINT, ["python"])
+
+        with self.assertRaisesRegex(KeyboardInterrupt, r"make init was interrupted \(SIGINT\)"):
+            wt.initialize(self.home, self.fetch, finish=interrupted)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(os.readlink(self.home / ".venv"), str(invoking))
+
+    def test_success_is_shown_only_after_the_transaction_completed(self):
+        """WP-4-R4 3: the Day-0 message appears once, after the final verification; never on failure."""
+        shown = []
+        verify = wt.verify_venv
+
+        def verified(home, venv=None):   # what was printed when the final verification ran
+            shown.append(stdout.getvalue())
+            return verify(home, venv)
+
+        stdout = StringIO()
+        with redirect_stdout(stdout), patch.object(wt, "verify_venv", verified):
+            self.init()
+        self.assertEqual(stdout.getvalue(), "Workspace prepared (test).\n")
+        self.assertEqual(set(shown), {""})
+        for label, failure in (("scaffolding fails", "scaffold"), ("final verification fails", "verify"),
+                               ("interrupted", "signal")):
+            with self.subTest(label), tempfile.TemporaryDirectory() as temp:
+                home = Path(temp) / "workspace"
+                stdout, stderr = StringIO(), StringIO()
+
+                def finish(workspace, interpreter):
+                    message = wt.scaffold(workspace, interpreter)
+                    if failure == "verify":
+                        (workspace / "bin/tools.json").write_text("{}\n")
+                    elif failure == "signal":
+                        signal.raise_signal(signal.SIGINT)
+                    elif failure == "scaffold":
+                        raise subprocess.CalledProcessError(1, ["python"])
+                    return message
+
+                initialize = wt.initialize
+                with redirect_stdout(stdout), redirect_stderr(stderr), \
+                        patch.object(wt, "workspace", return_value=home), \
+                        patch.object(wt, "initialize", lambda home, interruptions: initialize(
+                            home, self.fetch, finish=finish, interruptions=wt.Interruptions())):
+                    status = wt.run(["init"])   # the command line, as make init runs it
+                self.assertNotIn("prepared", stdout.getvalue())
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn("STOP:", stderr.getvalue())
+                self.assertEqual(status, 130 if failure == "signal" else 1)
+                self.assertFalse(home.exists())
+                if failure == "signal":
+                    self.assertIn("make init was interrupted (SIGINT); the workspace is as before", stderr.getvalue())
+
+
+
 TOOL_PINS = wt.tool_pins   # the unpatched function
+BOUNDARY_REPORT = []   # WP-4-R4 evidence: the publication-boundary matrix
 
 
 class ArtifactSource(unittest.TestCase):
