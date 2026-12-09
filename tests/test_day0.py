@@ -3695,6 +3695,154 @@ class WorkspaceInit(unittest.TestCase):
 
 
 
+    # ---- WP-4-R5: a rollback that cannot remove what it created says so ----
+
+    def cli(self, home, finish, faults=()):
+        """`workspace_tools.py init` as make runs it (wt.run), with the Day-0 scaffolding replaced by `finish` and an
+        EIO for rmdir of each path in `faults`. Returns (status, stdout, stderr)."""
+        initialize, rmdir = wt.initialize, os.rmdir
+
+        def failing(path, *args, **options):
+            if Path(path) in faults and options.get("dir_fd") is None:
+                raise OSError(errno.EIO, "injected I/O error", str(path))
+            return rmdir(path, *args, **options)
+
+        stdout, stderr = StringIO(), StringIO()
+        self.scaffold_writes = True
+        with redirect_stdout(stdout), redirect_stderr(stderr), patch.object(os, "rmdir", failing), \
+                patch.object(wt, "workspace", return_value=home), \
+                patch.object(wt, "initialize", lambda home, interruptions: initialize(
+                    home, self.fetch, finish=finish, interruptions=wt.Interruptions())):
+            status = wt.run(["init"])
+        self.scaffold_writes = False
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    @staticmethod
+    def interrupted(home, interpreter):   # Codex's scenario: real scaffolding, then a SIGINT
+        message = wt.scaffold(home, interpreter)
+        signal.raise_signal(signal.SIGINT)
+        return message
+
+    @staticmethod
+    def refused(home, interpreter):   # the scaffolding fails after writing part of the workspace
+        wt.scaffold(home, interpreter)
+        raise subprocess.CalledProcessError(1, [str(interpreter)])
+
+    def test_complete_directory_cleanup_is_reported_as_complete(self):
+        existing = self.path / "existing"
+        existing.mkdir()
+        (existing / "unrelated").write_text("kept\n")
+        home = existing / "new parent/workspace"
+        before = self.state()
+        status, stdout, stderr = self.cli(home, self.interrupted)
+        self.assertEqual(status, 130)
+        self.assertEqual(stdout, "")
+        self.assertIn("STOP: make init was interrupted (SIGINT); the workspace is as before", stderr)
+        self.assertEqual(self.state(), before)
+
+    def test_an_error_removing_the_created_workspace_is_reported_as_an_incomplete_rollback(self):
+        """WP-4-R5: Codex's supplemental scenario and its failing variant: EIO on rmdir of the workspace directory
+        that make init created, inside a parent that it created as well."""
+        existing = self.path / "existing"
+        existing.mkdir()
+        (existing / "unrelated").write_text("kept\n")
+        for label, finish, reason in (("interrupted", self.interrupted, "make init was interrupted (SIGINT); "),
+                                      ("scaffolding failed", self.refused, "failed (exit 1); ")):
+            with self.subTest(label):
+                parent = existing / f"new parent {label}"
+                home = parent / "workspace"
+                status, stdout, stderr = self.cli(home, finish, faults={home})
+                self.assertEqual(status, 1)
+                self.assertEqual(stdout, "", "no success indication")
+                self.assertNotIn("as before", stderr)
+                self.assertNotIn("prepared", stderr)
+                self.assertIn(reason, stderr)
+                self.assertIn(f"make init failed and could not restore {home} completely: could not remove {home},"
+                              f" which it had created: [Errno {errno.EIO}] injected I/O error", stderr)
+                self.assertIn(f"left behind: {home}, {parent}", stderr)
+                # what is left is exactly the two empty directories that make init created; nothing else moved
+                self.assertEqual(sorted(parent.rglob("*")), [home])
+                self.assertEqual(list(home.iterdir()), [])
+                self.assertEqual((existing / "unrelated").read_text(), "kept\n")
+
+    def test_an_error_removing_a_created_parent_is_reported_as_an_incomplete_rollback(self):
+        outer = self.path / "new outer"
+        inner = outer / "new inner"
+        home = inner / "workspace"
+        status, stdout, stderr = self.cli(home, self.interrupted, faults={inner})
+        self.assertEqual(status, 1)
+        self.assertEqual(stdout, "")
+        self.assertNotIn("as before", stderr)
+        self.assertIn(f"could not remove {inner}, which it had created: [Errno {errno.EIO}]", stderr)
+        self.assertIn(f"left behind: {inner}, {outer}", stderr)
+        self.assertFalse(home.exists())   # removed before the failing parent
+        self.assertEqual(sorted(outer.rglob("*")), [inner])
+        self.assertEqual(sorted(self.path.iterdir()), [outer, self.home])   # nothing else appeared
+
+    def test_unrelated_content_in_a_created_directory_is_kept_and_said(self):
+        """Expected, not a failure: someone else's file in a directory that make init created. It stays, the
+        directory and its created parent stay, and make init does not claim that the workspace is as before."""
+        parent = self.path / "new parent"
+        home = parent / "workspace"
+
+        def foreign(workspace, interpreter):
+            (parent / "someone else's").write_text("kept\n")
+            return self.interrupted(workspace, interpreter)
+
+        status, stdout, stderr = self.cli(home, foreign)
+        self.assertEqual(status, 130)
+        self.assertEqual(stdout, "")
+        self.assertIn(f"make init kept {parent}, which it had created: they now hold entries that make init did"
+                      " not create", stderr)
+        self.assertIn("STOP: make init was interrupted (SIGINT); everything else that make init created or replaced"
+                      " was undone", stderr)
+        self.assertNotIn("as before", stderr)
+        self.assertEqual((parent / "someone else's").read_text(), "kept\n")
+        self.assertFalse(home.exists())
+
+    def test_an_incomplete_journal_rollback_keeps_and_names_the_original_entries(self):
+        """Adjacent path, through the command line: the legacy link cannot be put back. It is kept, its location
+        named, the status is non-zero and nothing claims a restored workspace."""
+        invoking = self.legacy_with_tools()
+        rename = os.rename
+
+        def failing(source, target, *args, **options):
+            if Path(source).name.startswith("previous-"):
+                raise OSError(errno.EIO, "injected I/O error", str(source))
+            return rename(source, target, *args, **options)
+
+        with patch.object(os, "rename", failing):
+            status, stdout, stderr = self.cli(self.home, self.interrupted)
+        self.assertEqual(status, 1)
+        self.assertEqual(stdout, "")
+        self.assertNotIn("as before", stderr)
+        staging = Path(stderr.strip().rsplit(" ", 1)[1])
+        self.assertIn("make init was interrupted (SIGINT); make init failed and could not restore", stderr)
+        self.assertIn(f"the replaced entries are kept in {staging}", stderr)
+        self.assertIn(str(invoking), [os.readlink(path) for path in staging.iterdir() if path.is_symlink()])
+        self.assertTrue((invoking / "lib/kept.py").is_file())
+
+    def test_staging_that_cannot_be_removed_after_success_is_reported(self):
+        """Adjacent path: after the commit point, staging that cannot be removed is named, not ignored."""
+        self.legacy_with_tools()
+        rmtree = shutil.rmtree
+
+        def stuck(path, *args, **options):
+            if Path(path).name.startswith(".init."):
+                return None   # as if every removal failed (ignore_errors)
+            return rmtree(path, *args, **options)
+
+        with patch.object(shutil, "rmtree", stuck):
+            status, stdout, stderr = self.cli(self.home, wt.scaffold)
+        self.assertEqual(status, 0)
+        self.assertEqual(stdout, "Workspace prepared (test).\n")
+        [staging] = self.home.glob(".init.*")
+        self.assertIn(f"make init completed, but could not remove {staging}; it holds only entries that make init"
+                      " replaced", stderr)
+        wt.verify_tools(self.home)
+
+
+
 TOOL_PINS = wt.tool_pins   # the unpatched function
 BOUNDARY_REPORT = []   # WP-4-R4 evidence: the publication-boundary matrix
 

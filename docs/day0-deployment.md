@@ -188,7 +188,11 @@ back what it replaced (a `.venv` link from an earlier initialization, its
 target untouched, and earlier tools) and removes what it added, so a failed
 `make init` leaves the workspace exactly as it was and reports a `STOP` with a
 non-zero status (130 when interrupted); the workspace directory and any parent
-directories it created are removed again, an existing directory never. The
+directories it created are removed again, an existing directory never. If the
+restore cannot finish, for example on a filesystem error, the `STOP` says so,
+names what is left and where any replaced entry is kept, and never claims that
+the workspace is as before; a directory it created that now holds someone
+else's files is kept and named. The
 Day-0 message ("workspace prepared") appears only after all of this succeeded.
 A controlled interruption (Ctrl-C/SIGINT, SIGTERM or SIGHUP) takes effect only
 at the next safe point and never during the restore. One that arrives after

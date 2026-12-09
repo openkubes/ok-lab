@@ -474,7 +474,8 @@ def publish(target, new, staging, journal, interruptions):
 def roll_back(home, staging, journal, before, missing):
     """Undo make init from what the filesystem shows. Idempotent for every journal entry, whether its step had not
     started, was half done or was complete. Runs while interruptions are deferred. If it cannot finish, the replaced
-    entries stay in staging and make init says where."""
+    entries stay in staging and make init says where. Returns the directories make init created that it kept because
+    they now hold entries it did not create; any other failure to remove one is a Stop naming what is left."""
     try:
         for target, previous, new in reversed(journal):
             if previous is not None and exists(previous):   # the replaced entry was moved aside: put it back
@@ -492,13 +493,18 @@ def roll_back(home, staging, journal, before, missing):
     except OSError as error:
         kept = f"; the replaced entries are kept in {staging}" if staging is not None and exists(staging) else ""
         raise Stop(f"make init failed and could not restore {home}: {error}{kept}") from error
-    for directory in missing:   # deepest first, the reverse of their creation; only empty ones
+    for index, directory in enumerate(missing):   # deepest first, the reverse of their creation; only empty ones
         try:
             directory.rmdir()
         except FileNotFoundError:
             pass
-        except OSError:
-            break   # not empty: content that make init did not create; it and its parents stay
+        except OSError as error:
+            left = [path for path in missing[index:] if exists(path)]
+            if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                return left   # content that make init did not create: it and its parents stay
+            raise Stop(f"make init failed and could not restore {home} completely: could not remove {directory}, "
+                       f"which it had created: {error}; left behind: {', '.join(map(str, left))}") from error
+    return []
 
 
 def initialize(home, fetch=download, base=sys.executable, finish=scaffold, interruptions=None):
@@ -547,11 +553,26 @@ def initialize(home, fetch=download, base=sys.executable, finish=scaffold, inter
             interpreter = verify_venv(home)
             interruptions.checkpoint()   # the commit point: after it make init has succeeded
         except BaseException as error:
-            roll_back(home, staging, journal, before, missing)
+            try:
+                kept = roll_back(home, staging, journal, before, missing)
+            except Stop as failure:   # incomplete: say why make init had stopped, then what is left
+                reason = (f"make init was interrupted ({interruptions.received[0]})" if interruptions.received
+                          else f"{Path(error.cmd[0]).name} failed (exit {error.returncode})"
+                          if isinstance(error, subprocess.CalledProcessError) else str(error) or type(error).__name__)
+                raise Stop(f"{reason}; {failure}") from error
+            if kept:
+                print(f"make init kept {', '.join(map(str, kept))}, which it had created: they now hold entries that"
+                      " make init did not create", file=sys.stderr)
             if interruptions.received and not isinstance(error, KeyboardInterrupt):
-                interruptions.checkpoint()   # a child stopped by the same interruption reports it as one
+                interruption = KeyboardInterrupt(f"make init was interrupted ({interruptions.received[0]})")
+                interruption.kept = kept   # a child stopped by the same interruption reports it as one
+                raise interruption from error
+            error.kept = kept
             raise
         shutil.rmtree(staging, ignore_errors=True)   # the replaced entries are no longer needed
+        if exists(staging):
+            print(f"make init completed, but could not remove {staging}; it holds only entries that make init"
+                  " replaced", file=sys.stderr)
         late = interruptions.received
     if message:
         sys.stdout.write(message.decode() if isinstance(message, bytes) else message)
@@ -584,7 +605,9 @@ def run(argv):
         print(f"STOP: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt as interruption:
-        print(f"STOP: {interruption or 'make init was interrupted'}; the workspace is as before", file=sys.stderr)
+        restored = ("the workspace is as before" if not getattr(interruption, "kept", None) else
+                    "everything else that make init created or replaced was undone")
+        print(f"STOP: {interruption or 'make init was interrupted'}; {restored}", file=sys.stderr)
         return 130
 
 
