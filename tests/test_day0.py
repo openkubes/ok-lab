@@ -4399,6 +4399,105 @@ class WorkspaceKinds(unittest.TestCase):
         with patch.dict(os.environ), self.assertRaisesRegex(d.Stop, "configures reservation only"):
             d.workspace_inputs({**management, "upgrade": {}}, self.mgmt)
 
+    # ---- OK-241 WP-5-R1: the same input contract on every entry, and a contained reservation authority ----
+
+    def direct_plan(self, home, environment):
+        """Day-0 entered directly, without Make: which inventory and Cluster intent reach the offline planner."""
+        seen = {}
+
+        def recording_plan(intent, inventory, *_args, **_kwargs):
+            seen.update(inventory=inventory["marker"], intent=intent["marker"])
+            configured = d.doc(home / "day0.yaml", "deployment")
+            return {"scope": {"name": configured["lab"], "namespace": configured["lab"],
+                              "hostPool": configured["hostPool"]}}
+
+        working = Path.cwd()
+        try:
+            os.chdir(home)
+            with patch.dict(os.environ, {"OK_LAB_HOME": str(home), **environment}, clear=True), \
+                    patch.object(sys, "argv", ["day0.py", "provision-plan"]), \
+                    patch.object(d, "provision_plan", side_effect=recording_plan), \
+                    redirect_stderr(io.StringIO()) as stderr, redirect_stdout(io.StringIO()):
+                code = d.main()
+        finally:
+            os.chdir(working)
+        return code, seen, stderr.getvalue()
+
+    def test_every_entry_reads_the_inputs_only_from_the_workspace_files(self):
+        """Codex WP-5 acceptance finding 1: direct Day-0 entry and the repository-root route enforce the workspace
+        input contract themselves, not only through the settings that the linked Makefile reports. An inherited
+        configuration, inventory, Cluster intent or SSH trust file stops unless it names the workspace's own file or
+        a snapshot that Day-0 wrote into its private state directory. Legacy configurations keep them (D7)."""
+        env = self.handed_over()
+        for name in ("inventory.yaml", "cluster.yaml"):
+            (self.workload / name).write_text("marker: workspace\n")
+        outside = self.path / "outside"
+        outside.mkdir()
+        for name in ("inventory.yaml", "cluster.yaml", "day0.yaml", "known_hosts"):
+            (outside / name).write_text("marker: inherited\n")
+        (self.workload / "other.yaml").write_text("marker: inherited\n")
+        code, seen, err = self.direct_plan(self.workload, {})
+        self.assertEqual((code, seen), (0, {"inventory": "workspace", "intent": "workspace"}), err)
+        lab = d.doc(self.workload / "day0.yaml", "deployment")["lab"]
+        state = self.workload / f"workload-{lab}" / "day0" / "provision-snapshot"
+        state.mkdir(parents=True)
+        (state / "OKC_CLUSTER").write_text("marker: workspace\n")
+        for allowed in ({"OKC_INVENTORY": str(self.workload / "inventory.yaml"),
+                         "OKC_CLUSTER": str(self.workload / "cluster.yaml")},
+                        {"OKC_CLUSTER": str(state / "OKC_CLUSTER")}):
+            with self.subTest(allowed=allowed):
+                code, seen, err = self.direct_plan(self.workload, allowed)
+                self.assertEqual((code, seen), (0, {"inventory": "workspace", "intent": "workspace"}), err)
+        before = self.listing(self.mgmt, self.workload)
+        for key, value in (("OKC_INVENTORY", outside / "inventory.yaml"), ("OKC_CLUSTER", outside / "cluster.yaml"),
+                           ("OKC_DAY0_CONFIG", outside / "day0.yaml"), ("OKC_KNOWN_HOSTS", outside / "known_hosts"),
+                           ("OKC_INVENTORY", self.workload / "other.yaml"), ("OKC_CLUSTER", "cluster.yaml"),
+                           ("OKC_CLUSTER", state / ".." / ".." / ".." / "other.yaml")):
+            with self.subTest(key=key, value=value):
+                code, seen, err = self.direct_plan(self.workload, {key: str(value)})
+                self.assertEqual((code, seen), (1, {}), err)
+                self.assertIn("STOP: Day-0 a workspace reads day0.yaml, the inventory, cluster.yaml and known_hosts "
+                              "only from its own directory", err)
+                self.assertIsNone(self.VARIABLE.search(err), err)
+        code, seen, err = self.direct_plan(self.mgmt, {"OKC_INVENTORY": str(outside / "inventory.yaml")})
+        self.assertEqual((code, seen), (1, {}), err)
+        self.assertIn("only from its own directory", err)
+        # The repository-root route passes the same settings without reporting them: still refused.
+        for setting in (f"INVENTORY={outside / 'inventory.yaml'}", f"CLUSTER={outside / 'cluster.yaml'}"):
+            with self.subTest(root=setting):
+                result = ORIGINAL_SUBPROCESS(["make", "-C", str(PINNED), "provision", f"PYTHON={PY}", setting],
+                                             env={**env, "OK_LAB_HOME": str(self.workload)}, cwd=self.workload,
+                                             text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("only from its own directory", result.stderr)
+        self.assertEqual(self.listing(self.mgmt, self.workload), before)
+        self.assertFalse(self.calls.exists())
+
+    def test_the_reservation_authority_resolves_inside_the_management_workspace(self):
+        """Codex WP-5 acceptance finding 2: the authority named by the management day0.yaml must resolve inside the
+        management workspace, through any symlink, before anything reads it. The approved digest still decides."""
+        config = self.management()
+        authority = b'{"assets": {}}'
+        outside = self.path / "authority-fixture"
+        outside.mkdir(mode=0o700)
+        (outside / "authority.json").write_bytes(authority)
+        (self.mgmt / "authority-location").symlink_to(outside, target_is_directory=True)
+        (self.mgmt / "linked.json").symlink_to(outside / "authority.json")
+        (self.mgmt / "inside").mkdir(mode=0o700)
+        (self.mgmt / "inside" / "authority.json").write_bytes(authority)
+        (self.mgmt / "alias").symlink_to(self.mgmt / "inside", target_is_directory=True)
+        for name in ("authority-location/authority.json", "linked.json", "../authority-fixture/authority.json",
+                     str(outside / "authority.json"), "inside/../../authority-fixture/authority.json"):
+            config["reservation"] = {"authority": name, "sha256": d.digest(authority)}
+            with self.subTest(refused=name), self.assertRaisesRegex(d.Stop, "a file inside it"):
+                d.management_reservation(self.mgmt, config)
+        for name in ("inside/authority.json", "alias/authority.json"):
+            config["reservation"] = {"authority": name, "sha256": d.digest(authority)}
+            with self.subTest(accepted=name):
+                location = d.management_reservation(self.mgmt, config)
+                self.assertTrue(location.resolve().is_relative_to(self.mgmt.resolve()))
+                self.assertEqual(location.read_bytes(), authority)
+
     def test_workspace_settings_belong_to_workspaces_created_by_make_init(self):
         legacy = self.path / "legacy"
         legacy.mkdir(mode=0o700)
