@@ -462,17 +462,18 @@ def management_reservation(home, config=None):
 # The files a workspace reads, whichever way Day-0 is entered (OK-241 WP-5-R1).
 WORKSPACE_FILES = {"OKC_DAY0_CONFIG": ("day0.yaml",), "OKC_INVENTORY": ("inventory.yaml", "inventory.yml",
                    "inventory.json"), "OKC_CLUSTER": ("cluster.yaml",), "OKC_KNOWN_HOSTS": ("known_hosts",)}
+# Day-0's own re-entries from its engines (OK-241 WP-5-R2). They get no selection: they read the workspace files
+# again, and those must still match the hashes and digests that Day-0 authorized before it started the engine.
+INTERNAL_OPERATIONS = ("demo-authorize-host", "check-retirement-scope", "check-reset-guard-scope",
+                       "check-bootstrap-guard-scope")
 
 
 def workspace_files(home, config, inherited):
     """A management or workload workspace reads its configuration, inventory, Cluster intent and SSH trust only
     from its own files, also when Day-0 is entered directly or from the repository root. An inherited selection
-    may name only that file, or a snapshot that Day-0 itself wrote into the workspace's private state directory."""
-    state = home / ("mgmt" if config.get("kind") == "management" else f"workload-{config.get('lab')}/day0")
+    may name only that file; there is no other exception (OK-241 WP-5-R2)."""
     for key, value in inherited.items():
-        path = Path(value)
-        if value and path not in [home / name for name in WORKSPACE_FILES[key]] and not (
-                path.is_absolute() and ".." not in path.parts and path.is_relative_to(state)):
+        if value and Path(value) not in [home / name for name in WORKSPACE_FILES[key]]:
             raise Stop("a workspace reads day0.yaml, the inventory, cluster.yaml and known_hosts only from its own "
                        "directory; the environment selected another file")
 
@@ -3741,8 +3742,16 @@ def main():
         tools = workspace_tools.verify_tools(home)
         os.environ.update(OK_LAB_KUBECTL=str(tools["kubectl"]), OK_LAB_KUSTOMIZE=str(tools["kustomize"]))
         config = home / "day0.yaml"
+        operation = sys.argv[1]
+        owner_only_dir(home)                 # before any workspace content is read
+        workspace = doc(config, "deployment") if owner_controlled(config, stat.S_ISREG, mask=0o022) else {}
+        if workspace.get("kind") in ("management", "workload"):
+            refuse_make_settings()           # before a setting selects anything
+            if operation in INTERNAL_OPERATIONS:   # ignored, never trusted: the workspace files are read again
+                for key in WORKSPACE_FILES:
+                    os.environ.pop(key, None)
+            workspace_files(home, workspace, {key: os.environ.get(key, "") for key in WORKSPACE_FILES})
         explicit_inventory = os.environ.get("OKC_INVENTORY")
-        inherited = {key: os.environ.get(key, "") for key in WORKSPACE_FILES}
         for key, paths in {
             "OKC_DAY0_CONFIG": [config],
             "OKC_INVENTORY": [home / f"inventory.{ext}" for ext in ("yaml", "yml", "json")],
@@ -3755,13 +3764,7 @@ def main():
                         break
         if not os.environ.get("OKC_DAY0_CONFIG"):
             raise Stop("the deployment directory has no day0.yaml")
-        operation = sys.argv[1]
         selected_config = Path(os.environ["OKC_DAY0_CONFIG"])
-        owner_only_dir(home)                 # before any workspace content is read
-        workspace = doc(config, "deployment") if owner_controlled(config, stat.S_ISREG, mask=0o022) else {}
-        if workspace.get("kind") in ("management", "workload"):
-            refuse_make_settings()           # before a setting selects anything
-            workspace_files(home, workspace, inherited)   # on every entry, not only through make
         trusted_ancestors(selected_config)
         if not owner_controlled(selected_config, stat.S_ISREG, mask=0o022):   # the leaf, without following it
             raise Stop("day0.yaml must be a regular file, not a symlink, that only its owner can change")

@@ -4441,18 +4441,16 @@ class WorkspaceKinds(unittest.TestCase):
         lab = d.doc(self.workload / "day0.yaml", "deployment")["lab"]
         state = self.workload / f"workload-{lab}" / "day0" / "provision-snapshot"
         state.mkdir(parents=True)
-        (state / "OKC_CLUSTER").write_text("marker: workspace\n")
-        for allowed in ({"OKC_INVENTORY": str(self.workload / "inventory.yaml"),
-                         "OKC_CLUSTER": str(self.workload / "cluster.yaml")},
-                        {"OKC_CLUSTER": str(state / "OKC_CLUSTER")}):
-            with self.subTest(allowed=allowed):
-                code, seen, err = self.direct_plan(self.workload, allowed)
-                self.assertEqual((code, seen), (0, {"inventory": "workspace", "intent": "workspace"}), err)
+        (state / "OKC_CLUSTER").write_text("marker: inherited\n")
+        code, seen, err = self.direct_plan(self.workload, {"OKC_INVENTORY": str(self.workload / "inventory.yaml"),
+                                                           "OKC_CLUSTER": str(self.workload / "cluster.yaml")})
+        self.assertEqual((code, seen), (0, {"inventory": "workspace", "intent": "workspace"}), err)
         before = self.listing(self.mgmt, self.workload)
         for key, value in (("OKC_INVENTORY", outside / "inventory.yaml"), ("OKC_CLUSTER", outside / "cluster.yaml"),
                            ("OKC_DAY0_CONFIG", outside / "day0.yaml"), ("OKC_KNOWN_HOSTS", outside / "known_hosts"),
                            ("OKC_INVENTORY", self.workload / "other.yaml"), ("OKC_CLUSTER", "cluster.yaml"),
-                           ("OKC_CLUSTER", state / ".." / ".." / ".." / "other.yaml")):
+                           ("OKC_CLUSTER", state / ".." / ".." / ".." / "other.yaml"),
+                           ("OKC_CLUSTER", state / "OKC_CLUSTER")):
             with self.subTest(key=key, value=value):
                 code, seen, err = self.direct_plan(self.workload, {key: str(value)})
                 self.assertEqual((code, seen), (1, {}), err)
@@ -4497,6 +4495,70 @@ class WorkspaceKinds(unittest.TestCase):
                 location = d.management_reservation(self.mgmt, config)
                 self.assertTrue(location.resolve().is_relative_to(self.mgmt.resolve()))
                 self.assertEqual(location.read_bytes(), authority)
+
+    def test_no_caller_selects_a_snapshot_and_internal_reentries_read_the_workspace_files(self):
+        """Codex WP-5-R1 acceptance finding: membership in the Day-0 state directory proved no provenance, and
+        symlinked leaves and parents resolved outside it. There is no snapshot exception any more (OK-241 WP-5-R2):
+        a selection is the workspace's own file or it stops. Day-0's own re-entries from its engines take no
+        selection at all; they read the workspace files again, whatever the environment names."""
+        self.handed_over()
+        config = d.doc(self.workload / "day0.yaml", "deployment")
+        state = self.workload / f"workload-{config['lab']}" / "day0"
+        state.mkdir(parents=True, exist_ok=True)
+        outside = self.path / "outside"
+        outside.mkdir()
+        (outside / "marker").write_text("marker: inherited\n")
+        (state / "provision-x").mkdir()
+        (state / "provision-x" / "OKC_CLUSTER").write_text("marker: inherited\n")
+        (state / "unrelated-marker").write_text("marker: inherited\n")
+        (state / "alias-marker").symlink_to(outside / "marker")
+        (state / "alias-folder").symlink_to(outside, target_is_directory=True)
+        for label, selection in (("snapshot", state / "provision-x" / "OKC_CLUSTER"),
+                                 ("unrelated", state / "unrelated-marker"), ("leaf", state / "alias-marker"),
+                                 ("parent", state / "alias-folder" / "marker")):
+            for key in d.WORKSPACE_FILES:
+                with self.subTest(selection=label, key=key):
+                    with self.assertRaisesRegex(d.Stop, "only from its own directory"):
+                        d.workspace_files(self.workload, config, {key: str(selection)})
+            with self.subTest(direct=label):
+                code, seen, err = self.direct_plan(self.workload, {"OKC_CLUSTER": str(selection)})
+                self.assertEqual((code, seen), (1, {}), err)
+                self.assertIn("only from its own directory", err)
+        for key, names in d.WORKSPACE_FILES.items():   # the workspace's own files still pass
+            d.workspace_files(self.workload, config, {key: str(self.workload / names[0])})
+        # Day-0's internal re-entries: inherited selections are dropped, never trusted.
+        for name in ("inventory.yaml", "cluster.yaml"):
+            (self.workload / name).write_text("marker: workspace\n")
+        snapshots = {"OKC_DAY0_CONFIG": str(outside / "marker"), "OKC_INVENTORY": str(state / "alias-marker"),
+                     "OKC_CLUSTER": str(state / "provision-x" / "OKC_CLUSTER"),
+                     "OKC_KNOWN_HOSTS": str(state / "alias-folder" / "marker")}
+        for operation, args in (("demo-authorize-host", ["plan.json", "state.json", "host-a"]),
+                                ("check-retirement-scope", [config["lab"], "all"]),
+                                ("check-reset-guard-scope", [config["lab"], "uid"]),
+                                ("check-bootstrap-guard-scope", [config["lab"]])):
+            selected = {}
+
+            def recording_deployment():
+                selected.update({key: os.environ.get(key) for key in d.WORKSPACE_FILES})
+                raise d.Stop("recorded")
+
+            working = Path.cwd()
+            try:
+                os.chdir(self.workload)
+                with self.subTest(internal=operation), \
+                        patch.dict(os.environ, {"OK_LAB_HOME": str(self.workload), **snapshots}, clear=True), \
+                        patch.object(sys, "argv", ["day0.py", operation, *args]), \
+                        patch.object(d, "Deployment", side_effect=recording_deployment), \
+                        redirect_stderr(io.StringIO()) as stderr, redirect_stdout(io.StringIO()):
+                    self.assertEqual(d.main(), 1)
+                    self.assertIn("recorded", stderr.getvalue())
+                    self.assertEqual(selected, {"OKC_DAY0_CONFIG": str(self.workload / "day0.yaml"),
+                                                "OKC_INVENTORY": str(self.workload / "inventory.yaml"),
+                                                "OKC_CLUSTER": str(self.workload / "cluster.yaml"),
+                                                "OKC_KNOWN_HOSTS": None})   # Deployment: <workspace>/known_hosts
+            finally:
+                os.chdir(working)
+        self.assertFalse(self.calls.exists())
 
     def test_workspace_settings_belong_to_workspaces_created_by_make_init(self):
         legacy = self.path / "legacy"
