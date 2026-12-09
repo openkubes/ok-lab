@@ -3837,9 +3837,44 @@ class WorkspaceInit(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(stdout, "Workspace prepared (test).\n")
         [staging] = self.home.glob(".init.*")
-        self.assertIn(f"make init completed, but could not remove {staging}; it holds only entries that make init"
-                      " replaced", stderr)
+        self.assertIn(f"WARNING: make init completed, but could not remove {staging} (it is still there); it holds"
+                      " only entries that make init replaced", stderr)
+        self.assertNotIn("STOP", stderr)
         wt.verify_tools(self.home)
+
+    def test_staging_whose_removal_cannot_be_confirmed_after_success_is_a_warning(self):
+        """WP-4-R6: Codex's probe. After the commit, cleanup of staging starts and every stat of it fails with EIO.
+        make init has succeeded: the workspace and the residual staging stay, a WARNING names both the path and the
+        error, the Day-0 message is shown and the status is 0."""
+        invoking = self.legacy_with_tools()
+        rmtree, lstat, stat_ = shutil.rmtree, os.lstat, os.stat
+        failing = []
+
+        def cleanup(path, *args, **options):
+            if Path(path).name.startswith(".init.") and options.get("ignore_errors"):
+                failing.append(Path(path))
+            return rmtree(path, *args, **options)
+
+        def metadata(real):
+            def call(path, *args, **options):
+                if failing and isinstance(path, (str, os.PathLike)) and Path(path) == failing[0]:
+                    raise OSError(errno.EIO, "injected metadata error", os.fspath(path))
+                return real(path, *args, **options)
+            return call
+
+        with patch.object(shutil, "rmtree", cleanup), patch.object(os, "lstat", metadata(lstat)), \
+                patch.object(os, "stat", metadata(stat_)):
+            status, stdout, stderr = self.cli(self.home, wt.scaffold)
+        [staging] = failing
+        self.assertEqual(status, 0)
+        self.assertEqual(stdout, "Workspace prepared (test).\n")
+        self.assertNotIn("STOP", stderr)
+        self.assertIn(f"WARNING: make init completed, but could not remove {staging} (its removal cannot be"
+                      f" confirmed: [Errno {errno.EIO}] injected metadata error", stderr)
+        kept = [path for path in staging.iterdir() if path.is_symlink()]
+        self.assertIn(str(invoking), [os.readlink(path) for path in kept])
+        wt.verify_tools(self.home)
+        self.assertEqual(wt.verify_venv(self.home), self.home / ".venv/bin/python")
 
 
 

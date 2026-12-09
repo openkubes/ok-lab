@@ -196,7 +196,9 @@ else's files is kept and named. The
 Day-0 message ("workspace prepared") appears only after all of this succeeded.
 A controlled interruption (Ctrl-C/SIGINT, SIGTERM or SIGHUP) takes effect only
 at the next safe point and never during the restore. One that arrives after
-`make init` completed undoes nothing and is reported. The transaction assumes
+`make init` completed undoes nothing and is reported; so is a
+staging directory it cannot remove after success, with a `WARNING` that names it
+(the init still succeeded). The transaction assumes
 that nothing else changes the workspace meanwhile. It does not cover SIGKILL, a
 crash of the process or the machine, or a power loss: after one of those,
 inspect the workspace, where an unfinished `.init.*` directory holds the

@@ -570,9 +570,16 @@ def initialize(home, fetch=download, base=sys.executable, finish=scaffold, inter
             error.kept = kept
             raise
         shutil.rmtree(staging, ignore_errors=True)   # the replaced entries are no longer needed
-        if exists(staging):
-            print(f"make init completed, but could not remove {staging}; it holds only entries that make init"
-                  " replaced", file=sys.stderr)
+        try:   # after the commit nothing may turn success into failure: any doubt is a warning
+            os.lstat(staging)
+            residue = "it is still there"
+        except FileNotFoundError:
+            residue = None
+        except OSError as error:
+            residue = f"its removal cannot be confirmed: {error}"
+        if residue:
+            print(f"WARNING: make init completed, but could not remove {staging} ({residue}); it holds only entries"
+                  " that make init replaced", file=sys.stderr)
         late = interruptions.received
     if message:
         sys.stdout.write(message.decode() if isinstance(message, bytes) else message)
