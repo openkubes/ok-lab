@@ -3745,9 +3745,14 @@ def main():
         operation = sys.argv[1]
         owner_only_dir(home)                 # before any workspace content is read
         workspace = doc(config, "deployment") if owner_controlled(config, stat.S_ISREG, mask=0o022) else {}
+        if not (config.exists() or config.is_symlink()) and (home / "Makefile").is_symlink():
+            # A workspace that make init created keeps its own day0.yaml; nothing replaces it (OK-241 WP-5-R3).
+            raise Stop("the workspace has no day0.yaml; restore it, no other configuration replaces it")
+        sealed_trust = None
         if workspace.get("kind") in ("management", "workload"):
             refuse_make_settings()           # before a setting selects anything
             if operation in INTERNAL_OPERATIONS:   # ignored, never trusted: the workspace files are read again
+                sealed_trust = os.environ.get("OKC_KNOWN_HOSTS")
                 for key in WORKSPACE_FILES:
                     os.environ.pop(key, None)
             workspace_files(home, workspace, {key: os.environ.get(key, "") for key in WORKSPACE_FILES})
@@ -3769,6 +3774,8 @@ def main():
         if not owner_controlled(selected_config, stat.S_ISREG, mask=0o022):   # the leaf, without following it
             raise Stop("day0.yaml must be a regular file, not a symlink, that only its owner can change")
         configured = doc(selected_config, "deployment")
+        if configured.get("kind") in ("management", "workload") and selected_config != config:
+            raise Stop("a management or workload configuration is read only from its own workspace")
         standalone = management_only(configured)
         if configured.get("kind") in ("management", "workload"):
             workspace_inputs(configured, home, sys.argv[3] if operation == "upgrade" and len(sys.argv) > 3 else None)
@@ -3802,7 +3809,10 @@ def main():
             return 0
         guard_check = operation in ("check-reset-guard-scope", "check-bootstrap-guard-scope")
         requested_target = os.environ.get("OKC_DAY0_MANAGEMENT_HOST"), os.environ.get("OKC_DAY0_MANAGEMENT_API")
-        deployment = Deployment()
+        deployment = Deployment()   # reads <workspace>/known_hosts: Day-0 never reads the engine's copy
+        if sealed_trust:
+            # Only the sealed engine contract compares its bound trust pin with this value (OK-241 WP-5-R3).
+            os.environ["OKC_KNOWN_HOSTS"] = sealed_trust
         if guard_check and requested_target != (deployment.direct_management or (None, None)):
             raise Stop("Guard installation target differs from the verified management configuration")
         if operation == "demo-authorize-host":

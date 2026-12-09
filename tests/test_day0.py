@@ -4560,6 +4560,122 @@ class WorkspaceKinds(unittest.TestCase):
                 os.chdir(working)
         self.assertFalse(self.calls.exists())
 
+    def sealed_placement(self):
+        """The exact engine handover of a native provisioning placement: Day-0 seals its scope contract next to its
+        known_hosts copy and starts the engine, which re-enters Day-0 with demo-authorize-host (OK-241 WP-5-R3)."""
+        env = self.handed_over()
+        home = self.workload
+        (home / "known_hosts").write_text("fixture host trust\n")
+        selected = {"OK_LAB_HOME": str(home), "OKC_DAY0_CONFIG": str(home / "day0.yaml"),
+                    "OKC_INVENTORY": str(home / "inventory.yaml"), "OKC_CLUSTER": str(home / "cluster.yaml"), **env}
+        with patch.dict(os.environ, selected, clear=True), patch.object(sys, "prefix", str(home / ".venv")):
+            outer = d.Deployment()
+        authority = {"uid": "fixture-slot", "data": {"phase": "active"}}
+        outer.demo = authority
+        d.save_record(outer.directory / "demo-provision.json", {"phase": "active", **authority})
+        state = outer.work / "host-reuse"
+        state.mkdir(mode=0o700)
+        checkpoint, plan = state / "topology-state.json", state / "plan.json"
+        d.save_record(checkpoint, {"phase": "applied"})
+        d.save_record(plan, {})
+        sealed = outer.directory / "provision-fixture"
+        sealed.mkdir(mode=0o700)
+        copies = {}
+        for key, name in (("OKC_INVENTORY", "inventory.yaml"), ("OKC_CLUSTER", "cluster.yaml"),
+                          ("OKC_KNOWN_HOSTS", "known_hosts")):
+            shutil.copyfile(home / name, sealed / key)
+            (sealed / key).chmod(0o600)
+            copies[key] = str(sealed / key)
+        scope = {"managementUID": outer.management_uid, "namespaceUID": "fixture-ns", "api": outer.api,
+                 "caSHA256": outer.ca}
+        with patch.dict(os.environ, selected, clear=True), patch.object(outer, "check_demo_slot"), \
+                patch.object(d, "run") as engine:
+            outer.host_reuse("provision", scope, copies, {"fixture-host": "fixture-uid"})
+        handover = engine.call_args.kwargs["env"]
+        command = [str(home / ".venv/bin/python"), "-I", str(PINNED / "lib/day0.py"), "demo-authorize-host",
+                   str(plan), str(checkpoint), "fixture-host"]
+        return home, sealed, handover, command
+
+    def test_the_sealed_placement_handover_re_enters_day0_and_drift_fails_closed(self):
+        """Codex WP-5-R2 acceptance finding 1: the native placement re-entry must pass its sealed engine contract,
+        which binds the engine's known_hosts copy, and then compare the workspace files with the authorized hashes.
+        Day-0 itself reads only the workspace files. Valid handover reaches the shared-slot read (the recording
+        kubectl, which fails here); a changed workspace file, a different trust pin or a changed contract stops
+        before it."""
+        home, sealed, handover, command = self.sealed_placement()
+
+        def reenter(environment, label):
+            if self.calls.exists():
+                self.calls.unlink()
+            result = ORIGINAL_SUBPROCESS(command, env=environment, cwd=home, capture_output=True, text=True,
+                                         timeout=60)
+            return result.returncode, result.stderr, self.calls.exists()
+
+        code, err, reached = reenter(handover, "valid")
+        self.assertEqual((code, reached), (1, True), err)          # the validated handover reached management
+        self.assertIn("kubectl failed", err)
+        # Inherited selections are never inputs: other files named by the caller change nothing.
+        (self.path / "evil.yaml").write_text("marker: evil\n")
+        code, err, reached = reenter({**handover, "OKC_INVENTORY": str(self.path / "evil.yaml"),
+                                      "OKC_CLUSTER": str(self.path / "evil.yaml")}, "ignored")
+        self.assertEqual((code, reached), (1, True), err)
+        for label, change, reason in (
+                ("trust pin", {"OKC_KNOWN_HOSTS": str(home / "known_hosts")}, "pins differ from the contract"),
+                ("no trust pin", {"OKC_KNOWN_HOSTS": ""}, "STOP"),
+                ("contract digest", {"OKC_DAY0_SCOPE_SHA256": "0" * 64}, "contract digest differs")):
+            with self.subTest(refused=label):
+                code, err, reached = reenter({**handover, **change}, label)
+                self.assertEqual((code, reached), (1, False), err)
+                self.assertIn(reason, err)
+        for name in ("inventory.yaml", "cluster.yaml", "known_hosts"):
+            with self.subTest(changed=name):
+                original = (home / name).read_bytes()
+                (home / name).write_bytes(original + b"\n# changed after sealing\n")
+                try:
+                    code, err, reached = reenter(handover, name)
+                finally:
+                    (home / name).write_bytes(original)
+                self.assertEqual((code, reached), (1, False), err)
+                self.assertIn("host placement handoff has no original active provisioning authority", err)
+
+    def test_a_workspace_without_its_day0_yaml_never_takes_another_configuration(self):
+        """Codex WP-5-R2 acceptance finding 2: a workspace that make init created keeps its own day0.yaml; when it
+        is missing, nothing replaces it, on any entry. A management or workload configuration is read only from its
+        own workspace. Legacy kind-less configurations keep their explicit selection (D7)."""
+        env = self.handed_over()
+        home = self.workload
+        outside = self.path / "alternate.yaml"
+        shutil.copyfile(home / "day0.yaml", outside)
+        outside.chmod(0o600)
+        (home / "day0.yaml").unlink()
+        before = self.listing(self.mgmt, self.workload)
+        with patch.object(d, "provision_plan") as planner:
+            for label, environment in (("direct", {"OKC_DAY0_CONFIG": str(outside)}), ("default", {})):
+                with self.subTest(direct=label):
+                    code, seen, err = self.direct_plan(home, environment)
+                    self.assertEqual(code, 1, err)
+                    self.assertIn("the workspace has no day0.yaml; restore it", err)
+            planner.assert_not_called()
+        for args in (["make", "provision-plan", f"PYTHON={PY}"],
+                     ["make", "-C", str(PINNED), "provision", f"PYTHON={PY}", f"DAY0_CONFIG={outside}"]):
+            with self.subTest(make=args[1]):
+                result = ORIGINAL_SUBPROCESS(args, env={**env, "OK_LAB_HOME": str(home)}, cwd=home, text=True,
+                                             capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("day0.yaml", result.stderr)
+                self.assertIsNone(self.VARIABLE.search(result.stderr), result.stderr)
+        self.assertEqual(self.listing(self.mgmt, self.workload), before)
+        self.assertFalse(self.calls.exists())
+        # A typed configuration outside its workspace, in a directory make init did not create: refused too.
+        bare = self.path / "bare"
+        bare.mkdir(mode=0o700)
+        workspace_seed.install_tools(bare)
+        with patch.object(d, "provision_plan") as planner:
+            code, seen, err = self.direct_plan(bare, {"OKC_DAY0_CONFIG": str(outside)})
+        self.assertEqual(code, 1, err)
+        self.assertIn("a management or workload configuration is read only from its own workspace", err)
+        planner.assert_not_called()
+
     def test_workspace_settings_belong_to_workspaces_created_by_make_init(self):
         legacy = self.path / "legacy"
         legacy.mkdir(mode=0o700)
