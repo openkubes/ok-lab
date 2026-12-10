@@ -5,9 +5,16 @@ under env -i, and records a transcript and evidence. It fails on any non-Make st
 contract Make command, a refused setting, or a change to a workspace between steps outside the operator's YAML inputs
 (day0.yaml, the inventory, cluster.yaml and the reservation authority file that day0.yaml names).
 
+A PASS attests to reviewed execution only (OK-241 WP-9-R1): the run starts in a clean Git checkout without untracked
+or ignored files, whose commit and tree the receipt records (and which must equal --candidate when given); every
+workspace step runs the Makefile that make init linked to that checkout and no other makefile; make and the other
+executables the contract run uses keep their recorded digests; and nothing changes the checkout, a workspace or its
+.venv between steps. Any failure, including a step that cannot start, is recorded with its step and the result.
+
 Plan lines:   <absolute directory>: make <target> [WORKSPACE=… | MANAGEMENT=… | WORKLOAD=…]
               (# starts a comment; make init runs in this checkout, everything else in its workspace)
-Usage:        e2e-clean-slate.sh [--check] PLAN EVIDENCE_DIRECTORY
+Usage:        e2e-clean-slate.sh [--candidate TREE] PLAN EVIDENCE_DIRECTORY
+              e2e-clean-slate.sh --check PLAN EVIDENCE_DIRECTORY
 """
 import hashlib
 import json
@@ -25,6 +32,10 @@ WORKLOAD = ("reserve", "enroll", "provision", "register-guard", "protect", "life
             "reset", "destroy", "recover", "status")
 ARGUMENTS = {"init": {"WORKSPACE", "MANAGEMENT"}, "authorize": {"WORKLOAD"}}
 INPUTS = ("day0.yaml", "inventory.yaml", "inventory.yml", "inventory.json", "cluster.yaml")
+# The executables a contract run starts from PATH besides the checkout and the workspace (.venv, bin/).
+EXECUTABLES = ("make", "sh", "bash", "env", "python3", "git", "ssh", "ssh-keygen", "scp")
+# GNU make prefers these names to the linked Makefile; a workspace must not have them.
+OTHER_MAKEFILES = ("GNUmakefile", "makefile")
 
 
 class HarnessStop(Exception):
@@ -75,14 +86,16 @@ def inputs_of(workspace):
 
 
 def state(workspaces):
-    """Digest of every regular file and link in the workspaces, except the operator inputs."""
+    """Digest of every regular file and link in the workspaces, their .venv included, except the operator inputs;
+    and of the checkout, except its Git store."""
     files = {}
     for workspace in sorted(workspaces):
         if not workspace.is_dir():
             continue
-        allowed = inputs_of(workspace)
+        allowed = inputs_of(workspace) if workspace != ROOT else set()
         for path in sorted(workspace.rglob("*")):
-            if path in allowed or ".venv" in path.relative_to(workspace).parts or path.is_dir() and not path.is_symlink():
+            if (path in allowed or path.is_dir() and not path.is_symlink()
+                    or workspace == ROOT and path.relative_to(ROOT).parts[0] == ".git"):
                 continue
             if path.is_symlink():
                 files[str(path)] = "link:" + os.readlink(path)
@@ -91,7 +104,62 @@ def state(workspaces):
     return files
 
 
-def run(plan, evidence, check=False):
+def git(*args):
+    result = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True,
+                            env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "GIT_CONFIG_NOSYSTEM": "1",
+                                 "GIT_CONFIG_GLOBAL": os.devnull})
+    return result.stdout if result.returncode == 0 else None
+
+
+def candidate(expected=None):
+    """The reviewed candidate: a Git checkout without changes, untracked or ignored files, at a known tree."""
+    revision = (git("rev-parse", "HEAD^{commit}", "HEAD^{tree}") or "").split()
+    status = git("status", "--porcelain", "--untracked-files=all", "--ignored")
+    if len(revision) != 2:
+        raise HarnessStop(f"the checkout {ROOT} is not a Git checkout of the reviewed candidate")
+    if status != "":
+        raise HarnessStop(f"the checkout {ROOT} is not clean (changed, untracked or ignored files)")
+    if expected is not None and revision[1] != expected:
+        raise HarnessStop(f"the checkout tree {revision[1]} is not the reviewed candidate {expected}")
+    return {"commit": revision[0], "tree": revision[1], "makefileSHA256": sha256_file(ROOT / "Makefile")}
+
+
+def sha256_file(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def executables(path):
+    """The executables a contract run uses from PATH, by resolved path and digest."""
+    found = {}
+    for name in EXECUTABLES:
+        for directory in path.split(os.pathsep):
+            candidate_path = Path(directory or ".") / name
+            if candidate_path.is_file() and os.access(candidate_path, os.X_OK):
+                resolved = Path(os.path.realpath(candidate_path))
+                found[name] = {"path": str(candidate_path), "resolved": str(resolved), "sha256": sha256_file(resolved)}
+                break
+    if "make" not in found:
+        raise HarnessStop("make is not on PATH")
+    return found
+
+
+def reviewed_step(step):
+    """make init runs in the checkout; every other step in a workspace whose only makefile is the link that make
+    init made to the reviewed checkout's Makefile."""
+    directory = Path(step["directory"])
+    if step["target"] == "init":
+        return
+    if not directory.is_dir() or os.path.realpath(directory) != str(directory):
+        raise HarnessStop(f"{directory} is not the canonical path of an existing workspace")
+    makefile = directory / "Makefile"
+    if not makefile.is_symlink() or os.path.realpath(makefile) != str(ROOT / "Makefile"):
+        raise HarnessStop(f"{directory} does not run the reviewed Makefile; make init links it")
+    other = [name for name in OTHER_MAKEFILES if os.path.lexists(directory / name)]
+    if other:
+        raise HarnessStop(f"{directory} has {', '.join(other)}, which make would read instead of the reviewed Makefile")
+
+
+def run(plan, evidence, check=False, expected_tree=None):
     steps = parse(plan)
     if check:
         print(f"PLAN OK: {len(steps)} Make steps")
@@ -101,30 +169,43 @@ def run(plan, evidence, check=False):
     workspaces = {Path(step["directory"]) for step in steps if step["target"] != "init"}
     workspaces |= {Path(arg.partition("=")[2]) for step in steps if step["target"] == "init"
                    for arg in step["arguments"] if arg.startswith("WORKSPACE=")}
-    checkout = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD", "HEAD^{tree}"], capture_output=True,
-                              text=True)
-    record = {"checkout": str(ROOT), "revision": checkout.stdout.split() if checkout.returncode == 0 else None,
+    workspaces.add(ROOT)
+    record = {"checkout": str(ROOT), "revision": None, "candidate": None, "executables": None,
               "plan": hashlib.sha256(Path(plan).read_bytes()).hexdigest(), "steps": []}
     (evidence / "plan.txt").write_bytes(Path(plan).read_bytes())
     transcript = (evidence / "transcript.log").open("ab")
     environment = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "TERM": os.environ.get("TERM", "dumb")}
-    expected = state(workspaces)
-    code = 0
+    expected = {}
+    code = 1
+    step_record = None
     try:
+        record["candidate"] = candidate(expected_tree)
+        record["revision"] = [record["candidate"]["commit"], record["candidate"]["tree"]]   # the receipt's existing field
+        record["executables"] = executables(environment["PATH"])
+        expected = state(workspaces)
         for index, step in enumerate(steps, 1):
+            command = ["make", step["target"], *step["arguments"]]
+            step_record = {"step": index, "line": step["line"], "directory": step["directory"], "command": command,
+                           "exit": None}
+            record["steps"].append(step_record)
             before = state(workspaces)
             if before != expected:
                 changed = sorted(set(before.items()) ^ set(expected.items()))
                 raise HarnessStop(f"step {index}: the workspaces changed outside Make: "
                                   f"{', '.join(sorted({path for path, _ in changed}))}")
-            command = ["make", step["target"], *step["arguments"]]
+            if executables(environment["PATH"]) != record["executables"]:
+                raise HarnessStop(f"step {index}: an executable of the contract run changed")
+            reviewed_step(step)
             header = f"\n=== {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} step {index}: " \
                      f"{step['directory']}: {shlex.join(command)}\n"
             transcript.write(header.encode())
             transcript.flush()
             started = time.monotonic()
-            process = subprocess.Popen(command, cwd=step["directory"], env=environment, stdout=subprocess.PIPE,
-                                       stderr=subprocess.STDOUT)
+            try:
+                process = subprocess.Popen(command, cwd=step["directory"], env=environment, stdout=subprocess.PIPE,
+                                           stderr=subprocess.STDOUT)
+            except OSError as error:
+                raise HarnessStop(f"step {index} (make {step['target']}) could not start: {error.strerror}") from None
             for chunk in iter(lambda: process.stdout.read1(4096), b""):
                 transcript.write(chunk)
                 transcript.flush()
@@ -133,19 +214,23 @@ def run(plan, evidence, check=False):
             process.stdout.close()
             returned = process.wait()
             expected = state(workspaces)
-            record["steps"].append({"step": index, "line": step["line"], "directory": step["directory"],
-                                    "command": command, "exit": returned,
-                                    "seconds": round(time.monotonic() - started, 2),
-                                    "workspaceSHA256": hashlib.sha256(json.dumps(expected, sort_keys=True)
-                                                                      .encode()).hexdigest()})
+            step_record.update(exit=returned, seconds=round(time.monotonic() - started, 2),
+                               workspaceSHA256=hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest())
             if returned != 0:
                 raise HarnessStop(f"step {index} (make {step['target']}) exited {returned}")
+        if git("status", "--porcelain", "--untracked-files=no") != "" or \
+                (git("rev-parse", "HEAD^{tree}") or "").strip() != record["candidate"]["tree"]:
+            raise HarnessStop("the reviewed checkout changed during the run")
         record["result"] = "PASS"
+        code = 0
         print(f"E2E CLEAN SLATE PASS: {len(steps)} Make steps")
     except HarnessStop as stop:
         record["result"] = f"FAIL: {stop}"
         print(f"E2E CLEAN SLATE FAIL: {stop}", file=sys.stderr)
-        code = 1
+    except BaseException as error:   # interrupted or broken: still a complete FAIL receipt
+        record["result"] = f"FAIL: harness stopped: {type(error).__name__}: {error}"
+        print(f"E2E CLEAN SLATE FAIL: {record['result'][6:]}", file=sys.stderr)
+        raise
     finally:
         transcript.close()
         (evidence / "steps.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
@@ -159,11 +244,18 @@ def run(plan, evidence, check=False):
 def main(argv):
     check = argv[:1] == ["--check"]
     arguments = argv[1:] if check else argv
+    tree = None
+    if not check and arguments[:1] == ["--candidate"]:
+        tree, arguments = (arguments[1] if len(arguments) > 1 else ""), arguments[2:]
+        if not re.fullmatch(r"[0-9a-f]{40}", tree):
+            print("--candidate takes the reviewed 40-hex Git tree", file=sys.stderr)
+            return 2
     if len(arguments) != 2:
-        print("usage: e2e-clean-slate.sh [--check] PLAN EVIDENCE_DIRECTORY", file=sys.stderr)
+        print("usage: e2e-clean-slate.sh [--candidate TREE] PLAN EVIDENCE_DIRECTORY\n"
+              "       e2e-clean-slate.sh --check PLAN EVIDENCE_DIRECTORY", file=sys.stderr)
         return 2
     try:
-        return run(arguments[0], arguments[1], check=check)
+        return run(arguments[0], arguments[1], check=check, expected_tree=tree)
     except (HarnessStop, FileExistsError) as stop:
         print(f"E2E CLEAN SLATE FAIL: {stop}", file=sys.stderr)
         return 1

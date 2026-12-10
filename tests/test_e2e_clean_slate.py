@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,12 +20,26 @@ FAKE_MAKE = """#!/bin/sh
 # Records each call; plays the effect of the target inside its workspace.
 { printf 'cwd=%s args=%s\\n' "$(pwd -P)" "$*"; env | sort | sed 's/^/env /'; } >> CALLS_FILE
 case "$1" in
-init) for a in "$@"; do case "$a" in WORKSPACE=*) w=${a#WORKSPACE=}; mkdir -p "$w"; echo 'kind: management' > "$w/day0.yaml";; esac; done ;;
+init) for a in "$@"; do case "$a" in WORKSPACE=*) w=${a#WORKSPACE=}; mkdir -p "$w"; echo 'kind: management' > "$w/day0.yaml"; ln -s "$(pwd -P)/Makefile" "$w/Makefile";; esac; done ;;
 bootstrap) mkdir -p mgmt; echo ready > mgmt/management.json; echo "BOOTSTRAP PASS" ;;
 fail) exit 3 ;;
 esac
 echo "fake make $1 done"
 """
+
+
+def checkout(path):
+    """A disposable reviewed candidate: a clean Git checkout with a Makefile; returns its tree."""
+    path.mkdir()
+    (path / "Makefile").write_text("status:\n\t@echo reviewed\n")
+    environment = {"PATH": os.environ["PATH"], "HOME": str(path), "GIT_CONFIG_GLOBAL": os.devnull,
+                   "GIT_CONFIG_NOSYSTEM": "1"}
+    for args in (["init", "-q"], ["add", "-A"],
+                 ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+                  "commit", "-qm", "candidate"]):
+        subprocess.run(["git", "-C", str(path), *args], check=True, env=environment)
+    return subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD^{tree}"], check=True, capture_output=True,
+                          text=True, env=environment).stdout.strip()
 
 
 class Harness(unittest.TestCase):
@@ -37,6 +52,11 @@ class Harness(unittest.TestCase):
         self.calls = self.path / "calls"   # env -i drops every variable, so the fake knows its log by heart
         (self.bin / "make").write_text(FAKE_MAKE.replace("CALLS_FILE", str(self.calls)))
         (self.bin / "make").chmod(0o755)
+        self.root = self.path / "checkout"
+        self.tree = checkout(self.root)
+        root = patch.object(e2e, "ROOT", self.root)
+        root.start()
+        self.addCleanup(root.stop)
         self.mgmt = self.path / "mgmt"
 
     def plan(self, *lines):
@@ -44,13 +64,13 @@ class Harness(unittest.TestCase):
         plan.write_text("# G-5 operator plan\n" + "\n".join(lines) + "\n")
         return plan
 
-    def run_plan(self, plan, operator=None):
-        """Run the harness in-process; operator(n) may edit files before the state check of step n."""
+    def run_plan(self, plan, operator=None, tree=None):
+        """Run the harness in-process; operator(n) may edit files just before the state check of step n."""
         original, calls = e2e.state, {"n": 0}
 
         def state(workspaces):
             calls["n"] += 1
-            if operator and calls["n"] >= 4 and calls["n"] % 2 == 0:
+            if operator and calls["n"] >= 2 and calls["n"] % 2 == 0:
                 operator(calls["n"] // 2)
             return original(workspaces)
 
@@ -58,8 +78,13 @@ class Harness(unittest.TestCase):
                        "OKX_APPROVAL_MODE": "automatic", "OK_LAB_HOME": "/elsewhere"}
         with patch.dict(os.environ, environment, clear=True), patch.object(e2e, "state", side_effect=state), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
-            code = e2e.run(plan, self.path / "evidence")
+            code = e2e.run(plan, self.path / "evidence", expected_tree=tree)
         return code, err.getvalue(), json.loads((self.path / "evidence/steps.json").read_text())
+
+    def verified(self):
+        for line in (self.path / "evidence/SHA256SUMS").read_text().splitlines():
+            digest, name = line.split("  ")
+            self.assertEqual(hashlib.sha256((self.path / "evidence" / name).read_bytes()).hexdigest(), digest)
 
     def test_only_contract_make_steps_are_accepted(self):
         for line, reason in (
@@ -73,21 +98,24 @@ class Harness(unittest.TestCase):
                 (f"{self.mgmt}: make authorize", "needs WORKLOAD"),
                 (f"{self.mgmt}: make authorize WORKLOAD=relative", "takes no argument"),
                 (f"{self.mgmt}: make init WORKSPACE={self.mgmt}", "runs in the reviewed checkout"),
-                (f"{ROOT}: make init MANAGEMENT={self.mgmt}", "runs in the reviewed checkout")):
+                (f"{self.root}: make init MANAGEMENT={self.mgmt}", "runs in the reviewed checkout")):
             with self.subTest(line=line), self.assertRaisesRegex(e2e.HarnessStop, reason):
                 e2e.parse(self.plan(line))
         with self.assertRaisesRegex(e2e.HarnessStop, "no steps"):
             e2e.parse(self.plan())
-        valid = self.plan(f"{ROOT}: make init WORKSPACE={self.mgmt}", f"{self.mgmt}: make bootstrap",
+        valid = self.plan(f"{self.root}: make init WORKSPACE={self.mgmt}", f"{self.mgmt}: make bootstrap",
                           f"{self.mgmt}: make authorize WORKLOAD={self.path / 'cluster-a'}")
         self.assertEqual([step["target"] for step in e2e.parse(valid)], ["init", "bootstrap", "authorize"])
-        result = subprocess.run([str(ROOT / "tests/e2e-clean-slate.sh"), "--check", str(valid), str(self.path / "x")],
+        result = subprocess.run([str(ROOT / "tests/e2e-clean-slate.sh"), "--check",
+                                 str(self.plan(f"{ROOT}: make init WORKSPACE={self.mgmt}", f"{self.mgmt}: make bootstrap",
+                                               f"{self.mgmt}: make authorize WORKLOAD={self.path / 'cluster-a'}")),
+                                 str(self.path / "x")],
                                 capture_output=True, text=True)
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "PLAN OK: 3 Make steps"))
         self.assertFalse((self.path / "x").exists())
 
     def test_a_make_only_run_records_transcript_and_evidence(self):
-        plan = self.plan(f"{ROOT}: make init WORKSPACE={self.mgmt}", f"{self.mgmt}: make bootstrap",
+        plan = self.plan(f"{self.root}: make init WORKSPACE={self.mgmt}", f"{self.mgmt}: make bootstrap",
                          f"{self.mgmt}: make status")
 
         def operator(step):   # the operator edits only the YAML inputs, and the authority file day0.yaml names
@@ -95,25 +123,26 @@ class Harness(unittest.TestCase):
                 (self.mgmt / "day0.yaml").write_text('kind: management\nreservation: {authority: authority.json}\n')
                 (self.mgmt / "authority.json").write_text("{}")
 
-        code, err, record = self.run_plan(plan, operator)
+        code, err, record = self.run_plan(plan, operator, tree=self.tree)
         self.assertEqual((code, record["result"]), (0, "PASS"), err)
+        self.assertEqual(record["candidate"]["tree"], self.tree)
+        self.assertEqual(record["revision"], [record["candidate"]["commit"], self.tree])
+        self.assertEqual(record["executables"]["make"]["resolved"], str(self.bin / "make"))
         self.assertEqual([(step["command"], step["exit"]) for step in record["steps"]],
                          [(["make", "init", f"WORKSPACE={self.mgmt}"], 0), (["make", "bootstrap"], 0),
                           (["make", "status"], 0)])
         transcript = (self.path / "evidence/transcript.log").read_text()
         self.assertIn("BOOTSTRAP PASS", transcript)
         self.assertIn(f"step 2: {self.mgmt}: make bootstrap", transcript)
-        for line in (self.path / "evidence/SHA256SUMS").read_text().splitlines():
-            digest, name = line.split("  ")
-            self.assertEqual(hashlib.sha256((self.path / "evidence" / name).read_bytes()).hexdigest(), digest)
+        self.verified()
         calls = self.calls.read_text()
-        self.assertIn(f"cwd={ROOT} args=init WORKSPACE={self.mgmt}", calls)
+        self.assertIn(f"cwd={self.root} args=init WORKSPACE={self.mgmt}", calls)
         self.assertIn(f"cwd={self.mgmt} args=bootstrap", calls)
         environment = {line.split("=", 1)[0][4:] for line in calls.splitlines() if line.startswith("env ")}
         self.assertTrue(environment <= {"PATH", "HOME", "TERM", "PWD", "SHLVL", "_", "OLDPWD"}, environment)
 
     def test_any_change_outside_make_or_a_failing_step_fails_the_run(self):
-        plan = self.plan(f"{ROOT}: make init WORKSPACE={self.mgmt}", f"{self.mgmt}: make bootstrap",
+        plan = self.plan(f"{self.root}: make init WORKSPACE={self.mgmt}", f"{self.mgmt}: make bootstrap",
                          f"{self.mgmt}: make status")
 
         def tamper(step):
@@ -124,20 +153,21 @@ class Harness(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("step 3: the workspaces changed outside Make: " + str(self.mgmt / "mgmt/management.json"),
                       record["result"])
-        self.assertEqual(len(record["steps"]), 2)
+        self.assertEqual([step["exit"] for step in record["steps"]], [0, 0, None])   # the refused step is recorded
         self.assertNotIn("args=status", self.calls.read_text())
         (self.path / "evidence").rename(self.path / "evidence-1")
         self.calls.unlink()
-        failing = self.plan(f"{ROOT}: make init WORKSPACE={self.mgmt}", f"{self.mgmt}: make fail",
+        failing = self.plan(f"{self.root}: make init WORKSPACE={self.mgmt}", f"{self.mgmt}: make fail",
                             f"{self.mgmt}: make status")
         with self.assertRaisesRegex(e2e.HarnessStop, "make fail is not an operator contract command"):
             e2e.parse(failing)
         with patch.object(e2e, "WORKLOAD", (*e2e.WORKLOAD, "fail")):
             code, err, record = self.run_plan(failing)
         self.assertEqual((code, record["result"]), (1, "FAIL: step 2 (make fail) exited 3"))
+        self.assertEqual([step["exit"] for step in record["steps"]], [0, 3])
         self.assertNotIn("args=status", self.calls.read_text())
         # Existing evidence is never reused or overwritten: a valid plan stops before any step.
-        plan = self.plan(f"{ROOT}: make init WORKSPACE={self.mgmt}", f"{self.mgmt}: make status")
+        plan = self.plan(f"{self.root}: make init WORKSPACE={self.mgmt}", f"{self.mgmt}: make status")
         kept = {path: path.read_bytes() for path in (self.path / "evidence").iterdir()}
         calls = self.calls.read_text()
         with patch.dict(os.environ, {"PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.path)}, clear=True), \
@@ -146,6 +176,177 @@ class Harness(unittest.TestCase):
         self.assertIn("E2E CLEAN SLATE FAIL", err.getvalue())
         self.assertEqual({path: path.read_bytes() for path in (self.path / "evidence").iterdir()}, kept)
         self.assertEqual(self.calls.read_text(), calls)
+
+
+    # ---- OK-241 WP-9-R1: a PASS attests to reviewed execution only ----
+
+    def test_a_workspace_runs_only_the_reviewed_makefile(self):
+        """Codex WP-5..9 acceptance (WP-9, high): a step in a directory whose Makefile is not the link to the
+        reviewed checkout, or that has a makefile GNU make would prefer, is refused before make starts."""
+        workspace = self.path / "foreign"
+        for shape in ("own Makefile", "link elsewhere", "GNUmakefile", "makefile"):
+            with self.subTest(shape=shape):
+                if workspace.exists():
+                    for child in workspace.iterdir():
+                        child.unlink()
+                    workspace.rmdir()
+                workspace.mkdir()
+                if shape == "own Makefile":
+                    (workspace / "Makefile").write_text("status:\n\ttouch ran\n")
+                else:
+                    (workspace / "Makefile").symlink_to(self.path / "bin/make" if shape == "link elsewhere"
+                                                        else self.root / "Makefile")
+                    if shape != "link elsewhere":
+                        (workspace / shape).write_text("status:\n\ttouch ran\n")
+                if (self.path / "evidence").exists():
+                    shutil.rmtree(self.path / "evidence")
+                code, err, record = self.run_plan(self.plan(f"{workspace}: make status"), tree=self.tree)
+                self.assertEqual(code, 1)
+                self.assertTrue(record["result"].startswith("FAIL: "), record["result"])
+                self.assertIn("reviewed Makefile" if shape in ("own Makefile", "link elsewhere") else shape,
+                              record["result"])
+                self.assertEqual([(step["step"], step["exit"]) for step in record["steps"]], [(1, None)])
+                self.assertFalse(self.calls.exists())
+                self.verified()
+
+    def test_the_candidate_must_be_clean_and_unchanged(self):
+        """No PASS for a checkout that is not the reviewed candidate: not Git, changed, untracked or ignored files,
+        another tree than --candidate, or the checkout changed between steps or during the run."""
+        plan = self.plan(f"{self.root}: make init WORKSPACE={self.mgmt}", f"{self.mgmt}: make status")
+        cases = (("another tree", lambda: None, "0" * 40, "is not the reviewed candidate"),
+                 ("untracked", lambda: (self.root / "extra.py").write_text("x"), None, "is not clean"),
+                 ("ignored", lambda: ((self.root / ".gitignore").write_text("*.pyc\n"),
+                                      self.commit(), (self.root / "x.pyc").write_text("x")), None, "is not clean"),
+                 ("changed", lambda: (self.root / "Makefile").write_text("other:\n"), None, "is not clean"),
+                 ("not Git", lambda: shutil.rmtree(self.root / ".git"), None, "is not a Git checkout"))
+        for label, prepare, tree, message in cases:
+            with self.subTest(case=label):
+                shutil.rmtree(self.root)
+                self.tree = checkout(self.root)
+                for target in (self.path / "evidence", self.mgmt):
+                    shutil.rmtree(target, ignore_errors=True)
+                prepare()
+                code, err, record = self.run_plan(plan, tree=tree)
+                self.assertEqual((code, record["steps"]), (1, []))
+                self.assertIn(message, record["result"])
+                self.assertIsNone(record["revision"])   # no reviewed candidate, nothing attested
+                self.assertFalse(self.calls.exists())
+                self.verified()
+        shutil.rmtree(self.root)
+        self.tree = checkout(self.root)
+        shutil.rmtree(self.path / "evidence")
+
+        def tamper(step):
+            if step == 2:
+                (self.root / "lib.py").write_text("planted between steps")
+
+        code, err, record = self.run_plan(plan, tamper, tree=self.tree)
+        self.assertEqual(code, 1)
+        self.assertIn("step 2: the workspaces changed outside Make: " + str(self.root / "lib.py"), record["result"])
+        self.assertNotIn("args=status", self.calls.read_text())
+
+    def commit(self):
+        environment = {"PATH": os.environ["PATH"], "HOME": str(self.root), "GIT_CONFIG_GLOBAL": os.devnull,
+                       "GIT_CONFIG_NOSYSTEM": "1"}
+        for args in (["add", "-A"], ["-c", "user.name=f", "-c", "user.email=f@example.invalid", "-c",
+                                     "commit.gpgsign=false", "commit", "-qm", "ignore"]):
+            subprocess.run(["git", "-C", str(self.root), *args], check=True, env=environment)
+
+    def test_runtime_and_executables_are_bound_between_steps(self):
+        """Codex WP-5..9 acceptance (WP-9, medium): a change under a workspace .venv, or to make or another bound
+        executable, between steps fails the run before the next step."""
+        plan = self.plan(f"{self.root}: make init WORKSPACE={self.mgmt}", f"{self.mgmt}: make bootstrap",
+                         f"{self.mgmt}: make status")
+        for label, tamper in (
+                ("venv", lambda: ((self.mgmt / ".venv/bin").mkdir(parents=True, exist_ok=True),
+                                  (self.mgmt / ".venv/bin/python3").write_text("planted"))),
+                ("make", lambda: (self.bin / "make").write_text((self.bin / "make").read_text() + "\n# planted\n"))):
+            with self.subTest(changed=label):
+                for target in (self.path / "evidence", self.mgmt):
+                    shutil.rmtree(target, ignore_errors=True)
+                (self.bin / "make").write_text(FAKE_MAKE.replace("CALLS_FILE", str(self.calls)))
+                self.calls.unlink(missing_ok=True)
+                code, err, record = self.run_plan(plan, lambda step: step == 3 and tamper(), tree=self.tree)
+                self.assertEqual(code, 1)
+                self.assertIn(".venv/bin/python3" if label == "venv" else "an executable of the contract run changed",
+                              record["result"])
+                self.assertEqual([step["exit"] for step in record["steps"]], [0, 0, None])
+                self.assertNotIn("args=status", self.calls.read_text())
+        (self.mgmt / ".venv/bin").mkdir(parents=True, exist_ok=True)
+        (self.mgmt / ".venv/bin/python3").write_text("installed")
+        before = e2e.state({self.mgmt})
+        (self.mgmt / ".venv/bin/python3").write_text("edited again")
+        self.assertNotEqual(before, e2e.state({self.mgmt}))
+
+    def test_a_step_that_cannot_start_leaves_a_complete_failure_receipt(self):
+        """Codex WP-5..9 acceptance (WP-9, medium): a missing step directory or a launch error is a recorded failed
+        step with the overall FAIL result in checksummed evidence, through the real script and in-process."""
+        missing = self.path / "missing-workspace"
+        code, err, record = self.run_plan(self.plan(f"{missing}: make status"), tree=self.tree)
+        self.assertEqual(code, 1)
+        self.assertIn("is not the canonical path of an existing workspace", record["result"])
+        self.assertEqual([(step["step"], step["exit"]) for step in record["steps"]], [(1, None)])
+        self.verified()
+        shutil.rmtree(self.path / "evidence")
+        (self.mgmt).mkdir()
+        (self.mgmt / "Makefile").symlink_to(self.root / "Makefile")
+        real = subprocess.Popen
+
+        def launch(failure):
+            def popen(args, *rest, **kwargs):
+                if args[0] == "make":
+                    raise failure
+                return real(args, *rest, **kwargs)
+            return popen
+
+        with patch.object(e2e.subprocess, "Popen", side_effect=launch(PermissionError(13, "Permission denied"))):
+            code, err, record = self.run_plan(self.plan(f"{self.mgmt}: make status"), tree=self.tree)
+        self.assertEqual(code, 1)
+        self.assertEqual(record["result"], "FAIL: step 1 (make status) could not start: Permission denied")
+        self.assertEqual([(step["step"], step["exit"]) for step in record["steps"]], [(1, None)])
+        self.verified()
+        shutil.rmtree(self.path / "evidence")
+        with patch.object(e2e.subprocess, "Popen", side_effect=launch(KeyboardInterrupt())), \
+                self.assertRaises(KeyboardInterrupt):
+            self.run_plan(self.plan(f"{self.mgmt}: make status"), tree=self.tree)
+        record = json.loads((self.path / "evidence/steps.json").read_text())
+        self.assertEqual(record["result"], "FAIL: harness stopped: KeyboardInterrupt: ")
+        self.verified()
+
+    def test_the_real_script_refuses_an_unreviewed_makefile_from_an_exact_candidate(self):
+        """The Codex control end to end: the real script, in a Git checkout of this exact tree, with a workspace
+        whose own Makefile would write a marker; and the reviewed Makefile path through the real make."""
+        export = self.path / "export"   # works from a Git checkout and from a plain export alike
+        shutil.copytree(ROOT, export, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
+        environment = {"PATH": os.environ["PATH"], "HOME": str(self.path), "GIT_CONFIG_GLOBAL": os.devnull,
+                       "GIT_CONFIG_NOSYSTEM": "1"}
+        for args in (["init", "-q"], ["add", "-f", "-A"], ["-c", "user.name=f", "-c", "user.email=f@example.invalid",
+                                                          "-c", "commit.gpgsign=false", "commit", "-qm", "export"]):
+            subprocess.run(["git", "-C", str(export), *args], check=True, env=environment)
+        tree = subprocess.run(["git", "-C", str(export), "rev-parse", "HEAD^{tree}"], capture_output=True, text=True,
+                              check=True, env=environment).stdout.strip()
+        foreign, linked = self.path / "foreign", self.path / "linked"
+        foreign.mkdir()
+        (foreign / "Makefile").write_text('.PHONY: status\nstatus:\n\t@printf "ran\\n" > fixture-ran\n')
+        linked.mkdir()
+        (linked / "Makefile").symlink_to(export / "Makefile")
+        script = export / "tests/e2e-clean-slate.sh"
+        for directory, evidence, expected in ((foreign, "evidence-foreign", "does not run the reviewed Makefile"),
+                                              (linked, "evidence-linked", "step 1 (make status) exited")):
+            with self.subTest(workspace=directory.name):
+                plan = self.plan(f"{directory}: make status")
+                result = subprocess.run(["bash", str(script), "--candidate", tree, str(plan), str(self.path / evidence)],
+                                        capture_output=True, text=True, env=environment, timeout=120)
+                record = json.loads((self.path / evidence / "steps.json").read_text())
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(record["candidate"]["tree"], tree)
+                self.assertIn(expected, record["result"])
+                self.assertEqual(len(record["steps"]), 1)
+                self.assertFalse((foreign / "fixture-ran").exists())
+                for line in (self.path / evidence / "SHA256SUMS").read_text().splitlines():
+                    digest, name = line.split("  ")
+                    self.assertEqual(hashlib.sha256((self.path / evidence / name).read_bytes()).hexdigest(), digest)
+        self.assertIsNotNone(record["steps"][0]["exit"])   # the reviewed Makefile ran and refused an uninitialized workspace
 
 
 if __name__ == "__main__":

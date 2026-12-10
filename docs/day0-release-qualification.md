@@ -130,10 +130,19 @@ it runs in:
 /abs/cluster-a: make reserve
 ```
 
-Check it with `tests/e2e-clean-slate.sh --check PLAN EVIDENCE`, then run it without `--check` (live and separately
-authorized). Each step runs under `env -i` in its directory with the operator's terminal for confirmations. The
-harness records `transcript.log`, `steps.json` (exit codes, durations, workspace digests), `workspaces.json` and
-`SHA256SUMS` in the new evidence directory. It fails on any non-Make step: a plan line outside the contract, an
-argument other than `WORKSPACE`, `MANAGEMENT` or `WORKLOAD`, a failing step, or a change to a workspace between steps
-other than the operator's `day0.yaml`, inventory, `cluster.yaml` and the reservation authority file. The offline
-tests run it against a recording stand-in for `make` (`tests/test_e2e_clean_slate.py`).
+Check it with `tests/e2e-clean-slate.sh --check PLAN EVIDENCE`, then run it as
+`tests/e2e-clean-slate.sh --candidate TREE PLAN EVIDENCE` (live and separately authorized) from a fresh clone of the
+reviewed candidate, where `TREE` is the reviewed Git tree. Each step runs under `env -i` in its directory with the
+operator's terminal for confirmations. The harness records `transcript.log`, `steps.json` (candidate commit and tree,
+the digests of `make` and the other executables it starts, per step the exit code, duration and workspace digest),
+`workspaces.json` and `SHA256SUMS` in the new evidence directory.
+
+A `PASS` attests to reviewed execution only. The run fails before its first step unless the checkout is a Git checkout
+without changed, untracked or ignored files at the given tree. It fails a step before `make` starts unless the
+workspace's only makefile is the `Makefile` link that `make init` made to that checkout. It fails on any non-Make
+step: a plan line outside the contract, an argument other than `WORKSPACE`, `MANAGEMENT` or `WORKLOAD`, a failing
+step or one that cannot start, a changed bound executable, or a change between steps to the checkout or to a
+workspace (its `.venv` included) other than the operator's `day0.yaml`, inventory, `cluster.yaml` and the reservation
+authority file. Every failure, including one before the first step, leaves `steps.json` with the failed step and the
+`FAIL` result under `SHA256SUMS`. The offline tests run it against a recording stand-in for `make` and, end to end,
+against the real `Makefile` in a Git export of the checkout (`tests/test_e2e_clean_slate.py`).
