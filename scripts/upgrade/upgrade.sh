@@ -381,7 +381,15 @@ gateway() {
 	local via=wireguard_gateway_ip ip
 	[ "${OK_LAB_GW_VIA:-wg}" != public ] || via=gateway_public_ip
 	if [ -n "${OKC_DAY0_SCOPE:-}" ]; then
-		[ -n "${OK_LAB_MGMT_CONTRACT:-}" ] || stop "upgrade requires a pinned HAProxy gateway contract in Day-0 management configuration"
+		if [ -z "${OK_LAB_MGMT_CONTRACT:-}" ]; then
+			# Direct management (OK-241 WP-6): no HAProxy gateway. The read-only check verifies the in-place
+			# prerequisites on the management cluster; a run stops here, before any change, because the host step of
+			# the pinned BYOH tooling requires the gateway's HAProxy check (GW_SSH).
+			[[ "$CMD" =~ ^(check|status|monitor)$ ]] || stop "workload upgrade is not available yet for this workload (GA blocker B-1); nothing was changed. make upgrade-check reports the prerequisites"
+			DIRECT_MANAGEMENT=yes
+			day0_upgrade_scope
+			return
+		fi
 		day0_upgrade_scope
 		cp "$OK_LAB_MGMT_CONTRACT" "$TMPD/contract.json"
 	else
@@ -920,6 +928,8 @@ cmd_check() {
 		exit 3
 	fi
 	readiness
+	[ -z "${DIRECT_MANAGEMENT:-}" ] ||
+		block "workload upgrade is not available yet for this workload (GA blocker B-1)"
 	say "result"
 	if [ ${#BLOCKERS[@]} -gt 0 ]; then
 		printf 'BLOCKER %s\n' "${BLOCKERS[@]}"

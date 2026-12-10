@@ -37,8 +37,15 @@ help:
 	@echo 'Day-0 deployment: bootstrap enroll provision-plan reservation-plan reserve provision scale register-guard protect lifecycle-status'
 	@echo 'Reset and reuse: reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard'
 	@echo 'Upgrade: upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover'
+	@echo 'Management administrator: commission, authorize WORKLOAD=/absolute/workload'
+	@echo 'Workload lifecycle: scale-out upgrade destroy recover (scale-in is post-GA)'
 
-day0_targets := bootstrap enroll provision-plan protected-scale-plan demo-commission reservation-plan reserve provision scale register-guard protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
+# Post-GA (OK-241 D2): no Day-0 code runs, nothing is read or written.
+.PHONY: scale-in
+scale-in:
+	@echo 'STOP: scale-in is not available in this release (OK-241: post-GA)' >&2; exit 1
+
+day0_targets := commission authorize scale-out destroy recover bootstrap enroll provision-plan protected-scale-plan demo-commission reservation-plan reserve provision scale register-guard protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
 day0_upgrades := upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover
 .PHONY: $(day0_targets) $(day0_upgrades)
 # Operator-facing settings that a management or workload workspace refuses (OK-241 WP-5): Day-0 learns which of them
@@ -60,6 +67,8 @@ $(day0_targets) $(day0_upgrades): export OKC_MGMT_API = $(MGMT_API)
 $(day0_targets) $(day0_upgrades): export OKC_MGMT_CA_SHA256 = $(MGMT_CA_SHA256)
 $(day0_targets) $(day0_upgrades): export OKC_KNOWN_HOSTS = $(KNOWN_HOSTS)
 $(day0_targets) $(day0_upgrades): export OKC_AGENT_DIR = $(AGENT_DIR)
+# The one argument of an administrator target, like WORKSPACE of make init: the workload workspace to authorize.
+authorize: export OKC_AUTHORIZE_WORKLOAD = $(WORKLOAD)
 reset native-reset hard-reset: export OKX_VERIFY_RESET_BACKUP = $(VERIFY_RESET_BACKUP)
 $(day0_upgrades): export OKX_NETCHECK_CONCURRENCY = $(or $(NETCHECK_CONCURRENCY),1)
 upgrade-run: export OKX_APPROVAL_MODE = $(APPROVAL_MODE)

@@ -55,7 +55,9 @@ BYOH_SOURCE_URL = "https://github.com/openkubes/ok-baremetal-byoh"
 # Operations that build bundles or render the Guard registry from the locked BYOH source (host-reuse.sh renders it
 # in protect, reset and reset-recover, including the recovery trap of an interrupted reset).
 SOURCE_OPERATIONS = ("bootstrap", "enroll", "register-guard", "install-reset-guard", "upgrade", "protect",
-                     "native-reset", "hard-reset", "reset-recover")
+                     "native-reset", "hard-reset", "reset-recover", "recover")
+# Operations of a management workspace (OK-241 WP-6): bootstrap and its Guard check, the administrator targets.
+MANAGEMENT_OPERATIONS = ("bootstrap", "check-bootstrap-guard-scope", "commission", "authorize", "recover")
 
 
 def digest(data):
@@ -363,7 +365,7 @@ WORKSPACE_INPUTS = ("WP917_DEMO", "WP917_ADMIN_BINDING", "WP917_ADMIN_BINDING_SH
                     "OKX_APPROVAL_MODE", "OKX_SCALE_ADDITION", "OKX_SCALE_ADDITION_SHA256", "OKX_SCALE_CLUSTER",
                     "OKX_CHECK_SCALE_CLOSURE", "OKX_RAW_AUTH", "OKX_VERIFICATION_PROFILE", "OKX_APPLICATION_URL",
                     "OKX_APPLICATION_BODY_SHA256", "OKC_AGENT_DIR", "OK_LAB_BYOH_REPO", "OK_LAB_MGMT_CONTRACT",
-                    "OK_LAB_GW_VIA")
+                    "OK_LAB_GW_VIA", "OKX_SCALE_TARGET_INVENTORY")
 WORKSPACE_KEYS = ("reservation", "administrator", "retirement", "reset", "upgrade")
 
 
@@ -383,7 +385,8 @@ def workspace_inputs(config, home, action=None):
     if config.get("kind") == "management":
         reservation = object_at(config.get("reservation", {}), "reservation", "authority", "sha256")
         if reservation:
-            management_reservation(home, config)
+            inputs.update(OKX_RESERVATION_AUTHORITY=str(management_reservation(home, config)),
+                          OKX_RESERVATION_AUTHORITY_SHA256=reservation["sha256"])
         if set(WORKSPACE_KEYS[1:]) & config.keys():
             raise Stop("a management workspace configures reservation only; the other settings belong to workloads")
     else:
@@ -476,6 +479,36 @@ def workspace_files(home, config, inherited):
         if value and Path(value) not in [home / name for name in WORKSPACE_FILES[key]]:
             raise Stop("a workspace reads day0.yaml, the inventory, cluster.yaml and known_hosts only from its own "
                        "directory; the environment selected another file")
+
+
+def scale_out_inputs(home, config):
+    """Scale-out (OK-241 WP-6): cluster.yaml and inventory.yaml remain the only topology and host sources. The one
+    added host and the target intent are their difference from the baseline the administrator binding authorizes,
+    which Day-0 sealed (Deployment.seal_baseline). The unchanged engines read that baseline as the original inventory
+    and intent; the administrator binding verifies it before any use."""
+    baseline = home / f"workload-{config['lab']}" / "day0" / "baseline"
+    files = {name: baseline / name for name in ("inventory.yaml", "cluster.yaml")}
+    if not all(owner_controlled(path, stat.S_ISREG) for path in files.values()):
+        raise Stop("no authorized baseline is recorded for scale-out; Day-0 seals it when the workspace files match "
+                   "the administrator binding")
+    original, current = doc(files["inventory.yaml"], "inventory"), doc(os.environ["OKC_INVENTORY"], "inventory")
+    added = sorted(current.keys() - original.keys())
+    if len(added) > 1 or any(current.get(name) != entry for name, entry in original.items()):
+        raise Stop("scale-out adds exactly one host to inventory.yaml and changes no other host")
+    if not added:
+        raise Stop("inventory.yaml adds no host to the authorized baseline: add one worker with asset_id and "
+                   "ssh_fingerprint and raise its group's replicas in cluster.yaml by one")
+    [host] = added
+    entry = current[host]
+    if (not isinstance(entry, dict) or not isinstance(entry.get("asset_id"), str) or not entry["asset_id"]
+            or not isinstance(entry.get("ssh_fingerprint"), str)):
+        raise Stop(f"the added host {host} needs asset_id and ssh_fingerprint in inventory.yaml")
+    addition = {"host": host, "inventory": entry, "assetID": entry["asset_id"], "sshFingerprint": entry["ssh_fingerprint"]}
+    record = baseline.parent / "scale-out-addition.json"
+    save_record(record, addition, durable=True)
+    os.environ.update(OKX_SCALE_ADDITION=str(record), OKX_SCALE_ADDITION_SHA256=plan_digest(addition),
+                      OKX_SCALE_CLUSTER=os.environ["OKC_CLUSTER"], OKX_SCALE_TARGET_INVENTORY=os.environ["OKC_INVENTORY"],
+                      OKC_INVENTORY=str(files["inventory.yaml"]), OKC_CLUSTER=str(files["cluster.yaml"]))
 
 
 def direct_management(management):
@@ -1057,7 +1090,27 @@ class Deployment:
         if (digest(self.inventory.read_bytes()) != workload["inventorySHA256"]
                 or digest(Path(os.environ["OKC_CLUSTER"]).read_bytes()) != workload["intentSHA256"]):
             raise Stop("administrator handoff differs from its approved inventory or Cluster intent")
+        self.seal_baseline(workload)
         return binding
+
+    def seal_baseline(self, workload):
+        """Keep the inventory and intent that the administrator binding authorizes (OK-241 WP-6). Scale-out derives
+        its addition from the difference to them; the binding digests decide what is sealed, before every write."""
+        baseline = self.directory / "baseline"
+        if not baseline.is_dir():
+            baseline.mkdir(mode=0o700)
+        private_dir(baseline)
+        for name, source, key in (("inventory.yaml", self.inventory, "inventorySHA256"),
+                                  ("cluster.yaml", Path(os.environ["OKC_CLUSTER"]), "intentSHA256")):
+            data, target = source.read_bytes(), baseline / name
+            if digest(data) != workload[key]:
+                raise Stop("administrator handoff differs from its approved inventory or Cluster intent")
+            if not (owner_controlled(target, stat.S_ISREG) and target.read_bytes() == data):
+                with tempfile.NamedTemporaryFile(dir=baseline, delete=False) as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(handle.name, target)
 
     def demo_admin_request(self, operation, scope, slot):
         if self.lab != scope["namespace"]:
@@ -1070,16 +1123,287 @@ class Deployment:
         enroll.pinned_fingerprint(gateway, known)
         command = shlex.join(["python3", "-I", "-c", (ROOT / "lib/demo_placement_admin.py").read_text()])
         try:
-            result = run("ssh", "-F", "/dev/null", "-o", f"UserKnownHostsFile={known}",
-                         "-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=yes",
-                         "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "UpdateHostKeys=no", "-o", "ControlMaster=no",
-                         "-o", "ControlPath=none", "-o", "KnownHostsCommand=none", "-o", "VerifyHostKeyDNS=no",
-                         "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", f"root@{gateway}", command,
-                         input=json.dumps({"operation": operation, "scope": scope, "slot": slot, "binding": binding}),
-                         capture=True)
+            result = self.admin_ssh(gateway, known, command, input=json.dumps(
+                {"operation": operation, "scope": scope, "slot": slot, "binding": binding}))
         except subprocess.CalledProcessError as exc:
             raise Stop("gateway administrator request did not complete; stop the demonstration") from exc
         return json.loads(result)
+
+    @staticmethod
+    def admin_ssh(gateway, known, command, **kwargs):
+        """The pinned administrator SSH to the management host (gateway), never trusting on first use."""
+        return run("ssh", "-F", "/dev/null", "-o", f"UserKnownHostsFile={known}",
+                   "-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=yes",
+                   "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "UpdateHostKeys=no", "-o", "ControlMaster=no",
+                   "-o", "ControlPath=none", "-o", "KnownHostsCommand=none", "-o", "VerifyHostKeyDNS=no",
+                   "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", f"root@{gateway}", command, capture=True, **kwargs)
+
+    # ---- OK-241 WP-6: administrator and lifecycle commands, on the existing engines ----
+
+    def authorize(self, workload):
+        """make authorize WORKLOAD=<workspace> (management administrator, D4): seal the administrator binding of one
+        workload from its files, the live management identity, the immutable catalog and the lifecycle slot. With an
+        open scale-out it adds that plan to the unchanged baseline; after the verified scale-out it seals the new
+        baseline. The binding lands in admin/<lab>.json and its digest goes into the workload's day0.yaml."""
+        if not self.management_only:
+            raise Stop("make authorize runs in the management workspace")
+        path = Path(workload or "")
+        if not workload or not path.is_absolute() or not path.is_dir() or Path(os.path.realpath(path)) != path:
+            raise Stop("WORKLOAD must name the canonical absolute path of a workload workspace")
+        owner_only_dir(path)
+        config_path, cluster_path = path / "day0.yaml", path / "cluster.yaml"
+        inventories = [path / f"inventory.{ext}" for ext in ("yaml", "yml", "json")]
+        present = [item for item in inventories if item.exists() or item.is_symlink()]
+        if (len(present) != 1 or not all(owner_controlled(item, stat.S_ISREG, mask=0o022)
+                                         for item in (config_path, cluster_path, *present))):
+            raise Stop("the workload workspace needs day0.yaml, one inventory and cluster.yaml that only its owner "
+                       "can change")
+        config = doc(config_path, "deployment")
+        pins, _, _ = management_pins(self.home)
+        if config.get("kind") != "workload" or config.get("management") != pins:
+            raise Stop("WORKLOAD is not a workload workspace of this management")
+        lab = dns_label(config.get("lab"), "lab")
+        inventory, cluster = doc(present[0], "inventory"), doc(cluster_path, "Cluster")
+        current = {"inventorySHA256": digest(present[0].read_bytes()), "intentSHA256": digest(cluster_path.read_bytes())}
+        state = path / f"workload-{lab}" / "day0"
+        target = self.home / "admin" / f"{lab}.json"
+        previous = read_record(target)
+        sealed = previous["workloads"][lab] if previous else None
+        authority, checksum = self.reservation_authority()
+        if sealed and {key: sealed[key] for key in current} != current:
+            journal = read_record(state / "protected-scale.json") if (state / "protected-scale.json").exists() else None
+            request = read_record(state / "scale-out-plan.json") if (state / "scale-out-plan.json").exists() else None
+            baseline = {key: sealed[key] for key in current}
+            if not request or request["baseline"] != baseline or request["target"] != current:
+                raise Stop("the workload files differ from its authorized baseline without a matching scale-out plan")
+            plan = request["plan"]
+            if plan_digest(plan) != request["planSHA256"]:
+                raise Stop("the recorded scale-out plan is inconsistent")
+            if journal is None:
+                print(json.dumps(plan, indent=2, sort_keys=True))
+                entry = {**sealed, "scaleAddition": {"planSHA256": request["planSHA256"]}}
+                summary = (f"Management administrator: authorize the scale-out of {lab} by host {plan['host']} "
+                           f"(asset {plan['assetID']}, {plan['currentReplicas']} -> {plan['targetReplicas']} workers), "
+                           f"plan sha256 {request['planSHA256']}. The authorized baseline stays unchanged.")
+            elif journal.get("phase") == "DONE" and plan_digest(journal["plan"]) == request["planSHA256"]:
+                hosts = {**sealed["hosts"], plan["host"]: {"asset": plan["assetReservation"], "role": "worker"}}
+                entry = {**current, "hosts": hosts, "endpoint": sealed["endpoint"]}
+                summary = (f"Management administrator: seal the verified scale-out of {lab} as its new baseline "
+                           f"({len(hosts)} hosts).")
+            else:
+                raise Stop("the scale-out of this workload is in progress or unresolved; preserve it for reconciliation")
+        else:
+            plan = provision_plan(cluster, inventory, read_documents(PROFILE))
+            eligible = {name: host for name, host in host_inventory(inventory, config.get("hostPool")).items()
+                        if host["eligible"]}
+            declared = {inventory[name].get("ssh_fingerprint") for name in eligible}
+            if None in declared or not eligible:
+                raise Stop("every eligible inventory host needs its ssh_fingerprint for the administrator binding")
+            plan["hosts"] = eligible
+            fingerprints = {host["address"]: inventory[name]["ssh_fingerprint"] for name, host in eligible.items()}
+            keys, endpoint = reservation_keys(plan, authority, fingerprints.__getitem__)
+            entry = {**current, "hosts": {name: {"asset": keys[name], "role": host["role"]}
+                                          for name, host in eligible.items()}, "endpoint": endpoint}
+            summary = (f"Management administrator: authorize workload {lab} with {len(eligible)} hosts, inventory "
+                       f"sha256 {current['inventorySHA256']} and Cluster intent sha256 {current['intentSHA256']}.")
+        host, _ = self.direct_management
+        known = self.home / "known_hosts"
+        if self.identity() != pins["managementUID"]:
+            raise Stop("live management identity differs from the bootstrap receipt")
+        kind = self.tools["KIND_CLUSTER_NAME"]
+        container = self.admin_ssh(host, str(known), shlex.join(
+            ["docker", "inspect", "--format", "{{.Id}}", f"{kind}-control-plane"])).strip()
+        endpoint = self.admin_ssh(host, str(known), shlex.join(["docker", "port", container, "6443/tcp"])).strip()
+        if not re.fullmatch(r"[a-f0-9]{64}", container) or "https://" + endpoint != pins["api"]:
+            raise Stop("the management container does not publish the pinned management API")
+        system = "okx-lifecycle-system"
+        catalog = self.get("configmap/reservation-authority", "-n", system)
+        slot = self.get("configmap/lifecycle-operation", "-n", system)
+        if (catalog.get("immutable") is not True or catalog["metadata"].get("deletionTimestamp")
+                or catalog["data"] != {"managementUID": pins["managementUID"], "authoritySHA256": checksum}
+                or slot["metadata"].get("deletionTimestamp") or not slot["metadata"].get("uid")):
+            raise Stop("the commissioned catalog or lifecycle slot differs; run make commission first")
+        binding = {"kind": kind, "container": container, "endpoint": endpoint, "ca": pins["caSHA256"],
+                   "managementUID": pins["managementUID"], "gateway": host, "knownHosts": str(known),
+                   "knownHostsSHA256": digest(known.read_bytes()),
+                   "catalog": {"uid": catalog["metadata"]["uid"], "sha256": checksum},
+                   "slotUID": slot["metadata"]["uid"], "workloads": {lab: entry}}
+        confirm(summary)
+        admin = self.home / "admin"
+        if not admin.is_dir():
+            admin.mkdir(mode=0o700)
+        private_dir(admin)
+        save_record(target, binding, durable=True)
+        print(f"ADMINISTRATOR BINDING {lab}: sha256 {plan_digest(binding)}. Set administrator.sha256 in the day0.yaml "
+              f"of {path} to this digest.")
+
+    def scale_out(self, lab):
+        """make scale-out (OK-241 WP-6): one worker per run, on the protected path. The administrator authorizes the
+        plan derived from cluster.yaml and inventory.yaml; reservation and protected scale follow with their own
+        confirmations. Failure or a declined step keeps the authorized baseline."""
+        if lab != self.lab:
+            raise Stop("scale-out differs from the Day-0 workspace")
+        binding = self.demo_admin_binding()   # the engines' original inventory and intent are the sealed baseline
+        journal = read_record(self.directory / "protected-scale.json")
+        if journal and journal.get("phase") == "DONE":
+            print(f"SCALE-OUT VERIFIED: {lab}. The management administrator seals the new baseline with "
+                  f"make authorize WORKLOAD={self.home}.")
+            return
+        plan, reserved = self.protected_scale_preflight(lab)
+        workload = binding["workloads"][lab]
+        request = {"lab": lab, "plan": plan, "planSHA256": plan_digest(plan),
+                   "baseline": {"inventorySHA256": workload["inventorySHA256"], "intentSHA256": workload["intentSHA256"]},
+                   "target": {"inventorySHA256": digest(Path(os.environ["OKX_SCALE_TARGET_INVENTORY"]).read_bytes()),
+                              "intentSHA256": digest(Path(os.environ["OKX_SCALE_CLUSTER"]).read_bytes())}}
+        save_record(self.directory / "scale-out-plan.json", request, durable=True)
+        if workload.get("scaleAddition") != {"planSHA256": request["planSHA256"]}:
+            raise Stop(f"the management administrator authorizes this scale-out first (plan sha256 "
+                       f"{request['planSHA256']}): make authorize WORKLOAD={self.home} in the management workspace, "
+                       "then set administrator.sha256 in day0.yaml to the digest it prints")
+        addition = read_record(Path(os.environ["OKX_SCALE_ADDITION"]))
+        [worker] = host_inventory({addition["host"]: addition["inventory"]}, self.pool).values()
+        self.trust_host(worker["address"], addition["sshFingerprint"], f"inventory {addition['host']}.ssh_fingerprint")
+        if not reserved:
+            self.protected_scale_preflight(lab, reserve=True)
+        self.protected_scale(lab)
+        print(f"SCALE-OUT VERIFIED: {lab}. The management administrator seals the new baseline with "
+              f"make authorize WORKLOAD={self.home}.")
+
+    def destroy(self, lab):
+        """make destroy (OK-241 D3): workload teardown and deregistration only, on the existing engines: the native
+        reset (which withdraws the Guard registration and protection), hard clean and clean-host verification, the
+        retirement of the enrollments, then the release of the recorded reservations. The management cluster, the
+        namespace object and its receipts and the infrastructure stay. Every step keeps its own confirmation."""
+        if lab != self.lab:
+            raise Stop("destroy differs from the Day-0 workspace")
+        path = self.directory / "destroy.json"
+        journal = read_record(path)
+        if journal is None:
+            backup = ("without a recovery backup (retirement.withoutBackup)" if os.environ.get("OKX_RETIRE_WITHOUT_BACKUP")
+                      else "with its recovery backup receipt")
+            confirm(f"DESTROY workload {lab}: native reset of Cluster {lab} (its Guard registration and protection "
+                    f"are withdrawn), hard clean and clean-host verification of {len(self.hosts)} hosts, retirement of "
+                    f"their enrollments {backup}, release of its recorded reservations. Not touched: the management "
+                    f"cluster, the namespace {lab} and its receipts, the infrastructure. Each step asks again.")
+            journal = {"phase": "authorized"}
+            save_record(path, journal, durable=True)
+        reset = read_record(self.work / "host-reuse/reset-state.json")
+        if journal["phase"] == "authorized":
+            if not reset or reset.get("phase") != "released" or not reset.get("cleaned"):
+                self.artifact_source()   # the reset renders the Guard registry from the locked source
+                self.reset("hard-reset", lab)
+            journal["phase"] = "reset"
+            save_record(path, journal, durable=True)
+        if journal["phase"] == "reset":
+            self.retire_enrollments("")
+            journal["phase"] = "retired"
+            save_record(path, journal, durable=True)
+        self.release_reservations(lab)
+        journal["phase"] = "done"
+        save_record(path, journal, durable=True)
+        print(f"DESTROYED: {lab}. Management, namespace receipts and infrastructure are retained.")
+
+    def retire_enrollments(self, selection):
+        run("bash", ROOT / "scripts/host-reuse/retire-enrollments.sh", selection, self.lab,
+            env={**os.environ, "OKC_DAY0_RETIRE": "1", "OKC_PYTHON": sys.executable,
+                 "OKC_DAY0_RETIRE_EVIDENCE": str(self.directory / "retirement")})
+
+    def release_reservations(self, lab):
+        """Destroy only (OK-241 WP-6, §3): release the reservations that this workload's original operations recorded,
+        fenced like their acquisition: the idle management-wide slot, UID and resourceVersion preconditions and a
+        durable journal. Unrecorded or foreign reservations are never touched; a lost response is judged by readback."""
+        system, ref = "okx-lifecycle-system", "configmap/lifecycle-operation"
+        saved = read_record(self.directory / "reservation-operation.json")
+        if not saved or saved.get("phase") != "done" or not saved.get("reservationUIDs"):
+            raise Stop("no completed reservation record of this workload; nothing is released without it")
+        recorded = dict(saved["reservationUIDs"])
+        scale = read_record(self.directory / "protected-scale.json")
+        if scale and scale.get("phase") == "DONE":
+            recorded[scale["plan"]["assetReservation"]] = scale["reservation"]["reservationUID"]
+        if self.get(f"{BYOHOST},{BKC},clusters.cluster.x-k8s.io", "-n", lab)["items"]:
+            raise Stop("reservations are released only after the workload Cluster and its enrollments are gone")
+        path = self.directory / "reservation-release.json"
+        journal = read_record(path) or {"phase": "planned", "released": []}
+        if journal["phase"] == "done":
+            return
+        live = {}
+        for name, uid in sorted(recorded.items()):
+            obj = self.get(f"configmap/{name}", "-n", system, missing=True)
+            if obj is None:
+                if name in journal["released"] or journal.get("deleting") == name:
+                    continue
+                raise Stop(f"reservation {name} is gone without this release; reconcile it")
+            if obj["metadata"].get("uid") != uid or obj["metadata"].get("deletionTimestamp") or obj.get("immutable") is not True:
+                raise Stop(f"reservation {name} differs from its recorded identity; reconcile it")
+            live[name] = obj
+        slot = self.get(ref, "-n", system)
+        if journal["phase"] == "planned":
+            epoch = slot["data"].get("epoch", "")
+            if (not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch) or slot["metadata"].get("deletionTimestamp")
+                    or slot["data"] != {"managementUID": self.management_uid or slot["data"].get("managementUID"),
+                                        "epoch": epoch, "phase": "idle"}
+                    or len(str(int(epoch) + 1)) > 16):
+                raise Stop("another lifecycle operation holds the slot; resolve it explicitly")
+            confirm(f"Release the {len(live)} recorded reservations of {lab}: {', '.join(sorted(live)) or 'none left'}.")
+            active = {**slot["data"], "phase": "active", "epoch": str(int(epoch) + 1), "runID": uuid.uuid4().hex,
+                      "operation": "release", "planSHA256": plan_digest(recorded)}
+            journal.update(phase="releasing", before=slot, active=active)
+            save_record(path, journal, durable=True)
+            slot = self.reservation_slot(system, ref, slot, active)
+        elif slot["metadata"].get("uid") != journal["before"]["metadata"]["uid"] or slot["data"] != journal["active"]:
+            raise Stop("the release no longer holds its lifecycle slot; preserve the checkpoint")
+        for name, obj in live.items():
+            journal["deleting"] = name
+            save_record(path, journal, durable=True)
+            options = {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {
+                "uid": obj["metadata"]["uid"], "resourceVersion": obj["metadata"]["resourceVersion"]}}
+            try:
+                run(*self.k, "delete", "--raw", f"/api/v1/namespaces/{system}/configmaps/{name}", "-f", "-",
+                    input=json.dumps(options), capture=True)
+            except subprocess.CalledProcessError:
+                pass
+            if self.get(f"configmap/{name}", "-n", system, missing=True) is not None:
+                raise Stop(f"release of reservation {name} is unconfirmed; run make destroy again")
+            journal["released"].append(name)
+            journal.pop("deleting")
+            save_record(path, journal, durable=True)
+        idle = {**{key: journal["active"][key] for key in ("managementUID", "epoch")}, "phase": "idle"}
+        self.reservation_slot(system, ref, slot, idle)
+        journal["phase"] = "done"
+        save_record(path, journal, durable=True)
+
+    def recover(self, lab=None):
+        """make recover: dispatch strictly by the recorded checkpoint to the existing recovery of that operation.
+        Nothing unrecorded is adopted; anything else is reported for reconciliation."""
+        if self.management_only:
+            receipt = read_record(self.receipt)
+            if receipt and receipt.get("ready") is not True and receipt.get("bootstrapGuard"):
+                self.bootstrap()       # the standalone Guard resume of the recorded bootstrap
+                return
+            print("NOTHING TO RECOVER: the management bootstrap has no interrupted Guard step")
+            return
+        if lab != self.lab:
+            raise Stop("recovery differs from the Day-0 workspace")
+        reset = read_record(self.work / "host-reuse/reset-state.json")
+        upgrade = read_record(self.work / "upgrade/state.json")
+        scale = read_record(self.directory / "protected-scale.json")
+        phase = (reset or {}).get("phase")
+        if phase == "opened":
+            self.reset("reset-recover", lab)   # before the delete: Guard, namespace and role labels back
+        elif phase in ("deleting", "delete-unknown") or (phase == "released" and not reset.get("cleaned")):
+            self.reset("hard-reset", lab)      # after the UID-bound delete: the recorded reset resumes
+        elif upgrade and upgrade.get("stage") in ("verified", "closure-pending"):
+            if upgrade.get("authorizationSHA"):
+                os.environ["OKX_CLOSE_RUN_ID"] = upgrade.get("runId", "")
+                self.lifecycle("close-recover", lab, upgrade=True)
+            else:
+                self.lifecycle("close", lab, upgrade=True)
+        elif upgrade and upgrade.get("stage") not in (None, "", "closed"):
+            raise Stop("an upgrade run is in progress: continue it with make upgrade")
+        elif scale and scale.get("phase") not in ("DONE",):
+            raise Stop("a protected scale-out is unresolved; preserve its journal, grant and slot for reconciliation")
+        else:
+            print(f"NOTHING TO RECOVER: {lab} has no interrupted reset, upgrade closure or scale-out")
 
     def demo_authorize_host(self, plan_path, checkpoint_path, host_name):
         scope, _ = day0_contract(os.environ["OKC_DAY0_SCOPE"])
@@ -1616,10 +1940,12 @@ class Deployment:
             receipt = self.protected_scale_reservation(plan, reservation)
             self.protected_scale_permissions(plan, slot)
             return plan, slot, receipt, addition, state, registry
+        shown = plan
         if reservation is not None:
             receipt = self.protected_scale_reservation(plan, reservation)
-            plan = {**plan, "reservationUID": receipt["reservationUID"]}
-        print(json.dumps(plan, sort_keys=True))
+            shown = {**plan, "reservationUID": receipt["reservationUID"]}
+        print(json.dumps(shown, sort_keys=True))
+        return plan, reservation is not None
 
 
     def protected_scale_permissions(self, plan, slot):
@@ -2282,7 +2608,8 @@ class Deployment:
         print("PROTECTED SCALE ASSET RESERVED")
 
     def demo_commission(self, lab):
-        if lab != self.lab or self.mode != "existing":
+        # make commission: the management administrator, in the management workspace (OK-241 WP-6, D4).
+        if not self.management_only and (lab != self.lab or self.mode != "existing"):
             raise Stop("demo commissioning requires an existing management workspace")
         authority, checksum = self.reservation_authority()
         mgmt = self.identity()
@@ -3779,8 +4106,12 @@ def main():
         standalone = management_only(configured)
         if configured.get("kind") in ("management", "workload"):
             workspace_inputs(configured, home, sys.argv[3] if operation == "upgrade" and len(sys.argv) > 3 else None)
+            if operation == "scale-out" and configured["kind"] == "workload":
+                scale_out_inputs(home, configured)
+        elif operation in ("commission", "authorize", "scale-out", "destroy", "recover"):
+            raise Stop("this target belongs to workspaces created by make init")
         if standalone:
-            if operation not in ("bootstrap", "check-bootstrap-guard-scope"):
+            if operation not in MANAGEMENT_OPERATIONS:
                 raise Stop("use a workload workspace for this target")
             if explicit_inventory or os.environ.get("OKX_EXPLICIT_LAB"):
                 raise Stop("a management workspace takes no lab or inventory")
@@ -3847,7 +4178,7 @@ def main():
             started = monotonic()
             try:
                 if not deployment.management_only and operation in (
-                        "bootstrap", "reservation-plan", "reserve", "enroll", "provision", "scale"):
+                        "bootstrap", "reservation-plan", "reserve", "enroll", "provision", "scale", "scale-out"):
                     deployment.trust_inventory()
                 if operation in SOURCE_OPERATIONS and not observer:
                     deployment.artifact_source()
@@ -3868,15 +4199,23 @@ def main():
                     lab, selection = sys.argv[2:]
                     if lab and lab != deployment.lab:
                         raise Stop("retirement lab differs from Day-0 configuration")
-                    run("bash", ROOT / "scripts/host-reuse/retire-enrollments.sh", selection, deployment.lab,
-                        env={**os.environ, "OKC_DAY0_RETIRE": "1", "OKC_PYTHON": sys.executable,
-                             "OKC_DAY0_RETIRE_EVIDENCE": str(deployment.directory / "retirement")})
+                    deployment.retire_enrollments(selection)
+                elif operation == "commission":
+                    deployment.demo_commission(None)
+                elif operation == "authorize":
+                    deployment.authorize(os.environ.get("OKC_AUTHORIZE_WORKLOAD", ""))
+                elif operation == "recover":
+                    deployment.recover(None if deployment.management_only else resolved_lab(sys.argv[2], deployment.lab))
+                elif operation in ("scale-out", "destroy"):
+                    getattr(deployment, operation.replace("-", "_"))(resolved_lab(sys.argv[2], deployment.lab))
                 elif operation in ("protect", "lifecycle-status"):
                     with (deployment.demo_operation(operation)
                           if operation == "protect" and os.environ.get("WP917_DEMO") == "1" else nullcontext()):
                         deployment.lifecycle(operation, resolved_lab(sys.argv[2], deployment.lab))
                 elif operation == "upgrade":
                     lab, action = sys.argv[2:]
+                    if action == "start" and deployment.kind == "workload":
+                        action = "run"   # make upgrade: prerequisites, the approved run and its closure (OK-241 WP-6)
                     mode = os.environ.get("OKX_APPROVAL_MODE", "")
                     if action == "run" and mode == "automatic":
                         action = "automatic-run"

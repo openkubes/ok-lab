@@ -522,6 +522,32 @@ Day-0 path requires its own enrollment receipts. RAW preparation has its own
 targets and credentials.
 
 
+### Lifecycle commands
+
+| Workspace | Target | Effect |
+| --- | --- | --- |
+| management | `make commission` | Administrator: create the immutable reservation catalog and the lifecycle slot once, from `reservation` in `day0.yaml`. |
+| management | `make authorize WORKLOAD=/absolute/workload` | Administrator: seal `admin/<lab>.json` for one workload and print its digest for the workload's `administrator.sha256`. |
+| workload | `make scale-out` | One worker per run on the protected path (see below). |
+| workload | `make upgrade` | The approved in-place run to `upgrade.kubernetesVersion`: prerequisites, run, closure. |
+| workload | `make destroy` | Native reset (withdraws the Guard registration and protection), hard clean and verification, retirement of the enrollments, release of the recorded reservations. The management cluster, the namespace and its receipts and the infrastructure stay. |
+| both | `make recover` | Continue only the recorded interrupted step: reset recovery or resume, upgrade closure, the standalone Guard step of bootstrap. |
+| workload | `make scale-in` | Not available in this release (post-GA); it changes nothing. |
+
+Every changing step shows its plan and asks for `Okay`; declining changes nothing.
+
+**Scale-out.** `cluster.yaml` and `inventory.yaml` stay the only description of the topology and the hosts. Add
+one worker to `inventory.yaml` with its `machine_id`, `ssh_fingerprint` and the physical `asset_id`, and raise the
+replicas of the worker group in `cluster.yaml` by one. `make scale-out` derives the addition from the difference to
+the baseline that the administrator binding authorizes (Day-0 keeps a sealed copy of it) and prints the plan.
+The administrator authorizes the plan with `make authorize WORKLOAD=...`; set the printed digest as
+`administrator.sha256` and run `make scale-out` again. It pins the new host key, reserves the asset and scales with
+the protected engine. After the verified scale-out the administrator runs `make authorize` once more, which seals
+the new files as the next baseline. On failure or a declined step the authorized baseline stays as it was.
+
+**Workload upgrade.** `make upgrade-check` reports the in-place prerequisites. Until GA blocker B-1 is closed,
+`make upgrade` stops before any change and says so.
+
 ## First-boot API audit logs
 
 Set `apiAudit: true` at the top level of the private `day0.yaml` before running
