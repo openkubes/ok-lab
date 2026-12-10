@@ -114,3 +114,26 @@ operator inputs counted without recording their values, and separate private
 audit logs. Record interruptions and retries independently of the normal path.
 Full networking policy qualification, protection and Kubernetes version
 upgrades keep their own acceptance gates.
+
+## Clean-slate operator run (G-5)
+
+The clean-slate gate proves that an independent operator rebuilds and operates from Make and YAML only. Write the
+operator plan as Make steps of the [operator contract](operator-ux-contract.md), one per line, each with the directory
+it runs in:
+
+```text
+/abs/checkout: make init WORKSPACE=/abs/mgmt
+/abs/mgmt: make bootstrap
+/abs/mgmt: make commission
+/abs/checkout: make init WORKSPACE=/abs/cluster-a MANAGEMENT=/abs/mgmt
+/abs/mgmt: make authorize WORKLOAD=/abs/cluster-a
+/abs/cluster-a: make reserve
+```
+
+Check it with `tests/e2e-clean-slate.sh --check PLAN EVIDENCE`, then run it without `--check` (live and separately
+authorized). Each step runs under `env -i` in its directory with the operator's terminal for confirmations. The
+harness records `transcript.log`, `steps.json` (exit codes, durations, workspace digests), `workspaces.json` and
+`SHA256SUMS` in the new evidence directory. It fails on any non-Make step: a plan line outside the contract, an
+argument other than `WORKSPACE`, `MANAGEMENT` or `WORKLOAD`, a failing step, or a change to a workspace between steps
+other than the operator's `day0.yaml`, inventory, `cluster.yaml` and the reservation authority file. The offline
+tests run it against a recording stand-in for `make` (`tests/test_e2e_clean_slate.py`).
