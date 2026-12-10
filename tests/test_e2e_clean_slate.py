@@ -32,6 +32,8 @@ def checkout(path):
     """A disposable reviewed candidate: a clean Git checkout with a Makefile; returns its tree."""
     path.mkdir()
     (path / "Makefile").write_text("status:\n\t@echo reviewed\n")
+    for code in ("lib", "scripts"):   # Day-0's own code, which reads the reservation authority declaration
+        shutil.copytree(ROOT / code, path / code, ignore=shutil.ignore_patterns("__pycache__"))
     environment = {"PATH": os.environ["PATH"], "HOME": str(path), "GIT_CONFIG_GLOBAL": os.devnull,
                    "GIT_CONFIG_NOSYSTEM": "1"}
     for args in (["init", "-q"], ["add", "-A"],
@@ -120,8 +122,9 @@ class Harness(unittest.TestCase):
 
         def operator(step):   # the operator edits only the YAML inputs, and the authority file day0.yaml names
             if step == 2:
-                (self.mgmt / "day0.yaml").write_text('kind: management\nreservation: {authority: authority.json}\n')
                 (self.mgmt / "authority.json").write_text("{}")
+                (self.mgmt / "day0.yaml").write_text("kind: management\nreservation: {authority: authority.json, "
+                                                     f'sha256: "{hashlib.sha256(b"{}").hexdigest()}"}}\n')
 
         code, err, record = self.run_plan(plan, operator, tree=self.tree)
         self.assertEqual((code, record["result"]), (0, "PASS"), err)
@@ -388,6 +391,90 @@ class Harness(unittest.TestCase):
                                                        "executable of the contract run changed)")
                     self.assertEqual([step["exit"] for step in record["steps"]], [0, None])
                 self.verified()
+
+    def test_only_the_validated_authority_declaration_exempts_a_file(self):
+        """Codex R3 acceptance (WP-9): the reservation authority exemption comes only from the reservation.authority
+        that Day-0's own code validates in a management day0.yaml (one document, unique keys, kind management,
+        exactly authority and sha256, a contained relative name), and only for a plain top-level file. A quoted name
+        with a space works; comments, malformed, ambiguous or misleading declarations exempt nothing, so a change
+        to the named file between two Make steps stops the run before the second one."""
+        digest = hashlib.sha256(b"{}").hexdigest()
+        good = f'reservation:\n  authority: "reservation authority.json"\n  sha256: "{digest}"\n'
+        cases = (
+            # label, day0.yaml text, file the change touches, expected PASS, use the workspace .venv interpreter
+            ("quoted name with a space", "kind: management\n" + good, "reservation authority.json", True, False),
+            ("same, read by the workspace .venv", "kind: management\n" + good, "reservation authority.json", True, True),
+            ("comment in a workload config", "kind: workload\nlab: fixture\n# authority: .venv/runtime\n",
+             ".venv/runtime", False, False),
+            ("comment in a management config", f"kind: management\n# reservation: {{authority: x.json, sha256: "
+             f'"{digest}"}}\n', "x.json", False, False),
+            ("duplicate key", f'kind: management\nreservation: {{authority: x.json, authority: y.json, sha256: "{digest}"}}\n',
+             "x.json", False, False),
+            ("two documents", f'kind: management\n---\nreservation: {{authority: x.json, sha256: "{digest}"}}\n',
+             "x.json", False, False),
+            ("no sha256", "kind: management\nreservation: {authority: x.json}\n", "x.json", False, False),
+            ("invalid sha256", "kind: management\nreservation: {authority: x.json, sha256: abc}\n", "x.json", False, False),
+            ("extra reservation key", f'kind: management\nreservation: {{authority: x.json, sha256: "{digest}", '
+             'path: x.json}\n', "x.json", False, False),
+            ("absolute name", f'kind: management\nreservation: {{authority: /tmp/x.json, sha256: "{digest}"}}\n',
+             "x.json", False, False),
+            ("parent name", f'kind: management\nreservation: {{authority: ../x.json, sha256: "{digest}"}}\n',
+             "x.json", False, False),
+            ("workload kind", f'kind: workload\nreservation: {{authority: x.json, sha256: "{digest}"}}\n',
+             "x.json", False, False),
+            ("executable dependency", f'kind: management\nreservation: {{authority: .venv/runtime, sha256: "{digest}"}}\n',
+             ".venv/runtime", False, False),
+            ("state file", f'kind: management\nreservation: {{authority: mgmt/management.json, sha256: "{digest}"}}\n',
+             "mgmt/management.json", False, False),
+            ("trust file", f'kind: management\nreservation: {{authority: known_hosts, sha256: "{digest}"}}\n',
+             "known_hosts", False, False),
+            ("hidden name", f'kind: management\nreservation: {{authority: .x.json, sha256: "{digest}"}}\n',
+             ".x.json", False, False),
+            ("link to a protected file", f'kind: management\nreservation: {{authority: link.json, sha256: "{digest}"}}\n',
+             ".venv/runtime", False, False),
+        )
+        for number, (label, text, touched, passes, venv) in enumerate(cases):
+            with self.subTest(case=label):
+                workspace = self.path / f"authority-{number}"
+                (workspace / ".venv").mkdir(parents=True)
+                (workspace / ".venv/runtime").write_text("fixture")
+                (workspace / ".venv/runtime").chmod(0o600)
+                (workspace / "known_hosts").write_text("fixture pin\n")
+                (workspace / "mgmt").mkdir()
+                (workspace / "mgmt/management.json").write_text("{}")
+                (workspace / "Makefile").symlink_to(self.root / "Makefile")
+                (workspace / "link.json").symlink_to(".venv/runtime")
+                (workspace / "day0.yaml").write_text(text)
+                if venv:
+                    (workspace / ".venv/bin").mkdir()   # a stand-in that runs this interpreter as itself
+                    (workspace / ".venv/bin/python").write_text(
+                        f'#!/bin/sh\necho used >> "{self.path}/venv-used"\nexec "{sys.executable}" "$@"\n')
+                    (workspace / ".venv/bin/python").chmod(0o755)
+                target = workspace / touched
+
+                def change(step):
+                    if step != 2:
+                        return
+                    if target.exists():
+                        target.chmod(0o640)
+                    else:
+                        target.write_text("{}")
+
+                shutil.rmtree(self.path / "evidence", ignore_errors=True)
+                self.calls.unlink(missing_ok=True)
+                code, err, record = self.run_plan(self.plan(f"{workspace}: make status", f"{workspace}: make status"),
+                                                  change, tree=self.tree)
+                calls = [line for line in self.calls.read_text().splitlines() if line.startswith("cwd=")]
+                if passes:
+                    self.assertEqual((code, record["result"], len(calls)), (0, "PASS", 2), err)
+                    self.assertEqual(e2e.authority_of(workspace), target)
+                    self.assertEqual((self.path / "venv-used").exists(), venv)   # Day-0 ran in the workspace .venv
+                else:
+                    self.assertEqual((code, len(calls)), (1, 1), record["result"])
+                    self.assertIn("step 2: the workspaces changed outside Make", record["result"])
+                    self.assertIsNone(e2e.authority_of(workspace))
+                self.verified()
+        self.assertEqual(sorted(p.name for p in (self.root / "lib").rglob("__pycache__")), [])   # no bytecode written
 
     def test_a_refused_plan_leaves_a_receipt_once_its_destination_is_fresh(self):
         """Codex R1 acceptance (WP-9, medium), through the real script: a malformed plan or an unreadable plan file

@@ -74,16 +74,59 @@ def parse(plan):
     return steps
 
 
-def inputs_of(workspace):
-    """The operator's own inputs in a workspace: the YAML files and the reservation authority file it names."""
-    allowed = {workspace / name for name in INPUTS}
+# Day-0's own reading of a management workspace's reservation authority (lib/day0.py, the management branch of
+# workspace_inputs): one YAML document with unique keys, kind management, reservation with exactly authority and
+# sha256, and the authority file named, checked and contained by management_reservation. Any error: no exemption.
+AUTHORITY = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import day0
+home = Path(sys.argv[2])
+try:
+    config = day0.doc(home / "day0.yaml", "deployment")
+    if config.get("kind") != "management":
+        raise ValueError("not a management workspace")
+    reservation = day0.object_at(config.get("reservation"), "reservation", "authority", "sha256")
+    location = day0.management_reservation(home, config)
+    print(json.dumps({"name": reservation["authority"], "location": str(location)}))
+except Exception:
+    print("null")
+"""
+RESERVED = ("makefile", "gnumakefile", "known_hosts")
+
+
+def authority_of(workspace):
+    """The reservation authority file that Day-0 itself would read in this workspace, or None. Evaluated by Day-0's
+    code in the workspace's own .venv (the interpreter every Make step uses), else in this interpreter, without
+    writing bytecode into the reviewed checkout. The harness exempts only a plain top-level file: no link, no hidden
+    or reserved name, no path into .venv, bin or state."""
+    if not (workspace / "day0.yaml").is_file() or (workspace / "day0.yaml").is_symlink():
+        return None
+    venv = workspace / ".venv/bin/python"
+    interpreter = str(venv) if os.path.isfile(venv) and os.access(venv, os.X_OK) else sys.executable
     try:
-        text = (workspace / "day0.yaml").read_text()
-    except OSError:
-        return allowed
-    for name in re.findall(r'"?authority"?\s*:\s*"?([A-Za-z0-9._/-]+)', text):
-        if not Path(name).is_absolute() and ".." not in Path(name).parts:
-            allowed.add(workspace / name)
+        result = subprocess.run([interpreter, "-I", "-B", "-c", AUTHORITY, str(ROOT / "lib"), str(workspace)],
+                                capture_output=True, text=True, timeout=60, env={"PATH": "/usr/bin:/bin"})
+        found = json.loads(result.stdout.strip().splitlines()[-1]) if result.returncode == 0 else None
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return None
+    if not isinstance(found, dict) or not isinstance(found.get("name"), str):
+        return None
+    name, path = found["name"], workspace / found["name"]
+    if (len(Path(name).parts) != 1 or name.startswith(".") or name.lower() in RESERVED or name in INPUTS
+            or found.get("location") != str(path) or path.is_symlink()):
+        return None
+    return path
+
+
+def inputs_of(workspace):
+    """The operator's own inputs in a workspace: the YAML files, and the reservation authority file that its
+    validated day0.yaml names (never anything a comment or other text in it mentions)."""
+    allowed = {workspace / name for name in INPUTS}
+    authority = authority_of(workspace)
+    if authority is not None:
+        allowed.add(authority)
     return allowed
 
 

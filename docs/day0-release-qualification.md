@@ -145,9 +145,11 @@ contract, an argument other than `WORKSPACE`, `MANAGEMENT` or `WORKLOAD`, a fail
 changed bound executable (content, or type, mode, owner or group of its PATH entry, its target or their directories),
 or a change between steps to the checkout or to a workspace (its `.venv` and each workspace root included; content, or
 type, mode, owner or group, read without following links) other than the operator's `day0.yaml`, inventory,
-`cluster.yaml` and the reservation authority file, which the operator may create and edit between steps. Once the new
-evidence directory exists, every failure, a refused or unreadable plan included, leaves `steps.json` with the failed
-step, if any, and the `FAIL` result under `SHA256SUMS`. An evidence directory that exists already or cannot be created
-gets no receipt and stays untouched; `--check` writes nothing. The offline tests run it against a recording stand-in
-for `make` and, end to end, against the real `Makefile` in a Git export of the checkout
+`cluster.yaml` and the reservation authority file, which the operator may create and edit between steps. The authority
+file is exempt only as Day-0 itself reads it: the `reservation.authority` of a valid management `day0.yaml`, and only
+as a plain top-level file (no link, hidden name, `Makefile` or `known_hosts`); text elsewhere in the file exempts
+nothing. Once the new evidence directory exists, every failure, a refused or unreadable plan included, leaves
+`steps.json` with the failed step, if any, and the `FAIL` result under `SHA256SUMS`. An evidence directory that exists
+already or cannot be created gets no receipt and stays untouched; `--check` writes nothing. The offline tests run it
+against a recording stand-in for `make` and, end to end, against the real `Makefile` in a Git export of the checkout
 (`tests/test_e2e_clean_slate.py`).
