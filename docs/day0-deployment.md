@@ -597,8 +597,33 @@ archive against the original segments by API-server identity, `auditID` and
 stage before relying on coverage. A running observer or an audit mount does not
 establish complete collection. Qualify request and terminal-event correlation
 and off-host retention on all APIs before relying on the resulting evidence.
-The Make workflow does not provision an external collector or remove its
-durable host copies.
+
+### Off-host collector (management and workload workspaces)
+
+Name the collector in the management `day0.yaml`; workloads join it. A release
+deployment requires both settings:
+
+```yaml
+apiAudit: true
+audit:
+  collector: {sshHost: audit.example.test, sshFingerprint: "SHA256:...", path: /srv/okx-audit}
+```
+
+`make bootstrap` ends by joining the management API server, and `make provision`
+ends by joining the workload's control-plane API servers. After one `Okay`, Make
+pins the collector key from `sshFingerprint`, takes each API server's host key
+only from the workspace `known_hosts`, and installs:
+
+- on each API server host, a read-only forced command (`okx-audit-export`) and
+  the collector's key restricted to it (`restrict,command=...`);
+- on the collector, one systemd observer per API server running the command
+  above, and a timer that archives each rotated segment once and never replaces
+  a stored one. A differing copy stops that unit.
+
+`make status` (management) and `make lifecycle-status` (workload) read the
+coverage back from the collector: `AUDIT COVERED` needs an active observer and
+archived bytes; everything else is `AUDIT NOT COVERED`. Make never removes the
+durable host copies or the archive.
 
 ## Supply-chain limits of the development installer
 

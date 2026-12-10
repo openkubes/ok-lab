@@ -29,6 +29,7 @@ MGMT = ROOT / "scripts/mgmt"
 sys.path[:0] = [str(ROOT / "lib"), str(ROOT / "scripts/host-reuse")]
 
 import api_audit
+import audit_collector
 import byoh_agent
 import byoh_enroll as enroll
 import byoh_grants as grants
@@ -57,7 +58,8 @@ BYOH_SOURCE_URL = "https://github.com/openkubes/ok-baremetal-byoh"
 SOURCE_OPERATIONS = ("bootstrap", "enroll", "register-guard", "install-reset-guard", "upgrade", "protect",
                      "native-reset", "hard-reset", "reset-recover", "recover")
 # Operations of a management workspace (OK-241 WP-6): bootstrap and its Guard check, the administrator targets.
-MANAGEMENT_OPERATIONS = ("bootstrap", "check-bootstrap-guard-scope", "commission", "authorize", "recover")
+MANAGEMENT_OPERATIONS = ("bootstrap", "check-bootstrap-guard-scope", "commission", "authorize", "recover",
+                         "lifecycle-status")
 
 
 def digest(data):
@@ -694,7 +696,7 @@ class Deployment:
 
     def __init__(self):
         config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment",
-                           "kind", "lab", "hostPool", "management", "apiAudit", "artifacts", *WORKSPACE_KEYS)
+                           "kind", "lab", "hostPool", "management", "apiAudit", "artifacts", "audit", *WORKSPACE_KEYS)
         if config.get("kind") not in ("management", "workload") and set(WORKSPACE_KEYS) & config.keys():
             raise Stop("reservation, administrator, retirement, reset and upgrade settings belong to workspaces "
                        "created by make init")
@@ -702,6 +704,10 @@ class Deployment:
         self.kind = config.get("kind")
         self.api_audit_sha256 = api_audit.policy_digest(config)
         self.management_only = management_only(config)
+        if "audit" in config and not self.management_only:
+            raise Stop("audit.collector belongs to the management workspace; its workloads join that collector")
+        # The off-host collector (OK-241 WP-7): required with apiAudit for a release, validated before anything else.
+        self.collector = audit_collector.collector_config(config) if self.management_only else None
         self.management = object_at(config.get("management"), "management", "mode", "kubeconfig", "context",
                                     "api", "caSHA256", "gatewayContract", "sshHost", "sshFingerprint", "workspace",
                                     "managementUID")
@@ -1137,6 +1143,73 @@ class Deployment:
                    "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "UpdateHostKeys=no", "-o", "ControlMaster=no",
                    "-o", "ControlPath=none", "-o", "KnownHostsCommand=none", "-o", "VerifyHostKeyDNS=no",
                    "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", f"root@{gateway}", command, capture=True, **kwargs)
+
+    # ---- OK-241 WP-7: off-host API audit collection ----
+
+    def audit_collector(self):
+        """The collector of this management, from the management workspace's day0.yaml, or None."""
+        if self.management_only:
+            return self.collector
+        if self.kind != "workload":
+            return None   # legacy deployments keep their existing, operator-run collection (D7)
+        return audit_collector.collector_config(doc(Path(self.management["workspace"]) / "day0.yaml", "deployment"))
+
+    def audit_sources(self):
+        """The audited API servers of this workspace: the management host, or the workload's control-plane hosts."""
+        if self.management_only:
+            return {"management": (self.direct_management[0], audit_collector.MANAGEMENT_LOGS)}
+        inventory = doc(self.inventory, "inventory")
+        selected, _ = placement_hosts(inventory, host_inventory(inventory, self.pool))
+        sources = {f"{self.lab}-{name}": (host["address"], audit_collector.WORKLOAD_LOGS)
+                   for name, host in sorted(selected.items()) if host["roles"] == ["control-plane"]}
+        if not sources or any(not re.fullmatch(audit_collector.SOURCE, name) for name in sources):
+            raise Stop("audited control-plane hosts need short host names for their collector sources")
+        return sources
+
+    def install_audit_collector(self):
+        """Join this workspace's API servers to the off-host collector (D8). Host keys come only from the pinned
+        known_hosts; each audited host gets a read-only forced-command key; one confirmation for the whole step."""
+        collector = self.audit_collector()
+        if collector is None:
+            return
+        if not self.api_audit_sha256:
+            raise Stop("off-host API audit collection requires apiAudit: true in this workspace")
+        sources, known = self.audit_sources(), str(self.known)
+        host = collector["sshHost"]
+        self.trust_host(host, collector["sshFingerprint"], "audit.collector.sshFingerprint")
+        lines = []
+        for source, (address_, _) in sources.items():
+            try:
+                found = run("ssh-keygen", "-F", address_, "-f", known, capture=True)
+            except subprocess.CalledProcessError:
+                raise Stop(f"audited host {source} has no pinned host key") from None
+            lines += [line for line in found.splitlines() if " ssh-ed25519 " in line and not line.startswith("#")]
+        confirm(f"Install the off-host API audit collector on {host} for {', '.join(sources)}. Each audited host gets "
+                f"a read-only forced-command key; the collector keeps the logs and rotated segments under "
+                f"{collector['path']}.")
+        public = self.admin_ssh(host, known, "sh -s", input=audit_collector.collector_install(
+            collector["path"], {}, [], "key")).strip().splitlines()[-1]
+        for source, (address_, logs) in sources.items():
+            self.admin_ssh(address_, known, "sh -s", input=audit_collector.source_install(logs, public))
+        self.admin_ssh(host, known, "sh -s", input=audit_collector.collector_install(
+            collector["path"], {source: address_ for source, (address_, _) in sources.items()}, lines, "observers"))
+        print(f"AUDIT COLLECTOR INSTALLED: {', '.join(sources)} -> {host}:{collector['path']}")
+        self.print_audit_coverage()
+
+    def print_audit_coverage(self):
+        """Read-only: what the collector holds per audited API server. Never assumed, always read back."""
+        collector = self.audit_collector()
+        if collector is None:
+            print("AUDIT COLLECTION NOT CONFIGURED" + ("" if self.api_audit_sha256 else " (apiAudit is off)"))
+            return
+        sources = self.audit_sources()
+        try:
+            output = self.admin_ssh(collector["sshHost"], str(self.known),
+                                    audit_collector.coverage_command(sources, collector["path"]))
+        except subprocess.CalledProcessError:
+            output = ""
+        for source, (verdict, state, size, segments) in audit_collector.coverage(output, sources).items():
+            print(f"AUDIT {verdict}: {source} (observer {state}, {size} bytes, {segments} rotated segments)")
 
     # ---- OK-241 WP-6: administrator and lifecycle commands, on the existing engines ----
 
@@ -4208,10 +4281,15 @@ def main():
                     deployment.recover(None if deployment.management_only else resolved_lab(sys.argv[2], deployment.lab))
                 elif operation in ("scale-out", "destroy"):
                     getattr(deployment, operation.replace("-", "_"))(resolved_lab(sys.argv[2], deployment.lab))
+                elif operation == "lifecycle-status" and deployment.management_only:
+                    print(f"MANAGEMENT {deployment.identity()}", flush=True)
+                    deployment.print_audit_coverage()
                 elif operation in ("protect", "lifecycle-status"):
                     with (deployment.demo_operation(operation)
                           if operation == "protect" and os.environ.get("WP917_DEMO") == "1" else nullcontext()):
                         deployment.lifecycle(operation, resolved_lab(sys.argv[2], deployment.lab))
+                    if operation == "lifecycle-status":
+                        deployment.print_audit_coverage()
                 elif operation == "upgrade":
                     lab, action = sys.argv[2:]
                     if action == "start" and deployment.kind == "workload":
@@ -4246,6 +4324,9 @@ def main():
                           else nullcontext()):
                         {"bootstrap": deployment.bootstrap, "enroll": deployment.enroll_hosts,
                          "provision": deployment.provision}[operation]()
+                    if (operation == "bootstrap" and deployment.management_only) or (
+                            operation == "provision" and not deployment.management_only):
+                        deployment.install_audit_collector()   # last: the API servers exist and are verified
             finally:
                 print(f"TIMING day0={operation} elapsedSeconds={monotonic() - started:.2f}", file=sys.stderr)
         return 0

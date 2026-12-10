@@ -933,7 +933,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
         self.assertEqual(result.stdout.strip(), "scripts/host-reuse/host-reuse.sh legacy-fixture reset")
 
     def test_day0_dispatch_uses_the_verified_lab_for_lifecycle(self):
-        selected = Mock(lab="example-ha", directory=self.workspace, artifacts=None)
+        selected = Mock(lab="example-ha", directory=self.workspace, artifacts=None, management_only=False)
         for args, env, expected in (
             (["native-reset", ""], {}, ("reset", ("native-reset", "example-ha"), {})),
             (["lifecycle-status", ""], {}, ("lifecycle", ("lifecycle-status", "example-ha"), {})),
@@ -5024,6 +5024,99 @@ class WorkspaceKinds(unittest.TestCase):
         d.save_record(state / "protected-scale.json", {"phase": "INDETERMINATE"})
         with self.assertRaisesRegex(d.Stop, "scale-out is unresolved"):
             d.Deployment.recover(fake, "cluster-a")
+
+    # ---- OK-241 WP-7: off-host API audit collection (T-12) ----
+
+    def test_collector_configuration_stops_before_any_access(self):
+        """T-12: an absent pin, a malformed collector or a collector outside the management workspace stops before
+        anything is read from or written to a host."""
+        env = self.handed_over()
+        before = self.listing(self.mgmt, self.workload)
+        config = d.doc(self.mgmt / "day0.yaml", "deployment")
+        collector = {"sshHost": "192.0.2.50", "sshFingerprint": "SHA256:" + "A" * 43, "path": "/srv/okx-audit"}
+        for label, audit, reason in (
+                ("no pin", {"collector": {k: v for k, v in collector.items() if k != "sshFingerprint"}},
+                 "audit.collector needs exactly sshHost, sshFingerprint and path"),
+                ("wrong pin", {"collector": {**collector, "sshFingerprint": "MD5:00"}}, "sshFingerprint must be the SHA256"),
+                ("no audit", {"collector": collector}, "audit.collector requires apiAudit: true")):
+            with self.subTest(label):
+                changed = {**config, "audit": audit, **({"apiAudit": False} if label == "no audit" else {})}
+                (self.mgmt / "day0.yaml").write_text(json.dumps(changed))
+                result = ORIGINAL_SUBPROCESS(["make", "bootstrap", f"PYTHON={PY}"], cwd=self.mgmt, env=env, text=True,
+                                             capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+        (self.mgmt / "day0.yaml").write_text(json.dumps(config))
+        workload = d.doc(self.workload / "day0.yaml", "deployment")
+        (self.workload / "day0.yaml").write_text(json.dumps({**workload, "audit": {"collector": collector}}))
+        result = ORIGINAL_SUBPROCESS(["make", "lifecycle-status", f"PYTHON={PY}"], cwd=self.workload, env=env,
+                                     text=True, capture_output=True)
+        self.assertIn("audit.collector belongs to the management workspace", result.stderr)
+        self.assertEqual(self.listing(self.mgmt, self.workload), before)
+        self.assertFalse(self.calls.exists())
+
+    def test_the_collector_joins_pinned_api_servers_with_a_read_only_key(self):
+        """T-07 and T-12: one confirmation; the collector's own pin first; host keys only from the pinned known_hosts;
+        the audited host gets only the forced-command key; a decline or an unpinned API server changes nothing."""
+        known = self.path / "known_hosts"
+        key = self.path / "host-key"
+        ORIGINAL_SUBPROCESS(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        known.write_text("192.0.2.10 " + " ".join(key.with_suffix(".pub").read_text().split()[:2]) + "\n")
+        public = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "C" * 43 + " okx-audit-collector"
+        collector = {"sshHost": "192.0.2.50", "sshFingerprint": "SHA256:" + "A" * 43, "path": "/srv/okx-audit"}
+        calls = []
+
+        def admin_ssh(host, known_file, command, input=None):
+            calls.append((host, input.splitlines()[-1] if input else command))
+            return public + "\n" if input and "ssh-keygen" in input else "management active 10 0\n"
+
+        fake = SimpleNamespace(audit_collector=lambda: collector, api_audit_sha256="a" * 64, known=known,
+                               audit_sources=lambda: {"management": ("192.0.2.10", "/root/ok-lab/api-audit")},
+                               trust_host=lambda host, pin, source: calls.append(("pin", host, pin)),
+                               admin_ssh=admin_ssh, print_audit_coverage=lambda: calls.append("coverage"))
+        with patch.object(d, "okay", return_value=False), self.assertRaisesRegex(d.Stop, "authorization declined"):
+            d.Deployment.install_audit_collector(fake)
+        self.assertEqual(calls, [("pin", "192.0.2.50", collector["sshFingerprint"])])
+        calls.clear()
+        with patch.object(d, "okay", return_value=True) as asked, redirect_stdout(io.StringIO()) as out:
+            d.Deployment.install_audit_collector(fake)
+        self.assertEqual(asked.call_count, 1)
+        self.assertIn("read-only forced-command key", asked.call_args.args[0])
+        self.assertEqual([call if isinstance(call, str) else call[0] for call in calls],
+                         ["pin", "192.0.2.50", "192.0.2.10", "192.0.2.50", "coverage"])
+        self.assertIn(f"grep -qxF 'restrict,command=\"{d.audit_collector.EXPORT}\" {' '.join(public.split()[:2])} "
+                      "okx-audit-collector'", calls[2][1])
+        self.assertIn("systemctl enable --now okx-audit-follow@management.service okx-audit-segments@management.timer",
+                      calls[3][1])
+        self.assertIn("AUDIT COLLECTOR INSTALLED: management -> 192.0.2.50:/srv/okx-audit", out.getvalue())
+        calls.clear()
+        fake.audit_sources = lambda: {"management": ("192.0.2.11", "/root/ok-lab/api-audit")}
+        with patch.object(d, "okay", return_value=True) as asked, \
+                self.assertRaisesRegex(d.Stop, "audited host management has no pinned host key"):
+            d.Deployment.install_audit_collector(fake)
+        self.assertEqual((asked.call_count, [call[0] for call in calls]), (0, ["pin"]))
+
+    def test_status_reports_audit_coverage_only_from_the_collector(self):
+        collector = {"sshHost": "192.0.2.50", "sshFingerprint": "SHA256:" + "A" * 43, "path": "/srv/okx-audit"}
+        answers = ["management active 4096 2\n"]
+
+        def admin_ssh(host, known, command, input=None):
+            if not answers:
+                raise subprocess.CalledProcessError(255, "ssh")
+            return answers.pop()
+
+        fake = SimpleNamespace(audit_collector=lambda: collector, api_audit_sha256="a" * 64, known=self.path / "k",
+                               audit_sources=lambda: {"management": ("192.0.2.10", "/root/ok-lab/api-audit")},
+                               admin_ssh=admin_ssh)
+        for expected in ("AUDIT COVERED: management (observer active, 4096 bytes, 2 rotated segments)",
+                         "AUDIT NOT COVERED: management (observer unknown, 0 bytes, 0 rotated segments)"):
+            with redirect_stdout(io.StringIO()) as out:
+                d.Deployment.print_audit_coverage(fake)
+            self.assertIn(expected, out.getvalue())
+        fake.audit_collector = lambda: None
+        with redirect_stdout(io.StringIO()) as out:
+            d.Deployment.print_audit_coverage(fake)
+        self.assertIn("AUDIT COLLECTION NOT CONFIGURED", out.getvalue())
 
     def test_workspace_settings_belong_to_workspaces_created_by_make_init(self):
         legacy = self.path / "legacy"
