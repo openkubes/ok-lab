@@ -181,33 +181,56 @@ class Harness(unittest.TestCase):
     # ---- OK-241 WP-9-R1: a PASS attests to reviewed execution only ----
 
     def test_a_workspace_runs_only_the_reviewed_makefile(self):
-        """Codex WP-5..9 acceptance (WP-9, high): a step in a directory whose Makefile is not the link to the
-        reviewed checkout, or that has a makefile GNU make would prefer, is refused before make starts."""
+        """Codex WP-5..9 acceptance (WP-9, high) and R1 acceptance (case-insensitive filesystems): a step runs only in
+        a directory whose one makefile entry, by its actual name and without case, is the Makefile link to the reviewed
+        checkout. A foreign Makefile, a link elsewhere and any entry GNU make would read first (GNUmakefile, makefile,
+        in any case) are refused before make starts; the plain link passes on case-sensitive and case-insensitive
+        filesystems alike. Shadow files are created exclusively, never written through the link."""
         workspace = self.path / "foreign"
-        for shape in ("own Makefile", "link elsewhere", "GNUmakefile", "makefile"):
-            with self.subTest(shape=shape):
-                if workspace.exists():
-                    for child in workspace.iterdir():
-                        child.unlink()
-                    workspace.rmdir()
+        probe = self.path / "CaseProbe"
+        probe.touch()
+        insensitive = (self.path / "caseprobe").exists()
+        shadows = ["GNUmakefile", "gnumakefile", "GNUMAKEFILE", "MAKEFILE"] + ([] if insensitive else ["makefile"])
+        cases = [("own Makefile", None), ("link elsewhere", None), ("lowercase link only", None),
+                 *(("shadow", name) for name in shadows)]
+        for shape, name in cases:
+            with self.subTest(shape=shape, name=name, insensitive=insensitive):
+                shutil.rmtree(workspace, ignore_errors=True)
                 workspace.mkdir()
                 if shape == "own Makefile":
                     (workspace / "Makefile").write_text("status:\n\ttouch ran\n")
+                elif shape == "link elsewhere":
+                    (workspace / "Makefile").symlink_to(self.path / "bin/make")
+                elif shape == "lowercase link only":
+                    (workspace / "makefile").symlink_to(self.root / "Makefile")
                 else:
-                    (workspace / "Makefile").symlink_to(self.path / "bin/make" if shape == "link elsewhere"
-                                                        else self.root / "Makefile")
-                    if shape != "link elsewhere":
-                        (workspace / shape).write_text("status:\n\ttouch ran\n")
-                if (self.path / "evidence").exists():
-                    shutil.rmtree(self.path / "evidence")
+                    (workspace / "Makefile").symlink_to(self.root / "Makefile")
+                    try:
+                        handle = os.open(workspace / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                    except FileExistsError:   # this spelling is the Makefile entry itself on this filesystem
+                        continue
+                    os.write(handle, b"status:\n\ttouch ran\n")
+                    os.close(handle)
+                shutil.rmtree(self.path / "evidence", ignore_errors=True)
                 code, err, record = self.run_plan(self.plan(f"{workspace}: make status"), tree=self.tree)
                 self.assertEqual(code, 1)
-                self.assertTrue(record["result"].startswith("FAIL: "), record["result"])
-                self.assertIn("reviewed Makefile" if shape in ("own Makefile", "link elsewhere") else shape,
-                              record["result"])
+                expected = {"own Makefile": "reviewed Makefile", "link elsewhere": "reviewed Makefile",
+                            # case-sensitive: no Makefile entry at all; case-insensitive: the entry is named makefile
+                            "lowercase link only": "does not run the reviewed Makefile|has makefile"
+                            }.get(shape, f"has {name}")
+                self.assertRegex(record["result"], expected)
                 self.assertEqual([(step["step"], step["exit"]) for step in record["steps"]], [(1, None)])
                 self.assertFalse(self.calls.exists())
                 self.verified()
+        self.assertEqual((self.root / "Makefile").read_text(), "status:\n\t@echo reviewed\n")   # never written through
+        shutil.rmtree(workspace)
+        workspace.mkdir()
+        (workspace / "Makefile").symlink_to(self.root / "Makefile")
+        e2e.reviewed_step({"directory": str(workspace), "target": "status"})   # the clean link passes
+        for listing in (["Makefile", "makefile"], ["MAKEFILE"], ["Makefile", "GNUMakefile"]):
+            with self.subTest(simulated_listing=listing), patch.object(e2e.os, "listdir", return_value=listing), \
+                    self.assertRaisesRegex(e2e.HarnessStop, "which make would read instead"):
+                e2e.reviewed_step({"directory": str(workspace), "target": "status"})
 
     def test_the_candidate_must_be_clean_and_unchanged(self):
         """No PASS for a checkout that is not the reviewed candidate: not Git, changed, untracked or ignored files,
@@ -277,6 +300,62 @@ class Harness(unittest.TestCase):
         before = e2e.state({self.mgmt})
         (self.mgmt / ".venv/bin/python3").write_text("edited again")
         self.assertNotEqual(before, e2e.state({self.mgmt}))
+
+    def test_metadata_only_changes_count(self):
+        """Codex R1 acceptance (WP-9, medium): a mode-only change of a .venv file or directory, and of a bound
+        executable, changes the recorded state with identical bytes."""
+        entry = self.mgmt / ".venv/bin/python3"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("installed")
+        entry.chmod(0o600)
+        for path, changed in ((entry, 0o700), (entry.parent, 0o777), (self.mgmt / ".venv", 0o2700)):
+            with self.subTest(path=str(path.relative_to(self.mgmt)), mode=oct(changed)):
+                before = e2e.state({self.mgmt})
+                original = path.stat().st_mode & 0o7777
+                path.chmod(changed)
+                self.assertNotEqual(before, e2e.state({self.mgmt}))
+                path.chmod(original)
+                self.assertEqual(before, e2e.state({self.mgmt}))
+        with patch.dict(os.environ, {"PATH": f"{self.bin}:{os.environ['PATH']}"}):
+            before = e2e.executables(os.environ["PATH"])
+            (self.bin / "make").chmod(0o4755)
+            after = e2e.executables(os.environ["PATH"])
+        self.assertEqual(before["make"]["sha256"], after["make"]["sha256"])
+        self.assertNotEqual(before["make"], after["make"])
+
+    def test_a_refused_plan_leaves_a_receipt_once_its_destination_is_fresh(self):
+        """Codex R1 acceptance (WP-9, medium), through the real script: a malformed plan or an unreadable plan file
+        with a fresh evidence directory gets a checksummed FAIL receipt without steps; an existing destination gets
+        none and stays untouched; --check writes nothing."""
+        script = ROOT / "tests/e2e-clean-slate.sh"
+        environment = {"PATH": os.environ["PATH"], "HOME": str(self.path)}
+        for label, line, message in (
+                ("not a Make step", f"{self.mgmt}: kubectl get pods", "line 2: not a Make step"),
+                ("refused argument", f"{self.mgmt}: make provision LAB=x", "takes no argument LAB=x"),
+                ("unreadable plan", None, "cannot be read")):
+            with self.subTest(case=label):
+                plan = self.plan(line) if line else self.path / "absent-plan.txt"
+                evidence = self.path / f"evidence-{label.replace(' ', '-')}"
+                result = subprocess.run(["bash", str(script), str(plan), str(evidence)], capture_output=True,
+                                        text=True, env=environment, timeout=60)
+                record = json.loads((evidence / "steps.json").read_text())
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual((record["steps"], record["revision"]), ([], None))
+                self.assertIn(message, record["result"])
+                self.assertTrue(record["result"].startswith("FAIL: "))
+                for line in (evidence / "SHA256SUMS").read_text().splitlines():
+                    digest, name = line.split("  ")
+                    self.assertEqual(hashlib.sha256((evidence / name).read_bytes()).hexdigest(), digest)
+        existing = self.path / "evidence-not-a-Make-step"
+        kept = {path.name: path.read_bytes() for path in existing.iterdir()}
+        result = subprocess.run(["bash", str(script), str(self.plan(f"{self.mgmt}: kubectl x")), str(existing)],
+                                capture_output=True, text=True, env=environment, timeout=60)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual({path.name: path.read_bytes() for path in existing.iterdir()}, kept)
+        result = subprocess.run(["bash", str(script), "--check", str(self.plan(f"{self.mgmt}: kubectl x")),
+                                 str(self.path / "check-only")], capture_output=True, text=True, env=environment)
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse((self.path / "check-only").exists())
 
     def test_a_step_that_cannot_start_leaves_a_complete_failure_receipt(self):
         """Codex WP-5..9 acceptance (WP-9, medium): a missing step directory or a launch error is a recorded failed

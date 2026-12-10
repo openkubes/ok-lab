@@ -139,10 +139,12 @@ the digests of `make` and the other executables it starts, per step the exit cod
 
 A `PASS` attests to reviewed execution only. The run fails before its first step unless the checkout is a Git checkout
 without changed, untracked or ignored files at the given tree. It fails a step before `make` starts unless the
-workspace's only makefile is the `Makefile` link that `make init` made to that checkout. It fails on any non-Make
-step: a plan line outside the contract, an argument other than `WORKSPACE`, `MANAGEMENT` or `WORKLOAD`, a failing
-step or one that cannot start, a changed bound executable, or a change between steps to the checkout or to a
-workspace (its `.venv` included) other than the operator's `day0.yaml`, inventory, `cluster.yaml` and the reservation
-authority file. Every failure, including one before the first step, leaves `steps.json` with the failed step and the
-`FAIL` result under `SHA256SUMS`. The offline tests run it against a recording stand-in for `make` and, end to end,
+workspace's only makefile entry (by its actual name, in any letter case, so also on case-insensitive filesystems) is
+the `Makefile` link that `make init` made to that checkout. It fails on any non-Make step: a plan line outside the
+contract, an argument other than `WORKSPACE`, `MANAGEMENT` or `WORKLOAD`, a failing step or one that cannot start, a
+changed bound executable (content, mode or owner), or a change between steps to the checkout or to a workspace (its
+`.venv` included; content, mode or owner) other than the operator's `day0.yaml`, inventory, `cluster.yaml` and the
+reservation authority file. Once the new evidence directory exists, every failure, a refused or unreadable plan
+included, leaves `steps.json` with the failed step, if any, and the `FAIL` result under `SHA256SUMS`. An evidence
+directory that exists already or cannot be created gets no receipt and stays untouched; `--check` writes nothing. The offline tests run it against a recording stand-in for `make` and, end to end,
 against the real `Makefile` in a Git export of the checkout (`tests/test_e2e_clean_slate.py`).

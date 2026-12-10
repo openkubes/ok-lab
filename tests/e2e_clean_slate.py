@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -34,8 +35,9 @@ ARGUMENTS = {"init": {"WORKSPACE", "MANAGEMENT"}, "authorize": {"WORKLOAD"}}
 INPUTS = ("day0.yaml", "inventory.yaml", "inventory.yml", "inventory.json", "cluster.yaml")
 # The executables a contract run starts from PATH besides the checkout and the workspace (.venv, bin/).
 EXECUTABLES = ("make", "sh", "bash", "env", "python3", "git", "ssh", "ssh-keygen", "scp")
-# GNU make prefers these names to the linked Makefile; a workspace must not have them.
-OTHER_MAKEFILES = ("GNUmakefile", "makefile")
+# GNU make reads the first of GNUmakefile, makefile, Makefile. A workspace's only such directory entry, compared by
+# its actual name and without case (case-insensitive filesystems such as default macOS APFS), is the Makefile link.
+MAKEFILE_NAMES = ("gnumakefile", "makefile")
 
 
 class HarnessStop(Exception):
@@ -85,22 +87,30 @@ def inputs_of(workspace):
     return allowed
 
 
+def mode(path):
+    """The security-relevant metadata of an entry: permission, setuid/setgid/sticky bits and owner."""
+    info = os.lstat(path)
+    return f"{stat.S_IMODE(info.st_mode):04o}:{info.st_uid}"
+
+
 def state(workspaces):
-    """Digest of every regular file and link in the workspaces, their .venv included, except the operator inputs;
-    and of the checkout, except its Git store."""
+    """Digest of every regular file, link and directory in the workspaces, their .venv included, except the operator
+    inputs; and of the checkout, except its Git store. Each entry carries its mode and owner, so that a metadata-only
+    change (chmod, chown) counts as a change."""
     files = {}
     for workspace in sorted(workspaces):
         if not workspace.is_dir():
             continue
         allowed = inputs_of(workspace) if workspace != ROOT else set()
         for path in sorted(workspace.rglob("*")):
-            if (path in allowed or path.is_dir() and not path.is_symlink()
-                    or workspace == ROOT and path.relative_to(ROOT).parts[0] == ".git"):
+            if path in allowed or workspace == ROOT and path.relative_to(ROOT).parts[0] == ".git":
                 continue
             if path.is_symlink():
                 files[str(path)] = "link:" + os.readlink(path)
+            elif path.is_dir():
+                files[str(path)] = "dir:" + mode(path)
             elif path.is_file():
-                files[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+                files[str(path)] = mode(path) + ":" + hashlib.sha256(path.read_bytes()).hexdigest()
     return files
 
 
@@ -129,14 +139,15 @@ def sha256_file(path):
 
 
 def executables(path):
-    """The executables a contract run uses from PATH, by resolved path and digest."""
+    """The executables a contract run uses from PATH, by resolved path, digest, mode and owner."""
     found = {}
     for name in EXECUTABLES:
         for directory in path.split(os.pathsep):
             candidate_path = Path(directory or ".") / name
             if candidate_path.is_file() and os.access(candidate_path, os.X_OK):
                 resolved = Path(os.path.realpath(candidate_path))
-                found[name] = {"path": str(candidate_path), "resolved": str(resolved), "sha256": sha256_file(resolved)}
+                found[name] = {"path": str(candidate_path), "resolved": str(resolved), "sha256": sha256_file(resolved),
+                               "mode": mode(resolved)}
                 break
     if "make" not in found:
         raise HarnessStop("make is not on PATH")
@@ -154,31 +165,42 @@ def reviewed_step(step):
     makefile = directory / "Makefile"
     if not makefile.is_symlink() or os.path.realpath(makefile) != str(ROOT / "Makefile"):
         raise HarnessStop(f"{directory} does not run the reviewed Makefile; make init links it")
-    other = [name for name in OTHER_MAKEFILES if os.path.lexists(directory / name)]
-    if other:
+    entries = sorted(name for name in os.listdir(directory) if name.lower() in MAKEFILE_NAMES)
+    if entries != ["Makefile"]:
+        other = [name for name in entries if name != "Makefile"] or entries
         raise HarnessStop(f"{directory} has {', '.join(other)}, which make would read instead of the reviewed Makefile")
 
 
 def run(plan, evidence, check=False, expected_tree=None):
-    steps = parse(plan)
+    """Once a fresh evidence directory exists, every outcome leaves a receipt there, a refused plan included. A
+    destination that exists already or cannot be created gets none: the run stops before anything else (exit 1).
+    --check writes nothing."""
     if check:
+        steps = parse(plan)
         print(f"PLAN OK: {len(steps)} Make steps")
         return 0
     evidence = Path(evidence)
     evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    workspaces = {Path(step["directory"]) for step in steps if step["target"] != "init"}
-    workspaces |= {Path(arg.partition("=")[2]) for step in steps if step["target"] == "init"
-                   for arg in step["arguments"] if arg.startswith("WORKSPACE=")}
-    workspaces.add(ROOT)
+    try:
+        text = Path(plan).read_bytes()
+    except OSError:
+        text = None
     record = {"checkout": str(ROOT), "revision": None, "candidate": None, "executables": None,
-              "plan": hashlib.sha256(Path(plan).read_bytes()).hexdigest(), "steps": []}
-    (evidence / "plan.txt").write_bytes(Path(plan).read_bytes())
+              "plan": hashlib.sha256(text).hexdigest() if text is not None else None, "steps": []}
+    (evidence / "plan.txt").write_bytes(text or b"")
     transcript = (evidence / "transcript.log").open("ab")
     environment = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "TERM": os.environ.get("TERM", "dumb")}
     expected = {}
     code = 1
     step_record = None
     try:
+        if text is None:
+            raise HarnessStop(f"the plan {plan} cannot be read")
+        steps = parse(plan)
+        workspaces = {Path(step["directory"]) for step in steps if step["target"] != "init"}
+        workspaces |= {Path(arg.partition("=")[2]) for step in steps if step["target"] == "init"
+                       for arg in step["arguments"] if arg.startswith("WORKSPACE=")}
+        workspaces.add(ROOT)
         record["candidate"] = candidate(expected_tree)
         record["revision"] = [record["candidate"]["commit"], record["candidate"]["tree"]]   # the receipt's existing field
         record["executables"] = executables(environment["PATH"])
@@ -256,7 +278,7 @@ def main(argv):
         return 2
     try:
         return run(arguments[0], arguments[1], check=check, expected_tree=tree)
-    except (HarnessStop, FileExistsError) as stop:
+    except (HarnessStop, OSError) as stop:   # no receipt: the evidence destination exists or cannot be created
         print(f"E2E CLEAN SLATE FAIL: {stop}", file=sys.stderr)
         return 1
 
