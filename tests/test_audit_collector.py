@@ -4,7 +4,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -142,28 +141,25 @@ class HostScripts(unittest.TestCase):
                                   f'while [ "$#" -gt 0 ]; do case "$1" in root@*) shift; break ;; esac; shift; done\n'
                                   f'SSH_ORIGINAL_COMMAND="$*" exec sh {export}\n')
         (fake / "ssh").chmod(0o755)
+        # Bounded on every runner (R1 acceptance, macOS teardown): the forced command's tail -F becomes one read of
+        # the log, so the real rendered scripts run to their end and leave no process behind.
+        (fake / "tail").write_text('#!/bin/sh\nfor last; do :; done\nexec cat -- "$last"\n')
+        (fake / "tail").chmod(0o755)
         pull = self.path / "pull"
         pull.write_text(ac.pull_script(str(archive)).replace(ac.ETC, str(etc)))
-        follow = subprocess.Popen(["/bin/sh", str(pull), "follow", "management"], start_new_session=True,
-                                  env={"PATH": f"{fake}:/usr/bin:/bin"}, stderr=subprocess.PIPE, text=True)
-        self.addCleanup(lambda: (os.killpg(follow.pid, 9) if follow.poll() is None else None, follow.wait()))
-        target = archive / "management/api.ndjson"
         with open(logs / "api.ndjson", "a") as log:
             log.write('{"stage":"ResponseComplete","n":2}\n')
-        expected = (logs / "api.ndjson").read_text()
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline and (not target.exists() or target.read_text() != expected):
-            self.assertIsNone(follow.poll(), follow.stderr.read() if follow.poll() is not None else "")
-            time.sleep(0.1)
-        self.assertEqual(target.read_text(), expected)
+        follow = subprocess.run(["/bin/sh", str(pull), "follow", "management"], env={"PATH": f"{fake}:/usr/bin:/bin"},
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(follow.returncode, 0, follow.stderr)
+        self.assertEqual((archive / "management/api.ndjson").read_text(), (logs / "api.ndjson").read_text())
         self.assertEqual((archive / "management/observer.log").read_text(), "")
         recorded = options.read_text()
         for option in ("-F /dev/null", f"UserKnownHostsFile={etc}/known_hosts", f"-i {etc}/id_ed25519",
-                       "StrictHostKeyChecking=yes",
-                       "HostKeyAlgorithms=ssh-ed25519", "BatchMode=yes", "root@192.0.2.10 follow"):
+                       "StrictHostKeyChecking=yes", "HostKeyAlgorithms=ssh-ed25519", "BatchMode=yes",
+                       "root@192.0.2.10 follow"):
             self.assertIn(option, recorded)
         self.assertEqual((archive / "management").stat().st_mode & 0o777, 0o700)
-        os.killpg(follow.pid, 9)
 
     def test_rendered_install_scripts_are_valid_and_idempotent(self):
         for script in (ac.collector_install("/srv/okx-audit", {}, [], "key"),
