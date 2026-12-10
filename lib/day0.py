@@ -492,6 +492,11 @@ def workspace_files(home, config, inherited):
                        "directory; the environment selected another file")
 
 
+# GA blocker S-1 (OK-241 WP-6-R1): the engines bind every workload operation to the fleet of the completed bootstrap.
+SCALED_WORKLOAD = ("this workload completed a verified scale-out; its further lifecycle operations "
+                   "do not cover the added worker in this release (GA blocker S-1); nothing was changed")
+
+
 def scale_out_inputs(home, config):
     """Scale-out (OK-241 WP-6): cluster.yaml and inventory.yaml remain the only topology and host sources. The one
     added host and the target intent are their difference from the baseline the administrator binding authorizes,
@@ -502,6 +507,21 @@ def scale_out_inputs(home, config):
     if not all(owner_controlled(path, stat.S_ISREG) for path in files.values()):
         raise Stop("no authorized baseline is recorded for scale-out; Day-0 seals it when the workspace files match "
                    "the administrator binding")
+    # The administrator binding decides the baseline (OK-241 WP-6-R1): a sealed copy of another state never does.
+    binding = read_record(Path(os.environ["WP917_ADMIN_BINDING"])) if os.environ.get("WP917_ADMIN_BINDING") else None
+    if not binding or plan_digest(binding) != os.environ.get("WP917_ADMIN_BINDING_SHA256"):
+        raise Stop("no administrator binding: set administrator.sha256 in day0.yaml to the digest of the binding "
+                   "that the management administrator issued for this workload")
+    entry = (binding.get("workloads") or {}).get(config["lab"]) or {}
+    authorized = {"inventorySHA256": entry.get("inventorySHA256"), "intentSHA256": entry.get("intentSHA256")}
+    sealed = {"inventorySHA256": digest(files["inventory.yaml"].read_bytes()),
+              "intentSHA256": digest(files["cluster.yaml"].read_bytes())}
+    if sealed != authorized:
+        request = read_record(baseline.parent / "scale-out-plan.json")
+        journal = read_record(baseline.parent / "protected-scale.json")
+        if journal and journal.get("phase") == "DONE" and request and request.get("target") == authorized:
+            raise Stop(SCALED_WORKLOAD)
+        raise Stop("the sealed scale-out baseline differs from the administrator binding; nothing was changed")
     original, current = doc(files["inventory.yaml"], "inventory"), doc(os.environ["OKC_INVENTORY"], "inventory")
     added = sorted(current.keys() - original.keys())
     if len(added) > 1 or any(current.get(name) != entry for name, entry in original.items()):
@@ -1088,6 +1108,10 @@ class Deployment:
             if all(original_hosts.get(name) == host for name, host in current_hosts.items()):
                 current = {**current, "hosts": original_hosts}
         if original != current:
+            scale = read_record(self.directory / "protected-scale.json") or {}
+            if (scale.get("phase") == "DONE"
+                    and (scale.get("plan") or {}).get("host") in current["hosts"].keys() - original["hosts"].keys()):
+                raise Stop(SCALED_WORKLOAD)
             raise Stop("management, namespace or inventory differs from the completed bootstrap")
         return original
 
@@ -1326,13 +1350,26 @@ class Deployment:
         if lab != self.lab:
             raise Stop("scale-out differs from the Day-0 workspace")
         binding = self.demo_admin_binding()   # the engines' original inventory and intent are the sealed baseline
+        workload = binding["workloads"][lab]
         journal = read_record(self.directory / "protected-scale.json")
-        if journal and journal.get("phase") == "DONE":
-            print(f"SCALE-OUT VERIFIED: {lab}. The management administrator seals the new baseline with "
-                  f"make authorize WORKLOAD={self.home}.")
+        if journal:
+            # A completed journal answers only its own request: same plan, same target files, unsealed baseline.
+            request = read_record(self.directory / "scale-out-plan.json") or {}
+            target = {"inventorySHA256": digest(Path(os.environ["OKX_SCALE_TARGET_INVENTORY"]).read_bytes()),
+                      "intentSHA256": digest(Path(os.environ["OKX_SCALE_CLUSTER"]).read_bytes())}
+            sealed = {key: workload[key] for key in ("inventorySHA256", "intentSHA256")}
+            if journal.get("phase") != "DONE":
+                raise Stop("a protected scale-out is unresolved; preserve its journal, grant and slot for reconciliation")
+            if plan_digest(journal["plan"]) == request.get("planSHA256") and request.get("target") == sealed:
+                raise Stop(SCALED_WORKLOAD)   # its new baseline is sealed already
+            if (plan_digest(journal["plan"]) != request.get("planSHA256") or request.get("target") != target
+                    or request.get("baseline") != sealed):
+                raise Stop("the completed scale-out belongs to other workspace files; restore inventory.yaml and "
+                           "cluster.yaml to its target, then the management administrator seals its new baseline")
+            print(f"SCALE-OUT VERIFIED: {lab} (plan sha256 {request['planSHA256']}). The management administrator "
+                  f"seals the new baseline with make authorize WORKLOAD={self.home}.")
             return
         plan, reserved = self.protected_scale_preflight(lab)
-        workload = binding["workloads"][lab]
         request = {"lab": lab, "plan": plan, "planSHA256": plan_digest(plan),
                    "baseline": {"inventorySHA256": workload["inventorySHA256"], "intentSHA256": workload["intentSHA256"]},
                    "target": {"inventorySHA256": digest(Path(os.environ["OKX_SCALE_TARGET_INVENTORY"]).read_bytes()),
@@ -1432,8 +1469,23 @@ class Deployment:
             journal.update(phase="releasing", before=slot, active=active)
             save_record(path, journal, durable=True)
             slot = self.reservation_slot(system, ref, slot, active)
-        elif slot["metadata"].get("uid") != journal["before"]["metadata"]["uid"] or slot["data"] != journal["active"]:
-            raise Stop("the release no longer holds its lifecycle slot; preserve the checkpoint")
+        else:
+            # Resume (OK-241 WP-6-R1) only the recorded intent, from the exact slot states it can leave behind.
+            before, active = journal["before"], journal["active"]
+            idle = {**{key: active[key] for key in ("managementUID", "epoch")}, "phase": "idle"}
+            same = slot["metadata"].get("uid") == before["metadata"]["uid"] and not slot["metadata"].get("deletionTimestamp")
+            if active.get("planSHA256") != plan_digest(recorded):
+                raise Stop("the recorded reservations differ from the release intent; preserve the checkpoint")
+            if same and slot["metadata"].get("resourceVersion") == before["metadata"]["resourceVersion"] \
+                    and slot["data"] == before["data"]:
+                print("RESUMING the recorded release: the lifecycle slot is still exactly as before the claim")
+                slot = self.reservation_slot(system, ref, slot, active)   # interrupted before the claim landed
+            elif same and slot["data"] == idle and not live:
+                journal["phase"] = "done"                                 # the final idle write landed, its reply was lost
+                save_record(path, journal, durable=True)
+                return
+            elif not same or slot["data"] != active:
+                raise Stop("the release no longer holds its lifecycle slot; preserve the checkpoint")
         for name, obj in live.items():
             journal["deleting"] = name
             save_record(path, journal, durable=True)

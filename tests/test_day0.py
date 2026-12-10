@@ -4818,13 +4818,17 @@ class WorkspaceKinds(unittest.TestCase):
         env, inventory, cluster, _ = self.fingerprinted()
         config = d.doc(self.workload / "day0.yaml", "deployment")
         baseline = self.workload / f"workload-{config['lab']}" / "day0" / "baseline"
-        own = {"OKC_INVENTORY": str(self.workload / "inventory.yaml"), "OKC_CLUSTER": str(self.workload / "cluster.yaml")}
+        own = {"OKC_INVENTORY": str(self.workload / "inventory.yaml"), "OKC_CLUSTER": str(self.workload / "cluster.yaml"),
+               **self.binding(config["lab"])}
         with patch.dict(os.environ, own), self.assertRaisesRegex(d.Stop, "no authorized baseline is recorded"):
             d.scale_out_inputs(self.workload, config)
         baseline.mkdir(parents=True, mode=0o700)
         for name in ("inventory.yaml", "cluster.yaml"):
             shutil.copyfile(self.workload / name, baseline / name)
             (baseline / name).chmod(0o600)
+        with patch.dict(os.environ, {**own, "WP917_ADMIN_BINDING_SHA256": "0" * 64}), \
+                self.assertRaisesRegex(d.Stop, "no administrator binding"):
+            d.scale_out_inputs(self.workload, config)
         added = {"role": "worker", "private_ip": "192.0.2.31", "machine_id": "0" * 30 + "31",
                  "asset_id": "rack-1/unit-31", "ssh_fingerprint": self.FINGERPRINT}
         for label, change, reason in (
@@ -4848,6 +4852,113 @@ class WorkspaceKinds(unittest.TestCase):
                              (str(baseline / "inventory.yaml"), str(baseline / "cluster.yaml")))
             self.assertEqual((os.environ["OKX_SCALE_CLUSTER"], os.environ["OKX_SCALE_TARGET_INVENTORY"]),
                              (own["OKC_CLUSTER"], own["OKC_INVENTORY"]))
+
+    def binding(self, lab, inventory=None, cluster=None, name="binding.json"):
+        """A local administrator binding that authorizes the given (default: current workspace) files."""
+        entry = {"inventorySHA256": d.digest((inventory or self.workload / "inventory.yaml").read_bytes()),
+                 "intentSHA256": d.digest((cluster or self.workload / "cluster.yaml").read_bytes())}
+        record = {"workloads": {lab: entry}}
+        d.save_record(self.path / name, record)
+        return {"WP917_ADMIN_BINDING": str(self.path / name), "WP917_ADMIN_BINDING_SHA256": d.plan_digest(record)}
+
+    def test_consecutive_scale_out_requests_bind_to_the_current_baseline_and_target(self):
+        """Codex WP-5..9 acceptance (WP-6, high): a completed journal answers only its own request. Before the new
+        baseline is sealed, the same request reports VERIFIED; other files or an unresolved journal stop. After the
+        administrator seals the new baseline, neither the old journal nor a stale sealed copy is taken for it: the
+        next request stops before any write with GA blocker S-1, and so does every scope-checked operation."""
+        env, inventory, cluster, _ = self.fingerprinted()
+        config = d.doc(self.workload / "day0.yaml", "deployment")
+        lab = config["lab"]
+        state = self.workload / f"workload-{lab}" / "day0"
+        baseline = state / "baseline"
+        baseline.mkdir(parents=True, mode=0o700)
+        for name in ("inventory.yaml", "cluster.yaml"):
+            shutil.copyfile(self.workload / name, baseline / name)
+            (baseline / name).chmod(0o600)
+        original = self.binding(lab)
+        shutil.copyfile(self.workload / "cluster.yaml", self.path / "original-cluster.yaml")
+        worker = {"role": "worker", "private_ip": "192.0.2.31", "machine_id": "0" * 30 + "31",
+                  "asset_id": "rack-1/unit-31", "ssh_fingerprint": self.FINGERPRINT}
+        (self.workload / "inventory.yaml").write_text(yaml.safe_dump({**inventory, "worker-x": worker}))
+        replicas = d.doc(self.workload / "cluster.yaml", "Cluster")
+        replicas["spec"]["topology"]["workers"]["machineDeployments"][0]["replicas"] += 1
+        (self.workload / "cluster.yaml").write_text(yaml.safe_dump(replicas))
+        own = {"OKC_INVENTORY": str(self.workload / "inventory.yaml"), "OKC_CLUSTER": str(self.workload / "cluster.yaml")}
+        target = {"inventorySHA256": d.digest((self.workload / "inventory.yaml").read_bytes()),
+                  "intentSHA256": d.digest((self.workload / "cluster.yaml").read_bytes())}
+        plan = {"host": "worker-x", "assetID": "rack-1/unit-31", "currentReplicas": 2, "targetReplicas": 3}
+        request = {"lab": lab, "plan": plan, "planSHA256": d.plan_digest(plan),
+                   "baseline": {key: d.read_record(self.path / "binding.json")["workloads"][lab][key] for key in target},
+                   "target": target}
+        d.save_record(state / "scale-out-plan.json", request)
+        d.save_record(state / "protected-scale.json", {"phase": "DONE", "plan": plan})
+        calls = []
+        flow = object.__new__(d.Deployment)
+        flow.lab, flow.home, flow.directory = lab, self.workload, state
+        flow.protected_scale_preflight = lambda lab, **kwargs: calls.append("preflight")
+
+        def run_scale_out(binding_env):
+            with patch.dict(os.environ, {**own, **binding_env}):
+                d.scale_out_inputs(self.workload, config)
+                flow.demo_admin_binding = lambda: d.read_record(Path(os.environ["WP917_ADMIN_BINDING"]))
+                with redirect_stdout(io.StringIO()) as out:
+                    d.Deployment.scale_out(flow, lab)
+            return out.getvalue()
+
+        # 1. the completed request, before its new baseline is sealed: VERIFIED, nothing planned again
+        verified = run_scale_out(original)
+        self.assertIn(f"SCALE-OUT VERIFIED: {lab}", verified)
+        # 2. the same journal under another request (different target files) or unresolved: stops, nothing planned
+        d.save_record(state / "scale-out-plan.json", {**request, "target": {**target, "intentSHA256": "0" * 64}})
+        with self.assertRaisesRegex(d.Stop, "the completed scale-out belongs to other workspace files"):
+            run_scale_out(original)
+        d.save_record(state / "scale-out-plan.json", request)
+        d.save_record(state / "protected-scale.json", {"phase": "INDETERMINATE", "plan": plan})
+        with self.assertRaisesRegex(d.Stop, "unresolved; preserve its journal"):
+            run_scale_out(original)
+        d.save_record(state / "protected-scale.json", {"phase": "DONE", "plan": plan})
+        # 3. the administrator sealed the new baseline: the old journal never answers, the stale sealed copy is
+        #    never taken as the baseline; with or without a further host the request stops before any write
+        promoted = self.binding(lab, name="promoted.json")
+        promoted_files = {name: (self.workload / name).read_bytes() for name in ("inventory.yaml", "cluster.yaml")}
+        before = self.listing(self.workload)
+        for further in (False, True):
+            with self.subTest(further_host=further):
+                if further:
+                    (self.workload / "inventory.yaml").write_text(yaml.safe_dump(
+                        {**inventory, "worker-x": worker, "worker-y": {**worker, "private_ip": "192.0.2.32",
+                                                                       "machine_id": "0" * 30 + "32",
+                                                                       "asset_id": "rack-1/unit-32"}}))
+                with self.assertRaisesRegex(d.Stop, "GA blocker S-1"):
+                    run_scale_out(promoted)
+        # 3b. another command re-sealed the new baseline first: still S-1, never "other files" or a new plan
+        for name in ("inventory.yaml", "cluster.yaml"):
+            (baseline / name).write_bytes(promoted_files[name])
+        with self.assertRaisesRegex(d.Stop, "GA blocker S-1"):
+            run_scale_out(promoted)
+        self.assertEqual(calls, [])
+        # 3c. the binding now authorizes a third state (neither the request's baseline nor its target): the old
+        #     journal is no answer for the same target files either
+        (self.workload / "inventory.yaml").write_text(yaml.safe_dump({**inventory, "worker-x": worker}))
+        third = baseline / "inventory.yaml"
+        third.write_text(json.dumps(inventory))   # same hosts as the original, other bytes
+        third.chmod(0o600)
+        shutil.copyfile(self.path / "original-cluster.yaml", baseline / "cluster.yaml")
+        rebound = self.binding(lab, inventory=third, cluster=baseline / "cluster.yaml", name="rebound.json")
+        with self.assertRaisesRegex(d.Stop, "the completed scale-out belongs to other workspace files"):
+            run_scale_out(rebound)
+        self.assertIn(f"(plan sha256 {request['planSHA256']})", verified)
+        self.assertEqual([path for path in self.listing(self.workload) if "inventory" not in path],
+                         [path for path in before if "inventory" not in path])
+        # 4. the scope check of every other workload operation names the same condition
+        scope = SimpleNamespace(receipt=state / "management.json", directory=state,
+                                scope=lambda **kwargs: {"hosts": {"w1": 1, "w2": 2, "worker-x": 3}})
+        d.save_record(scope.receipt, {"ready": True, "scope": {"hosts": {"w1": 1, "w2": 2}}})
+        with self.assertRaisesRegex(d.Stop, "GA blocker S-1"):
+            d.Deployment.checked_scope(scope)
+        d.save_record(state / "protected-scale.json", {"phase": "INDETERMINATE", "plan": plan})
+        with self.assertRaisesRegex(d.Stop, "differs from the completed bootstrap"):
+            d.Deployment.checked_scope(scope)
 
     def test_the_baseline_is_only_what_the_administrator_binding_authorizes(self):
         env, inventory, cluster, _ = self.fingerprinted()
@@ -4905,8 +5016,10 @@ class WorkspaceKinds(unittest.TestCase):
             d.Deployment.scale_out(fake, "cluster-a")
             pin = ("pin", "192.0.2.31", self.FINGERPRINT)
             self.assertEqual(calls, ["plan", "plan", pin, "reserve", "scale"])
-            d.save_record(state / "protected-scale.json", {"phase": "DONE"})
-            d.Deployment.scale_out(fake, "cluster-a")
+            d.save_record(state / "protected-scale.json", {"phase": "DONE", "plan": plan})
+            with redirect_stdout(io.StringIO()) as out:
+                d.Deployment.scale_out(fake, "cluster-a")
+            self.assertIn("SCALE-OUT VERIFIED: cluster-a", out.getvalue())
             self.assertEqual(calls, ["plan", "plan", pin, "reserve", "scale"])
 
     def authorizing(self, authority):
@@ -5057,6 +5170,144 @@ class WorkspaceKinds(unittest.TestCase):
             d.Deployment.release_reservations(fake, "cluster-a")
         self.assertEqual((deleted, written), (["asset-a", "endpoint-e"], ["active", "idle"]))
         self.assertEqual(d.read_record(state / "reservation-release.json")["phase"], "done")
+
+    class Killed(BaseException):
+        """The process dies at this point; nothing after it runs."""
+
+    def release_api(self, state):
+        """A small management API for the release: objects with resourceVersions, the slot's json-patch test/replace
+        and DeleteOptions preconditions, as kubectl reaches them. fault(kind, name, phase) may kill the process
+        before or after an effect, or lose the response after it."""
+        api = {"slot": {"metadata": {"uid": "slot", "resourceVersion": "3"},
+                        "data": {"managementUID": self.UID, "epoch": "4", "phase": "idle"}},
+               "asset-a": {"metadata": {"uid": "uid-a", "resourceVersion": "7"}, "immutable": True},
+               "endpoint-e": {"metadata": {"uid": "uid-e", "resourceVersion": "8"}, "immutable": True},
+               "foreign": {"metadata": {"uid": "uid-f", "resourceVersion": "9"}, "immutable": True}}
+        d.save_record(state / "reservation-operation.json", {"phase": "done", "reservationUIDs": {
+            "asset-a": "uid-a", "endpoint-e": "uid-e"}})
+        log, faults = [], []
+        version = [100]
+
+        def bump(obj):
+            version[0] += 1
+            obj["metadata"]["resourceVersion"] = str(version[0])
+
+        seen = {}
+
+        def fault(kind, name, phase):
+            seen[kind, name, phase] = seen.get((kind, name, phase), 0) + 1
+            for fault_ in list(faults):
+                if fault_[:3] == (kind, name, phase) and fault_[4] == seen[kind, name, phase]:
+                    faults.remove(fault_)
+                    raise fault_[3]
+
+        def get(resource, *args, missing=False):
+            if resource == "configmap/lifecycle-operation":
+                return json.loads(json.dumps(api["slot"]))
+            if resource.startswith("configmap/"):
+                obj = api.get(resource.split("/", 1)[1])
+                return json.loads(json.dumps(obj)) if obj else None
+            return {"items": []}
+
+        def kubectl(*args, input=None, capture=False):
+            if "patch" in args:
+                operations = json.loads(args[args.index("-p") + 1])
+                fault("patch", "slot", "before")
+                if any(op["op"] == "test" and api["slot"]["metadata"][op["path"].rsplit("/", 1)[1]] != op["value"]
+                       for op in operations):
+                    raise subprocess.CalledProcessError(1, "kubectl patch")
+                [replace] = [op for op in operations if op["op"] == "replace"]
+                api["slot"]["data"] = replace["value"]
+                bump(api["slot"])
+                log.append(("slot", replace["value"]["phase"], replace["value"]["epoch"]))
+                fault("patch", "slot", "after")
+                return ""
+            name = args[args.index("--raw") + 1].rsplit("/", 1)[1]
+            fault("delete", name, "before")
+            options = json.loads(input)["preconditions"]
+            obj = api.get(name)
+            if obj is None or {key: obj["metadata"][key] for key in ("uid", "resourceVersion")} != options:
+                raise subprocess.CalledProcessError(1, "kubectl delete")
+            api.pop(name)
+            log.append(("delete", name))
+            fault("delete", name, "after")
+            return ""
+
+        flow = object.__new__(d.Deployment)
+        flow.directory, flow.k, flow.management_uid, flow.get = state, ["kubectl"], self.UID, get
+        return flow, api, log, faults, kubectl
+
+    def test_an_interrupted_release_resumes_from_every_recorded_point(self):
+        """Codex WP-5..9 acceptance (WP-6, medium): a release killed after its durable intent and before the slot
+        claim resumes from the unchanged idle slot; so does one killed or with a lost response after the claim, a
+        delete or the final idle write. Every delete keeps its UID and resourceVersion preconditions and runs once;
+        a slot that anyone else changed meanwhile stops with zero writes; the foreign reservation is never touched."""
+        lost = subprocess.CalledProcessError(1, "lost response")
+        for label, faults in (
+                ("killed before the claim", [("patch", "slot", "before", self.Killed(), 1)]),
+                ("claim landed, process killed", [("patch", "slot", "after", self.Killed(), 1)]),
+                ("claim landed, response lost", [("patch", "slot", "after", lost, 1)]),
+                ("killed before a delete", [("delete", "asset-a", "before", self.Killed(), 1)]),
+                ("delete landed, process killed", [("delete", "asset-a", "after", self.Killed(), 1)]),
+                ("delete landed, response lost", [("delete", "endpoint-e", "after", lost, 1)]),
+                ("idle landed, process killed", [("patch", "slot", "after", self.Killed(), 2)]),
+                ("idle landed, response lost", [("patch", "slot", "after", lost, 2)]),
+                ("killed twice", [("patch", "slot", "before", self.Killed(), 1),
+                                  ("delete", "endpoint-e", "after", self.Killed(), 1)])):
+            with self.subTest(case=label):
+                state = self.path / label.replace(" ", "-").replace(",", "")
+                state.mkdir(mode=0o700)
+                flow, api, log, pending, kubectl = self.release_api(state)
+                pending.extend(faults)
+                attempts = 0
+                while True:
+                    attempts += 1
+                    try:
+                        with patch.object(d, "okay", return_value=True), patch.object(d, "run", side_effect=kubectl), \
+                                redirect_stdout(io.StringIO()):
+                            d.Deployment.release_reservations(flow, "cluster-a")
+                        break
+                    except self.Killed:
+                        self.assertLess(attempts, 4)
+                self.assertEqual([entry for entry in log if entry[0] == "delete"],
+                                 [("delete", "asset-a"), ("delete", "endpoint-e")])
+                self.assertEqual([entry for entry in log if entry[0] == "slot"], [("slot", "active", "5"),
+                                                                                  ("slot", "idle", "5")])
+                self.assertEqual(api["slot"]["data"], {"managementUID": self.UID, "epoch": "5", "phase": "idle"})
+                self.assertIn("foreign", api)
+                self.assertEqual(d.read_record(state / "reservation-release.json")["phase"], "done")
+        for label, change in (("another operation ran", {"epoch": "5"}), ("slot rewritten", {})):
+            with self.subTest(case=label):
+                state = self.path / label.replace(" ", "-")
+                state.mkdir(mode=0o700)
+                flow, api, log, pending, kubectl = self.release_api(state)
+                pending.append(("patch", "slot", "before", self.Killed(), 1))
+                with patch.object(d, "okay", return_value=True), patch.object(d, "run", side_effect=kubectl), \
+                        redirect_stdout(io.StringIO()), self.assertRaises(self.Killed):
+                    d.Deployment.release_reservations(flow, "cluster-a")
+                api["slot"]["data"].update(change)
+                api["slot"]["metadata"]["resourceVersion"] = "200"
+                with patch.object(d, "okay") as asked, patch.object(d, "run", side_effect=kubectl), \
+                        self.assertRaisesRegex(d.Stop, "no longer holds its lifecycle slot"):
+                    d.Deployment.release_reservations(flow, "cluster-a")
+                asked.assert_not_called()
+                self.assertEqual(log, [])
+                self.assertEqual(d.read_record(state / "reservation-release.json")["phase"], "releasing")
+        # The confirmed intent names the reservations; a set that grew meanwhile is not resumed (no claim, no delete).
+        state = self.path / "grown-set"
+        state.mkdir(mode=0o700)
+        flow, api, log, pending, kubectl = self.release_api(state)
+        pending.append(("patch", "slot", "before", self.Killed(), 1))
+        with patch.object(d, "okay", return_value=True), patch.object(d, "run", side_effect=kubectl), \
+                redirect_stdout(io.StringIO()), self.assertRaises(self.Killed):
+            d.Deployment.release_reservations(flow, "cluster-a")
+        d.save_record(state / "reservation-operation.json", {"phase": "done", "reservationUIDs": {
+            "asset-a": "uid-a", "endpoint-e": "uid-e", "foreign": "uid-f"}})
+        with patch.object(d, "okay") as asked, patch.object(d, "run", side_effect=kubectl), \
+                self.assertRaisesRegex(d.Stop, "differ from the release intent"):
+            d.Deployment.release_reservations(flow, "cluster-a")
+        asked.assert_not_called()
+        self.assertEqual((log, sorted(api)), ([], ["asset-a", "endpoint-e", "foreign", "slot"]))
 
     def test_recover_dispatches_only_by_the_recorded_checkpoint(self):
         state, work = self.path / "state", self.path / "work"
