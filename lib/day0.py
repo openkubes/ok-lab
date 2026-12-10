@@ -96,6 +96,11 @@ def report_progress(operation):
     print(f"== Completed {operation} ({monotonic() - started:.0f}s)", file=sys.stderr, flush=True)
 
 
+# Day-0's own interpreter, source only (SEC-1, workspace_tools.SOURCE_ONLY), for every Python it starts itself; its
+# engines receive the same policy as OKC_PYTHON_FLAGS (main).
+PYTHON = (sys.executable, "-I", *workspace_tools.SOURCE_ONLY)
+
+
 def run(*args, capture=False, progress=None, **kwargs):
     if progress is not None:
         with report_progress(progress):
@@ -951,7 +956,7 @@ class Deployment:
         destination = Path(directory).resolve(strict=True) if directory else self.home / "mgmt/artifacts" / lock.stem
         if directory is None:
             private_dir(destination.parent)
-        commands = (sys.executable, "-I", ROOT / "lib" / f"{helper}.py")
+        commands = (*PYTHON, ROOT / "lib" / f"{helper}.py")
         if directory is None and not destination.exists() and not destination.is_symlink():
             run(*commands, "build", lock, destination, progress=f"stage {helper} artifacts")
         run(*commands, "verify", lock, destination, progress=f"verify {helper} artifacts")
@@ -1084,7 +1089,7 @@ class Deployment:
         return controllers
 
     def grant(self, action, *, scoped=True, capture=False, hosts=None):
-        run(sys.executable, "-I", ROOT / "lib/byoh_grants.py", action,
+        run(*PYTHON, ROOT / "lib/byoh_grants.py", action,
             "--kubeconfig", self.kubeconfig, "--context", self.context, "--namespace", self.lab,
             "--cluster", self.lab, "--hosts", ",".join(sorted(self.hosts if hosts is None else hosts)), *(("--only-hosts",) if scoped else ()),
             capture=capture)
@@ -1789,7 +1794,7 @@ class Deployment:
                 (record is not None and (type(record.get("ready")) is not bool
                                          or record["scope"] != scope or record["bootstrapGuard"] != plan))):
             raise Stop("standalone management approval or identity changed")
-        verify_rbac = (sys.executable, "-I", ROOT / "lib/byoh_grants.py")
+        verify_rbac = (*PYTHON, ROOT / "lib/byoh_grants.py")
         kubeconfig = ("--kubeconfig", self.kubeconfig, "--context", self.context)
         if record is not None and record["ready"]:
             run(*verify_rbac, "verify-management", *kubeconfig)
@@ -3683,7 +3688,7 @@ class Deployment:
                     or saved["machineID"] != current["machineID"] or saved["role"] != current["role"]
                     or saved["pool"] != self.pool):
                 raise Stop("retirement inventory differs from the sealed reset scope")
-            run(sys.executable, "-I", ROOT / "scripts/host-reuse/host_reuse_judge.py", "released", "/dev/stdin",
+            run(*PYTHON, ROOT / "scripts/host-reuse/host_reuse_judge.py", "released", "/dev/stdin",
                 self.work / "host-reuse/reset-state.json", name, input=json.dumps(obj), capture=True)
         actual, evidence_seal = self.retirement_recovery(reset, scope)
         self.grant("verify", capture=True, hosts=hosts)
@@ -3732,7 +3737,7 @@ class Deployment:
                 or recovery_dir.stat().st_mode & 0o077 or snapshot.is_symlink() or not snapshot.is_file()
                 or snapshot.stat().st_uid != os.getuid() or snapshot.stat().st_mode & 0o077):
             raise Stop("retirement recovery evidence is outside the approved private backup directory")
-        run(sys.executable, "-I", ROOT / "scripts/upgrade/upgrade_judge.py", "backup-age",
+        run(*PYTHON, ROOT / "scripts/upgrade/upgrade_judge.py", "backup-age",
             recovery["snapshotCapturedAt"], str(int(time())), "86400")
         expected = recovery.get("snapshotSha")
         with snapshot.open("rb") as source:
@@ -4173,6 +4178,7 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
 
 def main():
     os.umask(0o077)
+    os.environ["OKC_PYTHON_FLAGS"] = " ".join(workspace_tools.SOURCE_ONLY)   # every engine's Python: source only
     try:
         if sys.argv[1:] == ["init"]:
             init_workspace()

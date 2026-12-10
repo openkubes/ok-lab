@@ -2,6 +2,15 @@
 # The private transition owns the fleet, management identity, trust and evidence.
 set +x
 set -euo pipefail
+# SEC-1 (OK-241): every Python this script starts runs source only, the workspace interpreter and the base python3
+# alike, with the policy that Make and Day-0 pass as OKC_PYTHON_FLAGS (lib/workspace_tools.py SOURCE_ONLY).
+source_only() {
+  local flags
+  read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"
+  "$1" ${flags[@]+"${flags[@]}"} "${@:2}"
+}
+python_source() { source_only "${OKC_PYTHON:-python3}" -I "$@"; }
+python3() { source_only "$(type -P python3)" "$@"; }
 umask 077
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 host_helper="$root/retire-enrollment-host.sh"
@@ -11,7 +20,8 @@ OK_LAB_HOME=${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}
 export OK_LAB_HOME
 if [ -z "${TRANSITION:-}" ] && { [ -n "${OKC_DAY0_CONFIG:-}" ] || [ -e "$OK_LAB_HOME/day0.yaml" ] || [ -L "$OK_LAB_HOME/day0.yaml" ]; } &&
     [ -z "${OKC_DAY0_RETIRE:-}" ]; then
-  exec "${OKC_PYTHON:-python3}" -I "$repo/lib/day0.py" retire-enrollments "${2:-}" "$selection"
+  read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"
+  exec "${OKC_PYTHON:-python3}" -I ${flags[@]+"${flags[@]}"} "$repo/lib/day0.py" retire-enrollments "${2:-}" "$selection"
 fi
 snapshot=$(mktemp -d)
 trap 'rm -rf -- "$snapshot"' EXIT
@@ -25,7 +35,7 @@ ssh_command=/usr/bin/ssh
 if [ -n "$day0" ]; then
   ssh_command=${OK_LAB_SSH:-$ssh_command}
   day0_plan() {
-    "${OKC_PYTHON:-python3}" -I "$repo/lib/day0.py" check-retirement-scope "${retirement_lab:?}" "$selection"
+    python_source "$repo/lib/day0.py" check-retirement-scope "${retirement_lab:?}" "$selection"
   }
   retirement_lab=${2:?}
   scope="$snapshot/day0-retirement.json"
@@ -232,7 +242,7 @@ fi
 if [[ "$approved" == no ]]; then
   [ -t 0 ]
   if [ -n "$day0" ]; then
-    "${OKC_PYTHON:-python3}" -I "$repo/lib/day0_confirm.py" \
+    python_source "$repo/lib/day0_confirm.py" \
       "Destructive operation: remove the selected BYOH enrollments from $RAW_LAB. The listed scope is authorized for 30 minutes.$data_loss" ||
       { echo 'STOP: retirement authorization declined' >&2; exit 1; }
   else

@@ -185,7 +185,8 @@ def render(src, image, kustomize):
     tmp = os.path.join(src, ".rendered.yaml")
     with open(os.path.join(src, ".raw.yaml"), "w") as fh:
         fh.write(raw.stdout)
-    r = subprocess.run([sys.executable, "-I", os.path.join(src, "hack/dev/byoh-controller-manifest.py"),
+    r = subprocess.run([sys.executable, "-I", *os.environ.get("OKC_PYTHON_FLAGS", "").split(),   # SEC-1: source only
+                        os.path.join(src, "hack/dev/byoh-controller-manifest.py"),
                         os.path.join(src, ".raw.yaml"), tmp, image], capture_output=True, text=True)
     if r.returncode != 0:
         raise Stop(f"the commit's manifest renderer refused: {r.stderr.strip()[-200:]}")

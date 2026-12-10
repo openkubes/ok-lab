@@ -111,6 +111,7 @@ except Exception:
     print("null")
 """
 RESERVED = ("makefile", "gnumakefile", "known_hosts")
+SOURCE_ONLY = ("-B", "-X", "pycache_prefix=/dev/null")   # lib/workspace_tools.py SOURCE_ONLY: no bytecode (SEC-1)
 
 
 def trusted_runtime(tree, base, directory):
@@ -133,11 +134,12 @@ def trusted_runtime(tree, base, directory):
 def authority_of(workspace, runtime):
     """The reservation authority file that Day-0 itself would read in this workspace, or None. Trust comes before
     execution, as in Make: the reviewed copy of Day-0 runs in the workspace .venv only after the base interpreter
-    verified that .venv (workspace_tools.py check-venv); without a .venv it runs in the base interpreter. No
-    bytecode is read or written (-B and an empty pycache_prefix), so only verified sources run."""
+    verified that .venv (workspace_tools.py check-venv); without a .venv it runs in the base interpreter. Both run
+    source only, with the same policy as every Python of Make and Day-0 (SOURCE_ONLY): no bytecode is read or
+    written, so only verified sources run."""
     if runtime is None:
         return None
-    code, flags = runtime["code"], ["-I", "-B", "-X", f"pycache_prefix={runtime['code'] / 'no-bytecode'}"]
+    code, flags = runtime["code"], ["-I", *SOURCE_ONLY]
     environment = {"PATH": "/usr/bin:/bin", "OK_LAB_HOME": str(workspace)}
     interpreter = runtime["base"]
     try:

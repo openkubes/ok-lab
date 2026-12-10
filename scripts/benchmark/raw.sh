@@ -19,7 +19,12 @@ raw_input() {
 	raw_event attempt "$(basename "$LOGD")"
 }
 
-raw_py() { "${OKC_PYTHON:-python3}" -BI "$ROOT/scripts/benchmark/raw.py" "$@"; }
+# SEC-1 (OK-241): source only, with the policy that Make and Day-0 pass as OKC_PYTHON_FLAGS.
+raw_py() {
+	local flags
+	read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"
+	"${OKC_PYTHON:-python3}" -BI ${flags[@]+"${flags[@]}"} "$ROOT/scripts/benchmark/raw.py" "$@"
+}
 raw_current() { raw_py current "$RAW_AUTH_COPY" || stop "benchmark authorization expired"; }
 
 raw_scope() {

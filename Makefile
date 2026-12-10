@@ -14,6 +14,10 @@ $(error Could not resolve the reviewed Makefile)
 endif
 working_dir := $(shell pwd -P)
 
+# SEC-1 (OK-241): every Python that Make starts, and through this variable every Python that Day-0 and its engines
+# start, runs source only: it reads and writes no bytecode (lib/workspace_tools.py SOURCE_ONLY, the same flags).
+override export OKC_PYTHON_FLAGS := -B -X pycache_prefix=/dev/null
+
 # Initial setup uses the same file from the reviewed checkout.
 .DEFAULT_GOAL := help
 .PHONY: init
@@ -22,7 +26,7 @@ init: export OKC_INIT_MODE = $(MANAGEMENT_MODE)
 init: export OKC_INIT_MANAGEMENT = $(MANAGEMENT)
 init: export OKC_INIT_PYTHON = $(PYTHON)
 init:
-	@exec "$${OKC_INIT_PYTHON:-python3}" -I $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) init
+	@exec "$${OKC_INIT_PYTHON:-python3}" -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) init
 
 retire-enrollments: export OKX_RETIRE_WITHOUT_BACKUP = $(RETIRE_WITHOUT_BACKUP)
 
@@ -103,14 +107,14 @@ define day0_run
 	export OK_LAB_HOME="$$workspace"; \
 	base="$${OKC_PYTHON:-python3}"; \
 	if [ -e "$$workspace/.venv" ] || [ -L "$$workspace/.venv" ]; then \
-		OKC_PYTHON=$$("$$base" -I $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) check-venv); \
+		OKC_PYTHON=$$("$$base" -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) check-venv); \
 	else \
 		OKC_PYTHON=$$base; \
 	fi; \
-	"$$OKC_PYTHON" -I -c 'import yaml' 2>/dev/null || { \
+	"$$OKC_PYTHON" -I $(OKC_PYTHON_FLAGS) -c 'import yaml' 2>/dev/null || { \
 		echo 'STOP: Python with PyYAML is required: run make init' >&2; exit 1; }; \
 	export OKC_PYTHON; \
-	exec "$$OKC_PYTHON" -I $(call quote_path,$(makefile_dir)/lib/day0.py) $(1)
+	exec "$$OKC_PYTHON" -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) $(1)
 endef
 
 protected-scale-plan demo-commission reservation-plan reserve enroll provision protect scale: export OKX_RESERVATION_AUTHORITY = $(RESERVATION_AUTHORITY)
@@ -228,7 +232,7 @@ bootstrap enroll provision-plan provision scale handoff-check native-reset hard-
 enroll provision-plan reservation-plan reserve provision scale handoff-check: export OKC_CLUSTER = $(CLUSTER)
 provision-plan:
 	@test -n "$$OKC_INVENTORY" && test -n "$$OKC_CLUSTER" || { echo "usage: make provision-plan INVENTORY=... CLUSTER=..." >&2; exit 1; }
-	@$(PYTHON) -I lib/provision_inputs.py -- "$$OKC_INVENTORY" "$$OKC_CLUSTER"
+	@$(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/provision_inputs.py -- "$$OKC_INVENTORY" "$$OKC_CLUSTER"
 bootstrap enroll provision scale: export OKC_PYTHON = $(PYTHON)
 handoff-check: export OKC_PYTHON = $(EXPLICIT_PYTHON)
 provision scale handoff-check: export OKC_MGMT_KUBECONFIG = $(MGMT_KUBECONFIG)
@@ -244,18 +248,18 @@ $(filter-out scale handoff-check,$(DAY0_LIFECYCLE)): export OKC_INVENTORY = $(IN
 $(filter-out scale handoff-check,$(DAY0_LIFECYCLE)): export OKC_PYTHON = $(PYTHON)
 bootstrap: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 bootstrap enroll:
-	@$(PYTHON) -I lib/day0.py $@
+	@$(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/day0.py $@
 demo-commission reservation-plan reserve enroll provision protect: export OKX_RESERVATION_AUTHORITY = $(RESERVATION_AUTHORITY)
 demo-commission reservation-plan reserve enroll provision protect: export OKX_RESERVATION_AUTHORITY_SHA256 = $(RESERVATION_AUTHORITY_SHA256)
 demo-commission reservation-plan reserve register-guard: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 demo-commission reservation-plan reserve register-guard:
-	@$(PYTHON) -I lib/day0.py $@ "$$OKX_EXPLICIT_LAB"
+	@$(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/day0.py $@ "$$OKX_EXPLICIT_LAB"
 install-reset-guard: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 install-reset-guard:
-	@$(PYTHON) -I lib/day0.py $@ "$${OKX_EXPLICIT_LAB:?set LAB explicitly}"
+	@$(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/day0.py $@ "$${OKX_EXPLICIT_LAB:?set LAB explicitly}"
 # Only an explicit DAY0_CONFIG or exported OK_LAB_HOME selects Day-0; no default home does.
 provision:
-	@if [ -n "$$OKC_DAY0_CONFIG" ] || { [ -n "$${OK_LAB_HOME:-}" ] && { [ -e "$$OK_LAB_HOME/day0.yaml" ] || [ -L "$$OK_LAB_HOME/day0.yaml" ]; }; }; then $(PYTHON) -I lib/day0.py provision; else $(HR) provision; fi
+	@if [ -n "$$OKC_DAY0_CONFIG" ] || { [ -n "$${OK_LAB_HOME:-}" ] && { [ -e "$$OK_LAB_HOME/day0.yaml" ] || [ -L "$$OK_LAB_HOME/day0.yaml" ]; }; }; then $(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/day0.py provision; else $(HR) provision; fi
 scale: export OKX_RESERVATION_AUTHORITY = $(RESERVATION_AUTHORITY)
 scale: export OKX_RESERVATION_AUTHORITY_SHA256 = $(RESERVATION_AUTHORITY_SHA256)
 scale: export OKX_SCALE_ADDITION = $(SCALE_ADDITION)
@@ -263,7 +267,7 @@ scale: export OKX_SCALE_ADDITION_SHA256 = $(SCALE_ADDITION_SHA256)
 scale: export OKX_SCALE_CLUSTER = $(SCALE_CLUSTER)
 scale: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 scale:
-	@if [ -n "$$OKC_DAY0_CONFIG" ] || { [ -n "$${OK_LAB_HOME:-}" ] && { [ -e "$$OK_LAB_HOME/day0.yaml" ] || [ -L "$$OK_LAB_HOME/day0.yaml" ]; }; }; then $(PYTHON) -I lib/day0.py scale "$$OKX_EXPLICIT_LAB"; else $(HR) scale; fi
+	@if [ -n "$$OKC_DAY0_CONFIG" ] || { [ -n "$${OK_LAB_HOME:-}" ] && { [ -e "$$OK_LAB_HOME/day0.yaml" ] || [ -L "$$OK_LAB_HOME/day0.yaml" ]; }; }; then $(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/day0.py scale "$$OKX_EXPLICIT_LAB"; else $(HR) scale; fi
 handoff-check: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 handoff-check:
 	@$(HR) handoff-check "$$OKX_EXPLICIT_LAB"
@@ -352,21 +356,21 @@ upgrade-close-recover:
 # Standalone artifact packaging. Does not invoke lifecycle targets.
 .PHONY: airgap-bundle
 airgap-bundle:
-	@$(PYTHON) -B scripts/airgap-bundle.py build $(BUNDLE_ARGS)
+	@$(PYTHON) $(OKC_PYTHON_FLAGS) scripts/airgap-bundle.py build $(BUNDLE_ARGS)
 
 .PHONY: airgap-publish
 airgap-publish:
-	@$(PYTHON) -B scripts/airgap-publish.py $(PUBLISH_ARGS)
+	@$(PYTHON) $(OKC_PYTHON_FLAGS) scripts/airgap-publish.py $(PUBLISH_ARGS)
 
 .PHONY: airgap-publish-files airgap-pull-files
 airgap-publish-files:
-	@$(PYTHON) -B scripts/airgap-files.py publish $(FILES_ARGS)
+	@$(PYTHON) $(OKC_PYTHON_FLAGS) scripts/airgap-files.py publish $(FILES_ARGS)
 
 airgap-pull-files:
-	@$(PYTHON) -B scripts/airgap-files.py pull $(FILES_ARGS)
+	@$(PYTHON) $(OKC_PYTHON_FLAGS) scripts/airgap-files.py pull $(FILES_ARGS)
 
 .PHONY: airgap-preload
 airgap-preload:
-	@$(PYTHON) -B scripts/airgap-preload.py $(PRELOAD_ARGS)
+	@$(PYTHON) $(OKC_PYTHON_FLAGS) scripts/airgap-preload.py $(PRELOAD_ARGS)
 
 endif

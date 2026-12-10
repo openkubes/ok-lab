@@ -42,4 +42,5 @@ def watch(control, parent, command):
 
 
 if __name__ == "__main__":
-    sys.exit(watch(Path(sys.argv[1]), int(sys.argv[2]), [sys.executable, "-I", *sys.argv[3:]]))
+    source_only = os.environ.get("OKC_PYTHON_FLAGS", "").split()   # SEC-1: the policy Day-0 passes to its engines
+    sys.exit(watch(Path(sys.argv[1]), int(sys.argv[2]), [sys.executable, "-I", *source_only, *sys.argv[3:]]))

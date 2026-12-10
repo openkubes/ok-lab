@@ -61,14 +61,23 @@ run() { echo "+ $(date -u +%FT%TZ) $*"; "$@"; }
 confirm() {
 	if [ -n "$RAW" ]; then raw_scope "${CL_UID:-}"; return; fi
 	if [ -n "${OKC_DAY0_SCOPE:-}" ]; then
-		"$PYTHON_CMD" -I "$ROOT/lib/day0_confirm.py" "Authorize $CMD for $LAB. Review the operation plan above." ||
+		python_source "$ROOT/lib/day0_confirm.py" "Authorize $CMD for $LAB. Review the operation plan above." ||
 			stop "not confirmed; nothing further was changed"
 		return
 	fi
 	local ans; printf 'Type exactly "%s" to continue: '  "$1"; read -r ans || true; [ "$ans" = "$1" ] || stop "not confirmed; nothing further was changed"; }
 tools_value() { sed -n "s/^$1=//p" "$ROOT/scripts/mgmt/tools.env" | tail -1; }
 PYTHON_CMD=${OKC_PYTHON:-python3}
-judge() { "$PYTHON_CMD" -I "$JUDGE" "$@"; }
+# SEC-1 (OK-241): every Python this script starts runs source only, the workspace interpreter and the base python3
+# alike, with the policy that Make and Day-0 pass as OKC_PYTHON_FLAGS (lib/workspace_tools.py SOURCE_ONLY).
+source_only() {
+	local flags
+	read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"
+	"$1" ${flags[@]+"${flags[@]}"} "${@:2}"
+}
+python_source() { source_only "$PYTHON_CMD" -I "$@"; }
+python3() { source_only "$(type -P python3)" "$@"; }
+judge() { python_source "$JUDGE" "$@"; }
 modes() { python3 -c 'import os, sys; print(" ".join(oct(os.stat(p).st_mode & 0o777)[2:] for p in sys.argv[1:]))' "$@"; }
 
 LAB=${1:-}; CMD=${2:-}; ARG=${3:-}
@@ -88,7 +97,8 @@ native-reset | hard-reset | verify-clean | reset-recover | protect | lifecycle-s
 			fi
 			export OKC_INVENTORY
 			rm -rf -- "$TMPD"
-			exec "$PYTHON_CMD" -I "$ROOT/lib/day0.py" "$CMD" "$LAB" "$ARG"
+			read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"
+			exec "$PYTHON_CMD" -I ${flags[@]+"${flags[@]}"} "$ROOT/lib/day0.py" "$CMD" "$LAB" "$ARG"
 		fi
 		DAY0_RESET_SCOPE=$OKC_DAY0_SCOPE
 	fi
@@ -98,7 +108,8 @@ if [[ "$LAB" =~ ^(scale|handoff-check)$ ]] && [ -z "${OKC_DAY0_SCOPE:-}" ] &&
 	{ [ -n "${OKC_DAY0_CONFIG:-}" ] || [ -e "$OK_LAB_HOME/day0.yaml" ] || [ -L "$OK_LAB_HOME/day0.yaml" ]; }; then
 	export OK_LAB_HOME
 	rm -rf -- "$TMPD"
-	exec "$PYTHON_CMD" -I "$ROOT/lib/day0.py" "$LAB" "$CMD"
+	read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"
+	exec "$PYTHON_CMD" -I ${flags[@]+"${flags[@]}"} "$ROOT/lib/day0.py" "$LAB" "$CMD"
 fi
 RAW=""
 if [[ "$LAB" =~ ^raw-(provision|scale)$ ]]; then
@@ -278,7 +289,7 @@ on_exit() {
 # its own process group, terminates only its own child, and can kill its own group.
 start_watch() {
 	WATCH_CONTROL=$(mktemp -d "$HRDIR/.watch.XXXXXX")
-	"$PYTHON_CMD" -I "$ROOT/scripts/host-reuse/watch_grants.py" "$WATCH_CONTROL" "$$" "$GRANTS" watch "${GRANT_ARGS[@]}" 		--interval 15 --max-duration $((3 * STAGE_WAIT + 600)) > "$LOGD/grants-watch.log" 2>&1 &
+	python_source "$ROOT/scripts/host-reuse/watch_grants.py" "$WATCH_CONTROL" "$$" "$GRANTS" watch "${GRANT_ARGS[@]}" 		--interval 15 --max-duration $((3 * STAGE_WAIT + 600)) > "$LOGD/grants-watch.log" 2>&1 &
 	WATCH_PID=$!
 	local host
 	host=$(hostname) && [ -n "$host" ] || stop "cannot identify this workstation for the grants watch"
@@ -438,7 +449,7 @@ hosts_match() {   # the management context must hold exactly the hosts of the in
 	python3 -c 'import json, sys; h = json.load(open(sys.argv[1])); want = set(sys.argv[2].split()); sys.exit(0 if set(h) == want else 1)' "$TMPD/hostmap.json" "$HOSTS" ||
 		stop "the ByoHosts of $LAB are not the hosts of the inventory ($HOSTS)"
 }
-grants() { run "$PYTHON_CMD" -I "$GRANTS" "$1" "${GRANT_ARGS[@]}"; }
+grants() { run python_source "$GRANTS" "$1" "${GRANT_ARGS[@]}"; }
 # every Secret rule goes, and the denial is proven per host for every Secret of the namespace (impersonated, read-only)
 revoke_secret_access() {
 	[ -z "$WATCH_PID" ] || { echo "STOP: the grants watch has not been joined: nothing is revoked or verified while a grant writer may run" >&2; return 1; }
@@ -481,7 +492,7 @@ secrets_denied() {   # read-only
 		sealed=$(judge day0-audit-hosts "${DAY0_SCOPE:-$DAY0_RESET_SCOPE}") || return 1
 		audited+=",$sealed,${live// /,}"
 	fi
-	"$PYTHON_CMD" -I "$GRANTS" verify-secret-denials --kubeconfig "$KC" --context "$KCTX" \
+	python_source "$GRANTS" verify-secret-denials --kubeconfig "$KC" --context "$KCTX" \
 		--namespace "$LAB" --cluster "$LAB" --hosts "$audited" --print-secret-names > "$TMPD/secret-names" || return 1
 	[ "${1:-}" = quiet ] || echo "PASS effective Secret get/list/watch denied in $LAB"
 }
@@ -631,7 +642,7 @@ reset_guard_apply() {
 	' "$TMPD/guard-cm.json" >/dev/null || reset_label_stop "the mounted registry differs from the staged object"
 }
 guard_registration() {
-	"$PYTHON_CMD" -I "$ROOT/lib/inplace_bundle.py" check-registration "$1" "$LAB" "$2"
+	python_source "$ROOT/lib/inplace_bundle.py" check-registration "$1" "$LAB" "$2"
 }
 guard_reset_registry() {
 	guard_registration "$@" >/dev/null || stop "guard registry is outside the selected reset Cluster scope"
@@ -639,7 +650,7 @@ guard_reset_registry() {
 guard_reset_transition() {
 	local action=$1 output=$2
 	rget registry > "$TMPD/registry.sealed"
-	"$PYTHON_CMD" -I "$ROOT/lib/inplace_bundle.py" reset-registry \
+	python_source "$ROOT/lib/inplace_bundle.py" reset-registry \
 		"$TMPD/registry.sealed" "$TMPD/registry.live" "$LAB" "$(rget clusterUID)" "$action" > "$output" ||
 		reset_label_stop "Guard registry differs from the sealed lifecycle transition"
 }
@@ -979,7 +990,7 @@ print(c["metadata"]["uid"], c["apiVersion"])' "$TMPD/objects.json" "$LAB")"
 		judge reset-kubeconfig "$TMPD/objects.json" "$LAB" "$cuid" "$TMPD/cluster.kubeconfig" ||
 			stop "the workload kubeconfig failed strict validation"
 		"$KUBECTL" --kubeconfig "$TMPD/cluster.kubeconfig" --request-timeout=30s get namespace kube-system -o json |
-			"$PYTHON_CMD" -I -c 'import json, re, sys
+			python_source -c 'import json, re, sys
 m = json.load(sys.stdin)["metadata"]
 sys.exit(not (re.fullmatch(r"[0-9a-f-]{36}", m.get("uid", "")) and not m.get("deletionTimestamp")))' ||
 			stop "cannot verify the workload API using the ownership-bound kubeconfig"
@@ -989,7 +1000,7 @@ sys.exit(not (re.fullmatch(r"[0-9a-f-]{36}", m.get("uid", "")) and not m.get("de
 		1)
 			if [ "$phase" != opened ]; then
 				snapshot_gate "$cuid" reuse-validated-kubeconfig
-				recovery=$(jq -n --arg cluster "$cuid" --arg path "$SNAPSHOT" --arg uid "$SNAPSHOT_UID" 					--arg sha "$(shasum -a 256 "$SNAPSHOT" | cut -d ' ' -f 1)" 					--arg captured "$("$PYTHON_CMD" -I -c 'from datetime import datetime,timezone; import os,sys; print(datetime.fromtimestamp(os.stat(sys.argv[1]).st_mtime,timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$SNAPSHOT")" 					'{clusterUID:$cluster,snapshot:$path,workloadKubeSystemUID:$uid,snapshotSha:$sha,snapshotCapturedAt:$captured}')
+				recovery=$(jq -n --arg cluster "$cuid" --arg path "$SNAPSHOT" --arg uid "$SNAPSHOT_UID" 					--arg sha "$(shasum -a 256 "$SNAPSHOT" | cut -d ' ' -f 1)" 					--arg captured "$(python_source -c 'from datetime import datetime,timezone; import os,sys; print(datetime.fromtimestamp(os.stat(sys.argv[1]).st_mtime,timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$SNAPSHOT")" 					'{clusterUID:$cluster,snapshot:$path,workloadKubeSystemUID:$uid,snapshotSha:$sha,snapshotCapturedAt:$captured}')
 			fi ;;
 		*) stop "VERIFY_RESET_BACKUP must be 1 or omitted" ;;
 		esac
@@ -1396,7 +1407,7 @@ day0_protect() {
 	jq -e --arg key "$PROTECT_LABEL" '(.metadata.labels[$key] // "true") == "true"' "$TMPD/ns.json" >/dev/null ||
 		stop "namespace has an unexpected protection label value"
 	before=$(shasum -a 256 "$TMPD/registry.live" "$TMPD/ns.json")
-	"$PYTHON_CMD" -I "$ROOT/lib/inplace_bundle.py" register-registry "$TMPD/registry.live" "$LAB" "$uid" > "$TMPD/protect-registry" ||
+	python_source "$ROOT/lib/inplace_bundle.py" register-registry "$TMPD/registry.live" "$LAB" "$uid" > "$TMPD/protect-registry" ||
 		stop "cannot render a target-bound Guard registration"
 	mode=$(jq -er '.managementMode' "$DAY0_RESET_SCOPE")
 	if { [ "$mode" = existing ] || demo_authority; } && ! jq -e --slurpfile want "$TMPD/protect-registry" '. == $want[0]' "$TMPD/registry.live" >/dev/null; then
@@ -1499,7 +1510,7 @@ day0_scope() {
 
 day0_management() {
 	k config view --raw --minify -o json |
-		"$PYTHON_CMD" -I -c 'import json,sys; print(json.dumps({"clusters": json.load(sys.stdin)["clusters"]}))' > "$TMPD/day0-config.json" ||
+		python_source -c 'import json,sys; print(json.dumps({"clusters": json.load(sys.stdin)["clusters"]}))' > "$TMPD/day0-config.json" ||
 		stop "cannot read the sealed management kubeconfig"
 	kjson "$TMPD/day0-ns.json" get namespaces kube-system "$LAB"
 }
@@ -1550,7 +1561,7 @@ kjson_workload() {
 raw_topology_begin() {
 	[ -n "$RAW" ] || return 0
 	local version
-	version=$("$PYTHON_CMD" -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["scope"]["version"])' "$TMPD/plan.json")
+	version=$(python_source -c 'import json,sys; print(json.load(open(sys.argv[1]))["scope"]["version"])' "$TMPD/plan.json")
 	raw_input "$RAW" "$OKC_CLUSTER" "$version"
 	raw_plan_hosts "$TMPD/plan.json"
 	if [ "$RAW" = provision ] && [ -n "$1" ] && [ ! -s "$WORKDIR/.raw-provision" ]; then
@@ -1610,11 +1621,11 @@ provision_hosts() { # read-only enrollment verification before any provisioning 
 	lock=$ROOT/scripts/mgmt/$lock
 	digest=$(shasum -a 256 "$lock" | cut -d' ' -f1)
 	[ "$digest" = "$(tools_value BYOH_AGENT_LOCK_SHA256)" ] || stop "agent lock does not match tools.env"
-	"$PYTHON_CMD" -I "$ROOT/lib/byoh_agent.py" verify "$lock" "$bundle" || stop "locked agent artifact required"
+	python_source "$ROOT/lib/byoh_agent.py" verify "$lock" "$bundle" || stop "locked agent artifact required"
 	agent=$(awk '$1 == "binary" {print $3}' "$lock")
 	unit=$(awk '$1 == "file" {print $3}' "$lock")
 	while read -r h addr machine_id; do
-		"$PYTHON_CMD" -I "$ROOT/lib/byoh_enroll.py" verify-registered --kubeconfig "$KC" --context "$KCTX" \
+		python_source "$ROOT/lib/byoh_enroll.py" verify-registered --kubeconfig "$KC" --context "$KCTX" \
 			--namespace "$LAB" --host "$h" --address "$addr" --machine-id "$machine_id" --known-hosts "$KNOWN" "${trust[@]}" \
 			--api "$OKC_MGMT_API" --agent-dir "$bundle" --agent-sha256 "$agent" --unit-sha256 "$unit" ||
 			stop "finish trusted enrollment and revocation for $h before provisioning"
@@ -1648,7 +1659,7 @@ topology_preflight() {
 topology_grant_scope() {
 	HOSTS=$(awk '{print $1}' "$TMPD/hosts" | xargs)
 	GRANT_ARGS=(--kubeconfig "$KC" --context "$KCTX" --namespace "$LAB" --cluster "$CLUSTER_NAME" --hosts "${HOSTS// /,}" --only-hosts)
-	"$PYTHON_CMD" -I "$GRANTS" verify "${GRANT_ARGS[@]}" || stop "effective host RBAC is not hardened"
+	python_source "$GRANTS" verify "${GRANT_ARGS[@]}" || stop "effective host RBAC is not hardened"
 }
 
 handoff_objects() {
@@ -1717,7 +1728,7 @@ handoff_retire() {
 			stop "the completed previous generation checkpoint is missing or changed"
 		if [ -n "${DAY0_SCOPE:-}" ]; then
 			reviewed=$(shasum -a 256 "$TMPD/retire" "$TMPD/handoff.json")
-			"$PYTHON_CMD" -I "$ROOT/lib/day0_confirm.py" "Destructive step: retire the verified previous provisioning artifacts and stale upgrade approvals for $LAB/$CLUSTER_NAME." ||
+			python_source "$ROOT/lib/day0_confirm.py" "Destructive step: retire the verified previous provisioning artifacts and stale upgrade approvals for $LAB/$CLUSTER_NAME." ||
 				stop "retirement not confirmed"
 		else
 			confirm "RETIRE $LAB/$CLUSTER_NAME $uid"
@@ -1853,7 +1864,7 @@ provision_resume() {
 		return
 	fi
 	if [ -n "${DAY0_SCOPE:-}" ]; then
-		"$PYTHON_CMD" -I "$ROOT/lib/day0_confirm.py" "Resume the recorded provisioning of $LAB/$CLUSTER_NAME." ||
+		python_source "$ROOT/lib/day0_confirm.py" "Resume the recorded provisioning of $LAB/$CLUSTER_NAME." ||
 			stop "not confirmed; nothing further was changed"
 	else
 		confirm "RESUME PROVISION $LAB/$CLUSTER_NAME $CL_UID $(pget intentSHA256)"
@@ -1931,7 +1942,7 @@ cmd_provision() {
 	python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print("Scope:", p["scope"]); print("Eligible capacity:", p["capacity"]); print("Eligible hosts:", ", ".join(sorted(p["eligible"])))' "$TMPD/plan.json"
 	say "review authorized intent and host eligibility in $LOGD"
 	if [ -n "${DAY0_SCOPE:-}" ]; then
-		"$PYTHON_CMD" -I "$ROOT/lib/day0_confirm.py" "Provision $LAB/$CLUSTER_NAME using the verified topology and host eligibility shown above." ||
+		python_source "$ROOT/lib/day0_confirm.py" "Provision $LAB/$CLUSTER_NAME using the verified topology and host eligibility shown above." ||
 			stop "not confirmed; nothing further was changed"
 	else
 		confirm "PROVISION $LAB/$CLUSTER_NAME $approved"
@@ -1994,7 +2005,7 @@ print(json.load(open(m))[h]["resourceVersion"], *(f"{k}={v}" for k,v in sorted(h
 ids = lambda p: {h: x["uid"] for h,x in json.load(open(p)).items()}
 sys.exit(ids(sys.argv[1]) != ids(sys.argv[2]))' "$TMPD/hostmap.json" "$TMPD/final-hosts.json" ||
 		stop "host UIDs changed before Cluster submission"
-	"$PYTHON_CMD" -I "$GRANTS" verify "${GRANT_ARGS[@]}" && secrets_denied || stop "effective host RBAC changed"
+	python_source "$GRANTS" verify "${GRANT_ARGS[@]}" && secrets_denied || stop "effective host RBAC changed"
 	ns_read; [ "$NS_PROTECTED" = no ] || stop "namespace protection changed before submission"
 	[ -z "$previous" ] || handoff_namespace
 
@@ -2026,7 +2037,7 @@ sys.exit(ids(sys.argv[1]) != ids(sys.argv[2]))' "$TMPD/hostmap.json" "$TMPD/fina
 	if demo_authority; then
 		for h in $HOSTS; do
 			day0_scope
-			"$PYTHON_CMD" -I "$ROOT/lib/day0.py" demo-authorize-host "$TMPD/plan.json" "$PSTATE" "$h" ||
+			python_source "$ROOT/lib/day0.py" demo-authorize-host "$TMPD/plan.json" "$PSTATE" "$h" ||
 				stop "native host authorization is unresolved; preserve the operation for reconciliation"
 		done
 	fi
@@ -2040,7 +2051,7 @@ scale_snapshot() {
 	judge topology-scale "$TMPD" "$CL_UID" || stop "scale scope or effective host placement changed"
 }
 scale_counts() {
-	"$PYTHON_CMD" -I -c 'import json,sys
+	python_source -c 'import json,sys
 data = json.load(open(sys.argv[1]))
 print(",".join(map(str, data[sys.argv[2]])))' "$TMPD/scale-counts.json" "$1"
 }
@@ -2049,7 +2060,7 @@ scale_approval() {
 }
 scale_clean_hosts() {
 	local h _address machine_id
-	"$PYTHON_CMD" -I -c 'import json,sys
+	python_source -c 'import json,sys
 print("\n".join(json.load(open(sys.argv[1]))["claims"]))' "$LOGD/baseline.json" > "$TMPD/allocated"
 	while read -r h _address machine_id; do
 		grep -Fxq -- "$h" "$TMPD/allocated" && continue

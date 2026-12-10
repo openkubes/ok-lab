@@ -35,6 +35,15 @@
 set -Eeuo pipefail
 umask 077
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+# SEC-1 (OK-241): every Python this script starts runs source only, the workspace interpreter and the base python3
+# alike, with the policy that Make and Day-0 pass as OKC_PYTHON_FLAGS (lib/workspace_tools.py SOURCE_ONLY).
+source_only() {
+	local flags
+	read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"
+	"$1" ${flags[@]+"${flags[@]}"} "${@:2}"
+}
+python_source() { source_only "${OKC_PYTHON:-python3}" -I "$@"; }
+python3() { source_only "$(type -P python3)" "$@"; }
 OK_LAB_HOME=${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}
 BYOH=${OK_LAB_BYOH_REPO:-}
 LAB_BIN=${OK_LAB_BIN:-$ROOT/bin/lab}
@@ -71,7 +80,7 @@ confirm() {
 		esac
 	fi
 	if [ -n "${OKC_DAY0_SCOPE:-}" ]; then
-		"${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0_confirm.py" "Authorize $CMD for $LAB. Review the upgrade plan above." ||
+		python_source "$ROOT/lib/day0_confirm.py" "Authorize $CMD for $LAB. Review the upgrade plan above." ||
 			stop "not confirmed; nothing further was changed"
 		day0_upgrade_scope
 		return
@@ -137,7 +146,8 @@ if [ -z "$RAW" ] && [ -z "${OKC_DAY0_SCOPE:-}" ] &&
 	{ [ -n "${OKC_DAY0_CONFIG:-}" ] || [ -e "$OK_LAB_HOME/day0.yaml" ] || [ -L "$OK_LAB_HOME/day0.yaml" ]; }; then
 	export OK_LAB_HOME
 	rm -rf -- "$TMPD"
-	exec "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" upgrade "$LAB" "$2"
+	read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"
+	exec "${OKC_PYTHON:-python3}" -I ${flags[@]+"${flags[@]}"} "$ROOT/lib/day0.py" upgrade "$LAB" "$2"
 fi
 KCTX=kind-$(tools_value KIND_CLUSTER_NAME)
 [[ "$KCTX" =~ ^kind-[a-z0-9][a-z0-9-]{0,40}$ ]] || stop "tools.env KIND_CLUSTER_NAME is not a kind cluster name"
@@ -319,7 +329,7 @@ start_log() {
 	local legacy_resolver=()
 	[ -n "${OKC_DAY0_SCOPE:-}" ] || legacy_resolver=("$LAB_BIN")
 	for p in bash "$KUBECTL" git python3 jq ssh scp curl docker shasum "${legacy_resolver[@]}"; do
-		path=$(command -v "$p") || stop "$p is not in PATH"
+		path=$(type -P "$p") || stop "$p is not in PATH"   # the executable, never a function of this script
 		echo "EXECUTABLE $p $path sha256 $(sha "$path")"
 	done
 	echo "KUBECTL_VERSION $("$KUBECTL" version --client 2> /dev/null | head -1)"
@@ -347,7 +357,7 @@ upgrade_grants_verify() {
 		day0_upgrade_scope
 		local hosts
 		hosts=$(cut -d' ' -f1 "$TMPD/day0-hosts" | paste -sd ',' -)
-		"${OKC_PYTHON:-python3}" -I "$ROOT/lib/byoh_grants.py" verify --kubeconfig "$KC" --context "$KCTX" 			--namespace "$LAB" --cluster "$LAB" --hosts "$hosts" --only-hosts
+		python_source "$ROOT/lib/byoh_grants.py" verify --kubeconfig "$KC" --context "$KCTX" 			--namespace "$LAB" --cluster "$LAB" --hosts "$hosts" --only-hosts
 	else
 		"$REMOTE" byoh-grants "$LAB" verify
 	fi
@@ -586,11 +596,12 @@ sealed_audit_hosts() {
 
 # Also called in the pinned legacy helper's child shell at the actual approval write.
 secret_denial_live() {
-	local audited=$1 cli=$2 kc=$3 ctx=$4 ns=$5 resource=$6 dir=$7 judge=$8 py=$9 audit=${10} live
+	local audited=$1 cli=$2 kc=$3 ctx=$4 ns=$5 resource=$6 dir=$7 judge=$8 py=$9 audit=${10} live flags
+	read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"   # SEC-1: the workspace interpreter runs source only
 	"$cli" --kubeconfig "$kc" --context "$ctx" --request-timeout=30s -n "$ns" get "$resource" -o json \
 		> "$dir/upgrade-audit-hosts.json" || return 1
 	live=$(python3 -I "$judge" host-names "$dir/upgrade-audit-hosts.json" "$ns") || return 1
-	OK_LAB_KUBECTL="$cli" "$py" -I "$audit" verify-secret-denials \
+	OK_LAB_KUBECTL="$cli" "$py" -I ${flags[@]+"${flags[@]}"} "$audit" verify-secret-denials \
 		--kubeconfig "$kc" --context "$ctx" --namespace "$ns" --cluster "$ns" --hosts "$audited,${live// /,}"
 }
 secret_denial() {
@@ -1526,7 +1537,7 @@ print(json.dumps({"metadata": {"uid": sys.argv[1], "resourceVersion": sys.argv[2
 			[ "$(tail -1 "$gate")" = "APPROVAL-GATE PASS $HOST $TARGET $reviewed_rv" ] ||
 			{ cat "$gate"; stop "pinned live host gate refused approval or resourceVersion changed"; }
 		if [ -z "$AUTO" ]; then
-			"${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0_confirm.py" 				"Approve $HOST for a PDB-safe drain and in-place upgrade to $TARGET." || stop "host approval declined"
+			python_source "$ROOT/lib/day0_confirm.py" 				"Approve $HOST for a PDB-safe drain and in-place upgrade to $TARGET." || stop "host approval declined"
 			tool host-step.sh gate "$TARGET" "$HOST" > "$gate" 2>&1 &&
 				[ "$(tail -1 "$gate")" = "APPROVAL-GATE PASS $HOST $TARGET $reviewed_rv" ] ||
 				{ cat "$gate"; stop "host gate or resourceVersion changed during confirmation"; }

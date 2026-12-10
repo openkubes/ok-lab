@@ -44,10 +44,11 @@ _PYTHON_DIR = tempfile.mkdtemp()
 atexit.register(shutil.rmtree, _PYTHON_DIR, True)
 PY = Path(_PYTHON_DIR) / "python"
 PY.write_text(f"""#!/bin/sh
-case "$1 $2 $3" in "-I "*/lib/workspace_tools.py" init")
-  seed="$(dirname "$(dirname "$2")")/tests/workspace_seed.py"   # the fixture of the checkout that make runs
+case "$*" in "-I "*"/lib/workspace_tools.py init")   # make init, whatever source-only flags precede the entry
+  for entry in "$@"; do case "$entry" in */lib/workspace_tools.py) break ;; esac; done
+  seed="$(dirname "$(dirname "$entry")")/tests/workspace_seed.py"   # the fixture of the checkout that make runs
   [ -f "$seed" ] || seed={shlex.quote(str(CHECKOUT / "tests/workspace_seed.py"))}
-  exec {shlex.quote(sys.executable)} -I "$seed" init "$2" ;;
+  exec {shlex.quote(sys.executable)} -I "$seed" init "$entry" ;;
 esac
 exec {shlex.quote(sys.executable)} "$@"
 """)
@@ -174,10 +175,11 @@ class DeploymentDirectory(unittest.TestCase):
             "flock": "exit 0",
             "dpkg-query": "exit 1", "apt-get": 'echo APT >> "$CALLS"; exit 23', "apt-mark": "exit 24",
             "python3": (
+                'all=("$@"); while [ "$#" -gt 0 ] && [ "$1" != -I ]; do shift; done   # past the SEC-1 flags\n'
                 'case "${3:-}" in\n'
                 '  build-bootstrap-guard) mkdir -p "$8" ;;\n'
                 f'  verify-bootstrap-guard) printf "%s\\n" "{"a" * 64}" ;;\n'
-                f'  *) exec {shlex.quote(sys.executable)} "$@" ;;\n'
+                f'  *) exec {shlex.quote(sys.executable)} "${{all[@]}}" ;;\n'
                 'esac'
             ),
             "sha256sum": 'exec shasum -a 256 "$@"',
@@ -891,7 +893,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
         recorder = self.workspace / "record-python"
         recorder.write_text(
             "#!/bin/sh\n"
-            '[ "$2" != -c ] || exit 0\n'
+            'case " $* " in *" -c import yaml "*) exit 0 ;; esac\n'   # the PyYAML probe, source only (SEC-1)
             'printf "%s\\n" "$OK_LAB_HOME" "$OKX_EXPLICIT_LAB" '
             '"${OKX_APPROVAL_MODE:-}" "${OKX_CLOSE_RUN_ID:-}" "${K8S_VERSION:-}" "${OKX_VERIFY_RESET_BACKUP:-}" "$@"\n')
         recorder.chmod(0o700)
@@ -923,7 +925,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
                 self.assertEqual(result.stdout.splitlines(), [
                     str(self.workspace), "", *env_values,
                     "1" if "VERIFY_RESET_BACKUP=1" in arguments else "",
-                    "-I", str(ROOT / "lib/day0.py"), *expected])
+                    "-I", *wt.SOURCE_ONLY, str(ROOT / "lib/day0.py"), *expected])
 
     def test_repository_reset_retains_legacy_dispatch(self):
         result = ORIGINAL_SUBPROCESS(
@@ -1913,7 +1915,8 @@ class Day0(unittest.TestCase):
 
     def test_scope_reads_reuse_the_post_confirmation_host_snapshot(self):
         script = (ROOT / "scripts/host-reuse/host-reuse.sh").read_text()
-        helper = script[script.index("demo_authority() {"):script.index("topology_secret() {")]
+        helper = (workspace_seed.source_only_block(script)
+                  + script[script.index("demo_authority() {"):script.index("topology_secret() {")])
         bash = r'''
 set -euo pipefail
 DAY0_SCOPE=/fixture-contract
@@ -2846,7 +2849,8 @@ day0_scope -
 
     def test_guard_scope_drift_after_existing_confirmation_prevents_upload(self):
         remote = (d.MGMT / "remote.sh").read_text()
-        implementation = remote[remote.index("cmd_inplace() {"):remote.index('case "${1:-}" in')]
+        implementation = (workspace_seed.source_only_block(remote)
+                          + remote[remote.index("cmd_inplace() {"):remote.index('case "${1:-}" in')])
         fixture = self.path / "PROVENANCE.txt"
         fixture.write_text("CLUSTER_UID=cluster-a\n")
         script = r'''
@@ -2933,7 +2937,7 @@ class WorkspaceInit(unittest.TestCase):
     def fake_run(self, args, check, **options):
         """python -m venv and pip install: the layout they produce, from the test interpreter's PyYAML. The Day-0
         scaffolding runs for real with the published .venv, unless a test makes it fail."""
-        if args[2:4] == [str(ROOT / "lib/day0.py"), "init"]:
+        if args[1:7] == ["-I", *wt.SOURCE_ONLY, str(ROOT / "lib/day0.py"), "init"]:   # source only (SEC-1)
             self.scaffolded.append(args[0])
             if self.scaffold_fails:
                 self.scaffold_fails(Path(options["env"]["OKC_INIT_WORKSPACE"]))
@@ -2944,8 +2948,8 @@ class WorkspaceInit(unittest.TestCase):
                 self.scaffold(Path(options["env"]["OKC_INIT_WORKSPACE"]))
             return subprocess.CompletedProcess(args, 0, stdout=b"Workspace prepared (test).\n")
         self.calls.append(args)
-        if args[1:4] == ["-I", "-m", "venv"]:
-            workspace_seed.seed_venv(Path(args[4]))
+        if args[1:7] == ["-I", *wt.SOURCE_ONLY, "-m", "venv"]:   # make init runs Python source only (SEC-1)
+            workspace_seed.seed_venv(Path(args[7]))
         elif self.pip_fails:
             raise subprocess.CalledProcessError(1, args)
 
@@ -3114,8 +3118,8 @@ class WorkspaceInit(unittest.TestCase):
     def test_init_installs_only_hashed_binary_requirements_and_marks_the_lock(self):
         self.init()
         [venv, pip] = self.calls
-        self.assertEqual(venv[:4], [sys.executable, "-I", "-m", "venv"])
-        self.assertEqual(pip[1:], ["-I", "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+        self.assertEqual(venv[:7], [sys.executable, "-I", *wt.SOURCE_ONLY, "-m", "venv"])
+        self.assertEqual(pip[1:], ["-I", *wt.SOURCE_ONLY, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
                                    "--no-input", "--require-hashes", "--only-binary", ":all:", "--no-deps",
                                    "-r", str(wt.REQUIREMENTS)])
         self.assertEqual((self.home / ".venv" / wt.MARKER).read_text().strip(), wt.requirements_digest())

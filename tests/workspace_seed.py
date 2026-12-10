@@ -20,6 +20,7 @@ checkout whose tools.env pins the stand-ins (`pinned_checkout`): a different rev
 import importlib.metadata
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -54,7 +55,15 @@ def seed_venv(venv, interpreter=sys.executable):
         if not path.is_symlink():
             path.chmod(0o700 if path == venv else 0o755 if path.is_dir() else 0o644)
     (venv / wt.MARKER).write_text(wt.requirements_digest() + "\n")
+    (venv / wt.MARKER).chmod(0o644)   # as make init writes it, whatever the runner's umask
 
+
+
+def source_only_block(script):
+    """The SEC-1 policy block of a shell engine (source_only, python_source, python3), for tests that run some of its
+    functions on their own: they start Python as the engine does."""
+    match = re.search(r"^source_only\(\) \{\n.*?^python3\(\) \{.*?\}$", script, re.M | re.S)
+    return match.group(0) + "\n"
 
 def wrapper(name, target=None):
     """The seeded stand-in for a tool: it runs `target` (default: the tool of that name from PATH, the test's fake)."""

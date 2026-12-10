@@ -128,8 +128,12 @@ which CPython 3.14 adds) all resolving to that interpreter, no
 system site-packages, `.pth` or customization code, PyYAML equal to its
 installation record, and the marker equal to the current lock. A workspace
 with `kind` runs only in that `.venv`; one without `kind` and without `.venv`
-keeps using the base interpreter. Day-0 then checks the recorded tools and
-stops with `run make init` if anything is missing or changed. Python's `urllib` must trust the
+keeps using the base interpreter. Every Python that Make, Day-0 and their
+engines start runs source only (`-B -X pycache_prefix=/dev/null`, exported as
+`OKC_PYTHON_FLAGS`): it neither reads nor writes bytecode, so the verified
+PyYAML and the reviewed checkout run from their source and never from a cached
+copy that no check covers; existing caches stay unused. Day-0 then checks the
+recorded tools and stops with `run make init` if anything is missing or changed. Python's `urllib` must trust the
 download hosts; on macOS run the Python installer's `Install Certificates`
 step once if HTTPS verification fails.
 
