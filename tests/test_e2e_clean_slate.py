@@ -323,6 +323,72 @@ class Harness(unittest.TestCase):
         self.assertEqual(before["make"]["sha256"], after["make"]["sha256"])
         self.assertNotEqual(before["make"], after["make"])
 
+    def test_every_metadata_change_between_steps_stops_the_run(self):
+        """Codex R2 acceptance (WP-9, medium) and the review of the whole metadata contract: between two Make steps,
+        a change to the type, mode, owner or group of any recorded entry (workspace root, directory, file, symlink
+        without following it) or of a bound executable (its PATH entry, the file it resolves to, their directories)
+        stops the run before the second Make call, with a checksummed FAIL receipt. Owner and group changes are made
+        for real where this runner may, and through lstat everywhere, so the check is the same on every runner."""
+        real_bin = self.path / "real-bin"   # the resolved make lives apart from its PATH entry
+        real_bin.mkdir()
+        real_make = real_bin / "make"
+        (self.bin / "make").rename(real_make)
+        (self.bin / "make").symlink_to(real_make)
+        lstat, active = os.lstat, {}
+
+        def changed_lstat(path, *args, **kwargs):
+            info = lstat(path, *args, **kwargs)
+            field = active.get(os.fspath(path))
+            if field is None:
+                return info
+            values = list(info)
+            values[field] += 1
+            return os.stat_result(values)
+
+        gid = os.getgid()
+        other_group = next((group for group in os.getgroups() if group != gid), gid + 1 if os.geteuid() == 0 else None)
+        cases = {
+            "file group (real)": lambda w: os.chown(w / ".venv/runtime", -1, other_group) if other_group is not None
+            else active.update({str(w / ".venv/runtime"): 5}),
+            "file group (lstat)": lambda w: active.update({str(w / ".venv/runtime"): 5}),
+            "directory group (lstat)": lambda w: active.update({str(w / ".venv"): 5}),
+            "workspace root mode": lambda w: w.chmod(0o750),
+            "workspace root owner (lstat)": lambda w: active.update({str(w): 4}),
+            "workspace root group (lstat)": lambda w: active.update({str(w): 5}),
+            "Makefile link owner (lstat)": lambda w: active.update({str(w / "Makefile"): 4}),
+            "Makefile link group (lstat)": lambda w: active.update({str(w / "Makefile"): 5}),
+            "make PATH entry owner (lstat)": lambda w: active.update({str(self.bin / "make"): 4}),
+            "make resolved file group (lstat)": lambda w: active.update({str(real_make): 5}),
+            "make PATH entry directory mode": lambda w: self.bin.chmod(0o775),
+            "make resolved file directory mode": lambda w: real_bin.chmod(0o775),
+        }
+        for label in (None, *cases):
+            with self.subTest(change=label):
+                active.clear()
+                self.bin.chmod(0o755)
+                real_bin.chmod(0o755)
+                workspace = self.path / f"ws-{len(list(self.path.glob('ws-*')))}"
+                (workspace / ".venv").mkdir(parents=True, mode=0o700)
+                workspace.chmod(0o700)
+                (workspace / ".venv/runtime").write_text("fixture")
+                (workspace / ".venv/runtime").chmod(0o600)
+                (workspace / "Makefile").symlink_to(self.root / "Makefile")
+                shutil.rmtree(self.path / "evidence", ignore_errors=True)
+                self.calls.unlink(missing_ok=True)
+                plan = self.plan(f"{workspace}: make status", f"{workspace}: make status")
+                with patch.object(e2e.os, "lstat", side_effect=changed_lstat):
+                    code, err, record = self.run_plan(plan, (lambda step, change=cases.get(label): step == 2 and change
+                                                             and change(workspace)), tree=self.tree)
+                calls = [line for line in self.calls.read_text().splitlines() if line.startswith("cwd=")]
+                if label is None:
+                    self.assertEqual((code, record["result"], len(calls)), (0, "PASS", 2), err)
+                else:
+                    self.assertEqual((code, len(calls)), (1, 1), record["result"])
+                    self.assertRegex(record["result"], "^FAIL: step 2: (the workspaces changed outside Make|an "
+                                                       "executable of the contract run changed)")
+                    self.assertEqual([step["exit"] for step in record["steps"]], [0, None])
+                self.verified()
+
     def test_a_refused_plan_leaves_a_receipt_once_its_destination_is_fresh(self):
         """Codex R1 acceptance (WP-9, medium), through the real script: a malformed plan or an unreadable plan file
         with a fresh evidence directory gets a checksummed FAIL receipt without steps; an existing destination gets

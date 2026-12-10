@@ -87,30 +87,35 @@ def inputs_of(workspace):
     return allowed
 
 
-def mode(path):
-    """The security-relevant metadata of an entry: permission, setuid/setgid/sticky bits and owner."""
+def metadata(path):
+    """The identity of one entry without following it (lstat): type, permission bits with setuid/setgid/sticky, owner
+    and group. Used alike for workspace roots, directories, files, symlinks, other entries and executables."""
     info = os.lstat(path)
-    return f"{stat.S_IMODE(info.st_mode):04o}:{info.st_uid}"
+    kind = {stat.S_IFREG: "file", stat.S_IFDIR: "dir", stat.S_IFLNK: "link"}.get(stat.S_IFMT(info.st_mode), "other")
+    return f"{kind}:{stat.S_IMODE(info.st_mode):04o}:{info.st_uid}:{info.st_gid}"
 
 
 def state(workspaces):
-    """Digest of every regular file, link and directory in the workspaces, their .venv included, except the operator
-    inputs; and of the checkout, except its Git store. Each entry carries its mode and owner, so that a metadata-only
-    change (chmod, chown) counts as a change."""
+    """Every entry of the workspaces, each root and their .venv included, except the operator inputs; and of the
+    checkout, except its Git store. Each entry carries its metadata (type, mode, owner, group, from lstat); a
+    symlink also its target string, a regular file also its digest. A metadata-only change counts as a change."""
     files = {}
     for workspace in sorted(workspaces):
-        if not workspace.is_dir():
+        if not os.path.lexists(workspace):
+            continue
+        files[str(workspace)] = metadata(workspace)
+        if not workspace.is_dir() or workspace.is_symlink():
             continue
         allowed = inputs_of(workspace) if workspace != ROOT else set()
         for path in sorted(workspace.rglob("*")):
             if path in allowed or workspace == ROOT and path.relative_to(ROOT).parts[0] == ".git":
-                continue
-            if path.is_symlink():
-                files[str(path)] = "link:" + os.readlink(path)
-            elif path.is_dir():
-                files[str(path)] = "dir:" + mode(path)
-            elif path.is_file():
-                files[str(path)] = mode(path) + ":" + hashlib.sha256(path.read_bytes()).hexdigest()
+                continue   # operator inputs may appear and change between steps; Day-0 checks them where it reads them
+            entry = metadata(path)
+            if entry.startswith("link:"):
+                entry += ":" + os.readlink(path)
+            elif entry.startswith("file:"):
+                entry += ":" + hashlib.sha256(path.read_bytes()).hexdigest()
+            files[str(path)] = entry
     return files
 
 
@@ -139,7 +144,8 @@ def sha256_file(path):
 
 
 def executables(path):
-    """The executables a contract run uses from PATH, by resolved path, digest, mode and owner."""
+    """The executables a contract run uses from PATH: the PATH entry itself (a link or a file) and the file it
+    resolves to, each with its metadata and directory metadata, and the resolved file's digest."""
     found = {}
     for name in EXECUTABLES:
         for directory in path.split(os.pathsep):
@@ -147,7 +153,8 @@ def executables(path):
             if candidate_path.is_file() and os.access(candidate_path, os.X_OK):
                 resolved = Path(os.path.realpath(candidate_path))
                 found[name] = {"path": str(candidate_path), "resolved": str(resolved), "sha256": sha256_file(resolved),
-                               "mode": mode(resolved)}
+                               "entry": metadata(candidate_path), "entryDirectory": metadata(candidate_path.parent),
+                               "file": metadata(resolved), "fileDirectory": metadata(resolved.parent)}
                 break
     if "make" not in found:
         raise HarnessStop("make is not on PATH")
