@@ -85,6 +85,12 @@
 set -Eeuo pipefail
 umask 077
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+# SEC-1 (OK-241): every Python this script starts runs source only, the workspace interpreter and the base python3
+# alike, with the fixed policy of lib/workspace_tools.py SOURCE_ONLY; nothing in the environment changes it.
+SOURCE_ONLY=(-B -X pycache_prefix=/dev/null)
+source_only() { "$1" "${SOURCE_ONLY[@]}" "${@:2}"; }
+python_source() { source_only "${OKC_PYTHON:-python3}" -I "$@"; }
+python3() { source_only "$(type -P python3)" "$@"; }
 OK_LAB_HOME=${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}
 LAB_BIN=${OK_LAB_BIN:-$ROOT/bin/lab}
 KNOWN=$OK_LAB_HOME/known_hosts
@@ -360,7 +366,7 @@ day0_discover() {
   [[ -z "$audit" || "$audit" =~ ^[a-f0-9]{64}$ ]] || stop "invalid Day-0 API audit policy digest"
   if [ -n "${OKC_DAY0_MANAGEMENT_HOST:-}" ]; then
     [[ "$direct" =~ ^[a-f0-9]{64}$ ]] || stop "direct management discovery requires the bound bootstrap plan"
-    "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-inputs ${audit:+"$audit"} ||
+    python_source "$ROOT/lib/day0.py" check-bootstrap-inputs ${audit:+"$audit"} ||
       stop "Day-0 bootstrap plan changed before discovery"
     standalone=$(python3 -c 'import json, os; print("management-only" if
         json.loads(os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"]).get("managementOnly") is True else "")')
@@ -462,12 +468,12 @@ cmd_bootstrap() {
   if [ -n "$day0" ]; then
     if [ -n "${OKC_DAY0_BOOTSTRAP_INPUTS:-}" ]; then
       if { [ "$day0" != fresh ] && [ -z "$audit$direct" ]; } ||
-        ! "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-inputs ${audit:+"$audit"}; then
+        ! python_source "$ROOT/lib/day0.py" check-bootstrap-inputs ${audit:+"$audit"}; then
         stop "cannot establish the Day-0 bootstrap plan"
       fi
     fi
     [ -z "$audit" ] || echo "Enable metadata-only API auditing from first boot and preserve logs on the management host."
-    "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0_confirm.py" "Install or resume the pinned management cluster on $host${api:+ ($api)}." ||
+    python_source "$ROOT/lib/day0_confirm.py" "Install or resume the pinned management cluster on $host${api:+ ($api)}." ||
       stop "not confirmed; nothing was changed"
   else
     confirm "$phrase"
@@ -478,7 +484,7 @@ cmd_bootstrap() {
       [ "$live" = "$day0" ] || stop "Day-0 management scope changed before upload"
     fi
     if [ -n "${OKC_DAY0_BOOTSTRAP_INPUTS:-}" ]; then
-      "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-inputs ${audit:+"$audit"} || stop "Day-0 bootstrap plan changed before upload"
+      python_source "$ROOT/lib/day0.py" check-bootstrap-inputs ${audit:+"$audit"} || stop "Day-0 bootstrap plan changed before upload"
     fi
   fi
   if [ -n "$payload_sha" ]; then
@@ -735,11 +741,11 @@ cmd_host_tools_day0() {
   source_integrity scripts/mgmt/remote.sh scripts/mgmt/tools.env scripts/mgmt/day0-remote-expiry.sh \
     lib/day0.py "${HOST_TOOLS[@]/#/scripts/host-reuse/}"
   local expires
-  expires=$("${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-host-tools-authorization "$@") ||
+  expires=$(python_source "$ROOT/lib/day0.py" check-host-tools-authorization "$@") ||
     stop "host tools require the verified Day-0 fleet authorization"
   [[ "$expires" =~ ^[1-9][0-9]{0,11}$ ]] || stop "invalid Day-0 authorization expiry"
   host_tools_verify_at "$2" "$3" "$4" && return
-  expires=$("${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-host-tools-authorization "$@") ||
+  expires=$(python_source "$ROOT/lib/day0.py" check-host-tools-authorization "$@") ||
     stop "Day-0 fleet authorization changed before installation"
   [[ "$expires" =~ ^[1-9][0-9]{0,11}$ ]] || stop "invalid Day-0 authorization expiry"
   host_tools_install_at "$2" "$3" "$4" "$expires"
@@ -988,7 +994,7 @@ cmd_inplace() {
           stop "bootstrap guard requires the verified Day-0 scope"
       fi
       if [ -z "${OKC_DAY0_MANAGEMENT_HOST:-}" ]; then
-        "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-guard-scope "$lab" ||
+        python_source "$ROOT/lib/day0.py" check-bootstrap-guard-scope "$lab" ||
           stop "bootstrap guard is outside the authorized scope"
       fi
     fi
@@ -1047,26 +1053,26 @@ cmd_inplace() {
     approval_sha=$OKC_DAY0_RESET_GUARD_SHA256
     uid=$(sed -n 's/^CLUSTER_UID=//p' "$INPLACE_BUNDLE_DIR/PROVENANCE.txt")
     if [ -z "$payload_sha" ]; then
-      "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-reset-guard-scope "$lab" "$uid" ||
+      python_source "$ROOT/lib/day0.py" check-reset-guard-scope "$lab" "$uid" ||
         stop "Day-0 guard scope or bundle is not authorized"
     fi
-    "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0_confirm.py" "Install the No-Replacement Guard for $lab (Cluster UID $uid). Workload protection stays inactive." ||
+    python_source "$ROOT/lib/day0_confirm.py" "Install the No-Replacement Guard for $lab (Cluster UID $uid). Workload protection stays inactive." ||
       stop "not confirmed; nothing was changed"
     if [ -z "$payload_sha" ]; then
-      "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-reset-guard-scope "$lab" "$uid" ||
+      python_source "$ROOT/lib/day0.py" check-reset-guard-scope "$lab" "$uid" ||
         stop "Day-0 guard scope changed before upload"
     fi
   elif [ "$action" = bootstrap-guard ]; then
     approval_sha=${OKC_DAY0_BOOTSTRAP_GUARD_SHA256:-none}
     if [ -z "$payload_sha" ]; then
-      "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-guard-scope "$lab" ||
+      python_source "$ROOT/lib/day0.py" check-bootstrap-guard-scope "$lab" ||
         stop "bootstrap guard scope changed before upload"
     fi
   elif [ -n "${OKC_DAY0_CONFIG:-}" ]; then
     mgmt_context "$kc"
     uid=$(sed -n 's/^CLUSTER_UID=//p' "$INPLACE_BUNDLE_DIR/PROVENANCE.txt")
     before=$(shasum -a 256 "$INPLACE_BUNDLE_DIR/PROVENANCE.txt" "$INPLACE_BUNDLE_DIR/SHA256SUMS")
-    "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0_confirm.py" "Apply the verified in-place $action step for $lab." ||
+    python_source "$ROOT/lib/day0_confirm.py" "Apply the verified in-place $action step for $lab." ||
       stop "not confirmed; nothing was changed"
     mgmt_context "$kc"
     inplace_bundle_ready "$lab"
@@ -1080,16 +1086,16 @@ cmd_inplace() {
   if [ -n "$payload_sha" ]; then
     local approval_mode=--reset-guard
     if [ "$action" = bootstrap-guard ]; then approval_mode=--bootstrap-guard; fi
-    "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-inputs "$approval_mode" ||
+    python_source "$ROOT/lib/day0.py" check-bootstrap-inputs "$approval_mode" ||
       stop "Day-0 Guard plan changed before upload"
     check_management_file management-archive "$TMPD/payload.tar" "$payload_sha"
     check_management_file scripts/mgmt/kind-up.sh "$TMPD/runner"
     mgmt_context "$kc"
     if [ "$action" = bootstrap-guard ]; then
-      "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-bootstrap-guard-scope "$lab" ||
+      python_source "$ROOT/lib/day0.py" check-bootstrap-guard-scope "$lab" ||
         stop "bootstrap guard scope changed before upload"
     else
-      "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" check-reset-guard-scope "$lab" "$uid" ||
+      python_source "$ROOT/lib/day0.py" check-reset-guard-scope "$lab" "$uid" ||
         stop "Day-0 guard scope changed before upload"
     fi
   fi

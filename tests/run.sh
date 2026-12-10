@@ -118,7 +118,7 @@ if [ -d "$MIRROR/registry.opentofu.org/scaleway/scaleway" ]; then
 else res 1 "provider mirror present (backend test)"; fi
 
 step "offline planner and scope checks"
-for suite in scope provision_inputs topology_provision day0; do
+for suite in scope provision_inputs topology_provision day0 audit_collector operator_docs e2e_clean_slate source_only; do
   run_test "$suite" python3 -W error::ResourceWarning "$R/tests/test_$suite.py"
 done
 

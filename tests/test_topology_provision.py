@@ -22,6 +22,7 @@ from provision_inputs import PLACEMENT_LABEL, POOL_LABEL, ROLE_ELIGIBILITY
 import byoh_grants as grants
 import byoh_enroll as enroll
 from types import SimpleNamespace
+import workspace_seed
 
 ROOT = Path(__file__).resolve().parents[1]
 judge = runpy.run_path(str(ROOT / "scripts/host-reuse/host_reuse_judge.py"))
@@ -708,7 +709,8 @@ stop() { echo "$*" >&2; exit 1; }
         self.save("after-addons.json", {"items": addons})
         self.save("admitted.json", after[0])
         shell = (ROOT / "scripts/host-reuse/host-reuse.sh").read_text()
-        functions = (shell[shell.index("topology_api_audit() {"):shell.index("kjson_workload() {")]
+        functions = (workspace_seed.source_only_block(shell)   # the engine's Python, source only (SEC-1)
+                     + shell[shell.index("topology_api_audit() {"):shell.index("kjson_workload() {")]
                      + shell[shell.index("provision_finish() {"):shell.index("provision_resume() {")]
                      + shell[shell.index("scale_snapshot() {"):shell.index('\ncase "$CMD" in\nprovision)')])
         harness = r"""

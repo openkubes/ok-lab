@@ -128,8 +128,14 @@ which CPython 3.14 adds) all resolving to that interpreter, no
 system site-packages, `.pth` or customization code, PyYAML equal to its
 installation record, and the marker equal to the current lock. A workspace
 with `kind` runs only in that `.venv`; one without `kind` and without `.venv`
-keeps using the base interpreter. Day-0 then checks the recorded tools and
-stops with `run make init` if anything is missing or changed. Python's `urllib` must trust the
+keeps using the base interpreter. Every Python that Make, Day-0 and their
+engines start runs source only, with the fixed flags `-B -X pycache_prefix=/dev/null`
+that no inherited setting changes: it neither reads nor writes bytecode, so the verified
+PyYAML and the reviewed checkout run from their source and never from a cached
+copy that no check covers; existing caches stay unused. The same holds for
+`python -m venv` and pip during `make init`, whose own subprocesses get no inherited
+Python setting. Day-0 then checks the
+recorded tools and stops with `run make init` if anything is missing or changed. Python's `urllib` must trust the
 download hosts; on macOS run the Python installer's `Install Certificates`
 step once if HTTPS verification fails.
 
@@ -235,6 +241,39 @@ versions, per-host selections and recovery run IDs where required.
 `DAY0_CONFIG` must describe the same deployment. Management, enrollment
 and lifecycle identity checks still run. The original repository-root
 invocation remains available for explicit workspaces and legacy workflows.
+
+### Workspace inputs: files only
+
+A management or workload workspace (`make init WORKSPACE=…`, `make init
+WORKSPACE=… MANAGEMENT=…`) takes every input from its own files: `day0.yaml`,
+`inventory.yaml` and `cluster.yaml`. Its targets need nothing from the
+environment and also run under `env -i PATH="$PATH" HOME="$HOME"`. The Make
+settings of the legacy workflow (lab, configuration, inventory, Cluster intent,
+known-hosts file, management pins, agent bundle, reservation authority,
+protected scale addition, reset and retirement backup decisions, upgrade and
+benchmark settings) stop before anything is read or written. The selectors of
+the granular recovery targets (`HOST`, `RUN_ID`) remain. Day-0 always runs the
+kubectl and kustomize that `make init` installed against their `tools.env`
+pins; there is no override.
+
+A workload sets in `day0.yaml`:
+
+```yaml
+reservation: {sha256: <digest>}     # the independently verified digest of the reservation authority
+administrator: {sha256: <digest>}   # the digest of the binding the management administrator issued for this lab
+retirement: {withoutBackup: false}  # retirement after a native reset without a recovery backup
+reset: {verifyBackup: false}        # verify the recovery backup during reset
+upgrade: {kubernetesVersion: v1.36.7, approval: manual}   # optional: ciliumPrerelease, windowHours, networkCheckConcurrency
+```
+
+The management workspace names the reservation authority file inside it,
+`reservation: {authority: authority.json, sha256: <digest>}`. The
+administrator places the binding for a workload at `admin/<lab>.json` in the
+management workspace. A workload checks both files against its own digests.
+Enrollment, provisioning and protection of a workload use the shared lifecycle
+slot of the management cluster; there is no separate switch. Protected
+scale-out and the benchmark options are not workspace inputs; `make scale-out`
+follows separately.
 
 ### Fresh management on a dedicated host
 
@@ -489,6 +528,38 @@ Day-0 path requires its own enrollment receipts. RAW preparation has its own
 targets and credentials.
 
 
+### Lifecycle commands
+
+| Workspace | Target | Effect |
+| --- | --- | --- |
+| management | `make commission` | Administrator: create the immutable reservation catalog and the lifecycle slot once, from `reservation` in `day0.yaml`. |
+| management | `make authorize WORKLOAD=/absolute/workload` | Administrator: seal `admin/<lab>.json` for one workload and print its digest for the workload's `administrator.sha256`. |
+| workload | `make scale-out` | One worker on the protected path (see below); once per workload in this release (GA blocker S-1). |
+| workload | `make upgrade` | The approved in-place run to `upgrade.kubernetesVersion`: prerequisites, run, closure. |
+| workload | `make destroy` | Native reset (withdraws the Guard registration and protection), hard clean and verification, retirement of the enrollments, release of the recorded reservations. The management cluster, the namespace and its receipts and the infrastructure stay. |
+| both | `make recover` | Continue only the recorded interrupted step: reset recovery or resume, upgrade closure, the standalone Guard step of bootstrap. |
+| workload | `make scale-in` | Not available in this release (post-GA); it changes nothing. |
+
+Every changing step shows its plan and asks for `Okay`; declining changes no host, no management object and no
+workload record. Before `Okay` Make may only pin a host key whose fingerprint is in YAML, when the plan needs that host.
+
+**Scale-out.** `cluster.yaml` and `inventory.yaml` stay the only description of the topology and the hosts. Add
+one worker to `inventory.yaml` with its `machine_id`, `ssh_fingerprint` and the physical `asset_id`, and raise the
+replicas of the worker group in `cluster.yaml` by one. `make scale-out` derives the addition from the difference to
+the baseline that the administrator binding authorizes (Day-0 keeps a sealed copy of it) and prints the plan.
+The administrator authorizes the plan with `make authorize WORKLOAD=...`; set the printed digest as
+`administrator.sha256` and run `make scale-out` again. It pins the new host key, reserves the asset and scales with
+the protected engine. After the verified scale-out the administrator runs `make authorize` once more, which seals
+the new files as the next baseline. On failure or a declined step the authorized baseline stays as it was. A rerun
+before that seal reports `SCALE-OUT VERIFIED` for the same request only; a journal of another request stops.
+
+**Limit (GA blocker S-1).** The engines bind every workload operation to the fleet of the completed bootstrap. Once a
+scale-out has completed, the workload's lifecycle commands (reset, destroy, upgrade, protect, a further scale-out) stop
+before any change with `GA blocker S-1` until the release that closes it.
+
+**Workload upgrade.** `make upgrade-check` reports the in-place prerequisites. Until GA blocker B-1 is closed,
+`make upgrade` stops before any change and says so.
+
 ## First-boot API audit logs
 
 Set `apiAudit: true` at the top level of the private `day0.yaml` before running
@@ -538,8 +609,37 @@ archive against the original segments by API-server identity, `auditID` and
 stage before relying on coverage. A running observer or an audit mount does not
 establish complete collection. Qualify request and terminal-event correlation
 and off-host retention on all APIs before relying on the resulting evidence.
-The Make workflow does not provision an external collector or remove its
-durable host copies.
+
+### Off-host collector (management and workload workspaces)
+
+Name the collector in the management `day0.yaml`; workloads join it. A release
+deployment requires both settings:
+
+```yaml
+apiAudit: true
+audit:
+  collector: {sshHost: audit.example.test, sshFingerprint: "SHA256:...", path: /srv/okx-audit}
+```
+
+`make bootstrap` ends by joining the management API server, and `make provision`
+ends by joining the workload's control-plane API servers. Before `Okay` Make only
+checks an existing collector pin; after one `Okay`, it pins the collector key from
+`sshFingerprint`, takes each API server's host key only from the workspace
+`known_hosts`, and installs:
+
+- on each API server host, a read-only forced command (`okx-audit-export`) and
+  the collector's key restricted to it (`restrict,command=...`);
+- on the collector, one systemd observer per API server running the command
+  above, and a timer that archives each rotated segment once and never replaces
+  a stored one. A differing copy stops that unit.
+
+An observer that reconnects reads the active log again from its start, so the
+followed copy can repeat lines; the archived rotated segments are exact copies.
+
+`make status` (management) and `make lifecycle-status` (workload) read the
+coverage back from the collector: `AUDIT COVERED` needs an active observer and
+archived bytes; everything else is `AUDIT NOT COVERED`. Make never removes the
+durable host copies or the archive.
 
 ## Supply-chain limits of the development installer
 

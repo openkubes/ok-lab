@@ -237,7 +237,8 @@ PY
   cat > "$B/confirm-and-drift" <<'EOF'
 #!/usr/bin/env bash
 set -e
-"$FIXTURE_PYTHON" "$@"
+policy=(); [ "$1 $2 $3" = "-B -X pycache_prefix=/dev/null" ] && { policy=("${@:1:3}"); shift 3; }   # SEC-1 prefix
+"$FIXTURE_PYTHON" "${policy[@]}" "$@"
 case "$2" in */day0_confirm.py) echo '# changed' >> "$OKC_DAY0_CONFIG" ;; esac
 EOF
   chmod +x "$B/confirm-and-drift"
@@ -264,10 +265,11 @@ EOF
   cat > "$B/restore-approved-checkout" <<'EOF'
 #!/usr/bin/env bash
 set -e
+policy=(); [ "$1 $2 $3" = "-B -X pycache_prefix=/dev/null" ] && { policy=("${@:1:3}"); shift 3; }   # SEC-1 prefix
 if [ "$3" = check-bootstrap-inputs ]; then
   git -C "$FIXTURE_CHECKOUT" checkout -q --detach "$FIXTURE_APPROVED_HEAD"
 fi
-exec "$FIXTURE_PYTHON" "$@"
+exec "$FIXTURE_PYTHON" "${policy[@]}" "$@"
 EOF
   chmod +x "$B/restore-approved-checkout"
   printf '# different clean committed runner\n' >> "$G/scripts/mgmt/kind-up.sh"
@@ -291,6 +293,7 @@ EOF
   g checkout -q --detach "$FIXTURE_APPROVED_HEAD"
   cat > "$B/python3" <<'EOF'
 #!/usr/bin/env bash
+policy=(); [ "$1 $2 $3" = "-B -X pycache_prefix=/dev/null" ] && { policy=("${@:1:3}"); shift 3; }   # SEC-1 prefix
 if [ "${2##*/}" = inplace_bundle.py ] && [[ "${3:-}" = verify* ]]; then
   cd "$6" && shasum -a 256 --check --quiet SHA256SUMS || exit 1
   exec "$FIXTURE_PYTHON" -c '
@@ -304,13 +307,14 @@ elif sys.argv[1] and digest != sys.argv[1]:
     raise SystemExit("staged Guard bundle differs from the approved digest")
 ' "${7:-}"
 fi
-exec "$FIXTURE_PYTHON" "$@"
+exec "$FIXTURE_PYTHON" "${policy[@]}" "$@"
 EOF
   chmod +x "$B/python3"
   cat > "$B/guard-scope" <<'EOF'
 #!/usr/bin/env bash
+policy=(); [ "$1 $2 $3" = "-B -X pycache_prefix=/dev/null" ] && { policy=("${@:1:3}"); shift 3; }   # SEC-1 prefix
 case "$3" in check-bootstrap-guard-scope|check-reset-guard-scope) exit 0 ;; esac
-exec "$FIXTURE_PYTHON" "$@"
+exec "$FIXTURE_PYTHON" "${policy[@]}" "$@"
 EOF
   cat > "$B/kubectl" <<'EOF'
 #!/usr/bin/env bash

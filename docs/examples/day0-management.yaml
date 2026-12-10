@@ -13,3 +13,11 @@ artifacts:
   developmentSource:
     url: https://github.com/openkubes/ok-baremetal-byoh
     commit: "<full reviewed main commit>"
+# The reservation authority for the workloads of this management cluster: a file in this workspace and its
+# independently verified digest. Workloads verify it against their own reservation.sha256.
+# reservation: {authority: authority.json, sha256: "<independently verified digest>"}
+
+# The off-host API audit collector (required with apiAudit: true for a release). Its fingerprint comes from the
+# collector's console; workloads of this management join the same collector.
+# audit:
+#   collector: {sshHost: audit.example.test, sshFingerprint: "SHA256:<from the console>", path: /srv/okx-audit}

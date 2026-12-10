@@ -41,6 +41,19 @@ MARKER = "ok-lab-requirements.sha256"
 PYYAML = "6.0.3"
 SUPPORTED_PYTHON = ((3, 12), (3, 13), (3, 14))   # the CPython releases of the wheels in the lock
 DOWNLOAD_TIMEOUT = 120
+# SEC-1 (OK-241): the one source-only policy of every Python that Make, Day-0 and their engines start. The interpreter
+# neither reads nor writes bytecode, because its cache prefix lies below /dev/null, where no file can exist: every
+# module runs from the source that its own check verified (the .venv's PyYAML against its RECORD digests, the reviewed
+# checkout), never from a cached copy that nothing verifies. -B alone would still read existing caches. The policy is
+# fixed: the Makefile (OKC_PYTHON_FLAGS, override), Day-0 and the engines apply the same flags, never inherited ones.
+SOURCE_ONLY = ("-B", "-X", "pycache_prefix=/dev/null")
+# The same policy for Python's own subprocesses that make init cannot give flags to (ensurepip inside python -m venv):
+# no inherited Python setting reaches them, only these.
+SOURCE_ONLY_ENV = {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": "/dev/null"}
+
+
+def source_only_environment():
+    return {**{key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}, **SOURCE_ONLY_ENV}
 
 DARWIN_ACL_TYPE_EXTENDED, DARWIN_ACL_FIRST_ENTRY, DARWIN_ACL_NEXT_ENTRY, DARWIN_ACL_EXTENDED_DENY = 0x100, 0, -1, 2
 
@@ -314,10 +327,10 @@ def stage_venv(home, staging, base=sys.executable):
             raise Stop(f"{venv} was not created by make init: move it aside, then rerun make init")
         # an earlier init linked the invoking environment: replaced only once its successor is complete
     built = staging / "venv"
-    subprocess.run([base, "-I", "-m", "venv", str(built)], check=True)
-    subprocess.run([str(built / "bin/python"), "-I", "-m", "pip", "install", "--quiet",
+    subprocess.run([base, "-I", *SOURCE_ONLY, "-m", "venv", str(built)], check=True, env=source_only_environment())
+    subprocess.run([str(built / "bin/python"), "-I", *SOURCE_ONLY, "-m", "pip", "install", "--quiet",
                     "--disable-pip-version-check", "--no-input", "--require-hashes", "--only-binary", ":all:",
-                    "--no-deps", "-r", str(REQUIREMENTS)], check=True)
+                    "--no-deps", "-r", str(REQUIREMENTS)], check=True, env=source_only_environment())
     (built / MARKER).write_text(requirements_digest() + "\n")
     (built / MARKER).chmod(0o644)
     built.chmod(0o700)
@@ -434,7 +447,7 @@ class Interruptions:
 def scaffold(home, interpreter):
     """The Day-0 part of make init (templates and the Makefile link), run by the new, verified .venv. Its message is
     returned, not shown: make init shows it only once the whole transaction succeeded."""
-    return subprocess.run([str(interpreter), "-I", str(ROOT / "lib/day0.py"), "init"], check=True,
+    return subprocess.run([str(interpreter), "-I", *SOURCE_ONLY, str(ROOT / "lib/day0.py"), "init"], check=True,
                           stdout=subprocess.PIPE, env={**os.environ, "OKC_INIT_WORKSPACE": str(home)}).stdout
 
 

@@ -19,7 +19,8 @@ raw_input() {
 	raw_event attempt "$(basename "$LOGD")"
 }
 
-raw_py() { "${OKC_PYTHON:-python3}" -BI "$ROOT/scripts/benchmark/raw.py" "$@"; }
+# SEC-1 (OK-241): source only, with the fixed SOURCE_ONLY of the engine that sources this file.
+raw_py() { "${OKC_PYTHON:-python3}" -I "${SOURCE_ONLY[@]}" "$ROOT/scripts/benchmark/raw.py" "$@"; }
 raw_current() { raw_py current "$RAW_AUTH_COPY" || stop "benchmark authorization expired"; }
 
 raw_scope() {

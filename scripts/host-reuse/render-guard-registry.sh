@@ -14,6 +14,12 @@ set -Eeuo pipefail
 [ $# = 5 ] || [ $# = 6 ] || { echo "usage: render-guard-registry.sh GUARD_LOCK EXTENSION_LOCK LAB REGISTRY_JSON OUT [LIVE_DEPLOYMENT]" >&2; exit 2; }
 GLOCK=$1 ELOCK=$2 LAB=$3 REG=$4 OUT=$5
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+# SEC-1 (OK-241): every Python this script starts runs source only, the workspace interpreter and the base python3
+# alike, with the fixed policy of lib/workspace_tools.py SOURCE_ONLY; nothing in the environment changes it.
+SOURCE_ONLY=(-B -X pycache_prefix=/dev/null)
+source_only() { "$1" "${SOURCE_ONLY[@]}" "${@:2}"; }
+python_source() { source_only "${OKC_PYTHON:-python3}" -I "$@"; }
+python3() { source_only "$(type -P python3)" "$@"; }
 stop() { echo "STOP: $*" >&2; exit 1; }
 [ -f "$GLOCK" ] && [ -f "$ELOCK" ] && [ -f "$REG" ] || stop "a lock or the registry file is missing"
 [[ "$LAB" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || stop "LAB is not a lab name"
@@ -47,7 +53,7 @@ mkdir -p "$OUT/src"
 	echo "guard ${GREF%%:*}@$GDIG extension ${EREF%%:*}@$EDIG registry sha256 $(shasum -a 256 "$REG" | cut -d' ' -f1): $(cat "$REG")"
 } | tee "$OUT/render.log"
 git -C "$REPO" archive "$COMMIT" | tar -x -C "$OUT/src"
-"${OKC_PYTHON:-python3}" -I "$ROOT/lib/inplace_bundle.py" render-registry "$GLOCK" "$ELOCK" "$LAB" "$REG" "$OUT/src" "$K" "${@:6}" > "$OUT/all.yaml"
+python_source "$ROOT/lib/inplace_bundle.py" render-registry "$GLOCK" "$ELOCK" "$LAB" "$REG" "$OUT/src" "$K" "${@:6}" > "$OUT/all.yaml"
 python3 - "$OUT/all.yaml" "$OUT/guard-registry.yaml" "${GREF%%:*}@$GDIG" <<'PY' | tee -a "$OUT/render.log"
 import re, sys
 docs = [d for d in re.split(r"(?m)^---\s*$", open(sys.argv[1]).read()) if d.strip()]
