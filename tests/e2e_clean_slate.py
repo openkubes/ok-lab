@@ -10,6 +10,9 @@ or ignored files, whose commit and tree the receipt records (and which must equa
 workspace step runs the Makefile that make init linked to that checkout and no other makefile; make and the other
 executables the contract run uses keep their recorded digests; and nothing changes the checkout, a workspace or its
 .venv between steps. Any failure, including a step that cannot start, is recorded with its step and the result.
+Trust comes before execution (OK-241 WP-9-R5): recording runs no code, and Day-0 runs to name the reservation
+authority only from the reviewed tree's Git objects, in a .venv the base interpreter has verified, and only when every
+other change between the steps is already explained.
 
 Plan lines:   <absolute directory>: make <target> [WORKSPACE=… | MANAGEMENT=… | WORKLOAD=…]
               (# starts a comment; make init runs in this checkout, everything else in its workspace)
@@ -17,6 +20,7 @@ Usage:        e2e-clean-slate.sh [--candidate TREE] PLAN EVIDENCE_DIRECTORY
               e2e-clean-slate.sh --check PLAN EVIDENCE_DIRECTORY
 """
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -25,6 +29,8 @@ import shlex
 import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,38 +102,75 @@ except Exception:
 RESERVED = ("makefile", "gnumakefile", "known_hosts")
 
 
-def authority_of(workspace):
-    """The reservation authority file that Day-0 itself would read in this workspace, or None. Evaluated by Day-0's
-    code in the workspace's own .venv (the interpreter every Make step uses), else in this interpreter, without
-    writing bytecode into the reviewed checkout. The harness exempts only a plain top-level file: no link, no hidden
-    or reserved name, no path into .venv, bin or state."""
-    if not (workspace / "day0.yaml").is_file() or (workspace / "day0.yaml").is_symlink():
+def trusted_runtime(tree, base, directory):
+    """The code that may run between steps, fixed before the first step: a private copy of Day-0 (lib and
+    scripts/host-reuse) taken from the reviewed tree's Git objects, never from the checkout's files, and the base
+    interpreter that Make itself uses (python3 on PATH, a bound executable). Without it nothing is exempted."""
+    archive = subprocess.run(["git", "-C", str(ROOT), "archive", "--format=tar", tree, "lib", "scripts/host-reuse"],
+                             capture_output=True, env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"],
+                                                       "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
+    if archive.returncode != 0 or base is None:
         return None
-    venv = workspace / ".venv/bin/python"
-    interpreter = str(venv) if os.path.isfile(venv) and os.access(venv, os.X_OK) else sys.executable
     try:
-        result = subprocess.run([interpreter, "-I", "-B", "-c", AUTHORITY, str(ROOT / "lib"), str(workspace)],
-                                capture_output=True, text=True, timeout=60, env={"PATH": "/usr/bin:/bin"})
+        with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as payload:
+            payload.extractall(directory, filter="data")
+    except (tarfile.TarError, OSError):
+        return None
+    return {"base": base, "code": Path(directory)}
+
+
+def authority_of(workspace, runtime):
+    """The reservation authority file that Day-0 itself would read in this workspace, or None. Trust comes before
+    execution, as in Make: the reviewed copy of Day-0 runs in the workspace .venv only after the base interpreter
+    verified that .venv (workspace_tools.py check-venv); without a .venv it runs in the base interpreter. No
+    bytecode is read or written (-B and an empty pycache_prefix), so only verified sources run."""
+    if runtime is None:
+        return None
+    code, flags = runtime["code"], ["-I", "-B", "-X", f"pycache_prefix={runtime['code'] / 'no-bytecode'}"]
+    environment = {"PATH": "/usr/bin:/bin", "OK_LAB_HOME": str(workspace)}
+    interpreter = runtime["base"]
+    try:
+        if os.path.lexists(workspace / ".venv"):
+            checked = subprocess.run([interpreter, *flags, str(code / "lib/workspace_tools.py"), "check-venv"],
+                                     capture_output=True, text=True, timeout=60, env=environment)
+            if checked.returncode != 0 or checked.stdout.strip() != str(workspace / ".venv/bin/python"):
+                return None
+            interpreter = checked.stdout.strip()
+        result = subprocess.run([interpreter, *flags, "-c", AUTHORITY, str(code / "lib"), str(workspace)],
+                                capture_output=True, text=True, timeout=60, env=environment)
         found = json.loads(result.stdout.strip().splitlines()[-1]) if result.returncode == 0 else None
     except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
         return None
     if not isinstance(found, dict) or not isinstance(found.get("name"), str):
         return None
-    name, path = found["name"], workspace / found["name"]
-    if (len(Path(name).parts) != 1 or name.startswith(".") or name.lower() in RESERVED or name in INPUTS
-            or found.get("location") != str(path) or path.is_symlink()):
+    if found.get("location") != str(workspace / found["name"]):
         return None
-    return path
+    return workspace / found["name"]
 
 
-def inputs_of(workspace):
-    """The operator's own inputs in a workspace: the YAML files, and the reservation authority file that its
-    validated day0.yaml names (never anything a comment or other text in it mentions)."""
-    allowed = {workspace / name for name in INPUTS}
-    authority = authority_of(workspace)
-    if authority is not None:
-        allowed.add(authority)
-    return allowed
+def unexplained(expected, current, workspaces, runtime):
+    """The entries that changed between two Make steps and are not the operator's own inputs: the YAML files, and
+    the reservation authority that the validated day0.yaml names. Decided on the recorded data first, running
+    nothing: every operator input is a plain regular file at the top of its workspace, before and after (or absent
+    on one side: created or removed); a directory, link, FIFO, socket or device never qualifies, nor does a nested,
+    hidden or reserved name, nor a second authority candidate. Only when every change has that shape, so that
+    nothing Day-0 would execute has changed, does Day-0 name the authority (authority_of, in its verified runtime)."""
+    changed = sorted(path for path in expected.keys() | current.keys() if expected.get(path) != current.get(path))
+    refused, candidates = [], {}
+    for path in changed:
+        entry, workspace = Path(path), Path(path).parent
+        shapes = (expected.get(path, "file:"), current.get(path, "file:"))
+        if workspace not in workspaces or workspace == ROOT or not all(shape.startswith("file:") for shape in shapes):
+            refused.append(path)
+        elif entry.name in INPUTS:
+            continue
+        elif entry.name.startswith(".") or entry.name.lower() in RESERVED or workspace in candidates:
+            refused.append(path)
+        else:
+            candidates[workspace] = entry
+    if refused:   # Day-0 does not run
+        return sorted(refused + [str(entry) for entry in candidates.values()])
+    return sorted(str(entry) for workspace, entry in candidates.items() if authority_of(workspace, runtime) != entry)
 
 
 def metadata(path):
@@ -139,9 +182,10 @@ def metadata(path):
 
 
 def state(workspaces):
-    """Every entry of the workspaces, each root and their .venv included, except the operator inputs; and of the
-    checkout, except its Git store. Each entry carries its metadata (type, mode, owner, group, from lstat); a
-    symlink also its target string, a regular file also its digest. A metadata-only change counts as a change."""
+    """Every entry of the workspaces, each root, their .venv and the operator inputs included, and of the checkout,
+    except its Git store. Each entry carries its metadata (type, mode, owner, group, from lstat); a symlink also its
+    target string, a regular file also its digest. A metadata-only change counts as a change. Recording runs no code:
+    which changes the operator may make is decided afterwards (unexplained)."""
     files = {}
     for workspace in sorted(workspaces):
         if not os.path.lexists(workspace):
@@ -149,10 +193,9 @@ def state(workspaces):
         files[str(workspace)] = metadata(workspace)
         if not workspace.is_dir() or workspace.is_symlink():
             continue
-        allowed = inputs_of(workspace) if workspace != ROOT else set()
         for path in sorted(workspace.rglob("*")):
-            if path in allowed or workspace == ROOT and path.relative_to(ROOT).parts[0] == ".git":
-                continue   # operator inputs may appear and change between steps; Day-0 checks them where it reads them
+            if workspace == ROOT and path.relative_to(ROOT).parts[0] == ".git":
+                continue
             entry = metadata(path)
             if entry.startswith("link:"):
                 entry += ":" + os.readlink(path)
@@ -243,6 +286,7 @@ def run(plan, evidence, check=False, expected_tree=None):
     expected = {}
     code = 1
     step_record = None
+    private = tempfile.TemporaryDirectory(prefix="ok241-g5-")   # the reviewed Day-0 copy (trusted_runtime)
     try:
         if text is None:
             raise HarnessStop(f"the plan {plan} cannot be read")
@@ -254,19 +298,20 @@ def run(plan, evidence, check=False, expected_tree=None):
         record["candidate"] = candidate(expected_tree)
         record["revision"] = [record["candidate"]["commit"], record["candidate"]["tree"]]   # the receipt's existing field
         record["executables"] = executables(environment["PATH"])
+        runtime = trusted_runtime(record["candidate"]["tree"], record["executables"].get("python3", {}).get("path"),
+                                  private.name)
         expected = state(workspaces)
         for index, step in enumerate(steps, 1):
             command = ["make", step["target"], *step["arguments"]]
             step_record = {"step": index, "line": step["line"], "directory": step["directory"], "command": command,
                            "exit": None}
             record["steps"].append(step_record)
-            before = state(workspaces)
-            if before != expected:
-                changed = sorted(set(before.items()) ^ set(expected.items()))
-                raise HarnessStop(f"step {index}: the workspaces changed outside Make: "
-                                  f"{', '.join(sorted({path for path, _ in changed}))}")
+            current = state(workspaces)   # recorded first; nothing runs before the executables are checked
             if executables(environment["PATH"]) != record["executables"]:
                 raise HarnessStop(f"step {index}: an executable of the contract run changed")
+            changed = unexplained(expected, current, workspaces, runtime)
+            if changed:
+                raise HarnessStop(f"step {index}: the workspaces changed outside Make: {', '.join(changed)}")
             reviewed_step(step)
             header = f"\n=== {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} step {index}: " \
                      f"{step['directory']}: {shlex.join(command)}\n"
@@ -290,6 +335,8 @@ def run(plan, evidence, check=False, expected_tree=None):
                                workspaceSHA256=hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest())
             if returned != 0:
                 raise HarnessStop(f"step {index} (make {step['target']}) exited {returned}")
+        if executables(environment["PATH"]) != record["executables"]:   # git decides the end check: verified first
+            raise HarnessStop("an executable of the contract run changed during the run")
         if git("status", "--porcelain", "--untracked-files=no") != "" or \
                 (git("rev-parse", "HEAD^{tree}") or "").strip() != record["candidate"]["tree"]:
             raise HarnessStop("the reviewed checkout changed during the run")
@@ -304,6 +351,7 @@ def run(plan, evidence, check=False, expected_tree=None):
         print(f"E2E CLEAN SLATE FAIL: {record['result'][6:]}", file=sys.stderr)
         raise
     finally:
+        private.cleanup()
         transcript.close()
         (evidence / "steps.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
         (evidence / "workspaces.json").write_text(json.dumps(expected, indent=2, sort_keys=True) + "\n")

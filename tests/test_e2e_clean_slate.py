@@ -1,11 +1,14 @@
 """OK-241 WP-9: the clean-slate harness runs only contract Make steps, records evidence and fails on anything else."""
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,6 +18,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 import e2e_clean_slate as e2e  # noqa: E402
+import workspace_seed  # noqa: E402
 
 FAKE_MAKE = """#!/bin/sh
 # Records each call; plays the effect of the target inside its workspace.
@@ -392,89 +396,273 @@ class Harness(unittest.TestCase):
                     self.assertEqual([step["exit"] for step in record["steps"]], [0, None])
                 self.verified()
 
+    def seeded_workspace(self, name, venv=True):
+        """A management workspace like one that make init prepared: owner-only, the Makefile link and, unless
+        venv=False, a .venv that the base interpreter verifies (workspace_tools.py check-venv; tests/workspace_seed),
+        plus one recorded runtime file in it."""
+        seed = self.path / "seed-venv"
+        if venv and not seed.exists():
+            workspace_seed.seed_venv(seed)
+        workspace = self.path / name
+        workspace.mkdir(mode=0o700)
+        if venv:
+            shutil.copytree(seed, workspace / ".venv", symlinks=True)
+            (workspace / ".venv" / workspace_seed.wt.MARKER).chmod(0o644)   # written after seed_venv's modes
+            (workspace / ".venv/runtime").write_text("fixture")
+            (workspace / ".venv/runtime").chmod(0o600)
+        (workspace / "Makefile").symlink_to(self.root / "Makefile")
+        return workspace
+
+    def observed_run(self, plan, operator, tree=None):
+        """run_plan, recording every program the harness starts besides git and make: the base interpreter's
+        check-venv and the run of Day-0, each by the interpreter that ran it."""
+        launches, real = [], subprocess.run
+
+        def run(command, *args, **kwargs):
+            if os.path.basename(str(command[0])) != "git":
+                launches.append((str(command[0]), "check-venv" if command[-1] == "check-venv" else "day0"))
+            return real(command, *args, **kwargs)
+
+        with patch.object(e2e.subprocess, "run", side_effect=run):
+            code, err, record = self.run_plan(plan, operator, tree=tree)
+        return code, err, record, launches
+
     def test_only_the_validated_authority_declaration_exempts_a_file(self):
-        """Codex R3 acceptance (WP-9): the reservation authority exemption comes only from the reservation.authority
-        that Day-0's own code validates in a management day0.yaml (one document, unique keys, kind management,
-        exactly authority and sha256, a contained relative name), and only for a plain top-level file. A quoted name
-        with a space works; comments, malformed, ambiguous or misleading declarations exempt nothing, so a change
-        to the named file between two Make steps stops the run before the second one."""
+        """Codex R3 and R4 acceptance (WP-9): the reservation authority exemption comes only from the
+        reservation.authority that Day-0's own code validates in a management day0.yaml (one document, unique keys,
+        kind management, exactly authority and sha256, a contained relative name), and only for a plain regular file
+        at the top of the workspace, existing or newly created. A quoted name with a space works; comments, malformed,
+        ambiguous or misleading declarations exempt nothing, and neither does a declared directory, link, FIFO,
+        socket or device: a change to it between two Make steps stops the run before the second one. Day-0 is
+        consulted only when every change has the shape of an operator input (runs), in the verified .venv."""
         digest = hashlib.sha256(b"{}").hexdigest()
         good = f'reservation:\n  authority: "reservation authority.json"\n  sha256: "{digest}"\n'
+        declared = 'kind: management\nreservation: {{authority: {}, sha256: "' + digest + '"}}\n'
         cases = (
-            # label, day0.yaml text, file the change touches, expected PASS, use the workspace .venv interpreter
-            ("quoted name with a space", "kind: management\n" + good, "reservation authority.json", True, False),
-            ("same, read by the workspace .venv", "kind: management\n" + good, "reservation authority.json", True, True),
+            # label, day0.yaml text, entry the change touches, expected PASS, Day-0 consulted
+            ("quoted name with a space, created", "kind: management\n" + good, "reservation authority.json", True,
+             True),
+            ("quoted name with a space, edited", "kind: management\n" + good, "reservation authority.json", True,
+             True),
             ("comment in a workload config", "kind: workload\nlab: fixture\n# authority: .venv/runtime\n",
              ".venv/runtime", False, False),
             ("comment in a management config", f"kind: management\n# reservation: {{authority: x.json, sha256: "
-             f'"{digest}"}}\n', "x.json", False, False),
+             f'"{digest}"}}\n', "x.json", False, True),
             ("duplicate key", f'kind: management\nreservation: {{authority: x.json, authority: y.json, sha256: "{digest}"}}\n',
-             "x.json", False, False),
+             "x.json", False, True),
             ("two documents", f'kind: management\n---\nreservation: {{authority: x.json, sha256: "{digest}"}}\n',
-             "x.json", False, False),
-            ("no sha256", "kind: management\nreservation: {authority: x.json}\n", "x.json", False, False),
-            ("invalid sha256", "kind: management\nreservation: {authority: x.json, sha256: abc}\n", "x.json", False, False),
+             "x.json", False, True),
+            ("no sha256", "kind: management\nreservation: {authority: x.json}\n", "x.json", False, True),
+            ("invalid sha256", "kind: management\nreservation: {authority: x.json, sha256: abc}\n", "x.json", False,
+             True),
             ("extra reservation key", f'kind: management\nreservation: {{authority: x.json, sha256: "{digest}", '
-             'path: x.json}\n', "x.json", False, False),
-            ("absolute name", f'kind: management\nreservation: {{authority: /tmp/x.json, sha256: "{digest}"}}\n',
-             "x.json", False, False),
-            ("parent name", f'kind: management\nreservation: {{authority: ../x.json, sha256: "{digest}"}}\n',
-             "x.json", False, False),
+             'path: x.json}\n', "x.json", False, True),
+            ("absolute name", declared.format("/tmp/x.json"), "x.json", False, True),
+            ("parent name", declared.format("../x.json"), "x.json", False, True),
             ("workload kind", f'kind: workload\nreservation: {{authority: x.json, sha256: "{digest}"}}\n',
-             "x.json", False, False),
-            ("executable dependency", f'kind: management\nreservation: {{authority: .venv/runtime, sha256: "{digest}"}}\n',
-             ".venv/runtime", False, False),
-            ("state file", f'kind: management\nreservation: {{authority: mgmt/management.json, sha256: "{digest}"}}\n',
-             "mgmt/management.json", False, False),
-            ("trust file", f'kind: management\nreservation: {{authority: known_hosts, sha256: "{digest}"}}\n',
-             "known_hosts", False, False),
-            ("hidden name", f'kind: management\nreservation: {{authority: .x.json, sha256: "{digest}"}}\n',
-             ".x.json", False, False),
-            ("link to a protected file", f'kind: management\nreservation: {{authority: link.json, sha256: "{digest}"}}\n',
-             ".venv/runtime", False, False),
+             "x.json", False, True),
+            ("executable dependency", declared.format(".venv/runtime"), ".venv/runtime", False, False),
+            ("state file", declared.format("mgmt/management.json"), "mgmt/management.json", False, False),
+            ("trust file", declared.format("known_hosts"), "known_hosts", False, False),
+            ("hidden name", declared.format(".x.json"), ".x.json", False, False),
+            ("link to a protected file", declared.format("link.json"), ".venv/runtime", False, False),
+            ("directory", declared.format("folder.json"), "folder.json", False, False),
+            ("created as a directory", declared.format("new.json"), "new.json", False, False),
+            ("directory replaced by a file", declared.format("folder.json"), "folder.json", False, False),
+            ("FIFO", declared.format("pipe.json"), "pipe.json", False, False),
+            ("socket", declared.format("s.json"), "s.json", False, False),
+            ("device (lstat)", declared.format("device.json"), "device.json", False, False),
+            ("operator input replaced by a link", "kind: management\n" + good, "day0.yaml", False, False),
         )
-        for number, (label, text, touched, passes, venv) in enumerate(cases):
+        lstat = os.lstat
+        for number, (label, text, touched, passes, runs) in enumerate(cases):
             with self.subTest(case=label):
-                workspace = self.path / f"authority-{number}"
-                (workspace / ".venv").mkdir(parents=True)
-                (workspace / ".venv/runtime").write_text("fixture")
-                (workspace / ".venv/runtime").chmod(0o600)
+                workspace = self.seeded_workspace(f"authority-{number}")
                 (workspace / "known_hosts").write_text("fixture pin\n")
                 (workspace / "mgmt").mkdir()
                 (workspace / "mgmt/management.json").write_text("{}")
-                (workspace / "Makefile").symlink_to(self.root / "Makefile")
                 (workspace / "link.json").symlink_to(".venv/runtime")
+                (workspace / "folder.json").mkdir()
+                (workspace / "device.json").write_text("{}")
+                os.mkfifo(workspace / "pipe.json")
+                listener = socket.socket(socket.AF_UNIX)
+                self.addCleanup(listener.close)
+                listener.bind(str(workspace / "s.json"))
+                if "edited" in label:
+                    (workspace / touched).write_text("{}")
                 (workspace / "day0.yaml").write_text(text)
-                if venv:
-                    (workspace / ".venv/bin").mkdir()   # a stand-in that runs this interpreter as itself
-                    (workspace / ".venv/bin/python").write_text(
-                        f'#!/bin/sh\necho used >> "{self.path}/venv-used"\nexec "{sys.executable}" "$@"\n')
-                    (workspace / ".venv/bin/python").chmod(0o755)
                 target = workspace / touched
 
-                def change(step):
+                def change(step, target=target, label=label):
                     if step != 2:
                         return
-                    if target.exists():
+                    if label == "created as a directory":
+                        target.mkdir()
+                    elif label == "directory replaced by a file":
+                        target.rmdir()
+                        target.write_text("{}")
+                    elif label == "operator input replaced by a link":
+                        (workspace / "copy.yaml").write_text(text)
+                        target.unlink()
+                        target.symlink_to("copy.yaml")
+                    elif "edited" in label:
+                        target.write_text("{}\n")
+                    elif os.path.lexists(target):
                         target.chmod(0o640)
                     else:
                         target.write_text("{}")
 
+                def device_lstat(path, *args, **kwargs):   # a character device, as lstat would report it
+                    info = lstat(path, *args, **kwargs)
+                    if os.fspath(path) == str(workspace / "device.json"):
+                        values = list(info)
+                        values[0] = stat.S_IFCHR | stat.S_IMODE(info.st_mode)
+                        return os.stat_result(values)
+                    return info
+
                 shutil.rmtree(self.path / "evidence", ignore_errors=True)
                 self.calls.unlink(missing_ok=True)
-                code, err, record = self.run_plan(self.plan(f"{workspace}: make status", f"{workspace}: make status"),
-                                                  change, tree=self.tree)
+                with patch.object(e2e.os, "lstat", side_effect=device_lstat):
+                    code, err, record, launches = self.observed_run(
+                        self.plan(f"{workspace}: make status", f"{workspace}: make status"), change, tree=self.tree)
                 calls = [line for line in self.calls.read_text().splitlines() if line.startswith("cwd=")]
                 if passes:
                     self.assertEqual((code, record["result"], len(calls)), (0, "PASS", 2), err)
-                    self.assertEqual(e2e.authority_of(workspace), target)
-                    self.assertEqual((self.path / "venv-used").exists(), venv)   # Day-0 ran in the workspace .venv
                 else:
                     self.assertEqual((code, len(calls)), (1, 1), record["result"])
                     self.assertIn("step 2: the workspaces changed outside Make", record["result"])
-                    self.assertIsNone(e2e.authority_of(workspace))
+                    self.assertIn(str(target), record["result"])
+                python = str(workspace / ".venv/bin/python")
+                base = record["executables"]["python3"]["path"]
+                self.assertEqual(launches, [(base, "check-venv"), (python, "day0")] if runs else [])
                 self.verified()
         self.assertEqual(sorted(p.name for p in (self.root / "lib").rglob("__pycache__")), [])   # no bytecode written
+
+    def test_nothing_runs_before_its_trust_is_established(self):
+        """Codex R4 acceptance (WP-9, high): the harness establishes integrity before it executes anything to decide
+        an exemption. A changed executable dependency is rejected before execution: with the authority edit in the
+        same interval nothing runs at all, nor with a changed base python3; left by a Make step, the base
+        interpreter's check-venv refuses the .venv and its interpreter never starts (a logging stand-in stays silent).
+        Bytecode is never read, so cached code that check-venv cannot verify never runs. Day-0 runs from the reviewed
+        tree's Git objects only, so code planted in the checkout during a Make step never runs (the end check fails
+        the run)."""
+        digest = hashlib.sha256(b"{}").hexdigest()
+
+        def declare(workspace):
+            (workspace / "authority.json").write_text("{}")
+            (workspace / "day0.yaml").write_text(f'kind: management\nreservation: {{authority: authority.json, '
+                                                 f'sha256: "{digest}"}}\n')
+
+        def pyyaml(workspace):   # Codex's inert modification of the installed, recorded PyYAML module
+            module = next((workspace / ".venv/lib").glob("python*/site-packages/yaml/__init__.py"))
+            module.write_bytes(module.read_bytes() + b"\n# qualification fixture marker only\n")
+
+        marker = self.path / "untrusted-code-ran"
+
+        def stand_in(workspace):   # the .venv interpreter replaced by a program that logs that it ran
+            interpreter = workspace / ".venv/bin/python"
+            interpreter.unlink()
+            interpreter.write_text(f'#!/bin/sh\necho ran > "{marker}"\nexec "{sys.executable}" "$@"\n')
+            interpreter.chmod(0o755)
+
+        def bytecode(workspace):   # valid bytecode for the recorded PyYAML source, with code of its own added
+            module = next((workspace / ".venv/lib").glob("python*/site-packages/yaml/__init__.py"))
+            source = module.read_bytes()
+            code = compile(source + f'\nopen({str(marker)!r}, "w").close()\n'.encode(), str(module), "exec")
+            info = module.stat()
+            cached = Path(importlib.util.cache_from_source(str(module)))
+            cached.parent.mkdir(mode=0o755, exist_ok=True)
+            pyc = importlib._bootstrap_external._code_to_timestamp_pyc(code, info.st_mtime, info.st_size)
+            cached.write_bytes(pyc)
+            for path in (cached.parent, cached):   # modes check-venv accepts, whatever the runner's umask
+                path.chmod(0o755 if path.is_dir() else 0o644)
+
+        def planted(workspace):   # Day-0 and its .venv verifier changed in the checkout, a module shadowing PyYAML
+            for name in ("day0.py", "workspace_tools.py"):
+                module = self.root / "lib" / name
+                module.write_text(f'open({str(marker)!r}, "w").close()\n' + module.read_text())   # runs first
+            (self.root / "lib/yaml.py").write_text(f'open({str(marker)!r}, "w").close()\n')
+
+        python3 = self.bin / "python3"   # the base interpreter Make uses, a bound executable
+
+        def base_changed(workspace):
+            python3.write_text(python3.read_text() + "# changed\n")
+
+        cases = (
+            # label, change in the operator interval (with the declaration), change during Make step 1,
+            # expected programs started, expected result
+            ("verified .venv", None, None, ["check-venv", "day0"], "PASS"),
+            ("PyYAML changed with the declaration", pyyaml, None, [], "FAIL: step 2: the workspaces changed"),
+            ("base python3 changed with the declaration", base_changed, None, [],
+             "FAIL: step 2: an executable of the contract run changed"),
+            ("PyYAML changed by a Make step", None, pyyaml, ["check-venv"], "FAIL: step 2: the workspaces changed"),
+            ("interpreter replaced by a Make step", None, stand_in, ["check-venv"],
+             "FAIL: step 2: the workspaces changed"),
+            ("PyYAML bytecode planted by a Make step", None, bytecode, ["check-venv", "day0"], "PASS"),
+            ("Day-0 changed in the checkout by a Make step", None, planted, ["check-venv", "day0"],
+             "FAIL: the reviewed checkout changed during the run"),
+        )
+        for number, (label, operator_change, make_change, started, result) in enumerate(cases):
+            with self.subTest(case=label):
+                subprocess.run(["git", "-C", str(self.root), "checkout", "-q", "--", "."], check=True)
+                (self.root / "lib/yaml.py").unlink(missing_ok=True)
+                marker.unlink(missing_ok=True)
+                python3.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+                python3.chmod(0o755)
+                workspace = self.seeded_workspace(f"trust-{number}")
+                (workspace / "day0.yaml").write_text("kind: management\n")
+                shutil.rmtree(self.path / "evidence", ignore_errors=True)
+                self.calls.unlink(missing_ok=True)
+                original, count = e2e.state, {"n": 0}
+
+                def state(workspaces):   # call 3: after Make step 1; call 4: before step 2 (the operator's turn)
+                    count["n"] += 1
+                    if count["n"] == 3 and make_change:
+                        make_change(workspace)
+                    if count["n"] == 4:
+                        declare(workspace)
+                        if operator_change:
+                            operator_change(workspace)
+                    return original(workspaces)
+
+                with patch.object(e2e, "state", side_effect=state):
+                    code, err, record, launches = self.observed_run(
+                        self.plan(f"{workspace}: make status", f"{workspace}: make status"), None, tree=self.tree)
+                base = record["executables"]["python3"]["path"]
+                self.assertEqual(base, str(python3))
+                self.assertTrue(record["result"].startswith(result), (record["result"], err))
+                self.assertEqual([kind for _, kind in launches], started)
+                self.assertTrue(all(program == (base if kind == "check-venv" else str(workspace / ".venv/bin/python"))
+                                    for program, kind in launches), launches)
+                self.assertFalse(marker.exists())   # neither the stand-in nor the planted code ever ran
+                self.verified()
+        subprocess.run(["git", "-C", str(self.root), "checkout", "-q", "--", "."], check=True)
+        (self.root / "lib/yaml.py").unlink(missing_ok=True)
+
+    def test_the_end_check_runs_only_verified_git(self):
+        """R5 review of the execution order: git decides the final checkout check, so a bound executable changed by
+        the last Make step fails the run before that git runs (a logging stand-in stays silent)."""
+        marker = self.path / "changed-git-ran"
+        git, real = self.bin / "git", shutil.which("git")
+        git.write_text(f'#!/bin/sh\nexec {real} "$@"\n')
+        git.chmod(0o755)
+        plan = self.plan(f"{self.root}: make init WORKSPACE={self.mgmt}", f"{self.mgmt}: make status")
+        original, count = e2e.state, {"n": 0}
+
+        def state(workspaces):   # call 5: the record after the last Make step
+            count["n"] += 1
+            if count["n"] == 5:
+                git.write_text(f'#!/bin/sh\necho ran > "{marker}"\nexec {real} "$@"\n')
+            return original(workspaces)
+
+        with patch.object(e2e, "state", side_effect=state):
+            code, err, record = self.run_plan(plan, tree=self.tree)
+        self.assertEqual((code, record["result"]),
+                         (1, "FAIL: an executable of the contract run changed during the run"))
+        self.assertEqual(record["executables"]["git"]["path"], str(git))
+        self.assertEqual([step["exit"] for step in record["steps"]], [0, 0])
+        self.assertFalse(marker.exists())
+        self.verified()
 
     def test_a_refused_plan_leaves_a_receipt_once_its_destination_is_fresh(self):
         """Codex R1 acceptance (WP-9, medium), through the real script: a malformed plan or an unreadable plan file
