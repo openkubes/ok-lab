@@ -62,8 +62,9 @@ def seed_venv(venv, interpreter=sys.executable):
 def source_only_block(script):
     """The SEC-1 policy block of a shell engine (source_only, python_source, python3), for tests that run some of its
     functions on their own: they start Python as the engine does."""
-    match = re.search(r"^source_only\(\) \{\n.*?^python3\(\) \{.*?\}$", script, re.M | re.S)
+    match = re.search(r"^SOURCE_ONLY=\(.*?^python3\(\) \{.*?\}$", script, re.M | re.S)
     return match.group(0) + "\n"
+
 
 def wrapper(name, target=None):
     """The seeded stand-in for a tool: it runs `target` (default: the tool of that name from PATH, the test's fake)."""

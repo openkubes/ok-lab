@@ -97,7 +97,7 @@ def report_progress(operation):
 
 
 # Day-0's own interpreter, source only (SEC-1, workspace_tools.SOURCE_ONLY), for every Python it starts itself; its
-# engines receive the same policy as OKC_PYTHON_FLAGS (main).
+# engines apply the same fixed policy themselves.
 PYTHON = (sys.executable, "-I", *workspace_tools.SOURCE_ONLY)
 
 
@@ -4178,7 +4178,6 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
 
 def main():
     os.umask(0o077)
-    os.environ["OKC_PYTHON_FLAGS"] = " ".join(workspace_tools.SOURCE_ONLY)   # every engine's Python: source only
     try:
         if sys.argv[1:] == ["init"]:
             init_workspace()

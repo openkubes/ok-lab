@@ -69,12 +69,9 @@ confirm() {
 tools_value() { sed -n "s/^$1=//p" "$ROOT/scripts/mgmt/tools.env" | tail -1; }
 PYTHON_CMD=${OKC_PYTHON:-python3}
 # SEC-1 (OK-241): every Python this script starts runs source only, the workspace interpreter and the base python3
-# alike, with the policy that Make and Day-0 pass as OKC_PYTHON_FLAGS (lib/workspace_tools.py SOURCE_ONLY).
-source_only() {
-	local flags
-	read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"
-	"$1" ${flags[@]+"${flags[@]}"} "${@:2}"
-}
+# alike, with the fixed policy of lib/workspace_tools.py SOURCE_ONLY; nothing in the environment changes it.
+SOURCE_ONLY=(-B -X pycache_prefix=/dev/null)
+source_only() { "$1" "${SOURCE_ONLY[@]}" "${@:2}"; }
 python_source() { source_only "$PYTHON_CMD" -I "$@"; }
 python3() { source_only "$(type -P python3)" "$@"; }
 judge() { python_source "$JUDGE" "$@"; }
@@ -97,8 +94,7 @@ native-reset | hard-reset | verify-clean | reset-recover | protect | lifecycle-s
 			fi
 			export OKC_INVENTORY
 			rm -rf -- "$TMPD"
-			read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"
-			exec "$PYTHON_CMD" -I ${flags[@]+"${flags[@]}"} "$ROOT/lib/day0.py" "$CMD" "$LAB" "$ARG"
+			exec "$PYTHON_CMD" -I "${SOURCE_ONLY[@]}" "$ROOT/lib/day0.py" "$CMD" "$LAB" "$ARG"
 		fi
 		DAY0_RESET_SCOPE=$OKC_DAY0_SCOPE
 	fi
@@ -108,8 +104,7 @@ if [[ "$LAB" =~ ^(scale|handoff-check)$ ]] && [ -z "${OKC_DAY0_SCOPE:-}" ] &&
 	{ [ -n "${OKC_DAY0_CONFIG:-}" ] || [ -e "$OK_LAB_HOME/day0.yaml" ] || [ -L "$OK_LAB_HOME/day0.yaml" ]; }; then
 	export OK_LAB_HOME
 	rm -rf -- "$TMPD"
-	read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"
-	exec "$PYTHON_CMD" -I ${flags[@]+"${flags[@]}"} "$ROOT/lib/day0.py" "$LAB" "$CMD"
+	exec "$PYTHON_CMD" -I "${SOURCE_ONLY[@]}" "$ROOT/lib/day0.py" "$LAB" "$CMD"
 fi
 RAW=""
 if [[ "$LAB" =~ ^raw-(provision|scale)$ ]]; then

@@ -31,6 +31,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from capi_bundle import HEX, INDEX_TYPES, MANIFEST_TYPES, Stop, amd64_of, blob, extract_member, read, sha, split_ref  # noqa: E402
 
+SOURCE_ONLY = ("-B", "-X", "pycache_prefix=/dev/null")   # SEC-1: workspace_tools.SOURCE_ONLY; this file ships alone
 REPO_PREFIX = "ghcr.io/openkubes/byoh-controller"
 MANIFEST = "manifest/byoh-components.yaml"
 EXTRA = {"PROVENANCE.txt", "SHA256SUMS"}
@@ -185,7 +186,7 @@ def render(src, image, kustomize):
     tmp = os.path.join(src, ".rendered.yaml")
     with open(os.path.join(src, ".raw.yaml"), "w") as fh:
         fh.write(raw.stdout)
-    r = subprocess.run([sys.executable, "-I", *os.environ.get("OKC_PYTHON_FLAGS", "").split(),   # SEC-1: source only
+    r = subprocess.run([sys.executable, "-I", *SOURCE_ONLY,   # SEC-1: source only, fixed
                         os.path.join(src, "hack/dev/byoh-controller-manifest.py"),
                         os.path.join(src, ".raw.yaml"), tmp, image], capture_output=True, text=True)
     if r.returncode != 0:

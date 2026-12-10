@@ -15,12 +15,9 @@ set -Eeuo pipefail
 GLOCK=$1 ELOCK=$2 LAB=$3 REG=$4 OUT=$5
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 # SEC-1 (OK-241): every Python this script starts runs source only, the workspace interpreter and the base python3
-# alike, with the policy that Make and Day-0 pass as OKC_PYTHON_FLAGS (lib/workspace_tools.py SOURCE_ONLY).
-source_only() {
-	local flags
-	read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"
-	"$1" ${flags[@]+"${flags[@]}"} "${@:2}"
-}
+# alike, with the fixed policy of lib/workspace_tools.py SOURCE_ONLY; nothing in the environment changes it.
+SOURCE_ONLY=(-B -X pycache_prefix=/dev/null)
+source_only() { "$1" "${SOURCE_ONLY[@]}" "${@:2}"; }
 python_source() { source_only "${OKC_PYTHON:-python3}" -I "$@"; }
 python3() { source_only "$(type -P python3)" "$@"; }
 stop() { echo "STOP: $*" >&2; exit 1; }

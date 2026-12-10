@@ -14,9 +14,11 @@ $(error Could not resolve the reviewed Makefile)
 endif
 working_dir := $(shell pwd -P)
 
-# SEC-1 (OK-241): every Python that Make starts, and through this variable every Python that Day-0 and its engines
-# start, runs source only: it reads and writes no bytecode (lib/workspace_tools.py SOURCE_ONLY, the same flags).
-override export OKC_PYTHON_FLAGS := -B -X pycache_prefix=/dev/null
+# SEC-1 (OK-241): every Python that Make starts runs source only: it reads and writes no bytecode
+# (lib/workspace_tools.py SOURCE_ONLY, the same flags). Neither the environment nor the command line can change it;
+# separate override and export directives, as GNU Make 3.81 (macOS) and 4.x both read them.
+override OKC_PYTHON_FLAGS := -B -X pycache_prefix=/dev/null
+export OKC_PYTHON_FLAGS
 
 # Initial setup uses the same file from the reviewed checkout.
 .DEFAULT_GOAL := help

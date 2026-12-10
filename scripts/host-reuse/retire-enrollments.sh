@@ -3,12 +3,9 @@
 set +x
 set -euo pipefail
 # SEC-1 (OK-241): every Python this script starts runs source only, the workspace interpreter and the base python3
-# alike, with the policy that Make and Day-0 pass as OKC_PYTHON_FLAGS (lib/workspace_tools.py SOURCE_ONLY).
-source_only() {
-  local flags
-  read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"
-  "$1" ${flags[@]+"${flags[@]}"} "${@:2}"
-}
+# alike, with the fixed policy of lib/workspace_tools.py SOURCE_ONLY; nothing in the environment changes it.
+SOURCE_ONLY=(-B -X pycache_prefix=/dev/null)
+source_only() { "$1" "${SOURCE_ONLY[@]}" "${@:2}"; }
 python_source() { source_only "${OKC_PYTHON:-python3}" -I "$@"; }
 python3() { source_only "$(type -P python3)" "$@"; }
 umask 077
@@ -20,8 +17,7 @@ OK_LAB_HOME=${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}
 export OK_LAB_HOME
 if [ -z "${TRANSITION:-}" ] && { [ -n "${OKC_DAY0_CONFIG:-}" ] || [ -e "$OK_LAB_HOME/day0.yaml" ] || [ -L "$OK_LAB_HOME/day0.yaml" ]; } &&
     [ -z "${OKC_DAY0_RETIRE:-}" ]; then
-  read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"
-  exec "${OKC_PYTHON:-python3}" -I ${flags[@]+"${flags[@]}"} "$repo/lib/day0.py" retire-enrollments "${2:-}" "$selection"
+  exec "${OKC_PYTHON:-python3}" -I "${SOURCE_ONLY[@]}" "$repo/lib/day0.py" retire-enrollments "${2:-}" "$selection"
 fi
 snapshot=$(mktemp -d)
 trap 'rm -rf -- "$snapshot"' EXIT

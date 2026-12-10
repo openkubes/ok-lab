@@ -36,12 +36,9 @@ set -Eeuo pipefail
 umask 077
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 # SEC-1 (OK-241): every Python this script starts runs source only, the workspace interpreter and the base python3
-# alike, with the policy that Make and Day-0 pass as OKC_PYTHON_FLAGS (lib/workspace_tools.py SOURCE_ONLY).
-source_only() {
-	local flags
-	read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"
-	"$1" ${flags[@]+"${flags[@]}"} "${@:2}"
-}
+# alike, with the fixed policy of lib/workspace_tools.py SOURCE_ONLY; nothing in the environment changes it.
+SOURCE_ONLY=(-B -X pycache_prefix=/dev/null)
+source_only() { "$1" "${SOURCE_ONLY[@]}" "${@:2}"; }
 python_source() { source_only "${OKC_PYTHON:-python3}" -I "$@"; }
 python3() { source_only "$(type -P python3)" "$@"; }
 OK_LAB_HOME=${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}
@@ -146,8 +143,7 @@ if [ -z "$RAW" ] && [ -z "${OKC_DAY0_SCOPE:-}" ] &&
 	{ [ -n "${OKC_DAY0_CONFIG:-}" ] || [ -e "$OK_LAB_HOME/day0.yaml" ] || [ -L "$OK_LAB_HOME/day0.yaml" ]; }; then
 	export OK_LAB_HOME
 	rm -rf -- "$TMPD"
-	read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"
-	exec "${OKC_PYTHON:-python3}" -I ${flags[@]+"${flags[@]}"} "$ROOT/lib/day0.py" upgrade "$LAB" "$2"
+	exec "${OKC_PYTHON:-python3}" -I "${SOURCE_ONLY[@]}" "$ROOT/lib/day0.py" upgrade "$LAB" "$2"
 fi
 KCTX=kind-$(tools_value KIND_CLUSTER_NAME)
 [[ "$KCTX" =~ ^kind-[a-z0-9][a-z0-9-]{0,40}$ ]] || stop "tools.env KIND_CLUSTER_NAME is not a kind cluster name"
@@ -596,12 +592,12 @@ sealed_audit_hosts() {
 
 # Also called in the pinned legacy helper's child shell at the actual approval write.
 secret_denial_live() {
-	local audited=$1 cli=$2 kc=$3 ctx=$4 ns=$5 resource=$6 dir=$7 judge=$8 py=$9 audit=${10} live flags
-	read -r -a flags <<< "${OKC_PYTHON_FLAGS-}"   # SEC-1: the workspace interpreter runs source only
+	local audited=$1 cli=$2 kc=$3 ctx=$4 ns=$5 resource=$6 dir=$7 judge=$8 py=$9 audit=${10} live
+	local source_only=(-B -X pycache_prefix=/dev/null)   # SEC-1: fixed, also in the helper's child shell
 	"$cli" --kubeconfig "$kc" --context "$ctx" --request-timeout=30s -n "$ns" get "$resource" -o json \
 		> "$dir/upgrade-audit-hosts.json" || return 1
-	live=$(python3 -I "$judge" host-names "$dir/upgrade-audit-hosts.json" "$ns") || return 1
-	OK_LAB_KUBECTL="$cli" "$py" -I ${flags[@]+"${flags[@]}"} "$audit" verify-secret-denials \
+	live=$(command python3 -I "${source_only[@]}" "$judge" host-names "$dir/upgrade-audit-hosts.json" "$ns") || return 1
+	OK_LAB_KUBECTL="$cli" "$py" -I "${source_only[@]}" "$audit" verify-secret-denials \
 		--kubeconfig "$kc" --context "$ctx" --namespace "$ns" --cluster "$ns" --hosts "$audited,${live// /,}"
 }
 secret_denial() {
