@@ -14,16 +14,21 @@ $(error Could not resolve the reviewed Makefile)
 endif
 working_dir := $(shell pwd -P)
 
+# SEC-1 (OK-241): every Python that Make starts runs source only: it reads and writes no bytecode
+# (lib/workspace_tools.py SOURCE_ONLY, the same flags). Neither the environment nor the command line can change it;
+# separate override and export directives, as GNU Make 3.81 (macOS) and 4.x both read them.
+override OKC_PYTHON_FLAGS := -B -X pycache_prefix=/dev/null
+export OKC_PYTHON_FLAGS
+
 # Initial setup uses the same file from the reviewed checkout.
 .DEFAULT_GOAL := help
 .PHONY: init
 init: export OKC_INIT_WORKSPACE = $(WORKSPACE)
 init: export OKC_INIT_MODE = $(MANAGEMENT_MODE)
+init: export OKC_INIT_MANAGEMENT = $(MANAGEMENT)
 init: export OKC_INIT_PYTHON = $(PYTHON)
 init:
-	@set -eu; python="$${OKC_INIT_PYTHON:-}"; \
-	if [ -z "$$python" ] && [ -x .venv/bin/python ]; then python=./.venv/bin/python; fi; \
-	exec "$${python:-python3}" -I $(call quote_path,$(makefile_dir)/lib/day0.py) init
+	@exec "$${OKC_INIT_PYTHON:-python3}" -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) init
 
 retire-enrollments: export OKX_RETIRE_WITHOUT_BACKUP = $(RETIRE_WITHOUT_BACKUP)
 
@@ -31,16 +36,44 @@ retire-enrollments: export OKX_RETIRE_WITHOUT_BACKUP = $(RETIRE_WITHOUT_BACKUP)
 # point directly. Never fall through to the legacy lab from that directory.
 ifneq ($(makefile_dir),$(working_dir))
 
-.PHONY: help
+.PHONY: help help-recovery
 help:
-	@echo 'Prepare a private deployment: make init from the reviewed checkout with WORKSPACE=/absolute/private/path'
-	@echo 'Day-0 deployment: bootstrap enroll provision-plan provision scale protect lifecycle-status'
-	@echo 'Reset and reuse: reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard'
-	@echo 'Upgrade: upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover'
+	@echo 'Management workspace (Management Administrator):'
+	@echo '  make bootstrap                          install and verify the management cluster, then join the audit collector'
+	@echo '  make commission                         once: the reservation authority and the lifecycle slot'
+	@echo '  make authorize WORKLOAD=/abs/workload   seal the administrator binding of one workload; prints its digest'
+	@echo '  make status                             read-only: management identity and audit coverage'
+	@echo '  make recover                            continue the recorded interrupted bootstrap step'
+	@echo 'Workload workspace (Workload Operator):'
+	@echo '  make reserve enroll provision register-guard protect    the Day-0 sequence, in this order'
+	@echo '  make lifecycle-status                   read-only: lifecycle state and audit coverage'
+	@echo '  make scale-out | upgrade | reset | destroy | recover'
+	@echo '  make scale-in                           not available in this release'
+	@echo 'Recovery and diagnostics: make help-recovery.  Contract: docs/operator-ux-contract.md'
 
-day0_targets := bootstrap enroll provision-plan provision scale protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
+help-recovery:
+	@echo 'Granular targets (unchanged; use them only as a recovery step asks for):'
+	@echo '  provision-plan reservation-plan protected-scale-plan scale handoff-check install-reset-guard retire-enrollments'
+	@echo '  native-reset hard-reset verify-clean reset-recover'
+	@echo '  upgrade-check upgrade-prepare upgrade-run upgrade-host upgrade-status upgrade-monitor upgrade-verify'
+	@echo '  upgrade-close upgrade-close-recover'
+
+# Post-GA (OK-241 D2): no Day-0 code runs, nothing is read or written.
+.PHONY: scale-in
+scale-in:
+	@echo 'STOP: scale-in is not available in this release (OK-241: post-GA)' >&2; exit 1
+
+day0_targets := commission authorize scale-out destroy recover bootstrap enroll provision-plan protected-scale-plan demo-commission reservation-plan reserve provision scale register-guard protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
 day0_upgrades := upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover
 .PHONY: $(day0_targets) $(day0_upgrades)
+# Operator-facing settings that a management or workload workspace refuses (OK-241 WP-5): Day-0 learns which of them
+# the operator set on the command line or in the environment, never their values.
+operator_settings := LAB DAY0_CONFIG INVENTORY CLUSTER KNOWN_HOSTS AGENT_DIR MGMT_KUBECONFIG MGMT_CONTEXT MGMT_API \
+	MGMT_CA_SHA256 RESERVATION_AUTHORITY RESERVATION_AUTHORITY_SHA256 SCALE_ADDITION SCALE_ADDITION_SHA256 SCALE_CLUSTER \
+	CHECK_SCALE_CLOSURE RETIRE_WITHOUT_BACKUP VERIFY_RESET_BACKUP K8S_VERSION CILIUM_PRERELEASE UPGRADE_WINDOW_HOURS \
+	NETCHECK_CONCURRENCY APPROVAL_MODE RUN_AUTH VERIFICATION_PROFILE APPLICATION_URL APPLICATION_BODY_SHA256
+$(day0_targets) $(day0_upgrades): export OKX_MAKE_SETTINGS = $(strip $(foreach setting,$(operator_settings),$(if \
+	$(and $(filter command line environment environment override,$(origin $(setting))),$($(setting))),$(setting))))
 $(day0_targets) $(day0_upgrades): export OKC_DAY0_CONFIG = $(DAY0_CONFIG)
 $(day0_targets) $(day0_upgrades): export OKC_INVENTORY = $(INVENTORY)
 $(day0_targets) $(day0_upgrades): export OKC_CLUSTER = $(CLUSTER)
@@ -52,6 +85,8 @@ $(day0_targets) $(day0_upgrades): export OKC_MGMT_API = $(MGMT_API)
 $(day0_targets) $(day0_upgrades): export OKC_MGMT_CA_SHA256 = $(MGMT_CA_SHA256)
 $(day0_targets) $(day0_upgrades): export OKC_KNOWN_HOSTS = $(KNOWN_HOSTS)
 $(day0_targets) $(day0_upgrades): export OKC_AGENT_DIR = $(AGENT_DIR)
+# The one argument of an administrator target, like WORKSPACE of make init: the workload workspace to authorize.
+authorize: export OKC_AUTHORIZE_WORKLOAD = $(WORKLOAD)
 reset native-reset hard-reset: export OKX_VERIFY_RESET_BACKUP = $(VERIFY_RESET_BACKUP)
 $(day0_upgrades): export OKX_NETCHECK_CONCURRENCY = $(or $(NETCHECK_CONCURRENCY),1)
 upgrade-run: export OKX_APPROVAL_MODE = $(APPROVAL_MODE)
@@ -61,25 +96,35 @@ upgrade-run: export OKX_APPLICATION_URL = $(APPLICATION_URL)
 upgrade-run: export OKX_APPLICATION_BODY_SHA256 = $(APPLICATION_BODY_SHA256)
 upgrade-close-recover: export OKX_CLOSE_RUN_ID = $(RUN_ID)
 
+# The base interpreter (PYTHON, else python3 on PATH) verifies the workspace .venv before anything in it runs
+# (lib/workspace_tools.py check-venv); without .venv, Day-0 runs in the base interpreter and refuses workspace kinds.
 define day0_run
 	@set -eu; workspace=$$(pwd -P); \
 	if [ -n "$${OK_LAB_HOME:-}" ] && [ "$$(cd "$$OK_LAB_HOME" && pwd -P)" != "$$workspace" ]; then \
-		echo 'STOP: OK_LAB_HOME conflicts with the current deployment directory' >&2; exit 1; \
+		echo 'STOP: the environment selects another deployment directory than the current one' >&2; exit 1; \
 	fi; \
 	if [ ! -f "$$workspace/day0.yaml" ]; then \
 		echo 'STOP: the current deployment directory requires day0.yaml' >&2; exit 1; \
 	fi; \
 	export OK_LAB_HOME="$$workspace"; \
-	if [ -z "$${OKC_PYTHON:-}" ]; then \
-		if [ -x "$$workspace/.venv/bin/python" ]; then OKC_PYTHON="$$workspace/.venv/bin/python"; \
-		else OKC_PYTHON=python3; fi; \
+	base="$${OKC_PYTHON:-python3}"; \
+	if [ -e "$$workspace/.venv" ] || [ -L "$$workspace/.venv" ]; then \
+		OKC_PYTHON=$$("$$base" -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) check-venv); \
+	else \
+		OKC_PYTHON=$$base; \
 	fi; \
-	"$$OKC_PYTHON" -I -c 'import yaml' 2>/dev/null || { \
-		echo 'STOP: Python with PyYAML is required. Prepare .venv or pass PYTHON explicitly.' >&2; exit 1; }; \
+	"$$OKC_PYTHON" -I $(OKC_PYTHON_FLAGS) -c 'import yaml' 2>/dev/null || { \
+		echo 'STOP: Python with PyYAML is required: run make init' >&2; exit 1; }; \
 	export OKC_PYTHON; \
-	exec "$$OKC_PYTHON" -I $(call quote_path,$(makefile_dir)/lib/day0.py) $(1)
+	exec "$$OKC_PYTHON" -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) $(1)
 endef
 
+protected-scale-plan demo-commission reservation-plan reserve enroll provision protect scale: export OKX_RESERVATION_AUTHORITY = $(RESERVATION_AUTHORITY)
+protected-scale-plan demo-commission reservation-plan reserve enroll provision protect scale: export OKX_RESERVATION_AUTHORITY_SHA256 = $(RESERVATION_AUTHORITY_SHA256)
+protected-scale-plan reserve scale: export OKX_SCALE_ADDITION = $(SCALE_ADDITION)
+protected-scale-plan reserve scale: export OKX_SCALE_ADDITION_SHA256 = $(SCALE_ADDITION_SHA256)
+protected-scale-plan reserve scale: export OKX_SCALE_CLUSTER = $(SCALE_CLUSTER)
+protected-scale-plan: export OKX_CHECK_SCALE_CLOSURE = $(CHECK_SCALE_CLOSURE)
 $(day0_targets):
 	$(call day0_run,$(patsubst status,lifecycle-status,$(patsubst reset,hard-reset,$@)) "$$OKX_EXPLICIT_LAB" $(if $(filter verify-clean retire-enrollments,$@),"$${HOST:-}"))
 
@@ -110,10 +155,12 @@ UPENV := K8S_VERSION='$(K8S_VERSION)' HOST='$(HOST)' CILIUM_PRERELEASE='$(CILIUM
 .PHONY: help status shims hosts-install-hard-clean hosts-verify-hard-clean reset reset-recover cleanup verify reprovision-check reprovision protect provision-plan provision test
 .PHONY: upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-verify upgrade-close upgrade-monitor
 .PHONY: scale handoff-check upgrade-run native-reset hard-reset verify-clean lifecycle-status
-.PHONY: install-reset-guard
+.PHONY: install-reset-guard register-guard demo-commission reservation-plan reserve
 
 help:
-	@echo 'make init WORKSPACE=/absolute/private/path [MANAGEMENT_MODE=fresh|existing]   local Day-0 workspace scaffolding'
+	@echo 'make init WORKSPACE=/absolute/mgmt                           standalone management workspace'
+	@echo 'make init WORKSPACE=/absolute/workload MANAGEMENT=/absolute/mgmt  workload workspace pinned to that management'
+	@echo 'make init WORKSPACE=/absolute/path MANAGEMENT_MODE=fresh|existing  legacy combined deployment'
 	@echo "make status                    read-only: cluster objects, ByoHosts, guard, host tools of LAB=$(LAB)"
 	@echo "make hosts-install-hard-clean  install or update okx-host-hard-clean (entry point, scripts, host configuration,"
 	@echo "                               sha256 checked on the host) on all registered hosts, or HOST=<name>; idempotent,"
@@ -184,10 +231,10 @@ protect:
 EXPLICIT_PYTHON := $(PYTHON)
 PYTHON ?= python3
 bootstrap enroll provision-plan provision scale handoff-check native-reset hard-reset verify-clean reset-recover install-reset-guard: export OKC_INVENTORY = $(INVENTORY)
-provision-plan provision scale handoff-check: export OKC_CLUSTER = $(CLUSTER)
+enroll provision-plan reservation-plan reserve provision scale handoff-check: export OKC_CLUSTER = $(CLUSTER)
 provision-plan:
 	@test -n "$$OKC_INVENTORY" && test -n "$$OKC_CLUSTER" || { echo "usage: make provision-plan INVENTORY=... CLUSTER=..." >&2; exit 1; }
-	@$(PYTHON) -I lib/provision_inputs.py -- "$$OKC_INVENTORY" "$$OKC_CLUSTER"
+	@$(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/provision_inputs.py -- "$$OKC_INVENTORY" "$$OKC_CLUSTER"
 bootstrap enroll provision scale: export OKC_PYTHON = $(PYTHON)
 handoff-check: export OKC_PYTHON = $(EXPLICIT_PYTHON)
 provision scale handoff-check: export OKC_MGMT_KUBECONFIG = $(MGMT_KUBECONFIG)
@@ -197,20 +244,32 @@ provision scale handoff-check: export OKC_MGMT_CA_SHA256 = $(MGMT_CA_SHA256)
 provision scale handoff-check: export OKC_KNOWN_HOSTS = $(KNOWN_HOSTS)
 enroll provision scale handoff-check: export OKC_AGENT_DIR = $(AGENT_DIR)
 .PHONY: bootstrap enroll
-DAY0_LIFECYCLE := protect scale handoff-check lifecycle-status upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-verify upgrade-close upgrade-monitor upgrade-close-recover retire-enrollments
+DAY0_LIFECYCLE := demo-commission reservation-plan reserve register-guard protect scale handoff-check lifecycle-status upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-verify upgrade-close upgrade-monitor upgrade-close-recover retire-enrollments
 bootstrap enroll provision native-reset hard-reset verify-clean reset-recover install-reset-guard $(DAY0_LIFECYCLE): export OKC_DAY0_CONFIG = $(DAY0_CONFIG)
 $(filter-out scale handoff-check,$(DAY0_LIFECYCLE)): export OKC_INVENTORY = $(INVENTORY)
 $(filter-out scale handoff-check,$(DAY0_LIFECYCLE)): export OKC_PYTHON = $(PYTHON)
+bootstrap: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 bootstrap enroll:
-	@$(PYTHON) -I lib/day0.py $@
+	@$(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/day0.py $@
+demo-commission reservation-plan reserve enroll provision protect: export OKX_RESERVATION_AUTHORITY = $(RESERVATION_AUTHORITY)
+demo-commission reservation-plan reserve enroll provision protect: export OKX_RESERVATION_AUTHORITY_SHA256 = $(RESERVATION_AUTHORITY_SHA256)
+demo-commission reservation-plan reserve register-guard: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
+demo-commission reservation-plan reserve register-guard:
+	@$(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/day0.py $@ "$$OKX_EXPLICIT_LAB"
 install-reset-guard: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 install-reset-guard:
-	@$(PYTHON) -I lib/day0.py $@ "$${OKX_EXPLICIT_LAB:?set LAB explicitly}"
+	@$(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/day0.py $@ "$${OKX_EXPLICIT_LAB:?set LAB explicitly}"
+# Only an explicit DAY0_CONFIG or exported OK_LAB_HOME selects Day-0; no default home does.
 provision:
-	@if [ -n "$$OKC_DAY0_CONFIG" ] || [ -e "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ] || [ -L "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ]; then OK_LAB_HOME="$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}" $(PYTHON) -I lib/day0.py provision; else $(HR) provision; fi
+	@if [ -n "$$OKC_DAY0_CONFIG" ] || { [ -n "$${OK_LAB_HOME:-}" ] && { [ -e "$$OK_LAB_HOME/day0.yaml" ] || [ -L "$$OK_LAB_HOME/day0.yaml" ]; }; }; then $(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/day0.py provision; else $(HR) provision; fi
+scale: export OKX_RESERVATION_AUTHORITY = $(RESERVATION_AUTHORITY)
+scale: export OKX_RESERVATION_AUTHORITY_SHA256 = $(RESERVATION_AUTHORITY_SHA256)
+scale: export OKX_SCALE_ADDITION = $(SCALE_ADDITION)
+scale: export OKX_SCALE_ADDITION_SHA256 = $(SCALE_ADDITION_SHA256)
+scale: export OKX_SCALE_CLUSTER = $(SCALE_CLUSTER)
 scale: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 scale:
-	@if [ -n "$$OKC_DAY0_CONFIG" ] || [ -e "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ] || [ -L "$${OK_LAB_HOME:-$$HOME/.ok-scaleway-lab}/day0.yaml" ]; then $(HR) scale "$$OKX_EXPLICIT_LAB"; else $(HR) scale; fi
+	@if [ -n "$$OKC_DAY0_CONFIG" ] || { [ -n "$${OK_LAB_HOME:-}" ] && { [ -e "$$OK_LAB_HOME/day0.yaml" ] || [ -L "$$OK_LAB_HOME/day0.yaml" ]; }; }; then $(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/day0.py scale "$$OKX_EXPLICIT_LAB"; else $(HR) scale; fi
 handoff-check: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 handoff-check:
 	@$(HR) handoff-check "$$OKX_EXPLICIT_LAB"
@@ -299,21 +358,21 @@ upgrade-close-recover:
 # Standalone artifact packaging. Does not invoke lifecycle targets.
 .PHONY: airgap-bundle
 airgap-bundle:
-	@$(PYTHON) -B scripts/airgap-bundle.py build $(BUNDLE_ARGS)
+	@$(PYTHON) $(OKC_PYTHON_FLAGS) scripts/airgap-bundle.py build $(BUNDLE_ARGS)
 
 .PHONY: airgap-publish
 airgap-publish:
-	@$(PYTHON) -B scripts/airgap-publish.py $(PUBLISH_ARGS)
+	@$(PYTHON) $(OKC_PYTHON_FLAGS) scripts/airgap-publish.py $(PUBLISH_ARGS)
 
 .PHONY: airgap-publish-files airgap-pull-files
 airgap-publish-files:
-	@$(PYTHON) -B scripts/airgap-files.py publish $(FILES_ARGS)
+	@$(PYTHON) $(OKC_PYTHON_FLAGS) scripts/airgap-files.py publish $(FILES_ARGS)
 
 airgap-pull-files:
-	@$(PYTHON) -B scripts/airgap-files.py pull $(FILES_ARGS)
+	@$(PYTHON) $(OKC_PYTHON_FLAGS) scripts/airgap-files.py pull $(FILES_ARGS)
 
 .PHONY: airgap-preload
 airgap-preload:
-	@$(PYTHON) -B scripts/airgap-preload.py $(PRELOAD_ARGS)
+	@$(PYTHON) $(OKC_PYTHON_FLAGS) scripts/airgap-preload.py $(PRELOAD_ARGS)
 
 endif

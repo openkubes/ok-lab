@@ -76,12 +76,21 @@ def injected(kind, args):
     return hit is not None
 
 
+def guard_image():
+    mgmt = Path(__file__).resolve().parents[1] / "scripts/mgmt"
+    lock_name = next(line.split("=", 1)[1] for line in (mgmt / "tools.env").read_text().splitlines()
+                     if line.startswith("INPLACE_GUARD_LOCK="))
+    _, reference, _, amd64_digest, *_ = next(line.split() for line in (mgmt / lock_name).read_text().splitlines()
+                                            if line.startswith("image "))
+    return f"{reference}@{amd64_digest}"
+
+
 def fresh(protected=True, upgraded=True):
     """a healthy, protected cluster of 3+2 on the five hosts"""
     s = {"cluster": {"uid": "c1c1c1c1-0000-4000-8000-000000000001", "created": "2026-11-23T17:00:00Z"}, "ns_label": protected,
          "snapshot_ownership": copy.deepcopy(SNAPSHOT_OWNERSHIP),
          "kcp": {"replicas": 3, "ready": 3}, "md": {"replicas": 2, "ready": 2}, "machines": [], "hosts": {}, "n": 0,
-         "guard": {"cm": "okx-no-replacement-registry-old", "managers": ["ok-lab-inplace"],
+         "guard": {"cm": "okx-no-replacement-registry-old", "managers": ["ok-lab-inplace"], "image": guard_image(),
                    "registry": '{"registrations": [{"namespace": "ha1", "clusterName": "ha1", "clusterUID": "c1c1c1c1-0000-4000-8000-000000000001"}]}'},
          "secrets": ["ha1-ca", "ha1-kubeconfig"], "stall": [], "knobs": {},
          "workload": {"ns_uid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "version": "v1.36.6", "containerd": "2.4.2"},
@@ -179,6 +188,8 @@ def mgmt_objects(s):
     else:
         out.append(obj("ByoMachineTemplate", "ha1-md-0", "t-1", INFRA, spec={"template": {"spec": {"selector": {"matchLabels": {ROLE: "worker"}}}}}))
         out.append(obj("ByoMachineTemplate", "ha1-control-plane", "t-2", INFRA, spec={"template": {"spec": {"selector": {"matchLabels": {ROLE: "control-plane"}}}}}))
+    if s["knobs"].get("sibling_cluster"):
+        out.append(obj("Cluster", LAB, "sibling-cluster-uid", "cluster.x-k8s.io/v1beta2", ns="sibling", spec={}))
     for i in range(11):
         out.append(obj("Deployment", f"controller-{i}", f"dep-{i}", "apps/v1", ns="system"))
     return out
@@ -189,8 +200,13 @@ def guard_objects(s, managed=True):
     mf = [{"manager": m, "operation": "Update" if m == "kubectl-client-side-apply" else "Apply"} for m in g["managers"]]
     if not managed or s["knobs"].get("no_managed_fields"):
         mf = []
+    pod_spec = {
+        "serviceAccountName": "no-replacement-guard",
+        "containers": [{"name": "guard", "image": g["image"]}],
+        "volumes": [{"name": "registry", "configMap": {"name": g["cm"]}}],
+    }
     dep = obj("Deployment", "no-replacement-guard", g.get("uid", "g-1"), "apps/v1", ns="okx-inplace-system",
-              spec={"template": {"spec": {"volumes": [{"name": "registry", "configMap": {"name": g["cm"]}}]}}})
+              spec={"template": {"spec": pod_spec}})
     cm = obj("ConfigMap", g["cm"], "g-2", ns="okx-inplace-system", data={"registry.json": g["registry"] + "\n"})
     dep["metadata"]["resourceVersion"] = g.get("rv", "1")
     if g.get("annotations"):

@@ -226,7 +226,62 @@ h1_resolver_checks() {
   else
     ko "H1 Day-0 resolver isolation"; cat "$T/o"
   fi
+
+  ready
+  if h1_day0_direct status && [ "$(writes)" = 0 ] && [ "$(calls '^(LAB|RESOLVER|FAILING RESOLVER) ')" = 0 ] &&
+     grep -q '^no open upgrade run for lab ha1' "$T/o"; then
+    ok "WP-6: direct management runs the read-only status on the sealed scope without a gateway"
+  else
+    ko "WP-6 direct management status"; cat "$T/o"
+  fi
+  ready
+  if ! h1_day0_direct start && [ "$(writes)" = 0 ] &&
+     grep -q 'STOP: workload upgrade is not available yet for this workload (GA blocker B-1); nothing was changed' "$T/o"; then
+    ok "WP-6: a changing upgrade command on direct management stops before any write"
+  else
+    ko "WP-6 direct management start"; cat "$T/o"
+  fi
 }
+
+# Direct management (OK-241 WP-6): no gateway contract. Read-only commands run on the sealed scope; a changing
+# command stops before any write because the pinned host step requires the gateway's HAProxy check.
+h1_day0_direct() (
+  local command=$1 r=$T/root-day0-direct-$1 contract=$T/day0-direct-$1
+  mkroot "$r"
+  printf 'print("VERIFY PASS: scoped fixture grants")\n' > "$r/lib/byoh_grants.py"
+  "${GIT[@]}" -C "$r" commit -qam 'record scoped grants fixture' || return
+  mkdir -m 700 "$contract" || return
+  unset OK_LAB_MGMT_CONTRACT OK_LAB_GW_VIA
+  export OKC_DAY0_SCOPE="$contract/scope.json" OKC_MGMT_KUBECONFIG="$OK_LAB_HOME/mgmt/kubeconfig"
+  export OKC_MGMT_CONTEXT=kind-ok-lab-mgmt OKC_KNOWN_HOSTS="$OK_LAB_HOME/known_hosts"
+  export OKC_MGMT_API=https://172.16.0.10:6444 OKX_DIRECT_COMMAND=$command OKC_MGMT_CA_SHA256
+  OKC_MGMT_CA_SHA256=$(printf CA-DATA | shasum -a 256 | cut -d' ' -f1)
+  (
+    umask 077
+    python3 - "$FAKE" > "$OKC_DAY0_SCOPE" <<'PYFIXTURE'
+import hashlib, json, os, runpy, sys
+from pathlib import Path
+fake = runpy.run_path(sys.argv[1])
+state = fake["load"]()
+hosts = [obj for obj in fake["objects"](state) if obj["kind"] == "ByoHost"]
+pins = {key: os.environ["OKC_" + key] for key in
+        ("MGMT_KUBECONFIG", "MGMT_CONTEXT", "MGMT_API", "MGMT_CA_SHA256", "KNOWN_HOSTS")}
+digest = lambda path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+print(json.dumps(dict(
+    namespace="ha1", cluster="ha1", operation=os.environ["OKX_DIRECT_COMMAND"], selectedHost="",
+    managementUID=state["nsuid"], namespaceUID="fixture-ha1",
+    hostUIDs={obj["metadata"]["name"]: obj["metadata"]["uid"] for obj in hosts}, pins=pins,
+    hosts={name: {"address": f"192.0.2.{i + 1}", "machineID": f"{i + 1:032x}",
+                  "role": "control-plane" if "-cp-" in name else "worker"}
+           for i, name in enumerate(sorted(obj["metadata"]["name"] for obj in hosts))},
+    knownHostsSHA256=digest(pins["KNOWN_HOSTS"]),
+)))
+PYFIXTURE
+  ) || return
+  export OKC_DAY0_SCOPE_SHA256
+  OKC_DAY0_SCOPE_SHA256=$(shasum -a 256 "$OKC_DAY0_SCOPE" | cut -d' ' -f1)
+  UPROOT=$r up "$command" K8S_VERSION=$V "OK_LAB_BIN=$T/failing-resolver"
+)
 
 h1_day0_status() (
   local r=$T/root-day0 contract=$T/day0

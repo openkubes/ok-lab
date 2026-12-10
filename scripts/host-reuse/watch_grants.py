@@ -42,4 +42,5 @@ def watch(control, parent, command):
 
 
 if __name__ == "__main__":
-    sys.exit(watch(Path(sys.argv[1]), int(sys.argv[2]), [sys.executable, "-I", *sys.argv[3:]]))
+    source_only = ("-B", "-X", "pycache_prefix=/dev/null")   # SEC-1: lib/workspace_tools.py SOURCE_ONLY, fixed
+    sys.exit(watch(Path(sys.argv[1]), int(sys.argv[2]), [sys.executable, "-I", *source_only, *sys.argv[3:]]))

@@ -1,0 +1,23 @@
+kind: management
+apiAudit: true
+management:
+  mode: fresh
+  sshHost: mgmt.example.test
+  # SHA256 ed25519 host key fingerprint, read independently from the host's console.
+  # make bootstrap pins it in the workspace known_hosts only if the scanned key matches.
+  sshFingerprint: "SHA256:<from-the-host-console>"
+  api: https://192.0.2.15:6443
+# Development builds only: the reviewed main commit of the BYOH source. Make keeps a private source cache in
+# mgmt/sources and builds and verifies the locked artifacts from it. Release locks replace this for GA.
+artifacts:
+  developmentSource:
+    url: https://github.com/openkubes/ok-baremetal-byoh
+    commit: "<full reviewed main commit>"
+# The reservation authority for the workloads of this management cluster: a file in this workspace and its
+# independently verified digest. Workloads verify it against their own reservation.sha256.
+# reservation: {authority: authority.json, sha256: "<independently verified digest>"}
+
+# The off-host API audit collector (required with apiAudit: true for a release). Its fingerprint comes from the
+# collector's console; workloads of this management join the same collector.
+# audit:
+#   collector: {sshHost: audit.example.test, sshFingerprint: "SHA256:<from the console>", path: /srv/okx-audit}

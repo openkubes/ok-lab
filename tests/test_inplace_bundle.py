@@ -17,6 +17,8 @@ import sys
 import tempfile
 import threading
 
+import yaml
+
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(R, "tests"))
 from test_capi_bundle import Server, d, elf, layer, rd, wr  # noqa: E402
@@ -277,6 +279,28 @@ def main():
         (ok if r.returncode == 0 and '{"registrations": []}' in rd(os.path.join(t, "empty-render/guard-registry.yaml"))
          else ko)("arbitrary lab guard still renders an empty registry for reset", r.stderr)
 
+        sibling = {"namespace": "sibling", "clusterName": "sibling", "clusterUID": "99999999-0000-4000-8000-000000000002"}
+        target = {"namespace": lab, "clusterName": lab, "clusterUID": UID}
+        revisions = []
+        for phase, entries in (("protected", [target, sibling]), ("withdrawn", [sibling])):
+            source = os.path.join(t, f"shared-{phase}.json")
+            destination = os.path.join(t, f"shared-{phase}")
+            wr(source, json.dumps({"registrations": entries}))
+            result = subprocess.run(["bash", GUARD_RENDER, ag, ae, lab, source, destination],
+                                    capture_output=True, text=True, env=env0)
+            if result.returncode:
+                ko(f"shared {phase} registry render", result.stderr)
+                break
+            cm, dep = yaml.safe_load_all(rd(os.path.join(destination, "guard-registry.yaml")))
+            serving = next(v["configMap"]["name"] for v in dep["spec"]["template"]["spec"]["volumes"]
+                           if v["name"] == "registry")
+            assert serving == cm["metadata"]["name"]
+            assert json.loads(cm["data"]["registry.json"]) == {"registrations": entries}
+            revisions.append((serving, dep["spec"]["template"]["spec"]["containers"][0]["image"]))
+        (ok if len(revisions) == 2 and revisions[0][0] != revisions[1][0] and revisions[0][1] == revisions[1][1]
+            else ko)("Guard rollout inputs preserve the sibling entry in both immutable ConfigMaps with the same image")
+
+
         # ---- negative builds --------------------------------------------------------------------------------------
         case("swap", "not a guard lock", "locks in the wrong order (extension as guard) are refused", swap=True)
         case("ci", "only REPRODUCED is installable", "a lock classified CI-PUBLISHED is refused", guard={"prov": "CI-PUBLISHED"})
@@ -300,11 +324,14 @@ def main():
         r5 = run("build", gp, ep, "ha1", rp, os.path.join(t, "out-head"))
         (ok if r5.returncode and "provenance names" in r5.stderr else ko)("an image built from another commit (provenance) is refused", r5.stderr)
         Server.files = files
-        case("reg-two", "exactly one registration", "a registry with two registrations is refused",
+        case("reg-two", "exactly one registration", "shared registrations cannot use the workload install bundle",
+             reg=json.dumps({"registrations": [{"namespace": "ha1", "clusterName": "ha1", "clusterUID": UID},
+                                               {"namespace": "ha2", "clusterName": "ha2", "clusterUID": sibling["clusterUID"]}]}))
+        case("reg-dup", "duplicate namespace registration", "duplicate registrations are refused",
              reg=json.dumps({"registrations": [{"namespace": "ha1", "clusterName": "ha1", "clusterUID": UID}] * 2}))
         case("reg-ns", "must register namespace and cluster ha1", "a registry of another namespace is refused", reg=registry(namespace="other"))
-        case("reg-uid", "not a UID", "a registry with the placeholder instead of a UID is refused", reg=registry(clusterUID="<live Cluster UID>"))
-        case("reg-extra", "nothing else", "a registry with an unknown field is refused", reg=registry(protected=False))
+        case("reg-uid", "invalid registry namespace, Cluster name or UID", "a registry with the placeholder instead of a UID is refused", reg=registry(clusterUID="<live Cluster UID>"))
+        case("reg-extra", "invalid registry entry", "a registry with an unknown field is refused", reg=registry(protected=False))
         case("lab", "is not a namespace name", "an invalid lab name cannot address the archived overlay", lab="../ha1")
         case("ignore", "expected 6 times Fail", "a guard webhook that does not fail closed is refused",
              env={"KUST_SED": "/^kind: ValidatingWebhookConfiguration/,$ s/failurePolicy: Fail/failurePolicy: Ignore/"})
@@ -330,6 +357,28 @@ def main():
         def resum(c):
             fs = sorted(os.path.join("manifest", n) for n in os.listdir(os.path.join(c, "manifest")))
             wr(os.path.join(c, "SHA256SUMS"), "".join(f"{hashlib.sha256(rd(os.path.join(c, f)).encode()).hexdigest()}  {f}\n" for f in fs))
+
+        for mode, guard, extension, original in (
+            ("verify-bootstrap-guard", bootstrap_guard, bootstrap_extension, bootstrap_directory),
+            ("verify", g, e, out),
+        ):
+            approved = run(mode, guard, extension, original, "--digest")
+            if approved.returncode:
+                ko(f"{mode}: could not compute approved digest", approved.stderr)
+                continue
+            approved_sha = approved.stdout.splitlines()[-1]
+            accepted = run(mode, guard, extension, original, approved_sha)
+            changed = os.path.join(t, mode + "-rechecksummed")
+            shutil.copytree(original, changed)
+            manifest = os.path.join(changed, "manifest/40-guard.yaml")
+            wr(manifest, rd(manifest) + "# changed after approval\n")
+            resum(changed)
+            internally_valid = run(mode, guard, extension, changed)
+            rejected = run(mode, guard, extension, changed, approved_sha)
+            (ok if accepted.returncode == internally_valid.returncode == 0 and rejected.returncode == 1
+             and "differs from the approved digest" in rejected.stderr else ko)(
+                f"{mode}: an internally valid rechecksummed manifest fails the original approval",
+                accepted.stderr + internally_valid.stderr + rejected.stderr)
 
         def move_webhooks(c):   # the webhooks one step early, with matching sums
             a, b = os.path.join(c, "manifest/40-guard.yaml"), os.path.join(c, "manifest/50-webhooks.yaml")

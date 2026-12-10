@@ -2,16 +2,29 @@
 
 OpenKubes OK Lab uses Cluster API (CAPI) and Bring Your Own Host (BYOH) to operate Kubernetes clusters on existing Linux hosts. The lifecycle covers enrollment, provisioning, scaling, protection, reset, host reuse, and in-place upgrades. The artifact tooling builds, verifies, distributes, and preloads bundles for connected and air-gapped workflows.
 
-## Start with an offline plan
+## Operate
 
-Install Git, Make, Bash, and Python 3.12 or newer with PyYAML. From the source checkout:
+Operation uses Make and YAML only, with two roles: the Management Administrator in the management workspace and
+the Workload Operator in each workload workspace. The one-page [operator contract](docs/operator-ux-contract.md)
+lists every command, the YAML, the prerequisites, recovery and the error catalogue; the
+[security rationale](docs/day0-security.md) explains why.
 
 ```sh
-python3 -m venv "$HOME/ok-lab-venv"
-"$HOME/ok-lab-venv/bin/python" -m pip install PyYAML
-make init WORKSPACE="$HOME/ok-lab-demo" MANAGEMENT_MODE=existing PYTHON="$HOME/ok-lab-venv/bin/python"
-make -C "$HOME/ok-lab-demo" provision-plan
+make init WORKSPACE=/absolute/mgmt                                  # then, in it: make bootstrap
+make init WORKSPACE=/absolute/cluster-a MANAGEMENT=/absolute/mgmt    # then, in it: make reserve ... make protect
 ```
+
+## Start with an offline plan
+
+Install Git, Make, Bash, and Python 3.12, 3.13 or 3.14. From the source checkout:
+
+```sh
+make init WORKSPACE="$HOME/ok-lab-plan" MANAGEMENT_MODE=existing
+make -C "$HOME/ok-lab-plan" provision-plan
+```
+
+`make init` creates the workspace `.venv` from the hash-locked `lib/requirements.lock` and installs the pinned
+kubectl and kustomize into the workspace `bin/` (see [Day-0 deployment](docs/day0-deployment.md)).
 
 The example uses a synthetic inventory. The plan checks the requested topology and prints the intended objects without contacting a cluster or enrolling hosts. Replace the sample values in the private workspace before operating a deployment. The workspace links to this checkout, so keep the checkout available.
 

@@ -392,13 +392,14 @@ def secret_metadata_pages(socket, path, ns):
         tokens.add(token)
 
 
-def secret_denials(kc, ns, hosts):
+def secret_denials(kc, ns, hosts, target_ns=None):
     """Check namespace-wide, cluster-wide and name-restricted Secret rights."""
-    names = secret_metadata(kc, ns)
+    target_ns = ns if target_ns is None else target_ns
+    names = secret_metadata(kc, target_ns)
     for host in sorted(set(hosts)):
         user = f"byoh:host:{ns}:{host}"
         for verb in ("get", "list", "watch"):
-            for namespace, name in [(None, None), (ns, None), *((ns, name) for name in names)]:
+            for namespace, name in [(None, None), (target_ns, None), *((target_ns, name) for name in names)]:
                 if secret_access_review(kc, user, verb, namespace, name):
                     resource = "secrets" if name is None else f"secret/{name}"
                     scope = "--all-namespaces" if namespace is None else f"-n {namespace}"
@@ -406,14 +407,31 @@ def secret_denials(kc, ns, hosts):
     return ["secret/" + name for name in names]
 
 
-def verify(kc, ns, cluster, hosts, strict=False):
-    """read-only post-condition of harden; returns the failures (empty = PASS)"""
+def broad_binding_failures(kc):
     fails = []
     crbs = json.loads(kubectl(kc, "get", "clusterrolebindings", "-o", "json"))["items"]
     rbs = json.loads(kubectl(kc, "get", "rolebindings", "-A", "-o", "json"))["items"]
     fails += [f"broad binding {b['metadata']['name']} present" for b in crbs if b["metadata"]["name"] in BROAD]
     fails += [f"{b.get('kind', 'binding')} {b['metadata'].get('namespace', '-')}/{b['metadata']['name']} binds the group byoh:hosts"
               for b in crbs + rbs if any(x.get("kind") == "Group" and x.get("name") == "byoh:hosts" for x in b.get("subjects") or [])]
+    return fails
+
+
+def verify_management(kc):
+    fails = broad_binding_failures(kc)
+    probe = f"byoh:host:kube-system:{PROBE}"
+    for verb in ("get", "list", "watch"):
+        for scope in (("--all-namespaces",), *(("-n", ns) for ns in DENY_NS)):
+            if can_i(kc, probe, verb, "secrets", *scope, strict=True):
+                fails.append(f"an ungranted host identity may {verb} Secrets {' '.join(scope)}")
+    if can_i(kc, probe, "list", "byohosts." + INFRA, "--all-namespaces", strict=True):
+        fails.append("an ungranted host identity may list ByoHosts")
+    return fails
+
+
+def verify(kc, ns, cluster, hosts, strict=False):
+    """read-only post-condition of harden; returns the failures (empty = PASS)"""
+    fails = broad_binding_failures(kc)
     probe = f"byoh:host:{ns}:{PROBE}"   # a valid-looking host identity without any grant
     for n in DENY_NS + [ns]:
         if can_i(kc, probe, "get", "secrets", "-n", n, strict=strict):
@@ -519,9 +537,58 @@ def marker_state(kc):   # "" absent, the state if present, None if it cannot be 
 
 
 def set_marker(kc, ns):
-    kubectl(kc, "apply", "--server-side", "--field-manager=ok-lab-byoh-grants", "-f", "-", data=json.dumps({
+    method = ("apply", "--server-side") if ns else ("create",)
+    kubectl(kc, *method, "--field-manager=ok-lab-byoh-grants", "-f", "-", data=json.dumps({
         "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": MARKER[1], "namespace": MARKER[0], "labels": dict(MANAGED)},
-        "data": {"state": "hardened", "labNamespace": ns}}))
+        "data": {"state": "hardened", **({"labNamespace": ns} if ns else {})}}))
+
+
+def remove_broad_bindings(kc):
+    for binding in BROAD:
+        kubectl(kc, "delete", "clusterrolebinding", binding, "--ignore-not-found")
+
+
+def management_rbac_hardened(kc):
+    raw = kubectl(kc, "get", "configmap", MARKER[1], "-n", MARKER[0], "--ignore-not-found", "-o", "json")
+    if raw == "":
+        return False
+    try:
+        marker = json.loads(raw)
+    except ValueError:
+        raise Stop("invalid management RBAC hardening marker") from None
+    if isinstance(marker, dict):
+        meta, data = marker.get("metadata"), marker.get("data")
+        if (marker.get("kind") == "ConfigMap" and marker.get("apiVersion") == "v1"
+                and isinstance(meta, dict) and (meta.get("namespace"), meta.get("name")) == MARKER
+                and isinstance(meta.get("uid"), str) and meta["uid"] and meta.get("deletionTimestamp") is None
+                and isinstance(data, dict) and data.get("state") == "hardened"):
+            labels = meta.get("labels")
+            if (not isinstance(labels, dict) or any(labels.get(key) != value for key, value in MANAGED.items())
+                    or meta.get("ownerReferences") not in (None, [])):
+                raise Stop("foreign management RBAC hardening marker")
+            return True
+    raise Stop("invalid management RBAC hardening marker")
+
+
+def management_hardening(kc, action):
+    hardened = management_rbac_hardened(kc)
+    if action == "verify-management" and not hardened:
+        raise Stop("management RBAC hardening marker missing")
+    if action == "harden-management":
+        resources = f"byohosts.{INFRA},bootstrapkubeconfigs.{INFRA},clusters.cluster.x-k8s.io"
+        if json.loads(kubectl(kc, "get", resources, "-A", "-o", "json"))["items"]:
+            raise Stop("global BYOH hardening requires management without workloads or enrollments")
+        if not hardened:
+            if management_rbac_hardened(kc):
+                raise Stop("management RBAC hardening marker appeared during discovery")
+            remove_broad_bindings(kc)
+    if report_verify(verify_management(kc)):
+        raise Stop("global BYOH hardening did not reach its post-condition")
+    if not hardened:
+        set_marker(kc, None)
+    if not management_rbac_hardened(kc):
+        raise Stop("global BYOH hardening marker did not persist")
+    return 0
 
 
 def rollback(kc, ns, manifest, want_sha):
@@ -548,12 +615,12 @@ def rollback(kc, ns, manifest, want_sha):
 
 def main(argv):
     p = argparse.ArgumentParser(prog="byoh_grants.py")
-    p.add_argument("action", choices=["plan", "apply", "harden", "verify", "verify-secret-denials", "watch", "revoke-secrets", "rollback"])
+    p.add_argument("action", choices=["plan", "apply", "harden", "verify", "harden-management", "verify-management", "verify-secret-denials", "watch", "revoke-secrets", "rollback"])
     p.add_argument("--kubeconfig", required=True)
     p.add_argument("--context", required=True, help="the management context (never the kubeconfig's current-context)")
-    p.add_argument("--namespace", required=True)
-    p.add_argument("--cluster", required=True)
-    p.add_argument("--hosts", required=True, help="comma-separated expected host names")
+    p.add_argument("--namespace")
+    p.add_argument("--cluster")
+    p.add_argument("--hosts", help="comma-separated expected host names")
     p.add_argument("--print-secret-names", action="store_true", help="emit the audited inventory only after a successful denial audit")
     p.add_argument("--only-hosts", action="store_true", help="leave managed Roles and RoleBindings for other hosts alone")
     p.add_argument("--manifest", help="rollback: the pinned BYOH components manifest")
@@ -563,14 +630,18 @@ def main(argv):
     p.add_argument("--max-rounds", type=int, default=0, help="watch: 0 = until --max-duration")
     a = p.parse_args(argv)
     try:
-        hosts = [h for h in a.hosts.split(",") if h]
-        if not hosts or not all(valid_host(h) for h in hosts) or not valid_host(a.namespace) or not valid_host(a.cluster):
-            raise Stop("hosts, namespace and cluster must be DNS labels")
         global CONTEXT
         if not re.fullmatch(r"[A-Za-z0-9._@:-]{1,253}", a.context):
             raise Stop("--context must be a plain context name")
         CONTEXT = a.context
         kc, ns = a.kubeconfig, a.namespace
+        if a.action in ("harden-management", "verify-management"):
+            if any(value is not None for value in (ns, a.cluster, a.hosts)) or a.only_hosts or a.print_secret_names:
+                raise Stop("management hardening is independent of host and workload scope")
+            return management_hardening(kc, a.action)
+        hosts = [h for h in (a.hosts or "").split(",") if h]
+        if not hosts or not all(valid_host(h) for h in hosts) or not valid_host(ns or "") or not valid_host(a.cluster or ""):
+            raise Stop("hosts, namespace and cluster must be DNS labels")
         if a.only_hosts and a.action in ("harden", "rollback"):
             raise Stop("--only-hosts cannot be used for namespace-wide hardening or rollback")
         if a.print_secret_names and a.action != "verify-secret-denials":
@@ -596,8 +667,7 @@ def main(argv):
             return watch(kc, ns, a.cluster, hosts, a.interval, a.max_duration, a.max_rounds, only_hosts=a.only_hosts)
         reconcile(kc, ns, a.cluster, hosts, dry=a.action == "plan", only_hosts=a.only_hosts)
         if a.action == "harden":
-            for b in BROAD:
-                kubectl(kc, "delete", "clusterrolebinding", b, "--ignore-not-found")
+            remove_broad_bindings(kc)
             fails = verify(kc, ns, a.cluster, hosts)
             if report_verify(fails):
                 raise Stop("harden did not reach its post-condition (see VERIFY FAIL); nothing was rolled back")

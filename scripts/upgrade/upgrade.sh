@@ -35,6 +35,12 @@
 set -Eeuo pipefail
 umask 077
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+# SEC-1 (OK-241): every Python this script starts runs source only, the workspace interpreter and the base python3
+# alike, with the fixed policy of lib/workspace_tools.py SOURCE_ONLY; nothing in the environment changes it.
+SOURCE_ONLY=(-B -X pycache_prefix=/dev/null)
+source_only() { "$1" "${SOURCE_ONLY[@]}" "${@:2}"; }
+python_source() { source_only "${OKC_PYTHON:-python3}" -I "$@"; }
+python3() { source_only "$(type -P python3)" "$@"; }
 OK_LAB_HOME=${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}
 BYOH=${OK_LAB_BYOH_REPO:-}
 LAB_BIN=${OK_LAB_BIN:-$ROOT/bin/lab}
@@ -71,7 +77,7 @@ confirm() {
 		esac
 	fi
 	if [ -n "${OKC_DAY0_SCOPE:-}" ]; then
-		"${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0_confirm.py" "Authorize $CMD for $LAB. Review the upgrade plan above." ||
+		python_source "$ROOT/lib/day0_confirm.py" "Authorize $CMD for $LAB. Review the upgrade plan above." ||
 			stop "not confirmed; nothing further was changed"
 		day0_upgrade_scope
 		return
@@ -137,7 +143,7 @@ if [ -z "$RAW" ] && [ -z "${OKC_DAY0_SCOPE:-}" ] &&
 	{ [ -n "${OKC_DAY0_CONFIG:-}" ] || [ -e "$OK_LAB_HOME/day0.yaml" ] || [ -L "$OK_LAB_HOME/day0.yaml" ]; }; then
 	export OK_LAB_HOME
 	rm -rf -- "$TMPD"
-	exec "${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0.py" upgrade "$LAB" "$2"
+	exec "${OKC_PYTHON:-python3}" -I "${SOURCE_ONLY[@]}" "$ROOT/lib/day0.py" upgrade "$LAB" "$2"
 fi
 KCTX=kind-$(tools_value KIND_CLUSTER_NAME)
 [[ "$KCTX" =~ ^kind-[a-z0-9][a-z0-9-]{0,40}$ ]] || stop "tools.env KIND_CLUSTER_NAME is not a kind cluster name"
@@ -229,12 +235,11 @@ lock() {
 }
 
 # ---- the validated tooling, exactly as committed ------------------------------------------------------------------
-# hack/inplace and the manifests it applies come from the commit of the in-place locks: the commit whose guard and
-# extension run on the management cluster. The locks are the files tools.env pins by sha256. Every tooling file is
+# hack/inplace and the manifests it applies come from the locked extension source. The locks are the files tools.env pins by sha256. Every tooling file is
 # compared with that commit's blob before it is used; the digest of that listing identifies the tooling of a run.
 lock_value() { awk -v a="$2" -v b="$3" -v n="$4" '$1 == a && (b == "" || $2 == b) { print $n }' "$1"; }
 tooling() {
-	local name key path commit tree tmp
+	local name key path commit guard_commit tree tmp
 	for key in INPLACE_GUARD_LOCK INPLACE_EXTENSION_LOCK; do
 		name=$(tools_value "$key"); path=$ROOT/scripts/mgmt/$name
 		[[ "$name" =~ ^byoh-[a-z]+-[0-9a-f]{7,40}\.lock$ ]] && [ -f "$path" ] || stop "tools.env $key names no lock file"
@@ -243,7 +248,15 @@ tooling() {
 	GUARD_LOCK=$ROOT/scripts/mgmt/$(tools_value INPLACE_GUARD_LOCK); EXT_LOCK=$ROOT/scripts/mgmt/$(tools_value INPLACE_EXTENSION_LOCK)
 	commit=$(lock_value "$EXT_LOCK" meta source_commit 3)
 	[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || stop "the extension lock names no source commit"
-	[ "$commit" = "$(lock_value "$GUARD_LOCK" meta source_commit 3)" ] || stop "the guard and the extension lock name different commits"
+	guard_commit=$(lock_value "$GUARD_LOCK" meta source_commit 3)
+	if [ "$commit" != "$guard_commit" ]; then
+		[ "$(lock_value "$GUARD_LOCK" meta compatible_extension_sha256 3)" = "$(sha "$EXT_LOCK")" ] ||
+			stop "the mixed Guard lock does not authorize the exact retained extension lock"
+		[[ "$guard_commit" =~ ^[0-9a-f]{40}$ && -n "$BYOH" ]] &&
+			[ "$(git -C "$BYOH" rev-parse "$guard_commit^{tree}")" = "$(lock_value "$GUARD_LOCK" meta source_tree 3)" ] &&
+			git -C "$BYOH" merge-base --is-ancestor "$guard_commit" origin/main ||
+			stop "the mixed Guard source does not match the reviewed origin/main tree"
+	fi
 	[ "$(lock_value "$EXT_LOCK" meta build_provenance 3) $(lock_value "$GUARD_LOCK" meta build_provenance 3)" = "REPRODUCED REPRODUCED" ] || stop "a lock is not REPRODUCED"
 	GUARD_IMAGE=$(lock_value "$GUARD_LOCK" image "" 2); GUARD_IMAGE=${GUARD_IMAGE%%:*}@$(lock_value "$GUARD_LOCK" image "" 4)
 	EXT_IMAGE=$(lock_value "$EXT_LOCK" image "" 2); EXT_IMAGE=${EXT_IMAGE%%:*}@$(lock_value "$EXT_LOCK" image "" 4)
@@ -312,7 +325,7 @@ start_log() {
 	local legacy_resolver=()
 	[ -n "${OKC_DAY0_SCOPE:-}" ] || legacy_resolver=("$LAB_BIN")
 	for p in bash "$KUBECTL" git python3 jq ssh scp curl docker shasum "${legacy_resolver[@]}"; do
-		path=$(command -v "$p") || stop "$p is not in PATH"
+		path=$(type -P "$p") || stop "$p is not in PATH"   # the executable, never a function of this script
 		echo "EXECUTABLE $p $path sha256 $(sha "$path")"
 	done
 	echo "KUBECTL_VERSION $("$KUBECTL" version --client 2> /dev/null | head -1)"
@@ -340,7 +353,7 @@ upgrade_grants_verify() {
 		day0_upgrade_scope
 		local hosts
 		hosts=$(cut -d' ' -f1 "$TMPD/day0-hosts" | paste -sd ',' -)
-		"${OKC_PYTHON:-python3}" -I "$ROOT/lib/byoh_grants.py" verify --kubeconfig "$KC" --context "$KCTX" 			--namespace "$LAB" --cluster "$LAB" --hosts "$hosts" --only-hosts
+		python_source "$ROOT/lib/byoh_grants.py" verify --kubeconfig "$KC" --context "$KCTX" 			--namespace "$LAB" --cluster "$LAB" --hosts "$hosts" --only-hosts
 	else
 		"$REMOTE" byoh-grants "$LAB" verify
 	fi
@@ -374,7 +387,15 @@ gateway() {
 	local via=wireguard_gateway_ip ip
 	[ "${OK_LAB_GW_VIA:-wg}" != public ] || via=gateway_public_ip
 	if [ -n "${OKC_DAY0_SCOPE:-}" ]; then
-		[ -n "${OK_LAB_MGMT_CONTRACT:-}" ] || stop "upgrade requires a pinned HAProxy gateway contract in Day-0 management configuration"
+		if [ -z "${OK_LAB_MGMT_CONTRACT:-}" ]; then
+			# Direct management (OK-241 WP-6): no HAProxy gateway. The read-only check verifies the in-place
+			# prerequisites on the management cluster; a run stops here, before any change, because the host step of
+			# the pinned BYOH tooling requires the gateway's HAProxy check (GW_SSH).
+			[[ "$CMD" =~ ^(check|status|monitor)$ ]] || stop "workload upgrade is not available yet for this workload (GA blocker B-1); nothing was changed. make upgrade-check reports the prerequisites"
+			DIRECT_MANAGEMENT=yes
+			day0_upgrade_scope
+			return
+		fi
 		day0_upgrade_scope
 		cp "$OK_LAB_MGMT_CONTRACT" "$TMPD/contract.json"
 	else
@@ -572,10 +593,11 @@ sealed_audit_hosts() {
 # Also called in the pinned legacy helper's child shell at the actual approval write.
 secret_denial_live() {
 	local audited=$1 cli=$2 kc=$3 ctx=$4 ns=$5 resource=$6 dir=$7 judge=$8 py=$9 audit=${10} live
+	local source_only=(-B -X pycache_prefix=/dev/null)   # SEC-1: fixed, also in the helper's child shell
 	"$cli" --kubeconfig "$kc" --context "$ctx" --request-timeout=30s -n "$ns" get "$resource" -o json \
 		> "$dir/upgrade-audit-hosts.json" || return 1
-	live=$(python3 -I "$judge" host-names "$dir/upgrade-audit-hosts.json" "$ns") || return 1
-	OK_LAB_KUBECTL="$cli" "$py" -I "$audit" verify-secret-denials \
+	live=$(command python3 -I "${source_only[@]}" "$judge" host-names "$dir/upgrade-audit-hosts.json" "$ns") || return 1
+	OK_LAB_KUBECTL="$cli" "$py" -I "${source_only[@]}" "$audit" verify-secret-denials \
 		--kubeconfig "$kc" --context "$ctx" --namespace "$ns" --cluster "$ns" --hosts "$audited,${live// /,}"
 }
 secret_denial() {
@@ -913,6 +935,8 @@ cmd_check() {
 		exit 3
 	fi
 	readiness
+	[ -z "${DIRECT_MANAGEMENT:-}" ] ||
+		block "workload upgrade is not available yet for this workload (GA blocker B-1)"
 	say "result"
 	if [ ${#BLOCKERS[@]} -gt 0 ]; then
 		printf 'BLOCKER %s\n' "${BLOCKERS[@]}"
@@ -1509,7 +1533,7 @@ print(json.dumps({"metadata": {"uid": sys.argv[1], "resourceVersion": sys.argv[2
 			[ "$(tail -1 "$gate")" = "APPROVAL-GATE PASS $HOST $TARGET $reviewed_rv" ] ||
 			{ cat "$gate"; stop "pinned live host gate refused approval or resourceVersion changed"; }
 		if [ -z "$AUTO" ]; then
-			"${OKC_PYTHON:-python3}" -I "$ROOT/lib/day0_confirm.py" 				"Approve $HOST for a PDB-safe drain and in-place upgrade to $TARGET." || stop "host approval declined"
+			python_source "$ROOT/lib/day0_confirm.py" 				"Approve $HOST for a PDB-safe drain and in-place upgrade to $TARGET." || stop "host approval declined"
 			tool host-step.sh gate "$TARGET" "$HOST" > "$gate" 2>&1 &&
 				[ "$(tail -1 "$gate")" = "APPROVAL-GATE PASS $HOST $TARGET $reviewed_rv" ] ||
 				{ cat "$gate"; stop "host gate or resourceVersion changed during confirmation"; }

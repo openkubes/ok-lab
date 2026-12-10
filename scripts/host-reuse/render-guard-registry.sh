@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
 # Renders the two objects of the No-Replacement guard that carry its registry (the registry ConfigMap and the guard
 # Deployment) for a given registry, exactly as lib/inplace_bundle.py renders them: 'git archive' of the commit named
-# by the two locks, the lab overlay or scoped ha1 template, both images pinned by their linux/amd64 digest, kustomize of
+# by the Guard lock, the lab overlay or scoped ha1 template, both images pinned by their linux/amd64 digest, kustomize of
 # the BYOH repository. Local only: it reads the BYOH repository and writes OUT; it touches no cluster.
 #
-#   render-guard-registry.sh GUARD_LOCK EXTENSION_LOCK LAB REGISTRY_JSON OUT      (OUT must not exist)
+#   render-guard-registry.sh GUARD_LOCK EXTENSION_LOCK LAB REGISTRY_JSON OUT [LIVE_DEPLOYMENT]      (OUT must not exist)
 #
 # Why it exists: lib/inplace_bundle.py builds only a registry with exactly one registration. Taking the last
 # protected Cluster out of the registry needs {"registrations": []}, which the guard accepts since BYOH 0e77c56.
 # The images are the ones of the locks, whose binaries the bundle build of the lab reproduces (REPRODUCED).
 # Output: OUT/all.yaml (the whole rendering), OUT/guard-registry.yaml (the two objects), OUT/SHA256SUMS, OUT/render.log.
 set -Eeuo pipefail
-[ $# = 5 ] || { echo "usage: render-guard-registry.sh GUARD_LOCK EXTENSION_LOCK LAB REGISTRY_JSON OUT" >&2; exit 2; }
+[ $# = 5 ] || [ $# = 6 ] || { echo "usage: render-guard-registry.sh GUARD_LOCK EXTENSION_LOCK LAB REGISTRY_JSON OUT [LIVE_DEPLOYMENT]" >&2; exit 2; }
 GLOCK=$1 ELOCK=$2 LAB=$3 REG=$4 OUT=$5
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+# SEC-1 (OK-241): every Python this script starts runs source only, the workspace interpreter and the base python3
+# alike, with the fixed policy of lib/workspace_tools.py SOURCE_ONLY; nothing in the environment changes it.
+SOURCE_ONLY=(-B -X pycache_prefix=/dev/null)
+source_only() { "$1" "${SOURCE_ONLY[@]}" "${@:2}"; }
+python_source() { source_only "${OKC_PYTHON:-python3}" -I "$@"; }
+python3() { source_only "$(type -P python3)" "$@"; }
 stop() { echo "STOP: $*" >&2; exit 1; }
 [ -f "$GLOCK" ] && [ -f "$ELOCK" ] && [ -f "$REG" ] || stop "a lock or the registry file is missing"
 [[ "$LAB" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || stop "LAB is not a lab name"
@@ -24,9 +30,13 @@ K=${OK_LAB_KUSTOMIZE:-$REPO/bin/kustomize-v5.7.0}
 [ -x "$K" ] || stop "no kustomize at $K"
 lock() { awk -v a="$2" -v b="$3" -v n="$4" '$1 == a && (b == "" || $2 == b) { print $n }' "$1"; }
 COMMIT=$(lock "$GLOCK" meta source_commit 3); TREE=$(lock "$GLOCK" meta source_tree 3)
-[ "$COMMIT" = "$(lock "$ELOCK" meta source_commit 3)" ] && [ "$TREE" = "$(lock "$ELOCK" meta source_tree 3)" ] ||
-	stop "the guard and the extension lock name different commits"
 [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || stop "the guard lock names no source commit"
+EXT_COMMIT=$(lock "$ELOCK" meta source_commit 3)
+[[ "$EXT_COMMIT" =~ ^[0-9a-f]{40}$ ]] || stop "the extension lock names no source commit"
+if [ "$(git -C "$REPO" rev-parse "$EXT_COMMIT^{tree}")" != "$(lock "$ELOCK" meta source_tree 3)" ] ||
+   ! git -C "$REPO" merge-base --is-ancestor "$EXT_COMMIT" origin/main; then
+	stop "the BYOH repository does not hold the reviewed extension tree on origin/main"
+fi
 GREF=$(lock "$GLOCK" image "" 2); GDIG=$(lock "$GLOCK" image "" 4)
 EREF=$(lock "$ELOCK" image "" 2); EDIG=$(lock "$ELOCK" image "" 4)
 [[ "$GDIG" =~ ^sha256:[0-9a-f]{64}$ ]] && [[ "$EDIG" =~ ^sha256:[0-9a-f]{64}$ ]] || stop "a lock has no linux/amd64 image digest"
@@ -43,7 +53,7 @@ mkdir -p "$OUT/src"
 	echo "guard ${GREF%%:*}@$GDIG extension ${EREF%%:*}@$EDIG registry sha256 $(shasum -a 256 "$REG" | cut -d' ' -f1): $(cat "$REG")"
 } | tee "$OUT/render.log"
 git -C "$REPO" archive "$COMMIT" | tar -x -C "$OUT/src"
-python3 -I "$ROOT/lib/inplace_bundle.py" render-registry "$GLOCK" "$ELOCK" "$LAB" "$REG" "$OUT/src" "$K" > "$OUT/all.yaml"
+python_source "$ROOT/lib/inplace_bundle.py" render-registry "$GLOCK" "$ELOCK" "$LAB" "$REG" "$OUT/src" "$K" "${@:6}" > "$OUT/all.yaml"
 python3 - "$OUT/all.yaml" "$OUT/guard-registry.yaml" "${GREF%%:*}@$GDIG" <<'PY' | tee -a "$OUT/render.log"
 import re, sys
 docs = [d for d in re.split(r"(?m)^---\s*$", open(sys.argv[1]).read()) if d.strip()]

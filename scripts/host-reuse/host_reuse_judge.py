@@ -159,15 +159,23 @@ def cmd_state(args):
                 os.unlink(tmp)
 
 
-def cmd_check(mode, objects, hosts_file, lab):
+def cmd_check(mode, objects, hosts_file, lab, scope=None):
     v, c, inventory = View(objects, lab), Checks(), inv(hosts_file)
     hosts, ns = v.kind("ByoHost"), v.namespace()
     c.chk(ns is not None, f"namespace {lab} exists")
     c.chk({md(h)["name"] for h in hosts} == {i[0] for i in inventory}, "the ByoHosts are the hosts of the inventory")
-    c.chk(not v.kind("MachineHealthCheck", True), "no MachineHealthCheck (nothing remediates by replacement)")
+    if scope is None:
+        c.chk(not v.kind("MachineHealthCheck", True), "no MachineHealthCheck (nothing remediates by replacement)")
+        others = [f"{md(x).get('namespace')}/{md(x)['name']}" for x in v.kind("Cluster", True) if md(x).get("namespace") != lab]
+        c.chk(not others, f"no other Cluster (found: {others or 'none'})")
+    else:
+        expected = scope["hostUIDs"]
+        c.chk(ns is not None and md(ns).get("uid") == scope["namespaceUID"]
+              and not md(ns).get("deletionTimestamp"), "namespace matches the sealed Day-0 UID")
+        c.chk(len(hosts) == len(expected) and {md(h)["name"]: md(h).get("uid") for h in hosts} == expected
+              and not any(md(h).get("deletionTimestamp") for h in hosts), "ByoHosts match the sealed cohort UIDs")
+        c.chk(not v.kind("MachineHealthCheck"), "no MachineHealthCheck in the target namespace")
     c.chk(not v.kind("Job", True) and not v.kind("CronJob", True), "no Job or CronJob in the management cluster")
-    others = [f"{md(x).get('namespace')}/{md(x)['name']}" for x in v.kind("Cluster", True) if md(x).get("namespace") != lab]
-    c.chk(not others, f"no other Cluster (found: {others or 'none'})")
     clusters, machines, bms = v.kind("Cluster"), v.kind("Machine"), v.kind("ByoMachine")
     if mode in ("reset-pre", "reset-final"):
         c.chk(len(clusters) == 1 and md(clusters[0])["name"] == lab and "deletionTimestamp" not in md(clusters[0]),
@@ -208,6 +216,14 @@ def cmd_check(mode, objects, hosts_file, lab):
               "every ByoHost is released (no ByoMachine, no reset or upgrade request)")
         c.chk(ns is not None and PROTECT not in labels(ns), f"namespace {lab} is open (the guard does not decide the creates)")
     c.end(mode)
+
+
+def cmd_check_day0(mode, objects, hosts_file, lab, contract_file):
+    scope, _ = day0_contract(contract_file)
+    if (mode not in ("reset-pre", "reset-final") or scope["namespace"] != lab or scope["cluster"] != lab
+            or scope["operation"] not in ("reset", "native-reset", "hard-reset")):
+        raise ValueError("reset check differs from the sealed Day-0 scope")
+    cmd_check(mode, objects, hosts_file, lab, scope)
 
 
 CP_GROUP = "controlplane.cluster.x-k8s.io"
@@ -652,7 +668,10 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
     cluster = single_object(read_documents(Path(cluster_file)), "Cluster")
     inventory = single_object(read_documents(Path(inventory_file)), "inventory")
     templates = read_documents(PROFILE)
-    plan = provision_plan(cluster, inventory, templates, scaling=mode == "scale")
+    contract_file = os.environ.get("OKC_DAY0_SCOPE")
+    contract = day0_contract(contract_file)[0] if contract_file else {}
+    plan = provision_plan(cluster, inventory, templates, scaling=mode == "scale",
+                          audit_sha256=contract.get("apiAuditSHA256"))
     scope = plan["scope"]
     validate_cilium_network(scope)
     [control_plane] = [obj for obj in plan["profile"] if obj["kind"] == "KubeadmControlPlaneTemplate"]
@@ -685,6 +704,18 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
     for obj in (configmap, crs):
         obj["metadata"] = {"name": resource_name, "namespace": scope["namespace"]}
     crs["spec"]["resources"] = [{"kind": "ConfigMap", "name": resource_name}]
+    if mode == "provision":
+        if contract.get("demoAuthority"):
+            if not plan.get("placement"):
+                raise ValueError("the shared lifecycle requires explicit host placement")
+            plan["providerPlacement"] = True
+            for obj in plan["profile"]:
+                if obj["kind"] == "ByoMachineTemplate":
+                    selector = obj["spec"]["template"]["spec"]["selector"]["matchLabels"]
+                    [role] = [role for role in ("control-plane", "worker")
+                              if selector.get(f"ok-lab.kubernauts.io/eligible-{role}") == "true"]
+                    selector[PROVIDER_PLACEMENT_PREFIX + "placement-role"] = role
+                    selector[PROVIDER_PLACEMENT_PREFIX + "placement-generation"] = run_id
     plan["runId"], plan["cni"] = run_id, resource_name
     plan["ciliumImages"] = [row[1] for row in lock if row[:1] == ["image"]]
     plan["containerd"] = next(obj["spec"]["template"]["spec"]["containerdVersion"] for obj in plan["profile"]
@@ -718,8 +749,20 @@ def cmd_topology_target(plan_file, config_file, api, ca_sha):
     import socket
 
     topology_config(config_file, api, ca_sha)
-    ep = load(plan_file)["scope"]["apiEndpoint"]
-    # The external frontend must be listening. TLS/readyz is checked once a backend initializes.
+    plan = load(plan_file)
+    ep = plan["scope"]["apiEndpoint"]
+    if plan.get("providerPlacement"):
+        # The disposable demo uses a reserved direct singleton endpoint on the selected CP.
+        control_planes = [host for host in plan["eligible"].values() if host["roles"] == ["control-plane"]]
+        if (len(control_planes) != 1 or plan["scope"]["controlPlaneReplicas"] != 1
+                or ep != {"host": control_planes[0]["address"], "port": 6443}):
+            raise ValueError("the workload endpoint must be the selected singleton control-plane address on TCP 6443")
+        try:
+            with socket.create_connection((ep["host"], ep["port"]), timeout=5):
+                raise ValueError("the reserved direct endpoint is already serving")
+        except ConnectionRefusedError:
+            return
+    # The legacy external frontend must be listening. Both paths verify TLS and readyz after admission.
     with socket.create_connection((ep["host"], ep["port"]), timeout=5):
         pass
 
@@ -746,12 +789,25 @@ def day0_contract(contract_file):
     return scope, pins
 
 
+def cmd_day0_demo_slot(contract_file, slot_file):
+    contract, _ = day0_contract(contract_file)
+    authority, slot = contract["demoAuthority"], load(slot_file)
+    meta = md(slot)
+    if (meta["uid"] != authority["uid"] or meta.get("deletionTimestamp")
+            or meta["name"] != "lifecycle-operation" or meta["namespace"] != "okx-lifecycle-system"
+            or slot.get("immutable") or slot["data"] != authority["data"]
+            or slot["data"]["managementUID"] != contract["managementUID"]
+            or slot["data"]["operation"] != contract["operation"] or slot["data"]["phase"] != "active"):
+        raise ValueError("original shared lifecycle authority is unavailable")
+
+
 def cmd_day0_scope(contract_file, plan_file, config_file, namespaces_file, objects_file):
     scope, pins = day0_contract(contract_file)
     plan = load(plan_file)
     if (scope.get("operation", "provision") != os.environ.get("OKC_DAY0_TOPOLOGY_COMMAND", "provision")
             or scope["namespace"] != plan["scope"]["namespace"]
             or scope["cluster"] != plan["scope"]["name"]
+            or scope.get("apiAuditSHA256") != plan.get("apiAuditSHA256")
             or scope["hashes"] != {"inventory": sha(os.environ["OKC_INVENTORY"]),
                                    "intent": sha(os.environ["OKC_CLUSTER"]),
                                    "knownHosts": sha(pins["KNOWN_HOSTS"])}):
@@ -922,7 +978,7 @@ def topology_management(objects, byoh_ns, byoh_image, *, require_gates=True):
     return topology_controllers
 
 
-def topology_hosts(plan, items, prospective, *, claimed=()):
+def topology_hosts(plan, items, prospective, *, claimed=(), before_authorization=False):
     expected = plan["eligible"]
     profile = plan["profile"]
     spec = profile[0]["spec"]
@@ -942,6 +998,14 @@ def topology_hosts(plan, items, prospective, *, claimed=()):
         placement = labels(item).copy()
         if desired and prospective:
             placement.update(desired["placementLabels"])
+        if plan.get("providerPlacement") and before_authorization:
+            reserved = {PROVIDER_PLACEMENT_PREFIX + field for field in ("placement-role", "placement-generation")}
+            if reserved & labels(item).keys() or PROVIDER_PLACEMENT_PREFIX + "placement-authorization" in (md(item).get("annotations") or {}):
+                raise ValueError(f"{name}: unexpected placement authorization before Cluster creation")
+            if desired:
+                [role] = desired["roles"]
+                placement.update({PROVIDER_PLACEMENT_PREFIX + "placement-role": role,
+                                  PROVIDER_PLACEMENT_PREFIX + "placement-generation": plan["runId"]})
         matches = {role for role, selector in selectors.items()
                    if all(placement.get(key) == value for key, value in selector.items())}
         if matches != set(desired["roles"] if desired else []):
@@ -975,7 +1039,8 @@ def cmd_topology_hosts(plan_file, objects_file, mode):
             or any(md(item)["namespace"] != plan["scope"]["namespace"] for item in items)):
         raise ValueError("dedicated workload namespace contains a Cluster, lifecycle object or competing add-on")
     hosts = [item for item in items if item["kind"] == "ByoHost"]
-    print(json.dumps(topology_hosts(plan, hosts, mode in ("prospective", "handoff")), sort_keys=True))
+    print(json.dumps(topology_hosts(plan, hosts, mode in ("prospective", "handoff"),
+                                   before_authorization=mode in ("prospective", "apply")), sort_keys=True))
 
 
 def cmd_topology_placement_patch(plan_file, objects_file, hostmap_file, name):
@@ -1175,6 +1240,16 @@ def cmd_reset_kubeconfig(objects, lab, uid, config_file):
     strict_workload_kubeconfig(Path(config_file).read_bytes(), f"https://{f'[{host}]' if ':' in host else host}:{port}")
 
 
+def cmd_topology_api_audit(plan_file, pods_file):
+    sys.path.insert(0, str(ROOT / "lib"))
+    from api_audit import verify_api_servers
+
+    plan = load(plan_file)
+    if not plan.get("apiAuditSHA256"):
+        raise ValueError("API audit readback requires an audited plan")
+    verify_api_servers(load(pods_file), plan["scope"]["controlPlaneReplicas"])
+
+
 def cmd_topology_kubeconfig(plan_file, objects_file, uid, secret_path, output):
     import base64
 
@@ -1268,6 +1343,14 @@ def cmd_topology_ready(plan_file, objects_file, hosts_file, uid, nodes_file, cni
             group, role = f"worker/{parents[0]}", "worker"
         if group not in roles or plan["eligible"][name]["roles"] != [role]:
             raise ValueError("host claim does not match authorized role or worker group")
+        if plan.get("providerPlacement"):
+            expected = {"hostUID": md(host)["uid"], "namespaceUID": load(state_file)["namespaceUID"],
+                        "clusterUID": uid, "role": role, "generation": plan["runId"]}
+            actual = (md(host).get("annotations") or {}).get(PROVIDER_PLACEMENT_PREFIX + "placement-authorization")
+            if (not actual or json.loads(actual) != expected
+                    or labels(host).get(PROVIDER_PLACEMENT_PREFIX + "placement-role") != role
+                    or labels(host).get(PROVIDER_PLACEMENT_PREFIX + "placement-generation") != plan["runId"]):
+                raise ValueError("ready host claim differs from the native placement authorization")
         infra = machine["spec"]["infrastructureRef"]
         if infra.get("kind") != "ByoMachine" or infra.get("name") != md(bm)["name"]:
             raise ValueError("Machine and ByoMachine references disagree")
@@ -1634,7 +1717,7 @@ def cmd_handoff_inventory(reset_file, plan_file):
 
 def main(a):
     cmd = a[0] if a else ""
-    table = {"inventory": (cmd_inventory, 1), "check": (cmd_check, 4), "hosts": (cmd_hosts, 3), "reset-watch": (cmd_reset_watch, 3),
+    table = {"inventory": (cmd_inventory, 1), "check": (cmd_check, 4), "check-day0": (cmd_check_day0, 5), "hosts": (cmd_hosts, 3), "reset-watch": (cmd_reset_watch, 3),
              "reset-placement": (cmd_reset_placement, 4), "reset-scope": (cmd_reset_scope, 5),
              "reset-namespace-uid": (cmd_reset_namespace_uid, 2), "reset-namespace": (cmd_reset_namespace, 4),
              "reset-label-fence": (cmd_reset_label_fence, 3),
@@ -1650,12 +1733,13 @@ def main(a):
              "topology-scale-resume": (cmd_topology_scale_resume, 4),
              "topology-provision-resume": (cmd_topology_provision_resume, 5), "topology-target": (cmd_topology_target, 4),
              "host-names": (cmd_host_names, 2), "day0-audit-hosts": (cmd_day0_audit_hosts, 1), "day0-lifecycle-objects": (cmd_day0_lifecycle_objects, 3), "handoff-objects": (cmd_handoff_objects, 3),
-             "day0-scope": (cmd_day0_scope, 5), "day0-reset-scope": (cmd_day0_reset_scope, 7),
+             "day0-demo-slot": (cmd_day0_demo_slot, 2), "day0-scope": (cmd_day0_scope, 5), "day0-reset-scope": (cmd_day0_reset_scope, 7),
              "topology-management": (cmd_topology_management, 3), "topology-hosts": (cmd_topology_hosts, 3), "topology-placement-patch": (cmd_topology_placement_patch, 4),
              "provider-placement-patch": (cmd_provider_placement_patch, 5),
              "topology-artifacts": (cmd_topology_artifacts, 2), "topology-intent": (cmd_topology_intent, 2),
              "topology-kubeconfig": (cmd_topology_kubeconfig, 5),
              "topology-observe": (cmd_topology_observe, 4), "topology-ready": (cmd_topology_ready, 7),
+             "topology-api-audit": (cmd_topology_api_audit, 2),
              "released": (cmd_released, 3), "managers": (cmd_managers, 2), "stage": (cmd_stage, 4), "gate": (cmd_gate, 9)}
     if cmd == "state" and len(a) >= 3 and a[1] in ("get", "set"):
         return cmd_state(a[1:])

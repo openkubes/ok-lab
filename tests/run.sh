@@ -28,7 +28,7 @@
 #     tests/fake_host_reuse.py); the guard field ownership also against a real API server when envtest binaries exist
 # 3l. in-place upgrade orchestration: scripts/upgrade against a model of the lab with the real Python helpers of the
 #     BYOH tooling (tests/test_upgrade.sh, tests/fake_upgrade.py; the flows are skipped without the BYOH repository)
-# 4. shellcheck, secret check of the tree, secret-check negative test
+# Source secret check before suite-generated files, then ShellCheck and the secret-check negative test.
 set -uo pipefail
 R=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd -P) || exit 1
 MIRROR=${TOFU_MIRROR:-$R/.tools/tofu-mirror}
@@ -70,6 +70,9 @@ run_test() {
     res "$status" "$suite"
   fi
 }
+
+step "source secrets"
+run_test source_secrets scan_source_secrets "$R"
 
 step "OpenTofu"
 v=$(tofu version 2>/dev/null | head -1); echo "$v"
@@ -115,7 +118,7 @@ if [ -d "$MIRROR/registry.opentofu.org/scaleway/scaleway" ]; then
 else res 1 "provider mirror present (backend test)"; fi
 
 step "offline planner and scope checks"
-for suite in scope provision_inputs topology_provision day0; do
+for suite in scope provision_inputs topology_provision day0 audit_collector operator_docs e2e_clean_slate source_only; do
   run_test "$suite" python3 -W error::ResourceWarning "$R/tests/test_$suite.py"
 done
 
@@ -129,7 +132,7 @@ for suite in remote gw node kindup inplace_up verify; do
 done
 
 step "verified bundles, enrollment and blueprint"
-for suite in capi_bundle byoh_bundle inplace_bundle byoh_grants byoh_agent byoh_enroll workload_ha1 cilium_upgrade; do
+for suite in capi_bundle byoh_bundle inplace_bundle wp917_registry byoh_grants byoh_agent byoh_enroll workload_ha1 cilium_upgrade; do
   run_test "$suite" python3 -W error::ResourceWarning "$R/tests/test_$suite.py"
 done
 run_test clusterctl_real bash "$R/tests/test_clusterctl_real.sh"
@@ -144,8 +147,7 @@ if command -v shellcheck >/dev/null; then
   (cd "$R" && shellcheck -x bin/lab scripts/*.sh scripts/*/*.sh tests/*.sh); res $? "shellcheck"
 else echo "shellcheck not installed"; res 1 "shellcheck"; fi
 
-step "secrets"
-run_test source_secrets scan_source_secrets "$R"
+step "negative secret check"
 run_test secret_negative bash "$R/tests/test_secrets.sh"
 
 echo "QUALIFICATION: mode=$MODE skips=$SKIPPED"

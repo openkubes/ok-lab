@@ -1,0 +1,10 @@
+kind: workload
+lab: example-ha
+hostPool: example-pool
+# Operator inputs live here, never in make or the environment (docs/day0-deployment.md, Workspace inputs):
+# reservation: {sha256: "<independently verified digest of the reservation authority>"}
+# administrator: {sha256: "<digest of the binding the management administrator issued for this lab>"}
+# retirement: {withoutBackup: false}
+# reset: {verifyBackup: false}
+# upgrade: {kubernetesVersion: v1.36.7, approval: manual}
+# The management pins below come from the completed management bootstrap receipt. Do not edit them.

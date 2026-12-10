@@ -103,12 +103,66 @@ Management mode determines these additional prerequisites:
   before bootstrap. Day-0 checks the running guard and reports missing or
   mismatched prerequisites before namespace or grant writes.
 
-On the operator machine, install Bash, Make, Git, OpenSSH, OpenSSL, kubectl
-and Python 3.12 or newer with PyYAML. Fresh artifact builds also need registry,
-source and module access, cosign for the CAPI bundle, and a usable Docker context
-for BYOH binary reproduction. Set `OK_LAB_BYOH_REPO` to a
-[public BYOH checkout](https://github.com/openkubes/ok-baremetal-byoh) that
-contains the locked source. Set `OK_LAB_DOCKER_CONTEXT` when the existing
+On the operator machine, install Bash, Make, Git, OpenSSH, OpenSSL and
+CPython 3.12, 3.13 or 3.14 (the releases with wheels in the lock; Python 3.12, 3.13 or 3.14 only,
+`make init` refuses any other version before it changes anything). `make init`
+prepares the rest of the workspace:
+
+- `.venv`, created with `pip install --require-hashes --only-binary :all:`
+  from `lib/requirements.lock` (PyYAML, every distribution hash-pinned);
+- `bin/kubectl` and `bin/kustomize` for this machine, each downloaded and
+  accepted only if its archive matches the digest in `scripts/mgmt/tools.env`
+  (kubectl: the SHA-512 published in the Kubernetes changelog; kustomize: the
+  SHA-256 from its release checksums) and the extracted binary matches its
+  version-controlled SHA-256 there (`KUBECTL_BINARY_SHA256_*`,
+  `KUSTOMIZE_BINARY_SHA256_*`, derived from those verified archives for each
+  supported platform). Before any tool runs, every Make target compares the
+  installed binaries with these `tools.env` digests; `bin/tools.json` only
+  records the installation.
+
+Every Make target first checks `.venv` with your own base interpreter
+(`python3` on PATH, or `PYTHON`), before anything inside `.venv` runs: every
+entry must be yours and not writable by others, its interpreter trusted, the
+only links its interpreter names (`python`, `python3`, `python3.N`, and `𝜋thon`,
+which CPython 3.14 adds) all resolving to that interpreter, no
+system site-packages, `.pth` or customization code, PyYAML equal to its
+installation record, and the marker equal to the current lock. A workspace
+with `kind` runs only in that `.venv`; one without `kind` and without `.venv`
+keeps using the base interpreter. Every Python that Make, Day-0 and their
+engines start runs source only, with the fixed flags `-B -X pycache_prefix=/dev/null`
+that no inherited setting changes: it neither reads nor writes bytecode, so the verified
+PyYAML and the reviewed checkout run from their source and never from a cached
+copy that no check covers; existing caches stay unused. The same holds for
+`python -m venv` and pip during `make init`, whose own subprocesses get no inherited
+Python setting. Day-0 then checks the
+recorded tools and stops with `run make init` if anything is missing or changed. Python's `urllib` must trust the
+download hosts; on macOS run the Python installer's `Install Certificates`
+step once if HTTPS verification fails.
+
+Fresh artifact builds also need registry, source and module access, cosign for
+the CAPI bundle, and a usable Docker context for BYOH binary reproduction.
+A management or workload workspace selects the BYOH source in `day0.yaml`:
+
+```yaml
+artifacts:
+  developmentSource:
+    url: https://github.com/openkubes/ok-baremetal-byoh
+    commit: <full reviewed main commit>
+```
+
+Make keeps a private source cache in `mgmt/sources/`. It fetches `main`,
+requires the commit to be on it, and points the cache's `origin/main` at that
+commit. The existing bundle verifiers then accept only locked commits with
+their locked trees that are on the reviewed commit. Bootstrap, enrollment,
+Guard registration, protection, reset, reset recovery and upgrade print
+`ARTIFACTS DEVELOPMENT …` before their first write; so does
+`make lifecycle-status`. This is development evidence, not GA evidence.
+`artifacts.release` is reserved for the BYOH release packaging and stops until
+that packaging is available. A workload workspace takes `artifacts` from its
+management workspace at `make init MANAGEMENT=…` and stops if they differ
+later. Configurations without a workspace kind keep using `OK_LAB_BYOH_REPO`
+and report `ARTIFACTS UNMANAGED`; `OK_LAB_BYOH_REPO` together with `artifacts`
+stops. Set `OK_LAB_DOCKER_CONTEXT` when the existing
 default is unsuitable. Previously verified bundles can be staged in
 `$OK_LAB_HOME/mgmt/artifacts/`; a present but invalid bundle blocks rather
 than being replaced. No OpenTofu initialization is required.
@@ -122,7 +176,8 @@ verification and control sockets. Supply SSH authentication through an agent
 or default identity file and use directly reachable addresses.
 
 From the reviewed checkout, initialize a private deployment workspace with
-Python 3.12 or newer and PyYAML available on PATH or supplied through `PYTHON`:
+Python 3.12, 3.13 or 3.14 on PATH (or supplied through `PYTHON`) and network
+access to PyPI, dl.k8s.io and GitHub:
 
 ```sh
 make init WORKSPACE=/absolute/private/operator MANAGEMENT_MODE=fresh
@@ -130,11 +185,34 @@ make init WORKSPACE=/absolute/private/operator MANAGEMENT_MODE=fresh
 
 Use `MANAGEMENT_MODE=existing` for administrator-managed Kubernetes. The
 initializer copies the existing examples, links the reviewed Makefile and
-reuses the invoking virtual environment when one is active. It preserves
-existing inputs and does not generate credentials, enroll hosts or contact
-infrastructure. Replace the example values and establish SSH trust before
-bootstrap. Keep the checkout and link pinned for the lifetime of the deployment.
-Rerun `make init` after an interrupted initialization. It restores missing
+prepares `.venv` and `bin/` as described above. `make init` is one
+transaction: it downloads, verifies and builds everything in a private staging
+directory first, verifies the new `.venv` there, then publishes `.venv` and the
+tools, adds the missing example files and the Makefile link with the new
+`.venv`, and verifies the result. If any step fails or is interrupted, it puts
+back what it replaced (a `.venv` link from an earlier initialization, its
+target untouched, and earlier tools) and removes what it added, so a failed
+`make init` leaves the workspace exactly as it was and reports a `STOP` with a
+non-zero status (130 when interrupted); the workspace directory and any parent
+directories it created are removed again, an existing directory never. If the
+restore cannot finish, for example on a filesystem error, the `STOP` says so,
+names what is left and where any replaced entry is kept, and never claims that
+the workspace is as before; a directory it created that now holds someone
+else's files is kept and named. The
+Day-0 message ("workspace prepared") appears only after all of this succeeded.
+A controlled interruption (Ctrl-C/SIGINT, SIGTERM or SIGHUP) takes effect only
+at the next safe point and never during the restore. One that arrives after
+`make init` completed undoes nothing and is reported; so is a
+staging directory it cannot remove after success, with a `WARNING` that names it
+(the init still succeeded). The transaction assumes
+that nothing else changes the workspace meanwhile. It does not cover SIGKILL, a
+crash of the process or the machine, or a power loss: after one of those,
+inspect the workspace, where an unfinished `.init.*` directory holds the
+replaced entries, before running `make init` again. A `.venv` that `make init`
+did not create stops. It preserves existing inputs and does not generate credentials,
+enroll hosts or contact infrastructure. Replace the example values and
+establish SSH trust before bootstrap. Keep the checkout and link pinned for the
+lifetime of the deployment. `make init` is repeatable: a rerun restores missing
 example files, including the default gateway contract when `day0.yaml`
 references it. Supply any missing custom contract separately. An explicit
 absolute `make -f "/path with spaces/Makefile" init` also works from the
@@ -163,6 +241,186 @@ versions, per-host selections and recovery run IDs where required.
 `DAY0_CONFIG` must describe the same deployment. Management, enrollment
 and lifecycle identity checks still run. The original repository-root
 invocation remains available for explicit workspaces and legacy workflows.
+
+### Workspace inputs: files only
+
+A management or workload workspace (`make init WORKSPACE=…`, `make init
+WORKSPACE=… MANAGEMENT=…`) takes every input from its own files: `day0.yaml`,
+`inventory.yaml` and `cluster.yaml`. Its targets need nothing from the
+environment and also run under `env -i PATH="$PATH" HOME="$HOME"`. The Make
+settings of the legacy workflow (lab, configuration, inventory, Cluster intent,
+known-hosts file, management pins, agent bundle, reservation authority,
+protected scale addition, reset and retirement backup decisions, upgrade and
+benchmark settings) stop before anything is read or written. The selectors of
+the granular recovery targets (`HOST`, `RUN_ID`) remain. Day-0 always runs the
+kubectl and kustomize that `make init` installed against their `tools.env`
+pins; there is no override.
+
+A workload sets in `day0.yaml`:
+
+```yaml
+reservation: {sha256: <digest>}     # the independently verified digest of the reservation authority
+administrator: {sha256: <digest>}   # the digest of the binding the management administrator issued for this lab
+retirement: {withoutBackup: false}  # retirement after a native reset without a recovery backup
+reset: {verifyBackup: false}        # verify the recovery backup during reset
+upgrade: {kubernetesVersion: v1.36.7, approval: manual}   # optional: ciliumPrerelease, windowHours, networkCheckConcurrency
+```
+
+The management workspace names the reservation authority file inside it,
+`reservation: {authority: authority.json, sha256: <digest>}`. The
+administrator places the binding for a workload at `admin/<lab>.json` in the
+management workspace. A workload checks both files against its own digests.
+Enrollment, provisioning and protection of a workload use the shared lifecycle
+slot of the management cluster; there is no separate switch. Protected
+scale-out and the benchmark options are not workspace inputs; `make scale-out`
+follows separately.
+
+### Fresh management on a dedicated host
+
+For a standalone installation, create a management workspace from the
+reviewed checkout. It contains only management settings:
+
+```sh
+make init WORKSPACE=/absolute/private/mgmt
+```
+
+```yaml
+kind: management
+apiAudit: true
+management:
+  mode: fresh
+  sshHost: mgmt.example.test
+  sshFingerprint: "SHA256:<from-the-host-console>"
+  api: https://192.0.2.15:6443
+```
+
+With both `lab` and `hostPool` omitted, `make bootstrap` installs and verifies
+Kind, the pinned providers, topology gates, global BYOH RBAC hardening and
+the Guard with an empty registry. It runs without `inventory.yaml` or
+`cluster.yaml`. It creates no workload namespace, per-host grant, enrollment
+credential or reservation. Keep the management receipt and kubeconfig under
+the private workspace's `mgmt/` directory. After `BOOTSTRAP PASS`, create one
+workspace per workload cluster:
+
+```sh
+make init WORKSPACE=/absolute/private/cluster-a MANAGEMENT=/absolute/private/mgmt
+```
+
+The workload `day0.yaml` receives the management API, decoded CA SHA256,
+management UID, kubeconfig and context from the completed management receipt.
+`MANAGEMENT` must be the canonical path of the management workspace. Symlinked
+paths, including a symlinked `mgmt/` receipt directory, are refused. The
+workspace and its `mgmt/` directory must be owner-only directories owned by
+the operator, and the receipt and kubeconfig owner-only files. None of
+them may carry an ACL that grants access (macOS: any non-deny entry; Linux:
+POSIX, NFSv4 or rich ACLs). `day0.yaml` must not be writable by others.
+Workspace paths are resolved component by component. Every directory
+passed must be owned by root or the operator, must not be writable by
+other users unless it is sticky like `/tmp`, and must carry no granting
+ACL. Every symlink passed must be owned by root or the operator. A `..`
+below a component that does not exist yet is refused. `DAY0_CONFIG` itself
+must be a regular file, not a symlink, that only its owner can change. An alias
+through a directory that another user controls is refused. Everything is
+checked before any content is read or any directory is created. A
+`kind: workload` configuration without these pins is refused instead of
+being validated as a hand-written existing-management block. Do not edit them. Every workload target compares them with that receipt
+before contacting management, then checks the live `kube-system` UID, and
+stops on any difference. A missing or incomplete receipt stops `make init`
+before it writes any file. Configurations without `kind` keep their previous
+behavior.
+
+The standalone Guard system namespace, Deployment and webhook are each
+created exactly once, and the UID returned by each CREATE is recorded on the
+management host before the installer waits for it. If a standalone run stops,
+retry `make bootstrap` with the original workspace and approval checkpoint. An
+existing namespace, Deployment or webhook is resumed only when it still has its
+recorded UID, and the namespace must still be Active. The Deployment and webhook
+are then patched from the verified bundle with their recorded `metadata.uid`. The
+API server rejects that write for any other object, and a patch never recreates
+a missing one. If a CREATE response was lost before its UID was recorded,
+or an object exists without its checkpoint, was replaced or disappeared,
+preserve the checkpoint and ask a management administrator to reconcile the
+outcome. Such objects are never adopted.
+
+For the existing combined deployment, keep `lab`, `hostPool` and your
+workload inventory. After `make init`, replace only the `management` section
+in `day0.yaml`:
+
+```yaml
+management:
+  mode: fresh
+  sshHost: mgmt.example.test
+  sshFingerprint: "SHA256:<from-the-host-console>"
+  api: https://192.0.2.15:6443
+```
+
+Set `sshHost` to an SSH IPv4 address or DNS name. Set `api` to an HTTPS
+endpoint using a non-loopback, locally assigned IPv4 address and explicit port.
+The targets may use different addresses. The operator needs SSH and API
+reachability, and enrolled hosts need API reachability. Normal routed access
+is sufficient. The dedicated host path uses no gateway contract or services.
+Use `mode: fresh` with `gatewayContract` to select the original gateway installation.
+
+Prepare a dedicated Ubuntu 24.04 LTS AMD64 host with root SSH access, Bash,
+Python 3, curl, iproute2, tar and util-linux `flock`. Docker is not required
+beforehand.
+Use a private, owner-only workspace. Read the management host's ED25519
+fingerprint from its console and record it as `management.sshFingerprint`.
+Inventory hosts may record theirs as `ssh_fingerprint`. Before the first SSH
+command, `make` pins each recorded key in the workspace `known_hosts` with
+`remote.sh trust-host`, only when the scanned ED25519 key matches. An existing
+pin must equal the recorded value and is never replaced. Without a recorded
+value an existing pin is required. `~/.ssh` and SSH client configuration are
+never used. Stage the verified CAPI, BYOH and Guard inputs for the exact
+reviewed checkout and provide the pinned binaries and images through the
+existing artifact paths.
+
+The approved `scripts/mgmt/tools.env` pins the host OS (`MGMT_HOST_OS`) and the
+Ubuntu packages `docker.io`, `containerd` and `runc` (`MGMT_*_VERSION`). The
+installation plan shows them. Under the direct host lock, after the staged
+archive matches its approved digest, bootstrap:
+
+- refuses any other OS release;
+- installs only absent pinned packages, with `apt-get --no-remove` from the
+  host's configured Ubuntu archive;
+- holds all three and starts containerd and Docker;
+- persists at least 524288 inotify watches and 512 instances in
+  `/etc/sysctl.d/90-ok-lab-mgmt.conf` and applies them, keeping higher values.
+
+A pinned package in another version, a half-installed package or a container
+runtime that the pinned packages did not install stops bootstrap before any
+package or service change. Reconcile it on the host, then rerun. Bootstrap
+does not upgrade, downgrade, remove or replace packages, and does not
+configure the firewall. Discovery before approval stays read-only.
+
+Run `make bootstrap` in the workspace. Review the printed host, HTTPS endpoint
+and installation plan, then type `Okay`. Expect `BOOTSTRAP PASS` only after
+the management identity, providers, topology gates, scoped RBAC and unarmed
+Guard are verified. Set `apiAudit: true` at the top level before the initial
+bootstrap if required. WP9.17 off-host audit collection has a separate
+verification procedure.
+
+A `STOP` before upload reports conditions such as an unpinned SSH key,
+an unassigned API address, missing host tools, a stopped Docker, an occupied API
+port or foreign or orphaned management state. Correct the prerequisite and
+rerun the same command with the original inputs. The host serializes direct
+bootstrap and Guard installation across workspaces. It rechecks scope under
+the lock and verifies the complete staged archive before running an installer.
+If the host is busy or SSH disconnects, preserve the original plan. A remote
+installer child can still own the lock after the local command exits. Once
+it exits, the recorded intent still binds resume to the approved plan.
+Failed or interrupted installs can leave root-only staging material for
+investigation.
+
+On a recognized remote
+checkpoint, the installer verifies the original approved plan, listener,
+CA and management UID before resuming the provider stages. If Kind was
+created but its identity checkpoint is missing, preserve the state for
+administrator reconciliation. Do not retry with a changed plan or clear
+bootstrap evidence. This path changes management bootstrap only. Upgrade
+prerequisites are documented separately.
+
+### Explicit workspace and SSH pinning
 
 For initial SSH pinning, or when using the repository-root invocation,
 select the workspace explicitly:
@@ -269,6 +527,119 @@ without `DAY0_CONFIG`. It also supports previously enrolled fleets. The
 Day-0 path requires its own enrollment receipts. RAW preparation has its own
 targets and credentials.
 
+
+### Lifecycle commands
+
+| Workspace | Target | Effect |
+| --- | --- | --- |
+| management | `make commission` | Administrator: create the immutable reservation catalog and the lifecycle slot once, from `reservation` in `day0.yaml`. |
+| management | `make authorize WORKLOAD=/absolute/workload` | Administrator: seal `admin/<lab>.json` for one workload and print its digest for the workload's `administrator.sha256`. |
+| workload | `make scale-out` | One worker on the protected path (see below); once per workload in this release (GA blocker S-1). |
+| workload | `make upgrade` | The approved in-place run to `upgrade.kubernetesVersion`: prerequisites, run, closure. |
+| workload | `make destroy` | Native reset (withdraws the Guard registration and protection), hard clean and verification, retirement of the enrollments, release of the recorded reservations. The management cluster, the namespace and its receipts and the infrastructure stay. |
+| both | `make recover` | Continue only the recorded interrupted step: reset recovery or resume, upgrade closure, the standalone Guard step of bootstrap. |
+| workload | `make scale-in` | Not available in this release (post-GA); it changes nothing. |
+
+Every changing step shows its plan and asks for `Okay`; declining changes no host, no management object and no
+workload record. Before `Okay` Make may only pin a host key whose fingerprint is in YAML, when the plan needs that host.
+
+**Scale-out.** `cluster.yaml` and `inventory.yaml` stay the only description of the topology and the hosts. Add
+one worker to `inventory.yaml` with its `machine_id`, `ssh_fingerprint` and the physical `asset_id`, and raise the
+replicas of the worker group in `cluster.yaml` by one. `make scale-out` derives the addition from the difference to
+the baseline that the administrator binding authorizes (Day-0 keeps a sealed copy of it) and prints the plan.
+The administrator authorizes the plan with `make authorize WORKLOAD=...`; set the printed digest as
+`administrator.sha256` and run `make scale-out` again. It pins the new host key, reserves the asset and scales with
+the protected engine. After the verified scale-out the administrator runs `make authorize` once more, which seals
+the new files as the next baseline. On failure or a declined step the authorized baseline stays as it was. A rerun
+before that seal reports `SCALE-OUT VERIFIED` for the same request only; a journal of another request stops.
+
+**Limit (GA blocker S-1).** The engines bind every workload operation to the fleet of the completed bootstrap. Once a
+scale-out has completed, the workload's lifecycle commands (reset, destroy, upgrade, protect, a further scale-out) stop
+before any change with `GA blocker S-1` until the release that closes it.
+
+**Workload upgrade.** `make upgrade-check` reports the in-place prerequisites. Until GA blocker B-1 is closed,
+`make upgrade` stops before any change and says so.
+
+## First-boot API audit logs
+
+Set `apiAudit: true` at the top level of the private `day0.yaml` before running
+`make bootstrap` in the fresh management workspace and in each workload
+workspace. Omit the field for the existing behavior. `make provision-plan`
+displays the policy digest and renders the same first-boot API audit settings
+used by `make provision`. The management bootstrap and workload provisioning
+checkpoints bind the choice and policy digest. Changing the setting on an
+existing deployment does not retrofit audit history and is rejected on resume.
+
+Fresh Kind management mounts the policy and log directory from the installation
+host before the first API-server process starts. In existing-management mode the
+administrator must already have deployed the same metadata-only policy and
+host-backed paths. The optional preflight needs read access to kube-system
+Pods. The Make workflow verifies the serving static Pods, audit flags and mounts.
+For existing management, the administrator must also verify the actual policy
+bytes and log collection independently. Day-0 makes no management changes to
+install auditing in this mode.
+
+Kubeadm writes the workload policy through the native control-plane
+configuration before `kubeadm init`. The API servers audit write requests and
+Secret get/list/watch at `Metadata` level. Request and response bodies are never
+included by this policy. The API server uses `blocking-strict` and rotates its
+JSON logs at 50 MB with a maximum of 16 rotated files and 30 days of retention.
+The installation host stores management logs in `/root/ok-lab/api-audit`. Each workload
+control-plane host stores its logs in `/var/log/openkubes/audit`. These paths are
+root-only and persist across API-server container restarts. For a new management
+bootstrap, archive existing logs outside the active directory before proceeding.
+
+For qualification, begin off-host capture before opening lifecycle operations.
+Use the existing pinned SSH route and keep the destination outside Git with mode
+0700. For each API server, set `host`, `known_hosts`, `log_path` and `archive` to
+its sealed values. Run the observer independently from a trusted collector:
+
+```bash
+umask 077
+ssh -n -F /dev/null -o "UserKnownHostsFile=$known_hosts" \
+  -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes \
+  -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ControlMaster=no \
+  -o ControlPath=none -o KnownHostsCommand=none -o VerifyHostKeyDNS=no \
+  -o BatchMode=yes "root@$host" "tail -n +1 -F -- '$log_path/api.ndjson'" \
+  >> "$archive/api.ndjson" 2>> "$archive/observer.log"
+```
+
+Keep the original rotated segments as well. After a disconnect, reconcile the
+archive against the original segments by API-server identity, `auditID` and
+stage before relying on coverage. A running observer or an audit mount does not
+establish complete collection. Qualify request and terminal-event correlation
+and off-host retention on all APIs before relying on the resulting evidence.
+
+### Off-host collector (management and workload workspaces)
+
+Name the collector in the management `day0.yaml`; workloads join it. A release
+deployment requires both settings:
+
+```yaml
+apiAudit: true
+audit:
+  collector: {sshHost: audit.example.test, sshFingerprint: "SHA256:...", path: /srv/okx-audit}
+```
+
+`make bootstrap` ends by joining the management API server, and `make provision`
+ends by joining the workload's control-plane API servers. Before `Okay` Make only
+checks an existing collector pin; after one `Okay`, it pins the collector key from
+`sshFingerprint`, takes each API server's host key only from the workspace
+`known_hosts`, and installs:
+
+- on each API server host, a read-only forced command (`okx-audit-export`) and
+  the collector's key restricted to it (`restrict,command=...`);
+- on the collector, one systemd observer per API server running the command
+  above, and a timer that archives each rotated segment once and never replaces
+  a stored one. A differing copy stops that unit.
+
+An observer that reconnects reads the active log again from its start, so the
+followed copy can repeat lines; the archived rotated segments are exact copies.
+
+`make status` (management) and `make lifecycle-status` (workload) read the
+coverage back from the collector: `AUDIT COVERED` needs an active observer and
+archived bytes; everything else is `AUDIT NOT COVERED`. Make never removes the
+durable host copies or the archive.
 
 ## Supply-chain limits of the development installer
 

@@ -67,6 +67,27 @@ class ProfileInputs(unittest.TestCase):
                 plans.append(p.stdout)
             self.assertEqual(plans, [plans[0]] * 3)
 
+    def test_protected_scale_prepares_only_one_new_worker_asset(self):
+        original, desired = intent(), intent(groups=(("system", 2),))
+        inventory = {"cp": host(1, "control-plane", selected=True), "worker": host(2, "worker", selected=True)}
+        authority = {"assets": {"asset-1": {"machineID": inventory["cp"]["machine_id"],
+                                            "sshFingerprint": "SHA256:" + "A" * 43}},
+                     "listeners": {"listener-1": [{"host": "api.example.test", "port": 7443}]}}
+        addition = {"host": "spare", "assetID": "asset-3", "sshFingerprint": "SHA256:" + "B" * 43,
+                    "inventory": host(3, "worker", selected=True)}
+        frozen = copy.deepcopy((original, inventory, authority))
+        p0 = p.protected_scale_plan(original, desired, inventory, authority, addition, self.templates)
+        self.assertEqual((p0["currentReplicas"], p0["targetReplicas"], p0["host"]), (1, 2, "spare"))
+        self.assertEqual(p0["originalPlacement"], self.plan(original, inventory)["placement"])
+        self.assertEqual(frozen, (original, inventory, authority))
+        for change in ({"assetID": "asset-1"}, {"sshFingerprint": "SHA256:" + "A" * 43},
+                       {"host": "worker"}, {"inventory": host(3, "worker", selected=False)}):
+            with self.subTest(change=change), self.assertRaises(p.InputError):
+                p.protected_scale_plan(original, desired, inventory, authority, {**addition, **change}, self.templates)
+        for invalid in (intent(groups=(("system", 1),)), intent(groups=(("another-group", 2),))):
+            with self.assertRaises(p.InputError):
+                p.protected_scale_plan(original, invalid, inventory, authority, addition, self.templates)
+
     def test_explicit_placement_with_full_and_partial_fleets(self):
         for size, cps, workers, spares in ((1, 1, 0, 0), (2, 1, 1, 0), (5, 1, 1, 3), (14, 3, 5, 6)):
             with self.subTest(size=size):

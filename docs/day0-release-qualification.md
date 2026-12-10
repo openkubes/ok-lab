@@ -114,3 +114,49 @@ operator inputs counted without recording their values, and separate private
 audit logs. Record interruptions and retries independently of the normal path.
 Full networking policy qualification, protection and Kubernetes version
 upgrades keep their own acceptance gates.
+
+## Clean-slate operator run (G-5)
+
+The clean-slate gate proves that an independent operator rebuilds and operates from Make and YAML only. Write the
+operator plan as Make steps of the [operator contract](operator-ux-contract.md), one per line, each with the directory
+it runs in:
+
+```text
+/abs/checkout: make init WORKSPACE=/abs/mgmt
+/abs/mgmt: make bootstrap
+/abs/mgmt: make commission
+/abs/checkout: make init WORKSPACE=/abs/cluster-a MANAGEMENT=/abs/mgmt
+/abs/mgmt: make authorize WORKLOAD=/abs/cluster-a
+/abs/cluster-a: make reserve
+```
+
+Check it with `tests/e2e-clean-slate.sh --check PLAN EVIDENCE`, then run it as
+`tests/e2e-clean-slate.sh --candidate TREE PLAN EVIDENCE` (live and separately authorized) from a fresh clone of the
+reviewed candidate, where `TREE` is the reviewed Git tree. Each step runs under `env -i` in its directory with the
+operator's terminal for confirmations. The harness records `transcript.log`, `steps.json` (candidate commit and tree,
+the digests of `make` and the other executables it starts, per step the exit code, duration and workspace digest),
+`workspaces.json` and `SHA256SUMS` in the new evidence directory.
+
+A `PASS` attests to reviewed execution only. The run fails before its first step unless the checkout is a Git checkout
+without changed, untracked or ignored files at the given tree. It fails a step before `make` starts unless the
+workspace's only makefile entry (by its actual name, in any letter case, so also on case-insensitive filesystems) is
+the `Makefile` link that `make init` made to that checkout. It fails on any non-Make step: a plan line outside the
+contract, an argument other than `WORKSPACE`, `MANAGEMENT` or `WORKLOAD`, a failing step or one that cannot start, a
+changed bound executable (content, or type, mode, owner or group of its PATH entry, its target or their directories),
+or a change between steps to the checkout or to a workspace (its `.venv` and each workspace root included; content, or
+type, mode, owner or group, read without following links) other than the operator's `day0.yaml`, inventory,
+`cluster.yaml` and the reservation authority file, which the operator may create, edit or remove between steps as
+plain regular files at the top of the workspace; a directory, link, FIFO, socket or device never qualifies. The
+authority file is exempt only as linked Make itself reads it, through Day-0's own checks: the `reservation.authority`
+of a valid fresh management `day0.yaml`, which is a regular file, not a symlink, that only its owner can change, in an
+owner-only workspace below directories no other user can change; not hidden, `Makefile` or `known_hosts`. Text
+elsewhere in the file exempts nothing, and a configuration that Make refuses exempts nothing either. Trust comes
+before execution: the harness records the workspaces without running anything, checks the bound executables (also
+before its final Git check), and runs Day-0 to name the authority only when every change has that shape. Day-0 then
+runs from a private copy of the reviewed tree's Git objects (never the checkout's files), in the workspace `.venv`
+only after the base `python3` verified it with `workspace_tools.py check-venv` as Make does (without a `.venv`, in the
+base interpreter), and reads or writes no bytecode. Once the new evidence directory exists, every failure, a refused
+or unreadable plan included, leaves `steps.json` with the failed step, if any, and the `FAIL` result under
+`SHA256SUMS`. An evidence directory that exists already or cannot be created gets no receipt and stays untouched;
+`--check` writes nothing. The offline tests run it against a recording stand-in for `make` and, end to end, against
+the real `Makefile` in a Git export of the checkout (`tests/test_e2e_clean_slate.py`).

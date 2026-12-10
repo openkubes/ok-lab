@@ -30,8 +30,7 @@
 #                      three handlers is awaited
 #
 # Inputs, all re-checked here before anything is used: $WORK/inplace-guard.lock and $WORK/inplace-extension.lock with the
-# sha256 of TOOLS_ENV (INPLACE_GUARD_LOCK_SHA256, INPLACE_EXTENSION_LOCK_SHA256), both REPRODUCED and of one source
-# commit; $WORK/inplace-bundle built by lib/inplace_bundle.py from exactly these locks for LAB (PROVENANCE.txt), holding
+# sha256 of TOOLS_ENV (INPLACE_GUARD_LOCK_SHA256, INPLACE_EXTENSION_LOCK_SHA256), both REPRODUCED and bound to the approved source pair; $WORK/inplace-bundle built by lib/inplace_bundle.py from exactly these locks for LAB (PROVENANCE.txt), holding
 # exactly the seven step manifests with the sha256 of SHA256SUMS and no other image than the two locked ones by their
 # linux/amd64 digest. Before a step writes, the Cluster UID of the bundle's registry must be the live UID of Cluster LAB.
 # The images are pulled into the kind node by digest (id = locked config) before the Deployments that use them.
@@ -59,7 +58,7 @@ load_env() {   # KEY=VALUE data only, nothing evaluated
     [[ "$line" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || stop "$1: malformed line"
     key=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}
     if [[ "$v" =~ ^\"(.*)\"$ ]]; then v=${BASH_REMATCH[1]}; fi
-    [[ "$v" =~ ^[A-Za-z0-9.:/|=+_@\ -]*$ ]] || stop "$1: $key contains unexpected characters"
+    [[ "$v" =~ ^[A-Za-z0-9.:/|=+_@~\ -]*$ ]] || stop "$1: $key contains unexpected characters"
     printf -v "$key" '%s' "$v"
   done < "$1"
 }
@@ -84,7 +83,13 @@ check() {   # check LAB: locks and bundle, without the cluster
   local lab=$1 want found images
   check_lock "$GUARD_LOCK" "${INPLACE_GUARD_LOCK_SHA256:-}" no-replacement-guard
   check_lock "$EXTENSION_LOCK" "${INPLACE_EXTENSION_LOCK_SHA256:-}" inplace-extension
-  [ "$(meta "$GUARD_LOCK" source_commit)" = "$(meta "$EXTENSION_LOCK" source_commit)" ] || stop "the guard and the extension lock name different source commits"
+  if [ "$(meta "$GUARD_LOCK" source_commit)" != "$(meta "$EXTENSION_LOCK" source_commit)" ]; then
+    [ "$(meta "$GUARD_LOCK" compatible_extension_sha256)" = "$INPLACE_EXTENSION_LOCK_SHA256" ] ||
+      stop "locks name different source commits and the Guard lock does not authorize the exact retained extension lock"
+    [ "$(prov SOURCE_COMMIT)" = "$(meta "$GUARD_LOCK" source_commit)" ] &&
+      [ "$(prov EXTENSION_SOURCE_COMMIT)" = "$(meta "$EXTENSION_LOCK" source_commit)" ] ||
+      stop "the mixed bundle does not identify both locked sources"
+  fi
   [ -d "$BUNDLE" ] && [ ! -L "$BUNDLE" ] || stop "in-place bundle $BUNDLE missing: build it (lib/inplace_bundle.py) and push it with remote.sh inplace"
   [ -z "$(find "$BUNDLE" -type l)" ] || stop "in-place bundle contains symlinks"
   want=$( { for s in $STEPS; do echo "manifest/$s.yaml"; done; echo PROVENANCE.txt; echo SHA256SUMS; } | sort)
@@ -121,17 +126,30 @@ live_uid() {   # the registry of the bundle is the one of the live Cluster
   log "Cluster $lab/$lab has the UID of the bundle's registry ($uid)"
 }
 bootstrap_guard_scope() {
-  local lab=$1 management_uid=$2 namespace_uid=$3 objects
-  [[ "$management_uid" =~ ^[a-f0-9-]{36}$ && "$namespace_uid" =~ ^[a-f0-9-]{36}$ ]] ||
-    stop "invalid bootstrap management or namespace UID"
-  objects=$(k get namespaces kube-system "$lab" -o json)
+  local lab=$1 management_uid=$2 namespace_uid=${3:-} objects
+  local -a namespaces=(kube-system)
+  [[ "$management_uid" =~ ^[a-f0-9-]{36}$ ]] || stop "invalid bootstrap management UID"
+  if [ "$#" = 3 ]; then
+    [[ "$namespace_uid" =~ ^[a-f0-9-]{36}$ ]] || stop "invalid bootstrap workload namespace UID"
+    namespaces+=("$lab")
+  else
+    [ "$lab" = "$NS" ] || stop "standalone bootstrap Guard must use management scope"
+  fi
+  objects=$(k get namespaces "${namespaces[@]}" -o json)
   python3 -c '
 import json, sys
-data = json.load(sys.stdin)["items"]
-for name, uid in zip(("kube-system", sys.argv[1]), sys.argv[2:]):
-    [meta] = [n["metadata"] for n in data if n["metadata"]["name"] == name]
-    assert meta["uid"] == uid and not meta.get("deletionTimestamp")
-    assert not {"benchmark.openkubes.org/disposable", "safety.openkubes.org/in-place-only"} & meta.get("labels", {}).keys()
+data = json.load(sys.stdin)
+items = data["items"] if "items" in data else [data]
+expected = [("kube-system", sys.argv[2])]
+if sys.argv[3]:
+    expected.append((sys.argv[1], sys.argv[3]))
+for name, uid in expected:
+    [namespace] = [n for n in items if n["metadata"]["name"] == name]
+    meta = namespace["metadata"]
+    if (meta["uid"] != uid or meta.get("deletionTimestamp") is not None
+            or {"benchmark.openkubes.org/disposable", "safety.openkubes.org/in-place-only"} & meta.get("labels", {}).keys()
+            or (name == "okx-inplace-system" and namespace.get("status", {}).get("phase") != "Active")):
+        sys.exit("namespace identity or status differs from the checkpoint")
 ' "$lab" "$management_uid" "$namespace_uid" <<< "$objects" || stop "bootstrap guard namespace or management identity changed"
   objects=$(k get clusters.cluster.x-k8s.io -A -o name)
   [ -z "$objects" ] || stop "bootstrap guard requires management without workloads"
@@ -196,18 +214,74 @@ guard_available() {
   k -n "$NS" rollout status deployment/no-replacement-guard --timeout=20s > /dev/null || stop "the guard Deployment is not available"
   webhooks_ready || stop "the guard webhooks are not all present with failurePolicy Fail and an injected CA"
 }
+state_value() { sed -n "s/^$1=//p" "$WORK/bootstrap.state" | tail -1; }
+checkpoint() {   # checkpoint KEY VALUE: durably recorded before anything depends on it
+  python3 - "$WORK/bootstrap.state" "$1" "$2" <<'CHECKPOINT'
+import os, sys
+with os.fdopen(os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW), "a") as state:
+    state.write(f"{sys.argv[2]}={sys.argv[3]}\n")
+    state.flush()
+    os.fsync(state.fileno())
+CHECKPOINT
+}
+checkpointed() {   # checkpointed KEY GET-ARGS...: the object is absent and unrecorded, or carries exactly its recorded UID
+  local key=$1 live; shift
+  live=$(k "$@" --ignore-not-found -o 'jsonpath={.metadata.uid}') || stop "cannot read the standalone Guard $*"
+  [ "$live" = "$(state_value "$key")" ] ||
+    stop "standalone Guard ${*: -1} does not match its CREATE checkpoint; preserve the checkpoint and reconcile"
+}
+create_checkpointed() {   # create_checkpointed STEP KIND NAME KEY: CREATE the object once and record the UID it returns
+  local step=$1 kind=$2 name=$3 key=$4 uid rest=$WORK/$1.rest.yaml one=$WORK/$1.object.yaml patch=$WORK/$1.patch.yaml
+  uid=$(state_value "$key")
+  python3 - "$BUNDLE/manifest/$step.yaml" "$kind" "$name" "$rest" "$one" "$patch" "$uid" <<'SPLIT' ||
+import re, sys
+# The same object reading as lib/inplace_bundle.py documents(): kind and name from the object's own metadata.
+def identity(doc):
+    meta = re.search(r"(?ms)^metadata:\n(.*?)(?=^\S|\Z)", doc)
+    return (re.findall(r"(?m)^kind: (\S+)\s*$", doc), re.findall(r"(?m)^  name: (\S+)\s*$", meta.group(1)) if meta else [])
+docs = [d.strip("\n") + "\n" for d in re.split(r"(?m)^---\s*$", open(sys.argv[1]).read()) if d.strip()]
+[match] = [d for d in docs if identity(d) == ([sys.argv[2]], [sys.argv[3]])]
+open(sys.argv[4], "w").write("---\n".join(d for d in docs if d is not match))
+open(sys.argv[5], "w").write(match)
+if sys.argv[7]:
+    # The recorded UID makes the API server reject the write for any other object (metadata.uid is immutable).
+    assert re.fullmatch(r"[a-f0-9-]{36}", sys.argv[7]) and "\n  uid:" not in match
+    open(sys.argv[6], "w").write(re.sub(r"(?m)^metadata:\n", f"metadata:\n  uid: {sys.argv[7]}\n", match, count=1))
+SPLIT
+    stop "the verified $step manifest does not hold exactly one $kind $name"
+  if [ -s "$rest" ]; then k apply --server-side --field-manager=ok-lab-inplace -f "$rest"; fi
+  if [ -n "$uid" ]; then
+    # Resume: a patch never creates, and its metadata.uid binds the write itself to the checkpointed object.
+    k patch -f "$one" --type=strategic --patch-file="$patch" ||
+      stop "standalone Guard $kind is no longer its checkpointed object; preserve the checkpoint and reconcile"
+    return
+  fi
+  # Only a successful CREATE response establishes the UID; a lost response leaves an unverified object.
+  uid=$(k create -f "$one" -o 'jsonpath={.metadata.uid}') ||
+    stop "cannot create the standalone Guard $kind; reconcile any existing object"
+  [[ "$uid" =~ ^[a-f0-9-]{36}$ ]] || stop "standalone Guard $kind CREATE did not return a UID"
+  checkpoint "$key" "$uid"
+}
 done_step() { echo "STEP=$1|lab=$2|utc=$(date -u +%Y%m%dT%H%M%SZ)|guard_lock=$INPLACE_GUARD_LOCK_SHA256|extension_lock=$INPLACE_EXTENSION_LOCK_SHA256" >> "$STATE"; chmod 600 "$STATE"; log "step $1 done"; }
 
 step_guard() {
-  local lab=$1 s
+  local lab=$1 s mounted
+  if [ "$(meta "$GUARD_LOCK" source_commit)" != "$(meta "$EXTENSION_LOCK" source_commit)" ]; then
+    mounted=$(k -n "$NS" get deployment no-replacement-guard --ignore-not-found -o name) ||
+      stop "cannot discover the existing Guard before the mixed-pin install"
+    [ -z "$mounted" ] || stop "existing Guard requires a registry-preserving Guard-only rollout"
+  fi
   k get crd certificates.cert-manager.io > /dev/null || stop "cert-manager is not installed: nothing applied"
-  for s in 10-namespace 20-identities 30-policies; do apply "$s"; done   # identities before the policies that need them
+  if [ "$#" = 1 ]; then apply 10-namespace; fi  # standalone already verified its namespace
+  for s in 20-identities 30-policies; do apply "$s"; done   # identities before the policies that need them
   preload "$GUARD_LOCK"
-  apply 40-guard
+  if [ "$#" = 1 ]; then apply 40-guard
+  else create_checkpointed 40-guard Deployment no-replacement-guard DAY0_GUARD_DEPLOYMENT_UID; fi
   k -n "$NS" rollout status deployment/no-replacement-guard --timeout=180s
   k -n "$NS" wait --for=condition=Ready certificate/no-replacement-guard-serving-cert --timeout=120s
   runtime_ok no-replacement-guard "$GUARD_LOCK"
-  apply 50-webhooks
+  if [ "$#" = 1 ]; then apply 50-webhooks
+  else create_checkpointed 50-webhooks ValidatingWebhookConfiguration okx-no-replacement-guard DAY0_GUARD_WEBHOOK_UID; fi
   webhooks_ready || stop "the guard webhooks are not all present with failurePolicy Fail and an injected CA"
   log "guard: $WEBHOOKS webhooks with failurePolicy Fail and the injected CA; no namespace is protected by this step"
 }
@@ -349,7 +423,7 @@ main() {
     status) [ $# = 3 ] || stop "status takes TOOLS_ENV LAB"; ours; status "$lab" ;;
     apply)
       if [ "$step" = bootstrap-guard ]; then
-        [ $# = 6 ] || stop "bootstrap guard requires bound management and namespace UIDs"
+        [ $# = 5 ] || [ $# = 6 ] || stop "bootstrap guard requires its bound identity"
         check "$lab" "$step"; ours
         # Independently verify the uploaded manifests before installing the guard-only step.
         python3 - "$BUNDLE/manifest/40-guard.yaml" <<'REGISTRY'
@@ -362,9 +436,33 @@ elif text.startswith('"'):
     text = json.loads(text)
 assert json.loads(text.strip("'")) == {"registrations": []}
 REGISTRY
-        bootstrap_guard_scope "$lab" "$5" "$6"
-        step_guard "$lab"
-        bootstrap_guard_scope "$lab" "$5" "$6"
+        bootstrap_guard_scope "$lab" "${@:5}"
+        if [ $# = 5 ]; then
+          local existing guard_uid
+          checkpointed DAY0_GUARD_DEPLOYMENT_UID -n "$NS" get deployment no-replacement-guard
+          checkpointed DAY0_GUARD_WEBHOOK_UID get validatingwebhookconfiguration okx-no-replacement-guard
+          guard_uid=$(state_value DAY0_GUARD_NAMESPACE_UID)
+          if [ -z "$guard_uid" ]; then
+            existing=$(k get namespace "$NS" --ignore-not-found -o name) ||
+              stop "cannot read standalone Guard namespace"
+            [ -z "$existing" ] || stop "standalone Guard namespace has no original UID checkpoint"
+            k get crd certificates.cert-manager.io > /dev/null || stop "cert-manager is not installed: nothing applied"
+            # Only a successful CREATE response can establish a namespace UID. An
+            # interrupted or conflicting CREATE leaves an unverified namespace.
+            guard_uid=$(k create -f "$BUNDLE/manifest/10-namespace.yaml" -o 'jsonpath={.metadata.uid}') ||
+              stop "cannot create the standalone Guard namespace; reconcile any existing namespace"
+            [[ "$guard_uid" =~ ^[a-f0-9-]{36}$ ]] || stop "standalone Guard namespace CREATE did not return a UID"
+            checkpoint DAY0_GUARD_NAMESPACE_UID "$guard_uid"
+          fi
+          bootstrap_guard_scope "$lab" "$5" "$guard_uid"
+          step_guard "$lab" "$guard_uid"
+          bootstrap_guard_scope "$lab" "$5" "$guard_uid"
+          checkpointed DAY0_GUARD_DEPLOYMENT_UID -n "$NS" get deployment no-replacement-guard
+          checkpointed DAY0_GUARD_WEBHOOK_UID get validatingwebhookconfiguration okx-no-replacement-guard
+        else
+          step_guard "$lab"
+          bootstrap_guard_scope "$lab" "${@:5}"
+        fi
         done_step "$step" "$lab"
         return
       fi

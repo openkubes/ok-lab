@@ -1,0 +1,104 @@
+# Operator contract
+
+OpenKubes is operated with Make and YAML only. There are two roles and two kinds of workspace. Every command runs
+inside its workspace without arguments, except `make init` and `make authorize`. Every change shows its plan and asks
+for `Okay`; declining changes no host, no management object and no workload record. Before `Okay`, Make may only pin
+a host key whose fingerprint you wrote in YAML, when the command needs that host to plan. The rationale is in
+[day0-security.md](day0-security.md).
+
+## Workspaces
+
+```bash
+make init WORKSPACE=/absolute/mgmt                                 # once, from the reviewed checkout
+make init WORKSPACE=/absolute/cluster-a MANAGEMENT=/absolute/mgmt   # once per workload, after make bootstrap
+```
+
+## Commands
+
+**Management workspace (Management Administrator)**
+
+| Command | Effect |
+| --- | --- |
+| `make bootstrap` | Installs and verifies the management cluster, then joins it to the audit collector. |
+| `make commission` | Once per management: the reservation authority and the lifecycle slot. They are never recreated. |
+| `make authorize WORKLOAD=/absolute/workload` | Seals the administrator binding of one workload and prints its digest. Run it again to authorize a scale-out plan and, after the scale-out, its new baseline. |
+| `make status` | Read-only: management identity and audit coverage. |
+| `make recover` | Continues the recorded interrupted bootstrap step. |
+
+**Workload workspace (Workload Operator)**
+
+| Command | Effect |
+| --- | --- |
+| `make reserve`, `make enroll`, `make provision`, `make register-guard`, `make protect` | The Day-0 sequence, in this order. `make provision` ends by joining the control-plane API servers to the audit collector. |
+| `make lifecycle-status` | Read-only: lifecycle state and audit coverage. |
+| `make scale-out` | One worker. Add the host to `inventory.yaml` (with `asset_id` and `ssh_fingerprint`) and raise the worker replicas in `cluster.yaml` by one. The first run prints the plan for the Management Administrator; after `make authorize` the next run reserves and scales, and a rerun reports `SCALE-OUT VERIFIED`. In this release a workload is scaled out once: afterwards its lifecycle commands stop (GA blocker S-1). |
+| `make upgrade` | Workload Upgrade to `upgrade.kubernetesVersion`. Not available yet (GA blocker B-1): it stops before any change. |
+| `make reset` | Native reset, hard clean and clean-host verification. |
+| `make destroy` | Removes the workload: reset, retirement of its enrollments, release of its reservations. Management, the namespace receipts and the infrastructure stay. |
+| `make recover` | Continues only the recorded interrupted step. |
+| `make scale-in` | Not available in this release. |
+
+`make help` lists these commands; `make help-recovery` lists the granular targets that a recovery step may ask for.
+
+## YAML
+
+Management `day0.yaml`:
+
+```yaml
+kind: management
+management: {mode: fresh, sshHost: mgmt.example.test, sshFingerprint: "SHA256:...", api: https://192.0.2.15:6443}
+apiAudit: true
+audit:
+  collector: {sshHost: audit.example.test, sshFingerprint: "SHA256:...", path: /srv/okx-audit}
+artifacts:
+  developmentSource: {url: https://github.com/openkubes/ok-baremetal-byoh, commit: <commit>}
+reservation: {authority: authority.json, sha256: <digest>}
+```
+
+Workload `day0.yaml` (`make init` writes `management` and `artifacts`):
+
+```yaml
+kind: workload
+lab: cluster-a
+hostPool: pool-a
+apiAudit: true
+reservation: {sha256: <digest>}       # the same independently verified authority digest
+administrator: {sha256: <digest>}     # printed by make authorize
+upgrade: {kubernetesVersion: v1.36.7}
+retirement: {withoutBackup: false}
+```
+
+`inventory.yaml` lists every host with `role`, `private_ip`, `machine_id` and `ssh_fingerprint`; `cluster.yaml` is
+the native Cluster intent. These files are the only source: Make takes no settings from the command line or the
+environment.
+
+## Prerequisites
+
+- The reviewed checkout, `make` and Python 3. `make init` creates the workspace environment and the pinned tools.
+- Root SSH to the management host, the workload hosts and the collector host. Fingerprints and digests come from an
+  independent source (console, administrator) and are written into YAML; Make never trusts a key on first use.
+- The reservation authority file, prepared and verified by the Management Administrator.
+
+## Recovery
+
+Run `make recover` in the workspace that stopped. It continues only what was recorded; anything else stops with what
+to reconcile. Never delete workspace files or `workload-*/day0` records to retry.
+
+## Errors
+
+| Message (after `STOP:`) | Action |
+| --- | --- |
+| `workspace targets take no settings from make or the environment` | Put the setting into `day0.yaml`; run without it. |
+| `the workspace has no day0.yaml` | Restore the workspace's `day0.yaml`; nothing else replaces it. |
+| `no reservation authority: set reservation.sha256 in day0.yaml` | Write the verified digest into `day0.yaml`. |
+| `no administrator binding: set administrator.sha256 in day0.yaml` | Ask the Management Administrator for `make authorize`. |
+| `the management administrator authorizes this scale-out first` | The administrator runs `make authorize`; update `administrator.sha256`, run again. |
+| `management administrator must establish the immutable reservation authority` | The administrator runs `make commission` once. |
+| `workload upgrade is not available yet for this workload (GA blocker B-1)` | Nothing changed. Wait for the release that closes B-1. |
+| `scale-in is not available in this release` | Nothing changed. |
+| `authorization declined` | Nothing changed; a host key you declared in YAML may already be pinned. |
+| `resolves outside its workspace` | Keep `inventory.yaml`, `cluster.yaml` and `known_hosts` as files inside the workspace. |
+| `the completed scale-out belongs to other workspace files` | Restore `inventory.yaml` and `cluster.yaml` to the scaled-out state; the administrator seals it. |
+| `do not cover the added worker in this release (GA blocker S-1)` | Nothing changed. Wait for the release that closes S-1. |
+| `is unconfirmed; run make destroy again` | Run `make destroy` again; it resumes the recorded release. |
+| `preserve the operation for reconciliation` | Do not retry. Run `make recover` or reconcile as reported. |

@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Day-zero entry points over the existing management, enrollment and topology helpers."""
 import base64
-from contextlib import contextmanager, nullcontext
-from datetime import datetime, timezone
+from contextlib import contextmanager, nullcontext, redirect_stdout
+from io import StringIO
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,18 +22,28 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 import uuid
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 MGMT = ROOT / "scripts/mgmt"
 sys.path[:0] = [str(ROOT / "lib"), str(ROOT / "scripts/host-reuse")]
 
+import api_audit
+import audit_collector
 import byoh_agent
 import byoh_enroll as enroll
 import byoh_grants as grants
 import day0_authn
 from day0_confirm import okay
-from host_reuse_judge import scoped_byohosts, topology_management
+from host_reuse_judge import (TOPOLOGY_GROUP_LABEL, cmd_topology_kubeconfig, cmd_topology_observe, cmd_topology_ready,
+                              cmd_topology_scale, cmd_topology_scale_admission, cmd_topology_scale_finish,
+                              day0_contract, endpoint_url, owned_by, strict_workload_kubeconfig,
+                              provider_placement_patch, scoped_byohosts, topology_management)
+from inplace_bundle import SCALE_ACTORS, SYSTEM_NS, Stop as BundleStop, register_in_registry, registry_entries
+import workspace_tools
+from workspace_tools import owner_controlled, owner_only_dir, private_dir, trusted_ancestors
 from provision_inputs import (address, cluster_scope, dns_label, host_inventory, object_at,
-                              PROFILE, placement_hosts, provision_plan, read_documents, single_object)
+                              PROFILE, UniqueKeyLoader, placement_hosts, protected_scale_plan, provision_plan, read_documents, reservation_keys, single_object)
 
 Stop = enroll.Stop
 BYOHOST = f"byohosts.{enroll.INFRA}"
@@ -38,6 +52,14 @@ BKC = f"bootstrapkubeconfigs.{enroll.INFRA}"
 APPROVAL = "Day0OperatorApproved"
 ENROLLMENT_VALIDITY = 30 * 60
 RESET_OPERATIONS = ("native-reset", "hard-reset", "verify-clean", "reset-recover")
+BYOH_SOURCE_URL = "https://github.com/openkubes/ok-baremetal-byoh"
+# Operations that build bundles or render the Guard registry from the locked BYOH source (host-reuse.sh renders it
+# in protect, reset and reset-recover, including the recovery trap of an interrupted reset).
+SOURCE_OPERATIONS = ("bootstrap", "enroll", "register-guard", "install-reset-guard", "upgrade", "protect",
+                     "native-reset", "hard-reset", "reset-recover", "recover")
+# Operations of a management workspace (OK-241 WP-6): bootstrap and its Guard check, the administrator targets.
+MANAGEMENT_OPERATIONS = ("bootstrap", "check-bootstrap-guard-scope", "commission", "authorize", "recover",
+                         "lifecycle-status")
 
 
 def digest(data):
@@ -50,7 +72,7 @@ def doc(path, label):
 
 def resolved_lab(requested, configured):
     if requested and requested != configured:
-        raise Stop("explicit LAB differs from Day-0 configuration")
+        raise Stop("the requested lab differs from Day-0 configuration")
     return configured
 
 
@@ -74,6 +96,11 @@ def report_progress(operation):
     print(f"== Completed {operation} ({monotonic() - started:.0f}s)", file=sys.stderr, flush=True)
 
 
+# Day-0's own interpreter, source only (SEC-1, workspace_tools.SOURCE_ONLY), for every Python it starts itself; its
+# engines apply the same fixed policy themselves.
+PYTHON = (sys.executable, "-I", *workspace_tools.SOURCE_ONLY)
+
+
 def run(*args, capture=False, progress=None, **kwargs):
     if progress is not None:
         with report_progress(progress):
@@ -86,10 +113,13 @@ def confirm(plan):
         raise Stop("authorization declined")
 
 
-def private_dir(path):
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if path.is_symlink() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
-        raise Stop(f"{path} must be an owner-only directory")
+def publish_file(path, content):
+    """Publish complete bytes in one operation, without replacing an operator file."""
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent) as output:
+        output.write(content)
+        output.flush()
+        os.fsync(output.fileno())
+        os.link(output.name, path)
 
 
 def init_workspace():
@@ -101,7 +131,7 @@ def init_workspace():
     home = Path(target)
     configured_home = os.environ.get("OK_LAB_HOME")
     if configured_home and Path(configured_home).resolve() != home.resolve():
-        raise Stop("WORKSPACE conflicts with OK_LAB_HOME")
+        raise Stop("WORKSPACE conflicts with the workspace selected in the environment")
     if home.resolve().is_relative_to(ROOT):
         raise Stop("the deployment workspace must be outside the checkout")
     if invoked_from != ROOT and home.resolve() != invoked_from:
@@ -109,6 +139,9 @@ def init_workspace():
     mode = os.environ.get("OKC_INIT_MODE")
     if mode and mode not in ("fresh", "existing"):
         raise Stop("MANAGEMENT_MODE must be fresh or existing")
+    requested_management = os.environ.get("OKC_INIT_MANAGEMENT")
+    if mode and requested_management:
+        raise Stop("use MANAGEMENT for a workload workspace or MANAGEMENT_MODE for a combined deployment, not both")
     private_dir(home)
 
     config = home / "day0.yaml"
@@ -116,79 +149,171 @@ def init_workspace():
     for path in (config, home / "cluster.yaml", home / "gateway-contract.json", *inventories):
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise Stop(f"cannot initialize over {path.name}")
-    if config.exists():
-        configured = doc(config, "deployment").get("management")
-        existing_mode = configured.get("mode") if isinstance(configured, dict) else None
-        if existing_mode not in ("fresh", "existing") or (mode and mode != existing_mode):
-            raise Stop("MANAGEMENT_MODE differs from the existing day0.yaml")
-        mode = existing_mode
-    mode = mode or "fresh"
+    configured = doc(config, "deployment") if config.exists() else None
     makefile = home / "Makefile"
     if (makefile.exists() or makefile.is_symlink()) and (
             not makefile.is_symlink() or makefile.resolve() != ROOT / "Makefile"):
         raise Stop("workspace Makefile does not link to this reviewed checkout")
     examples = ROOT / "docs/examples"
-    templates = {"day0.yaml": f"day0-{mode}.yaml", "cluster.yaml": "day0-cluster.yaml"}
-    if not any(path.exists() for path in inventories):
-        templates["inventory.yaml"] = "day0-inventory.yaml"
-    if mode == "fresh":
-        gateway = home / "gateway-contract.json"
-        if config.exists():
-            reference = configured.get("gatewayContract")
-            if not isinstance(reference, str) or not reference:
-                raise Stop("existing day0.yaml has no gateway contract reference")
-            selected = home / reference
-            if selected.resolve() != gateway.resolve() and not selected.is_file():
-                raise Stop("supply the custom gateway contract referenced by day0.yaml")
-        if not config.exists() or selected.resolve() == gateway.resolve():
-            templates["gateway-contract.json"] = "day0-gateway-contract.json"
-    for name, source in templates.items():
+    templates = {}
+    if configured is None:
+        kind = "workload" if requested_management else "legacy" if mode else "management"
+    elif management_only(configured):
+        kind = "management"
+    else:
+        kind = "workload" if configured.get("kind") == "workload" else "legacy"
+    if kind == "management":
+        if mode or requested_management:
+            raise Stop("this workspace configures standalone management; omit MANAGEMENT and MANAGEMENT_MODE")
+        if configured is None:
+            templates["day0.yaml"] = (examples / "day0-management.yaml").read_text()
+        message = ("Management workspace prepared. Set management.sshHost and management.api in day0.yaml, "
+                   "pin the host key, then run make bootstrap.")
+    elif kind == "workload":
+        source = requested_management or configured["management"]["workspace"]
+        pins, audit, artifacts = management_pins(source)
+        if configured is not None:
+            if requested_management and Path(requested_management) != Path(pins["workspace"]):
+                raise Stop("MANAGEMENT differs from the management workspace in day0.yaml")
+            if configured.get("management") != pins:
+                raise Stop("management pins in day0.yaml differ from the management receipt; reconcile first")
+            if configured.get("artifacts") != artifacts:
+                raise Stop("artifacts in day0.yaml differ from the management workspace; reconcile first")
+        else:
+            settings = yaml.safe_dump({"apiAudit": audit, "management": pins, "artifacts": artifacts},
+                                      sort_keys=False)
+            templates["day0.yaml"] = (examples / "day0-workload.yaml").read_text() + settings
+        if not any(path.exists() for path in inventories):
+            templates["inventory.yaml"] = (examples / "day0-inventory.yaml").read_text()
+        templates["cluster.yaml"] = (examples / "day0-cluster.yaml").read_text()
+        message = (f"Workload workspace prepared with the pins of management {pins['managementUID']}. "
+                   "Replace the example lab, hostPool, inventory and cluster values.")
+    else:
+        if requested_management:
+            raise Stop("the existing day0.yaml does not use a management workspace")
+        if configured is not None:
+            existing = configured.get("management")
+            existing_mode = existing.get("mode") if isinstance(existing, dict) else None
+            if existing_mode not in ("fresh", "existing") or (mode and mode != existing_mode):
+                raise Stop("MANAGEMENT_MODE differs from the existing day0.yaml")
+            mode = existing_mode
+        mode = mode or "fresh"
+        legacy = {"day0.yaml": f"day0-{mode}.yaml", "cluster.yaml": "day0-cluster.yaml"}
+        if not any(path.exists() for path in inventories):
+            legacy["inventory.yaml"] = "day0-inventory.yaml"
+        if mode == "fresh" and not (configured is not None and direct_management(configured["management"])):
+            gateway = home / "gateway-contract.json"
+            if configured is not None:
+                reference = configured["management"].get("gatewayContract")
+                if not isinstance(reference, str) or not reference:
+                    raise Stop("existing day0.yaml has no gateway contract reference")
+                selected = home / reference
+                if selected.resolve() != gateway.resolve() and not selected.is_file():
+                    raise Stop("supply the custom gateway contract referenced by day0.yaml")
+            if configured is None or selected.resolve() == gateway.resolve():
+                legacy["gateway-contract.json"] = "day0-gateway-contract.json"
+        for name, source in legacy.items():
+            content = (examples / source).read_text()
+            if name == "day0.yaml" and mode == "fresh":
+                content = content.replace("/absolute/private/operator/gateway-contract.json",
+                                          json.dumps(str(home / "gateway-contract.json")))
+            templates[name] = content
+        message = "Workspace prepared. Replace example values and establish SSH trust before bootstrap."
+    for name, content in templates.items():
         path = home / name
-        if path.exists():
-            continue
-        content = (examples / source).read_text()
-        if name == "day0.yaml" and mode == "fresh":
-            content = content.replace("/absolute/private/operator/gateway-contract.json",
-                                      json.dumps(str(home / "gateway-contract.json")))
-        # Publish complete bytes in one operation, without replacing an operator file.
-        with tempfile.NamedTemporaryFile(mode="w", dir=home) as output:
-            output.write(content)
-            output.flush()
-            os.fsync(output.fileno())
-            os.link(output.name, path)
+        if not path.exists():
+            publish_file(path, content)
     if not makefile.is_symlink():
         makefile.symlink_to(ROOT / "Makefile")
-    virtualenv = home / ".venv"
-    if sys.prefix != sys.base_prefix and not virtualenv.exists() and not virtualenv.is_symlink():
-        virtualenv.symlink_to(Path(sys.prefix), target_is_directory=True)
-    print("Workspace prepared. Replace example values and establish SSH trust before bootstrap.")
+    print(message)
 
 
 def read_record(path):
     if not path.exists() and not path.is_symlink():
         return None
-    if path.is_symlink() or not path.is_file() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
+    if not owner_controlled(path, stat.S_ISREG):
         raise Stop(f"{path} must be an owner-only record")
+    return decode_record(path.read_text(), path.name)
+
+
+def decode_record(data, label):
     def unique_fields(pairs):
         fields = dict(pairs)
         if len(fields) != len(pairs):
-            raise Stop(f"{path.name} contains duplicate record fields")
+            raise Stop(f"{label} contains duplicate record fields")
         return fields
 
-    return json.loads(path.read_text(), object_pairs_hook=unique_fields)
+    return json.loads(data, object_pairs_hook=unique_fields)
 
 
-def save_record(path, value):
+def save_record(path, value, *, durable=False):
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
         json.dump(value, handle, sort_keys=True)
         handle.write("\n")
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(handle.name, path)
+    if durable:
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def plan_digest(plan):
     return digest(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode())
+
+
+def guard_pointer_patch(spec, plan, target):
+    volumes = spec["template"]["spec"]["volumes"]
+    [index] = [i for i, volume in enumerate(volumes) if volume["name"] == "registry"]
+    path = f"/spec/template/spec/volumes/{index}/configMap/name"
+    return ([{"op": "test", "path": f"/metadata/{key}", "value": plan["deployment"][key]}
+             for key in ("uid", "resourceVersion")]
+            + [{"op": "test", "path": path, "value": plan["registry"]["name"]},
+               {"op": "replace", "path": path, "value": target}])
+
+
+def guard_switch_readback(plan, deployment, registry, original, lab):
+    """Classify a recorded Guard pointer write without replaying or releasing it."""
+    intent = plan["switchIntent"]
+    old, target = plan["registry"], intent["registry"]
+    if (set(intent) != {"registry", "patch", "authority"} or set(target) != {"name", "uid"}
+            or target["name"] == old["name"] or not target["uid"] or target["uid"] == old["uid"]
+            or not re.fullmatch(r"okx-no-replacement-registry-[a-z0-9]+", target["name"])):
+        raise Stop("invalid original Guard switch intent")
+    actual = original["metadata"]
+    if (actual.get("deletionTimestamp") or actual.get("namespace") != "okx-inplace-system"
+            or any(actual[key] != old[key] for key in ("name", "uid", "resourceVersion"))
+            or registry_entries(original["data"]["registry.json"]) != registry_entries(json.dumps(plan["originalRegistry"]))
+            or register_in_registry(original["data"]["registry.json"], lab, plan["clusterUID"]) != plan["desiredRegistry"]):
+        raise Stop("original Guard registry identity or contents changed")
+    meta = deployment["metadata"]
+    if (meta["uid"] != plan["deployment"]["uid"] or meta.get("deletionTimestamp")
+            or (meta.get("namespace"), meta.get("name")) != ("okx-inplace-system", "no-replacement-guard")):
+        raise Stop("original Guard Deployment identity changed")
+    spec = deepcopy(deployment["spec"])
+    volumes = spec["template"]["spec"]["volumes"]
+    [mount] = [volume["configMap"] for volume in volumes if volume["name"] == "registry"]
+    mounted = mount["name"]
+    mount["name"] = old["name"]
+    expected_patch = guard_pointer_patch(spec, plan, target["name"])
+    if intent["patch"] != expected_patch or plan_digest(spec) != plan["deploymentSpecSHA256"]:
+        raise Stop("Guard switch differs from the original pointer-only write")
+    current = registry["metadata"]
+    if (current.get("deletionTimestamp") or current["name"] != mounted
+            or current.get("namespace") != "okx-inplace-system"):
+        raise Stop("mounted Guard registry changed during readback")
+    unchanged_rv = meta["resourceVersion"] == plan["deployment"]["resourceVersion"]
+    if mounted == old["name"] and registry == original:
+        return "unresolved" if unchanged_rv else "fenced"
+    if (mounted == target["name"] and not unchanged_rv and current["uid"] == target["uid"]
+            and registry.get("immutable") is True and not registry.get("binaryData")
+            and set(registry["data"]) == {"registry.json"}
+            and registry_entries(registry["data"]["registry.json"]) == registry_entries(json.dumps(plan["desiredRegistry"]))):
+        return "observed"
+    raise Stop("Guard registry differs from both exact recorded boundaries")
 
 
 def sealed_enrollment_authorization(receipt, plan):
@@ -205,6 +330,11 @@ def check_host_tools_authorization(lab, host, address, machine_id, expected_dige
     deployment = Deployment()
     path = deployment.directory / "enroll-authorization.json"
     receipt = read_record(path)
+    check_scope = deployment.checked_scope
+    if not receipt or plan_digest(receipt) != expected_digest:
+        path = deployment.directory / "protected-scale-enrollment.json"
+        receipt = read_record(path)
+        check_scope = deployment.protected_scale_enrollment_scope
     plan = receipt["plan"] if receipt else {}
     if (not valid_enrollment_authorization(receipt, plan) or plan_digest(receipt) != expected_digest
             or plan["lab"] != lab or deployment.lab != lab
@@ -213,19 +343,346 @@ def check_host_tools_authorization(lab, host, address, machine_id, expected_dige
             or plan["scope"]["hosts"].get(host, {}).get("address") != address
             or plan["scope"]["hosts"].get(host, {}).get("machineID") != machine_id
             or plan["tools"] != digest((MGMT / "tools.env").read_bytes())
-            or deployment.checked_scope() != plan["scope"]
+            or check_scope() != plan["scope"]
             or read_record(path) != receipt or not valid_enrollment_authorization(receipt, plan)):
         raise Stop("host tools are outside the current Day-0 fleet authorization")
     print(receipt["expires"])
 
 
-def bootstrap_inputs():
-    paths = [Path(os.environ[key]).resolve(strict=True) for key in
-             ("OKC_DAY0_CONFIG", "OKC_INVENTORY", "OK_LAB_MGMT_CONTRACT")]
-    paths += [Path(os.environ["OK_LAB_HOME"]) / "known_hosts", MGMT / "tools.env",
+# OK-241 WP-5: the operator-facing Make settings. The Makefile reports those the operator set (on the command line
+# or in the environment); a management or workload workspace refuses them. A STOP shows only their meaning.
+MAKE_SETTINGS = {
+    "LAB": "the lab", "DAY0_CONFIG": "the configuration file", "INVENTORY": "the inventory file",
+    "CLUSTER": "the Cluster intent file", "KNOWN_HOSTS": "the SSH trust file", "AGENT_DIR": "the agent bundle",
+    "MGMT_KUBECONFIG": "management pins", "MGMT_CONTEXT": "management pins", "MGMT_API": "management pins",
+    "MGMT_CA_SHA256": "management pins",
+    "RESERVATION_AUTHORITY": "the reservation authority", "RESERVATION_AUTHORITY_SHA256": "the reservation authority",
+    "SCALE_ADDITION": "a protected scale addition", "SCALE_ADDITION_SHA256": "a protected scale addition",
+    "SCALE_CLUSTER": "a protected scale addition", "CHECK_SCALE_CLOSURE": "a protected scale addition",
+    "RETIRE_WITHOUT_BACKUP": "the retirement backup decision", "VERIFY_RESET_BACKUP": "the reset backup check",
+    "K8S_VERSION": "upgrade settings", "CILIUM_PRERELEASE": "upgrade settings", "UPGRADE_WINDOW_HOURS": "upgrade settings",
+    "NETCHECK_CONCURRENCY": "upgrade settings", "APPROVAL_MODE": "upgrade settings",
+    "RUN_AUTH": "benchmark settings", "VERIFICATION_PROFILE": "benchmark settings",
+    "APPLICATION_URL": "benchmark settings", "APPLICATION_BODY_SHA256": "benchmark settings",
+}
+# Internal inputs of the engines that a workspace sets only from its own files; anything inherited is replaced.
+WORKSPACE_INPUTS = ("WP917_DEMO", "WP917_ADMIN_BINDING", "WP917_ADMIN_BINDING_SHA256", "OKX_RESERVATION_AUTHORITY",
+                    "OKX_RESERVATION_AUTHORITY_SHA256", "OKX_RETIRE_WITHOUT_BACKUP", "OKX_VERIFY_RESET_BACKUP",
+                    "K8S_VERSION", "CILIUM_PRERELEASE", "UPGRADE_WINDOW_HOURS", "OKX_NETCHECK_CONCURRENCY",
+                    "OKX_APPROVAL_MODE", "OKX_SCALE_ADDITION", "OKX_SCALE_ADDITION_SHA256", "OKX_SCALE_CLUSTER",
+                    "OKX_CHECK_SCALE_CLOSURE", "OKX_RAW_AUTH", "OKX_VERIFICATION_PROFILE", "OKX_APPLICATION_URL",
+                    "OKX_APPLICATION_BODY_SHA256", "OKC_AGENT_DIR", "OK_LAB_BYOH_REPO", "OK_LAB_MGMT_CONTRACT",
+                    "OK_LAB_GW_VIA", "OKX_SCALE_TARGET_INVENTORY")
+WORKSPACE_KEYS = ("reservation", "administrator", "retirement", "reset", "upgrade")
+
+
+def flag(value, label):
+    if value is None:
+        return ""
+    if not isinstance(value, bool):
+        raise Stop(f"{label} must be true or false")
+    return "1" if value else ""
+
+
+def workspace_inputs(config, home, action=None):
+    """A management or workload workspace takes every input from its own files (OK-241 WP-5): Make settings stop,
+    and day0.yaml supplies what the unchanged engines read. A workload uses the shared lifecycle slot."""
+    refuse_make_settings()
+    inputs = dict.fromkeys(WORKSPACE_INPUTS, "")
+    if config.get("kind") == "management":
+        reservation = object_at(config.get("reservation", {}), "reservation", "authority", "sha256")
+        if reservation:
+            inputs.update(OKX_RESERVATION_AUTHORITY=str(management_reservation(home, config)),
+                          OKX_RESERVATION_AUTHORITY_SHA256=reservation["sha256"])
+        if set(WORKSPACE_KEYS[1:]) & config.keys():
+            raise Stop("a management workspace configures reservation only; the other settings belong to workloads")
+    else:
+        lab = config["lab"]
+        management = Path(config["management"]["workspace"])
+        reservation = object_at(config.get("reservation", {}), "reservation", "sha256")
+        administrator = object_at(config.get("administrator", {}), "administrator", "sha256")
+        retirement = object_at(config.get("retirement", {}), "retirement", "withoutBackup")
+        reset = object_at(config.get("reset", {}), "reset", "verifyBackup")
+        upgrade = object_at(config.get("upgrade", {}), "upgrade", "kubernetesVersion", "ciliumPrerelease",
+                            "windowHours", "networkCheckConcurrency", "approval")
+        inputs["WP917_DEMO"] = "1"   # the shared lifecycle slot is the default path of a workload
+        if reservation:
+            inputs.update(OKX_RESERVATION_AUTHORITY=str(management_reservation(management)),
+                          OKX_RESERVATION_AUTHORITY_SHA256=sha256_value(reservation.get("sha256"), "reservation.sha256"))
+        if administrator:
+            inputs.update(WP917_ADMIN_BINDING=str(contained(management, management / "admin" / f"{lab}.json",
+                                                            "the administrator binding")),
+                          WP917_ADMIN_BINDING_SHA256=sha256_value(administrator.get("sha256"), "administrator.sha256"))
+        inputs["OKX_RETIRE_WITHOUT_BACKUP"] = flag(retirement.get("withoutBackup"), "retirement.withoutBackup")
+        inputs["OKX_VERIFY_RESET_BACKUP"] = flag(reset.get("verifyBackup"), "reset.verifyBackup")
+        version = upgrade.get("kubernetesVersion", "")
+        cilium = upgrade.get("ciliumPrerelease", "")
+        window = upgrade.get("windowHours", 6)
+        concurrency = upgrade.get("networkCheckConcurrency", 1)
+        approval = upgrade.get("approval", "manual")
+        if not isinstance(version, str) or not re.fullmatch(r"(v[0-9]+\.[0-9]+\.[0-9]+)?", version):
+            raise Stop("upgrade.kubernetesVersion must be vX.Y.Z")
+        if not isinstance(cilium, str) or not re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+-[a-z0-9.]+)?", cilium):
+            raise Stop("upgrade.ciliumPrerelease must be a pre-release version like 1.21.0-pre.4")
+        if type(window) is not int or not 1 <= window <= 24:
+            raise Stop("upgrade.windowHours must be 1..24")
+        if type(concurrency) is not int or not 1 <= concurrency <= 16:
+            raise Stop("upgrade.networkCheckConcurrency must be 1..16")
+        if approval not in ("manual", "automatic"):
+            raise Stop("upgrade.approval must be manual or automatic")
+        if action in ("check", "prepare", "start", "run", "host") and not version:
+            raise Stop("set upgrade.kubernetesVersion in day0.yaml to the one target version")
+        inputs.update(K8S_VERSION=version, CILIUM_PRERELEASE=cilium, UPGRADE_WINDOW_HOURS=str(window),
+                      OKX_NETCHECK_CONCURRENCY=str(concurrency),
+                      OKX_APPROVAL_MODE="" if approval == "manual" else approval)
+    os.environ.update(inputs)
+    for key, value in inputs.items():   # an empty input is absent, as the engines expect
+        if not value:
+            os.environ.pop(key)
+
+
+def refuse_make_settings():
+    given = os.environ.get("OKX_MAKE_SETTINGS", "").split()
+    if given:
+        labels = sorted({MAKE_SETTINGS.get(name, "unknown settings") for name in given})
+        raise Stop(f"workspace targets take no settings from make or the environment ({', '.join(labels)}); "
+                   "day0.yaml and the workspace files hold them")
+
+
+def sha256_value(value, label):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value):
+        raise Stop(f"{label} must be an independently verified sha256 digest")
+    return value
+
+
+def management_reservation(home, config=None):
+    """The reservation authority file named in the management workspace day0.yaml, inside that workspace."""
+    config = config if config is not None else doc(home / "day0.yaml", "deployment")
+    reservation = config.get("reservation") if isinstance(config.get("reservation"), dict) else {}
+    name = reservation.get("authority")
+    if not isinstance(name, str) or not name or Path(name).is_absolute() or ".." in Path(name).parts:
+        raise Stop("the management workspace day0.yaml must name reservation.authority, a file inside it")
+    sha256_value(reservation.get("sha256"), "the management reservation.sha256")
+    # Contained as resolved, through any symlink, before anything reads it (OK-241 WP-5-R1).
+    location = (home / name).resolve()
+    if not location.is_relative_to(home.resolve()):
+        raise Stop("the management workspace day0.yaml must name reservation.authority, a file inside it")
+    return home / location.relative_to(home.resolve())
+
+
+# The files a workspace reads, whichever way Day-0 is entered (OK-241 WP-5-R1).
+WORKSPACE_FILES = {"OKC_DAY0_CONFIG": ("day0.yaml",), "OKC_INVENTORY": ("inventory.yaml", "inventory.yml",
+                   "inventory.json"), "OKC_CLUSTER": ("cluster.yaml",), "OKC_KNOWN_HOSTS": ("known_hosts",)}
+# Day-0's own re-entries from its engines (OK-241 WP-5-R2). They get no selection: they read the workspace files
+# again, and those must still match the hashes and digests that Day-0 authorized before it started the engine.
+INTERNAL_OPERATIONS = ("demo-authorize-host", "check-retirement-scope", "check-reset-guard-scope",
+                       "check-bootstrap-guard-scope")
+
+
+def contained(home, path, label):
+    """An authoritative workspace input resolves, through every symlink of the file and of its directories, inside
+    its own workspace (OK-241 WP-5-R4). Symlinks within the workspace keep working; nothing outside is read."""
+    if not Path(os.path.realpath(path)).is_relative_to(os.path.realpath(home)):
+        raise Stop(f"{label} resolves outside its workspace; a workspace reads only its own files")
+    return Path(path)
+
+
+def workspace_files(home, config, inherited):
+    """A management or workload workspace reads its configuration, inventory, Cluster intent and SSH trust only
+    from its own files, also when Day-0 is entered directly or from the repository root. An inherited selection
+    may name only that file; there is no other exception (OK-241 WP-5-R2)."""
+    for key, value in inherited.items():
+        if value and Path(value) not in [home / name for name in WORKSPACE_FILES[key]]:
+            raise Stop("a workspace reads day0.yaml, the inventory, cluster.yaml and known_hosts only from its own "
+                       "directory; the environment selected another file")
+
+
+# GA blocker S-1 (OK-241 WP-6-R1): the engines bind every workload operation to the fleet of the completed bootstrap.
+SCALED_WORKLOAD = ("this workload completed a verified scale-out; its further lifecycle operations "
+                   "do not cover the added worker in this release (GA blocker S-1); nothing was changed")
+
+
+def scale_out_inputs(home, config):
+    """Scale-out (OK-241 WP-6): cluster.yaml and inventory.yaml remain the only topology and host sources. The one
+    added host and the target intent are their difference from the baseline the administrator binding authorizes,
+    which Day-0 sealed (Deployment.seal_baseline). The unchanged engines read that baseline as the original inventory
+    and intent; the administrator binding verifies it before any use."""
+    baseline = contained(home, home / f"workload-{config['lab']}" / "day0" / "baseline", "the scale-out baseline")
+    files = {name: baseline / name for name in ("inventory.yaml", "cluster.yaml")}
+    if not all(owner_controlled(path, stat.S_ISREG) for path in files.values()):
+        raise Stop("no authorized baseline is recorded for scale-out; Day-0 seals it when the workspace files match "
+                   "the administrator binding")
+    # The administrator binding decides the baseline (OK-241 WP-6-R1): a sealed copy of another state never does.
+    binding = read_record(Path(os.environ["WP917_ADMIN_BINDING"])) if os.environ.get("WP917_ADMIN_BINDING") else None
+    if not binding or plan_digest(binding) != os.environ.get("WP917_ADMIN_BINDING_SHA256"):
+        raise Stop("no administrator binding: set administrator.sha256 in day0.yaml to the digest of the binding "
+                   "that the management administrator issued for this workload")
+    entry = (binding.get("workloads") or {}).get(config["lab"]) or {}
+    authorized = {"inventorySHA256": entry.get("inventorySHA256"), "intentSHA256": entry.get("intentSHA256")}
+    sealed = {"inventorySHA256": digest(files["inventory.yaml"].read_bytes()),
+              "intentSHA256": digest(files["cluster.yaml"].read_bytes())}
+    if sealed != authorized:
+        request = read_record(baseline.parent / "scale-out-plan.json")
+        journal = read_record(baseline.parent / "protected-scale.json")
+        if journal and journal.get("phase") == "DONE" and request and request.get("target") == authorized:
+            raise Stop(SCALED_WORKLOAD)
+        raise Stop("the sealed scale-out baseline differs from the administrator binding; nothing was changed")
+    original, current = doc(files["inventory.yaml"], "inventory"), doc(os.environ["OKC_INVENTORY"], "inventory")
+    added = sorted(current.keys() - original.keys())
+    if len(added) > 1 or any(current.get(name) != entry for name, entry in original.items()):
+        raise Stop("scale-out adds exactly one host to inventory.yaml and changes no other host")
+    if not added:
+        raise Stop("inventory.yaml adds no host to the authorized baseline: add one worker with asset_id and "
+                   "ssh_fingerprint and raise its group's replicas in cluster.yaml by one")
+    [host] = added
+    entry = current[host]
+    if (not isinstance(entry, dict) or not isinstance(entry.get("asset_id"), str) or not entry["asset_id"]
+            or not isinstance(entry.get("ssh_fingerprint"), str)):
+        raise Stop(f"the added host {host} needs asset_id and ssh_fingerprint in inventory.yaml")
+    addition = {"host": host, "inventory": entry, "assetID": entry["asset_id"], "sshFingerprint": entry["ssh_fingerprint"]}
+    record = baseline.parent / "scale-out-addition.json"
+    save_record(record, addition, durable=True)
+    os.environ.update(OKX_SCALE_ADDITION=str(record), OKX_SCALE_ADDITION_SHA256=plan_digest(addition),
+                      OKX_SCALE_CLUSTER=os.environ["OKC_CLUSTER"], OKX_SCALE_TARGET_INVENTORY=os.environ["OKC_INVENTORY"],
+                      OKC_INVENTORY=str(files["inventory.yaml"]), OKC_CLUSTER=str(files["cluster.yaml"]))
+
+
+def direct_management(management):
+    if "sshHost" not in management:
+        return None
+    if set(management) - {"sshFingerprint"} != {"mode", "sshHost", "api"} or management["mode"] != "fresh":
+        raise Stop("direct management requires fresh mode, sshHost and api, without a gatewayContract")
+    host = address(management["sshHost"], "management.sshHost")
+    api = management["api"]
+    match = re.fullmatch(r"https://([0-9.]+):([1-9][0-9]{0,4})", api) if isinstance(api, str) else None
+    if (":" in host or not match or address(match[1], "management API bind address") != match[1]
+            or match[1] == "0.0.0.0" or match[1].startswith("127.") or int(match[2]) > 65535):
+        raise Stop("direct management requires an SSH IPv4 address or DNS name and api=https://<local IPv4>:<port>")
+    return host, api
+
+
+def artifact_selection(config):
+    """The artifact source of a workspace: None for configurations without workspace kinds (OK_LAB_BYOH_REPO),
+    otherwise the development source; release locks wait for the BYOH release packaging."""
+    artifacts = config.get("artifacts")
+    if artifacts is None:
+        if config.get("kind") in ("management", "workload"):
+            raise Stop("day0.yaml must select artifacts.developmentSource (or, once available, artifacts.release)")
+        return None
+    artifacts = object_at(artifacts, "artifacts", "release", "developmentSource")
+    if len(artifacts) != 1:
+        raise Stop("artifacts selects exactly one of release or developmentSource")
+    if "release" in artifacts:
+        object_at(artifacts["release"], "artifacts.release", "lock", "sha256")
+        raise Stop("artifacts.release requires the BYOH release packaging (ok-baremetal-byoh PR #48), "
+                   "which is not available yet; select artifacts.developmentSource")
+    source = object_at(artifacts["developmentSource"], "artifacts.developmentSource", "url", "commit")
+    if (set(source) != {"url", "commit"} or source["url"] != BYOH_SOURCE_URL
+            or not re.fullmatch(r"[0-9a-f]{40}", str(source["commit"]))):
+        raise Stop(f"artifacts.developmentSource requires url {BYOH_SOURCE_URL} and the full reviewed main commit")
+    return source
+
+
+def management_only(config):
+    management = config.get("management")
+    standalone = isinstance(management, dict) and management.get("mode") == "fresh"
+    kind = config.get("kind")
+    handed_over = isinstance(management, dict) and bool({"workspace", "managementUID"} & management.keys())
+    if kind is None:
+        if handed_over:
+            raise Stop("management workspace pins require kind: workload")
+        # Configurations written before workspace kinds keep their original inference.
+        return standalone and not {"lab", "hostPool"} & config.keys()
+    if kind == "management":
+        if {"lab", "hostPool"} & config.keys() or not standalone:
+            raise Stop("a management workspace configures fresh management only, without lab or hostPool")
+        return True
+    if kind == "workload":
+        if not {"lab", "hostPool"} <= config.keys():
+            raise Stop("a workload workspace requires lab and hostPool")
+        # An explicit workload never falls back to legacy management validation.
+        if (not isinstance(management, dict) or management.get("mode") != "existing"
+                or not {"workspace", "managementUID"} <= management.keys()):
+            raise Stop("a workload workspace requires the management pins from make init MANAGEMENT=...")
+        return False
+    raise Stop("kind must be management or workload")
+
+
+def management_pins(workspace):
+    """Existing-management pins for a workload, taken only from a completed standalone bootstrap receipt."""
+    home = Path(workspace)
+    if not home.is_absolute():
+        raise Stop("MANAGEMENT must be an absolute management workspace path")
+    if not home.is_dir() or Path(os.path.realpath(home)) != home:
+        raise Stop("MANAGEMENT must be the canonical path of an existing directory, without symlinks")
+    owner_only_dir(home)
+    state = home / "mgmt"
+    if state.is_symlink() or not state.is_dir():
+        raise Stop("the management receipt directory must be a real directory inside the management workspace")
+    owner_only_dir(state)
+    makefile = home / "Makefile"
+    if not makefile.is_symlink() or makefile.resolve() != ROOT / "Makefile":
+        raise Stop("the management workspace does not link to this reviewed checkout")
+    path = home / "day0.yaml"
+    if not owner_controlled(path, stat.S_ISREG, mask=0o022):
+        raise Stop("the management workspace needs a day0.yaml that only its owner can change")
+    config = doc(path, "deployment")
+    if not management_only(config) or not direct_management(config["management"]):
+        raise Stop("MANAGEMENT does not name a standalone direct management workspace")
+    receipt = read_record(state / "management.json")
+    scope = (receipt or {}).get("scope")
+    if (not receipt or receipt.get("ready") is not True or not isinstance(scope, dict)
+            or set(scope) != {"managementUID", "caSHA256", "api", "apiAuditSHA256"}
+            or scope["api"] != config["management"]["api"]
+            or scope["apiAuditSHA256"] != api_audit.policy_digest(config)
+            or not re.fullmatch(r"[a-f0-9-]{36}", str(scope["managementUID"]))
+            or not re.fullmatch(r"[a-f0-9]{64}", str(scope["caSHA256"]))):
+        raise Stop("the management workspace has no completed bootstrap receipt for its configuration")
+    kubeconfig = state / "kubeconfig"
+    if not owner_controlled(kubeconfig, stat.S_ISREG):
+        raise Stop("the management kubeconfig must be an owner-only regular file")
+    tools = dict(line.split("=", 1) for line in (MGMT / "tools.env").read_text().splitlines()
+                 if line and not line.startswith("#") and "=" in line)
+    pins = {"mode": "existing", "workspace": str(home), "kubeconfig": str(kubeconfig),
+            "context": f"kind-{tools['KIND_CLUSTER_NAME']}", "api": scope["api"],
+            "caSHA256": scope["caSHA256"], "managementUID": scope["managementUID"]}
+    return pins, scope["apiAuditSHA256"] is not None, config.get("artifacts")
+
+
+def bootstrap_inputs(guard_bundle_sha=None):
+    paths = [Path(os.environ["OKC_DAY0_CONFIG"]).resolve(strict=True)]
+    config = doc(paths[0], "deployment")
+    standalone = management_only(config)
+    if standalone:
+        paths += [ROOT / "lib/day0.py", ROOT / "lib/day0_confirm.py", ROOT / "lib/byoh_grants.py"]
+    else:
+        paths.append(Path(os.environ["OKC_INVENTORY"]).resolve(strict=True))
+    target = direct_management(config["management"])
+    if not target:
+        paths.append(Path(os.environ["OK_LAB_MGMT_CONTRACT"]).resolve(strict=True))
+    known = Path(os.environ["OK_LAB_HOME"]) / "known_hosts"
+    paths += [known, MGMT / "tools.env",
               MGMT / "inplace-up.sh", MGMT / "remote.sh", ROOT / "lib/inplace_bundle.py"]
-    return {"files": {str(path): digest(path.read_bytes()) for path in paths},
-            "route": os.environ.get("OK_LAB_GW_VIA")}
+    if target or api_audit.policy_digest(config):
+        paths.append(MGMT / "kind-up.sh")
+    if api_audit.policy_digest(config):
+        paths += [api_audit.POLICY, ROOT / "lib/api_audit.py"]
+    plan = {"files": {str(path): digest(path.read_bytes()) for path in paths},
+            "route": os.environ.get("OK_LAB_GW_VIA") if not target else None}
+    if standalone:
+        plan["managementOnly"] = True
+    if target:
+        host, api = target
+        fingerprint = enroll.pinned_fingerprint(host, known)
+        if (host, api, fingerprint) != tuple(os.environ.get(key) for key in (
+                "OKC_DAY0_MANAGEMENT_HOST", "OKC_DAY0_MANAGEMENT_API", "OKC_DAY0_MANAGEMENT_PIN")):
+            raise Stop("direct management target or SSH pin changed")
+        plan["target"] = {"host": host, "api": api, "sshFingerprint": fingerprint}
+        if guard_bundle_sha is not None:
+            if not re.fullmatch(r"[a-f0-9]{64}", guard_bundle_sha):
+                raise Stop("invalid prepared bootstrap Guard bundle digest")
+            plan["guardBundleSHA256"] = guard_bundle_sha
+    return plan
 
 
 def preconditions(obj):
@@ -266,43 +723,84 @@ def topology_patch(deployment):
 
 
 class Deployment:
+    api_audit_sha256 = None
+    direct_management = None
+    management_only = False
+    management_uid = None
+
     def __init__(self):
-        config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment", "lab", "hostPool", "management")
-        self.lab = dns_label(config.get("lab"), "lab")
-        if len(self.lab) > 31 or self.lab.startswith("kube-") or self.lab in {*grants.DENY_NS, "default"}:
-            raise Stop("lab must name a dedicated workload namespace of at most 31 characters")
-        self.pool = dns_label(config.get("hostPool"), "hostPool")
+        config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment",
+                           "kind", "lab", "hostPool", "management", "apiAudit", "artifacts", "audit", *WORKSPACE_KEYS)
+        if config.get("kind") not in ("management", "workload") and set(WORKSPACE_KEYS) & config.keys():
+            raise Stop("reservation, administrator, retirement, reset and upgrade settings belong to workspaces "
+                       "created by make init")
+        self.artifacts = artifact_selection(config)
+        self.kind = config.get("kind")
+        self.api_audit_sha256 = api_audit.policy_digest(config)
+        self.management_only = management_only(config)
+        if "audit" in config and not self.management_only:
+            raise Stop("audit.collector belongs to the management workspace; its workloads join that collector")
+        # The off-host collector (OK-241 WP-7): required with apiAudit for a release, validated before anything else.
+        self.collector = audit_collector.collector_config(config) if self.management_only else None
         self.management = object_at(config.get("management"), "management", "mode", "kubeconfig", "context",
-                                    "api", "caSHA256", "gatewayContract")
+                                    "api", "caSHA256", "gatewayContract", "sshHost", "sshFingerprint", "workspace",
+                                    "managementUID")
         self.mode = self.management.get("mode")
         if self.mode not in ("existing", "fresh"):
             raise Stop("management.mode must be existing or fresh")
         self.home = Path(os.environ["OK_LAB_HOME"])
         if not self.home.is_absolute():
-            raise Stop("set OK_LAB_HOME to an absolute private workspace path")
+            raise Stop("the deployment workspace must be an absolute private path")
         private_dir(self.home)
-        self.work = self.home / f"workload-{self.lab}"
-        private_dir(self.work)
-        self.directory = self.work / "day0"
+        if self.management_only:
+            if "sshHost" not in self.management:
+                raise Stop("standalone bootstrap requires a direct management sshHost and api")
+            self.directory = self.home / "mgmt"
+        else:
+            self.lab = dns_label(config.get("lab"), "lab")
+            if len(self.lab) > 31 or self.lab.startswith("kube-") or self.lab in {*grants.DENY_NS, "default"}:
+                raise Stop("lab must name a dedicated workload namespace of at most 31 characters")
+            self.pool = dns_label(config.get("hostPool"), "hostPool")
+            self.work = self.home / f"workload-{self.lab}"
+            private_dir(self.work)
+            self.directory = self.work / "day0"
+            self.inventory = Path(os.environ["OKC_INVENTORY"])
+            self.hosts = self.eligible(self.inventory)
+            if not self.hosts or any(len(host["roles"]) != 1 for host in self.hosts.values()):
+                raise Stop("Day-0 requires nonempty, disjoint eligible host sets")
         private_dir(self.directory)
         self.receipt = self.directory / "management.json"
-        self.inventory = Path(os.environ["OKC_INVENTORY"])
-        self.hosts = self.eligible(self.inventory)
-        if not self.hosts or any(len(host["roles"]) != 1 for host in self.hosts.values()):
-            raise Stop("Day-0 requires nonempty, disjoint eligible host sets")
         self.tools = dict(line.split("=", 1) for line in (MGMT / "tools.env").read_text().splitlines()
                           if line and not line.startswith("#") and "=" in line)
         self.known = os.environ.get("OKC_KNOWN_HOSTS") or str(self.home / "known_hosts")
+        self.direct_management = direct_management(self.management)
+        for key in ("OKC_DAY0_MANAGEMENT_HOST", "OKC_DAY0_MANAGEMENT_API", "OKC_DAY0_MANAGEMENT_PIN",
+                    "OKC_DAY0_DIRECT_PLAN"):
+            os.environ.pop(key, None)
         if self.mode == "fresh":
-            if set(self.management) != {"mode", "gatewayContract"}:
-                raise Stop("fresh management requires gatewayContract; its kubeconfig and pins come from bootstrap")
+            if not self.direct_management and set(self.management) != {"mode", "gatewayContract"}:
+                raise Stop("fresh management requires sshHost and api, or gatewayContract")
             if self.known != str(self.home / "known_hosts"):
                 raise Stop("fresh bootstrap uses the workspace known_hosts file")
+            if self.direct_management:
+                host, api = self.direct_management
+                self.require_workspace_venv()   # before the first write of this workspace
+                self.trust_host(host, self.management.get("sshFingerprint"), "management.sshFingerprint")
+                os.environ.update(OKC_DAY0_MANAGEMENT_HOST=host, OKC_DAY0_MANAGEMENT_API=api,
+                                  OKC_DAY0_MANAGEMENT_PIN=enroll.pinned_fingerprint(host, self.known))
             self.kubeconfig = str(self.home / "mgmt/kubeconfig")
             self.context = f"kind-{self.tools['KIND_CLUSTER_NAME']}"
             self.api = self.ca = None
         else:
-            if set(self.management) - {"gatewayContract"} != {"mode", "kubeconfig", "context", "api", "caSHA256"}:
+            if config.get("kind") == "workload":
+                # Pins handed over by `make init MANAGEMENT=...` stay bound to the original receipt.
+                pins, _, artifacts = management_pins(self.management["workspace"])
+                if self.management != pins:
+                    raise Stop("management pins differ from the management workspace receipt")
+                if config.get("artifacts") != artifacts:
+                    raise Stop("artifacts differ from the management workspace")
+                self.management_uid = self.management["managementUID"]
+            elif set(self.management) - {"gatewayContract"} != {"mode", "kubeconfig", "context", "api", "caSHA256"}:
                 raise Stop("existing management requires kubeconfig, context, api and caSHA256")
             self.kubeconfig = self.management["kubeconfig"]
             self.context, self.api, self.ca = (self.management[key] for key in ("context", "api", "caSHA256"))
@@ -319,9 +817,48 @@ class Deployment:
                     or gateway_api.path or gateway_api.query or gateway_api.fragment):
                 raise Stop("gateway contract needs an exact kind API host:port")
             os.environ["OK_LAB_MGMT_CONTRACT"] = str(contract)
+        self.require_workspace_venv()
         self.k = [os.environ.get("OK_LAB_KUBECTL", "kubectl"), "--kubeconfig", self.kubeconfig,
                   "--context", self.context, "--request-timeout=30s"]
         self.remote = MGMT / "remote.sh"
+        self.demo = None
+
+    def require_workspace_venv(self):
+        """A workspace kind runs only in the .venv that make verified with the base interpreter before it ran."""
+        if self.kind in ("management", "workload") and Path(sys.prefix).resolve() != (self.home / ".venv").resolve():
+            raise Stop("this workspace runs only in the .venv that make init prepared: run make init")
+
+    def trust_host(self, host, fingerprint, source, *, pin=True):
+        """Pin host's key from the fingerprint the operator read independently (console) and recorded in YAML,
+        with the existing trust-host check. An existing pin must equal it; nothing is trusted on first use.
+        pin=False only checks: an existing pin must equal the fingerprint, and nothing is written."""
+        if fingerprint is not None and not (isinstance(fingerprint, str)
+                                            and re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", fingerprint)):
+            raise Stop(f"{source} must be the SHA256 host key fingerprint read from the host's console")
+        known = Path(self.known)
+        if known != self.home / "known_hosts":
+            raise Stop("host keys are pinned only in the workspace known_hosts file")
+        if (known.exists() or known.is_symlink()) and not owner_controlled(known, stat.S_ISREG, mask=0o022):
+            raise Stop(f"{known} must be a regular file that only its owner can change")
+        listed = subprocess.run(["ssh-keygen", "-F", host, "-f", str(known)], capture_output=True, text=True) \
+            if known.exists() else None
+        if listed is None or (listed.returncode == 1 and not listed.stdout.strip()):
+            if fingerprint is None:
+                raise Stop(f"the host key of {host} is not pinned: set {source}")
+            if not pin:
+                return
+            run(MGMT / "remote.sh", "trust-host", host, fingerprint, env={**os.environ, "OK_LAB_HOME": str(self.home)})
+        pinned = enroll.pinned_fingerprint(host, str(known))   # exactly one ED25519 key, or a stop
+        if fingerprint is not None and pinned != fingerprint:
+            raise Stop(f"the pinned host key of {host} differs from {source}; nothing was changed")
+
+    def trust_inventory(self):
+        """Pin each eligible inventory host that records ssh_fingerprint before an operation uses its host key.
+        Hosts without the field keep the existing requirement of an earlier pin where their key is used."""
+        raw = doc(self.inventory, "inventory")
+        for name, host in self.hosts.items():
+            if "ssh_fingerprint" in raw[name]:
+                self.trust_host(host["address"], raw[name]["ssh_fingerprint"], f"inventory {name}.ssh_fingerprint")
 
     def eligible(self, inventory):
         hosts = host_inventory(doc(inventory, "inventory"), self.pool)
@@ -350,6 +887,8 @@ class Deployment:
         if run(*self.k, "get", "--raw=/readyz", capture=True).strip() != "ok":
             raise Stop("management API is not ready")
         meta = self.get("namespace/kube-system")["metadata"]
+        if self.management_uid is not None and meta["uid"] != self.management_uid:
+            raise Stop("management identity differs from the management workspace receipt")
         if "benchmark.openkubes.org/disposable" in meta.get("labels", {}):
             raise Stop("Day-0 refuses RAW management scopes")
         # WP2's upgrade state hashes the embedded Base64 text. Day-0's CA pin
@@ -386,12 +925,38 @@ class Deployment:
             raise Stop("retirement requires a reproduced agent pin")
         return pins["binary"], pins["unit"]
 
+    def artifact_source(self):
+        """Development only: the bundle builders read the locked BYOH commits from a private source cache whose
+        origin/main is the reviewed commit, after checking that the commit is on the fetched main."""
+        if self.artifacts is None:
+            print("ARTIFACTS UNMANAGED: OK_LAB_BYOH_REPO, as configured by the operator", flush=True)
+            return
+        if os.environ.get("OK_LAB_BYOH_REPO"):
+            raise Stop("an external BYOH checkout conflicts with artifacts in day0.yaml")
+        commit = self.artifacts["commit"]
+        cache = self.home / "mgmt/sources/ok-baremetal-byoh.git"
+        private_dir(cache.parent)
+        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
+        if not cache.exists() and not cache.is_symlink():
+            private_dir(cache)
+            run("git", "init", "-q", "--bare", str(cache), env=env)
+        owner_only_dir(cache)
+        git = ("git", "-C", str(cache), "-c", "core.hooksPath=/dev/null")
+        run(*git, "fetch", "-q", "--no-tags", BYOH_SOURCE_URL, "+refs/heads/main:refs/remotes/upstream/main",
+            env=env, progress="fetch the BYOH development source")
+        if subprocess.run([*git, "merge-base", "--is-ancestor", commit, "refs/remotes/upstream/main"],
+                          env=env, capture_output=True).returncode:
+            raise Stop(f"artifacts.developmentSource.commit {commit} is not on main of {BYOH_SOURCE_URL}")
+        run(*git, "update-ref", "refs/remotes/origin/main", commit, env=env)
+        os.environ["OK_LAB_BYOH_REPO"] = str(cache)
+        print(f"ARTIFACTS DEVELOPMENT {BYOH_SOURCE_URL}@{commit} (source cache; not GA evidence)", flush=True)
+
     def bundle(self, helper, key, directory=None):
         lock = self.lockfile(key)
         destination = Path(directory).resolve(strict=True) if directory else self.home / "mgmt/artifacts" / lock.stem
         if directory is None:
             private_dir(destination.parent)
-        commands = (sys.executable, "-I", ROOT / "lib" / f"{helper}.py")
+        commands = (*PYTHON, ROOT / "lib" / f"{helper}.py")
         if directory is None and not destination.exists() and not destination.is_symlink():
             run(*commands, "build", lock, destination, progress=f"stage {helper} artifacts")
         run(*commands, "verify", lock, destination, progress=f"verify {helper} artifacts")
@@ -404,10 +969,13 @@ class Deployment:
         pinned = source.rsplit(":", 1)[0] + "@" + manifest
         return namespace, pinned, {pinned, source, config}, {manifest, config}
 
-    def byoh_provider(self, dep=None):
+    def byoh_provider(self, dep=None, *, expected_actor=None):
         namespace, pinned, allowed, ids = self.byoh_pin()
         dep = dep if dep is not None else self.get("deployment/byoh-controller-manager", "-n", namespace)
         meta, spec, status = dep["metadata"], dep["spec"], dep["status"]
+        sa = spec["template"]["spec"].get("serviceAccountName")
+        if expected_actor is not None and (not sa or expected_actor != f"system:serviceaccount:{namespace}:{sa}"):
+            raise Stop("Guard BYOH identity differs from the verified provider Deployment")
         replicas = spec.get("replicas", 1)
         if (meta.get("deletionTimestamp") or spec.get("paused") or replicas < 1
                 or status.get("observedGeneration") != meta["generation"]
@@ -440,7 +1008,8 @@ class Deployment:
             raise Stop("BYOH active ReplicaSet or pod count differs from the current rollout")
         for pod in pods:
             if (pod["metadata"].get("deletionTimestamp")
-                    or not owned_by(pod, "ReplicaSet", sets[0]["metadata"]["uid"])):
+                    or not owned_by(pod, "ReplicaSet", sets[0]["metadata"]["uid"])
+                    or (expected_actor is not None and pod["spec"].get("serviceAccountName") != sa)):
                 raise Stop("BYOH has stale or foreign controller pods")
             manager(pod["spec"]["containers"])
             [running] = [item for item in pod["status"]["containerStatuses"] if item["name"] == "manager"]
@@ -448,7 +1017,7 @@ class Deployment:
                     or running["image"] not in allowed or running["imageID"].split("@")[-1].split("://")[-1] not in ids):
                 raise Stop("BYOH controller differs from the pinned running image")
 
-    def providers(self, *, require_gates):
+    def providers(self, *, require_gates, scale_actors=None):
         namespace, byoh_ref, _, _ = self.byoh_pin()
         snapshot = self.get("providers.clusterctl.cluster.x-k8s.io,deployments", "-A")["items"]
         try:
@@ -460,7 +1029,10 @@ class Deployment:
         [byoh] = [item for item in snapshot if item["kind"] == "Deployment"
                   and item["metadata"].get("namespace") == namespace
                   and item["metadata"]["name"] == "byoh-controller-manager"]
-        self.byoh_provider(byoh)
+        if scale_actors is None:
+            self.byoh_provider(byoh)
+        else:
+            self.byoh_provider(byoh, expected_actor=scale_actors["BYOH_SCALE_PROVIDER_USER"])
         expected = {
             "capi-controller-manager": "cluster-api-controller",
             "capi-kubeadm-bootstrap-controller-manager": "kubeadm-bootstrap-controller",
@@ -493,6 +1065,19 @@ class Deployment:
             ids = images[tag]
             [manager] = [container for container in dep["spec"]["template"]["spec"]["containers"]
                          if container["name"] == "manager"]
+            actor_key = {"cluster-api-controller": "BYOH_SCALE_CAPI_USER",
+                         "kubeadm-bootstrap-controller": "BYOH_SCALE_BOOTSTRAP_USER"}.get(component)
+            if scale_actors is not None and actor_key:
+                sa = dep["spec"]["template"]["spec"].get("serviceAccountName")
+                if not sa or scale_actors[actor_key] != f'system:serviceaccount:{meta["namespace"]}:{sa}':
+                    raise Stop(f"Guard identity differs from the verified CAPI v1.14.4 {component} Deployment")
+                replicas, status = dep["spec"].get("replicas", 1), dep["status"]
+                if (dep["metadata"].get("deletionTimestamp") or replicas < 1 or len(pods) != replicas
+                        or status.get("observedGeneration") != dep["metadata"]["generation"]
+                        or any(status.get(key) != replicas for key in
+                               ("replicas", "updatedReplicas", "readyReplicas", "availableReplicas"))
+                        or any(pod["spec"].get("serviceAccountName") != sa for pod in pods)):
+                    raise Stop(f"{component} has stale, foreign or mismatched replicas")
             if manager["image"] not in allowed:
                 raise Stop(f"{resource} deployment template differs from the lock")
             for pod in ready:
@@ -504,7 +1089,7 @@ class Deployment:
         return controllers
 
     def grant(self, action, *, scoped=True, capture=False, hosts=None):
-        run(sys.executable, "-I", ROOT / "lib/byoh_grants.py", action,
+        run(*PYTHON, ROOT / "lib/byoh_grants.py", action,
             "--kubeconfig", self.kubeconfig, "--context", self.context, "--namespace", self.lab,
             "--cluster", self.lab, "--hosts", ",".join(sorted(self.hosts if hosts is None else hosts)), *(("--only-hosts",) if scoped else ()),
             capture=capture)
@@ -518,7 +1103,8 @@ class Deployment:
                 or ("safety.openkubes.org/in-place-only" in labels and not allow_protected)):
             raise Stop("the Day-0 namespace is deleting, protected or marked disposable")
         return {"managementUID": management_uid, "namespaceUID": meta["uid"],
-                "api": self.api, "caSHA256": self.ca, "pool": self.pool, "hosts": self.hosts}
+                "api": self.api, "caSHA256": self.ca, "pool": self.pool, "hosts": self.hosts,
+                **({"apiAuditSHA256": self.api_audit_sha256} if self.api_audit_sha256 else {})}
 
     def checked_scope(self, *, allow_inventory_subset=False, **scope_options):
         record = read_record(self.receipt)
@@ -530,45 +1116,574 @@ class Deployment:
             if all(original_hosts.get(name) == host for name, host in current_hosts.items()):
                 current = {**current, "hosts": original_hosts}
         if original != current:
+            scale = read_record(self.directory / "protected-scale.json") or {}
+            if (scale.get("phase") == "DONE"
+                    and (scale.get("plan") or {}).get("host") in current["hosts"].keys() - original["hosts"].keys()):
+                raise Stop(SCALED_WORKLOAD)
             raise Stop("management, namespace or inventory differs from the completed bootstrap")
         return original
 
+    def demo_admin_binding(self):
+        if not os.environ.get("WP917_ADMIN_BINDING") or not os.environ.get("WP917_ADMIN_BINDING_SHA256"):
+            raise Stop("no administrator binding: set administrator.sha256 in day0.yaml to the digest of the "
+                       "binding that the management administrator issued for this workload")
+        path = Path(os.environ["WP917_ADMIN_BINDING"])
+        binding = read_record(path)
+        if (not binding or plan_digest(binding) != os.environ["WP917_ADMIN_BINDING_SHA256"]
+                or self.mode != "existing" or self.api != "https://" + binding["endpoint"]
+                or self.ca != binding["ca"] or self.identity() != binding["managementUID"]):
+            raise Stop("administrator handoff differs from its approved management identity")
+        workload = binding["workloads"][self.lab]
+        if (digest(self.inventory.read_bytes()) != workload["inventorySHA256"]
+                or digest(Path(os.environ["OKC_CLUSTER"]).read_bytes()) != workload["intentSHA256"]):
+            raise Stop("administrator handoff differs from its approved inventory or Cluster intent")
+        self.seal_baseline(workload)
+        return binding
+
+    def seal_baseline(self, workload):
+        """Keep the inventory and intent that the administrator binding authorizes (OK-241 WP-6). Scale-out derives
+        its addition from the difference to them; the binding digests decide what is sealed, before every write."""
+        baseline = self.directory / "baseline"
+        if not baseline.is_dir():
+            baseline.mkdir(mode=0o700)
+        private_dir(baseline)
+        for name, source, key in (("inventory.yaml", self.inventory, "inventorySHA256"),
+                                  ("cluster.yaml", Path(os.environ["OKC_CLUSTER"]), "intentSHA256")):
+            data, target = source.read_bytes(), baseline / name
+            if digest(data) != workload[key]:
+                raise Stop("administrator handoff differs from its approved inventory or Cluster intent")
+            if not (owner_controlled(target, stat.S_ISREG) and target.read_bytes() == data):
+                with tempfile.NamedTemporaryFile(dir=baseline, delete=False) as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(handle.name, target)
+
+    def demo_admin_request(self, operation, scope, slot):
+        if self.lab != scope["namespace"]:
+            raise Stop("administrator handoff differs from its approved namespace")
+        binding = self.demo_admin_binding()
+        known, gateway = binding["knownHosts"], binding["gateway"]
+        address(gateway, "administrator gateway address")
+        if digest(Path(known).read_bytes()) != binding["knownHostsSHA256"]:
+            raise Stop("administrator gateway trust changed")
+        enroll.pinned_fingerprint(gateway, known)
+        command = shlex.join(["python3", "-I", "-c", (ROOT / "lib/demo_placement_admin.py").read_text()])
+        try:
+            result = self.admin_ssh(gateway, known, command, input=json.dumps(
+                {"operation": operation, "scope": scope, "slot": slot, "binding": binding}))
+        except subprocess.CalledProcessError as exc:
+            raise Stop("management administrator request did not complete; preserve the operation for reconciliation") from exc
+        return json.loads(result)
+
+    @staticmethod
+    def admin_ssh(gateway, known, command, **kwargs):
+        """The pinned administrator SSH to the management host (gateway), never trusting on first use."""
+        return run("ssh", "-F", "/dev/null", "-o", f"UserKnownHostsFile={known}",
+                   "-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=yes",
+                   "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "UpdateHostKeys=no", "-o", "ControlMaster=no",
+                   "-o", "ControlPath=none", "-o", "KnownHostsCommand=none", "-o", "VerifyHostKeyDNS=no",
+                   "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", f"root@{gateway}", command, capture=True, **kwargs)
+
+    # ---- OK-241 WP-7: off-host API audit collection ----
+
+    def audit_collector(self):
+        """The collector of this management, from the management workspace's day0.yaml, or None."""
+        if self.management_only:
+            return self.collector
+        if self.kind != "workload":
+            return None   # legacy deployments keep their existing, operator-run collection (D7)
+        return audit_collector.collector_config(doc(Path(self.management["workspace"]) / "day0.yaml", "deployment"))
+
+    def audit_sources(self):
+        """The audited API servers of this workspace: the management host, or the workload's control-plane hosts."""
+        if self.management_only:
+            return {"management": (self.direct_management[0], audit_collector.MANAGEMENT_LOGS)}
+        inventory = doc(self.inventory, "inventory")
+        selected, _ = placement_hosts(inventory, host_inventory(inventory, self.pool))
+        sources = {f"{self.lab}-{name}": (host["address"], audit_collector.WORKLOAD_LOGS)
+                   for name, host in sorted(selected.items()) if host["roles"] == ["control-plane"]}
+        if not sources or any(not re.fullmatch(audit_collector.SOURCE, name) for name in sources):
+            raise Stop("audited control-plane hosts need short host names for their collector sources")
+        return sources
+
+    def install_audit_collector(self):
+        """Join this workspace's API servers to the off-host collector (D8). Host keys come only from the pinned
+        known_hosts; each audited host gets a read-only forced-command key; one confirmation for the whole step."""
+        collector = self.audit_collector()
+        if collector is None:
+            return
+        if not self.api_audit_sha256:
+            raise Stop("off-host API audit collection requires apiAudit: true in this workspace")
+        sources, known = self.audit_sources(), str(self.known)
+        host, fingerprint = collector["sshHost"], collector["sshFingerprint"]
+        # Read-only until Okay (OK-241 WP-7-R1): an existing pin must already match; a new one is written after Okay.
+        self.trust_host(host, fingerprint, "audit.collector.sshFingerprint", pin=False)
+        lines = []
+        for source, (address_, _) in sources.items():
+            try:
+                found = run("ssh-keygen", "-F", address_, "-f", known, capture=True)
+            except subprocess.CalledProcessError:
+                raise Stop(f"audited host {source} has no pinned host key") from None
+            lines += [line for line in found.splitlines() if " ssh-ed25519 " in line and not line.startswith("#")]
+        confirm(f"Install the off-host API audit collector on {host} (host key {fingerprint}) for "
+                f"{', '.join(sources)}. Each audited host gets a read-only forced-command key; the collector keeps the "
+                f"logs and rotated segments under {collector['path']}.")
+        self.trust_host(host, fingerprint, "audit.collector.sshFingerprint")
+        public = self.admin_ssh(host, known, "sh -s", input=audit_collector.collector_install(
+            collector["path"], {}, [], "key")).strip().splitlines()[-1]
+        for source, (address_, logs) in sources.items():
+            self.admin_ssh(address_, known, "sh -s", input=audit_collector.source_install(logs, public))
+        self.admin_ssh(host, known, "sh -s", input=audit_collector.collector_install(
+            collector["path"], {source: address_ for source, (address_, _) in sources.items()}, lines, "observers"))
+        print(f"AUDIT COLLECTOR INSTALLED: {', '.join(sources)} -> {host}:{collector['path']}")
+        self.print_audit_coverage()
+
+    def print_audit_coverage(self):
+        """Read-only: what the collector holds per audited API server. Never assumed, always read back."""
+        collector = self.audit_collector()
+        if collector is None:
+            print("AUDIT COLLECTION NOT CONFIGURED" + ("" if self.api_audit_sha256 else " (apiAudit is off)"))
+            return
+        sources = self.audit_sources()
+        try:
+            output = self.admin_ssh(collector["sshHost"], str(self.known),
+                                    audit_collector.coverage_command(sources, collector["path"]))
+        except subprocess.CalledProcessError:
+            output = ""
+        for source, (verdict, state, size, segments) in audit_collector.coverage(output, sources).items():
+            print(f"AUDIT {verdict}: {source} (observer {state}, {size} bytes, {segments} rotated segments)")
+
+    # ---- OK-241 WP-6: administrator and lifecycle commands, on the existing engines ----
+
+    def authorize(self, workload):
+        """make authorize WORKLOAD=<workspace> (management administrator, D4): seal the administrator binding of one
+        workload from its files, the live management identity, the immutable catalog and the lifecycle slot. With an
+        open scale-out it adds that plan to the unchanged baseline; after the verified scale-out it seals the new
+        baseline. The binding lands in admin/<lab>.json and its digest goes into the workload's day0.yaml."""
+        if not self.management_only:
+            raise Stop("make authorize runs in the management workspace")
+        path = Path(workload or "")
+        if not workload or not path.is_absolute() or not path.is_dir() or Path(os.path.realpath(path)) != path:
+            raise Stop("WORKLOAD must name the canonical absolute path of a workload workspace")
+        owner_only_dir(path)
+        config_path, cluster_path = path / "day0.yaml", path / "cluster.yaml"
+        inventories = [path / f"inventory.{ext}" for ext in ("yaml", "yml", "json")]
+        present = [item for item in inventories if item.exists() or item.is_symlink()]
+        if (len(present) != 1 or not all(owner_controlled(item, stat.S_ISREG, mask=0o022)
+                                         for item in (config_path, cluster_path, *present))):
+            raise Stop("the workload workspace needs day0.yaml, one inventory and cluster.yaml that only its owner "
+                       "can change")
+        config = doc(config_path, "deployment")
+        pins, _, _ = management_pins(self.home)
+        if config.get("kind") != "workload" or config.get("management") != pins:
+            raise Stop("WORKLOAD is not a workload workspace of this management")
+        lab = dns_label(config.get("lab"), "lab")
+        inventory, cluster = doc(present[0], "inventory"), doc(cluster_path, "Cluster")
+        current = {"inventorySHA256": digest(present[0].read_bytes()), "intentSHA256": digest(cluster_path.read_bytes())}
+        state = contained(path, path / f"workload-{lab}" / "day0", "the workload state")
+        target = contained(self.home, self.home / "admin" / f"{lab}.json", "the administrator binding")
+        previous = read_record(target)
+        sealed = previous["workloads"][lab] if previous else None
+        authority, checksum = self.reservation_authority()
+        if sealed and {key: sealed[key] for key in current} != current:
+            journal = read_record(state / "protected-scale.json") if (state / "protected-scale.json").exists() else None
+            request = read_record(state / "scale-out-plan.json") if (state / "scale-out-plan.json").exists() else None
+            baseline = {key: sealed[key] for key in current}
+            if not request or request["baseline"] != baseline or request["target"] != current:
+                raise Stop("the workload files differ from its authorized baseline without a matching scale-out plan")
+            plan = request["plan"]
+            if plan_digest(plan) != request["planSHA256"]:
+                raise Stop("the recorded scale-out plan is inconsistent")
+            if journal is None:
+                print(json.dumps(plan, indent=2, sort_keys=True))
+                entry = {**sealed, "scaleAddition": {"planSHA256": request["planSHA256"]}}
+                summary = (f"Management administrator: authorize the scale-out of {lab} by host {plan['host']} "
+                           f"(asset {plan['assetID']}, {plan['currentReplicas']} -> {plan['targetReplicas']} workers), "
+                           f"plan sha256 {request['planSHA256']}. The authorized baseline stays unchanged.")
+            elif journal.get("phase") == "DONE" and plan_digest(journal["plan"]) == request["planSHA256"]:
+                hosts = {**sealed["hosts"], plan["host"]: {"asset": plan["assetReservation"], "role": "worker"}}
+                entry = {**current, "hosts": hosts, "endpoint": sealed["endpoint"]}
+                summary = (f"Management administrator: seal the verified scale-out of {lab} as its new baseline "
+                           f"({len(hosts)} hosts).")
+            else:
+                raise Stop("the scale-out of this workload is in progress or unresolved; preserve it for reconciliation")
+        else:
+            plan = provision_plan(cluster, inventory, read_documents(PROFILE))
+            eligible = {name: host for name, host in host_inventory(inventory, config.get("hostPool")).items()
+                        if host["eligible"]}
+            declared = {inventory[name].get("ssh_fingerprint") for name in eligible}
+            if None in declared or not eligible:
+                raise Stop("every eligible inventory host needs its ssh_fingerprint for the administrator binding")
+            plan["hosts"] = eligible
+            fingerprints = {host["address"]: inventory[name]["ssh_fingerprint"] for name, host in eligible.items()}
+            keys, endpoint = reservation_keys(plan, authority, fingerprints.__getitem__)
+            entry = {**current, "hosts": {name: {"asset": keys[name], "role": host["role"]}
+                                          for name, host in eligible.items()}, "endpoint": endpoint}
+            summary = (f"Management administrator: authorize workload {lab} with {len(eligible)} hosts, inventory "
+                       f"sha256 {current['inventorySHA256']} and Cluster intent sha256 {current['intentSHA256']}.")
+        host, _ = self.direct_management
+        known = self.home / "known_hosts"
+        if self.identity() != pins["managementUID"]:
+            raise Stop("live management identity differs from the bootstrap receipt")
+        kind = self.tools["KIND_CLUSTER_NAME"]
+        container = self.admin_ssh(host, str(known), shlex.join(
+            ["docker", "inspect", "--format", "{{.Id}}", f"{kind}-control-plane"])).strip()
+        endpoint = self.admin_ssh(host, str(known), shlex.join(["docker", "port", container, "6443/tcp"])).strip()
+        if not re.fullmatch(r"[a-f0-9]{64}", container) or "https://" + endpoint != pins["api"]:
+            raise Stop("the management container does not publish the pinned management API")
+        system = "okx-lifecycle-system"
+        catalog = self.get("configmap/reservation-authority", "-n", system)
+        slot = self.get("configmap/lifecycle-operation", "-n", system)
+        if (catalog.get("immutable") is not True or catalog["metadata"].get("deletionTimestamp")
+                or catalog["data"] != {"managementUID": pins["managementUID"], "authoritySHA256": checksum}
+                or slot["metadata"].get("deletionTimestamp") or not slot["metadata"].get("uid")):
+            raise Stop("the commissioned catalog or lifecycle slot differs; run make commission first")
+        binding = {"kind": kind, "container": container, "endpoint": endpoint, "ca": pins["caSHA256"],
+                   "managementUID": pins["managementUID"], "gateway": host, "knownHosts": str(known),
+                   "knownHostsSHA256": digest(known.read_bytes()),
+                   "catalog": {"uid": catalog["metadata"]["uid"], "sha256": checksum},
+                   "slotUID": slot["metadata"]["uid"], "workloads": {lab: entry}}
+        confirm(summary)
+        admin = self.home / "admin"
+        if not admin.is_dir():
+            admin.mkdir(mode=0o700)
+        private_dir(admin)
+        save_record(target, binding, durable=True)
+        print(f"ADMINISTRATOR BINDING {lab}: sha256 {plan_digest(binding)}. Set administrator.sha256 in the day0.yaml "
+              f"of {path} to this digest.")
+
+    def scale_out(self, lab):
+        """make scale-out (OK-241 WP-6): one worker per run, on the protected path. The administrator authorizes the
+        plan derived from cluster.yaml and inventory.yaml; reservation and protected scale follow with their own
+        confirmations. Failure or a declined step keeps the authorized baseline."""
+        if lab != self.lab:
+            raise Stop("scale-out differs from the Day-0 workspace")
+        binding = self.demo_admin_binding()   # the engines' original inventory and intent are the sealed baseline
+        workload = binding["workloads"][lab]
+        journal = read_record(self.directory / "protected-scale.json")
+        if journal:
+            # A completed journal answers only its own request: same plan, same target files, unsealed baseline.
+            request = read_record(self.directory / "scale-out-plan.json") or {}
+            target = {"inventorySHA256": digest(Path(os.environ["OKX_SCALE_TARGET_INVENTORY"]).read_bytes()),
+                      "intentSHA256": digest(Path(os.environ["OKX_SCALE_CLUSTER"]).read_bytes())}
+            sealed = {key: workload[key] for key in ("inventorySHA256", "intentSHA256")}
+            if journal.get("phase") != "DONE":
+                raise Stop("a protected scale-out is unresolved; preserve its journal, grant and slot for reconciliation")
+            if plan_digest(journal["plan"]) == request.get("planSHA256") and request.get("target") == sealed:
+                raise Stop(SCALED_WORKLOAD)   # its new baseline is sealed already
+            if (plan_digest(journal["plan"]) != request.get("planSHA256") or request.get("target") != target
+                    or request.get("baseline") != sealed):
+                raise Stop("the completed scale-out belongs to other workspace files; restore inventory.yaml and "
+                           "cluster.yaml to its target, then the management administrator seals its new baseline")
+            print(f"SCALE-OUT VERIFIED: {lab} (plan sha256 {request['planSHA256']}). The management administrator "
+                  f"seals the new baseline with make authorize WORKLOAD={self.home}.")
+            return
+        plan, reserved = self.protected_scale_preflight(lab)
+        request = {"lab": lab, "plan": plan, "planSHA256": plan_digest(plan),
+                   "baseline": {"inventorySHA256": workload["inventorySHA256"], "intentSHA256": workload["intentSHA256"]},
+                   "target": {"inventorySHA256": digest(Path(os.environ["OKX_SCALE_TARGET_INVENTORY"]).read_bytes()),
+                              "intentSHA256": digest(Path(os.environ["OKX_SCALE_CLUSTER"]).read_bytes())}}
+        save_record(self.directory / "scale-out-plan.json", request, durable=True)
+        if workload.get("scaleAddition") != {"planSHA256": request["planSHA256"]}:
+            raise Stop(f"the management administrator authorizes this scale-out first (plan sha256 "
+                       f"{request['planSHA256']}): make authorize WORKLOAD={self.home} in the management workspace, "
+                       "then set administrator.sha256 in day0.yaml to the digest it prints")
+        addition = read_record(Path(os.environ["OKX_SCALE_ADDITION"]))
+        [worker] = host_inventory({addition["host"]: addition["inventory"]}, self.pool).values()
+        self.trust_host(worker["address"], addition["sshFingerprint"], f"inventory {addition['host']}.ssh_fingerprint")
+        if not reserved:
+            self.protected_scale_preflight(lab, reserve=True)
+        self.protected_scale(lab)
+        print(f"SCALE-OUT VERIFIED: {lab}. The management administrator seals the new baseline with "
+              f"make authorize WORKLOAD={self.home}.")
+
+    def destroy(self, lab):
+        """make destroy (OK-241 D3): workload teardown and deregistration only, on the existing engines: the native
+        reset (which withdraws the Guard registration and protection), hard clean and clean-host verification, the
+        retirement of the enrollments, then the release of the recorded reservations. The management cluster, the
+        namespace object and its receipts and the infrastructure stay. Every step keeps its own confirmation."""
+        if lab != self.lab:
+            raise Stop("destroy differs from the Day-0 workspace")
+        path = self.directory / "destroy.json"
+        journal = read_record(path)
+        if journal is None:
+            backup = ("without a recovery backup (retirement.withoutBackup)" if os.environ.get("OKX_RETIRE_WITHOUT_BACKUP")
+                      else "with its recovery backup receipt")
+            confirm(f"DESTROY workload {lab}: native reset of Cluster {lab} (its Guard registration and protection "
+                    f"are withdrawn), hard clean and clean-host verification of {len(self.hosts)} hosts, retirement of "
+                    f"their enrollments {backup}, release of its recorded reservations. Not touched: the management "
+                    f"cluster, the namespace {lab} and its receipts, the infrastructure. Each step asks again.")
+            journal = {"phase": "authorized"}
+            save_record(path, journal, durable=True)
+        reset = read_record(self.work / "host-reuse/reset-state.json")
+        if journal["phase"] == "authorized":
+            if not reset or reset.get("phase") != "released" or not reset.get("cleaned"):
+                self.artifact_source()   # the reset renders the Guard registry from the locked source
+                self.reset("hard-reset", lab)
+            journal["phase"] = "reset"
+            save_record(path, journal, durable=True)
+        if journal["phase"] == "reset":
+            self.retire_enrollments("")
+            journal["phase"] = "retired"
+            save_record(path, journal, durable=True)
+        self.release_reservations(lab)
+        journal["phase"] = "done"
+        save_record(path, journal, durable=True)
+        print(f"DESTROYED: {lab}. Management, namespace receipts and infrastructure are retained.")
+
+    def retire_enrollments(self, selection):
+        run("bash", ROOT / "scripts/host-reuse/retire-enrollments.sh", selection, self.lab,
+            env={**os.environ, "OKC_DAY0_RETIRE": "1", "OKC_PYTHON": sys.executable,
+                 "OKC_DAY0_RETIRE_EVIDENCE": str(self.directory / "retirement")})
+
+    def release_reservations(self, lab):
+        """Destroy only (OK-241 WP-6, §3): release the reservations that this workload's original operations recorded,
+        fenced like their acquisition: the idle management-wide slot, UID and resourceVersion preconditions and a
+        durable journal. Unrecorded or foreign reservations are never touched; a lost response is judged by readback."""
+        system, ref = "okx-lifecycle-system", "configmap/lifecycle-operation"
+        saved = read_record(self.directory / "reservation-operation.json")
+        if not saved or saved.get("phase") != "done" or not saved.get("reservationUIDs"):
+            raise Stop("no completed reservation record of this workload; nothing is released without it")
+        recorded = dict(saved["reservationUIDs"])
+        scale = read_record(self.directory / "protected-scale.json")
+        if scale and scale.get("phase") == "DONE":
+            recorded[scale["plan"]["assetReservation"]] = scale["reservation"]["reservationUID"]
+        if self.get(f"{BYOHOST},{BKC},clusters.cluster.x-k8s.io", "-n", lab)["items"]:
+            raise Stop("reservations are released only after the workload Cluster and its enrollments are gone")
+        path = self.directory / "reservation-release.json"
+        journal = read_record(path) or {"phase": "planned", "released": []}
+        if journal["phase"] == "done":
+            return
+        live = {}
+        for name, uid in sorted(recorded.items()):
+            obj = self.get(f"configmap/{name}", "-n", system, missing=True)
+            if obj is None:
+                if name in journal["released"] or journal.get("deleting") == name:
+                    continue
+                raise Stop(f"reservation {name} is gone without this release; reconcile it")
+            if obj["metadata"].get("uid") != uid or obj["metadata"].get("deletionTimestamp") or obj.get("immutable") is not True:
+                raise Stop(f"reservation {name} differs from its recorded identity; reconcile it")
+            live[name] = obj
+        slot = self.get(ref, "-n", system)
+        if journal["phase"] == "planned":
+            epoch = slot["data"].get("epoch", "")
+            if (not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch) or slot["metadata"].get("deletionTimestamp")
+                    or slot["data"] != {"managementUID": self.management_uid or slot["data"].get("managementUID"),
+                                        "epoch": epoch, "phase": "idle"}
+                    or len(str(int(epoch) + 1)) > 16):
+                raise Stop("another lifecycle operation holds the slot; resolve it explicitly")
+            confirm(f"Release the {len(live)} recorded reservations of {lab}: {', '.join(sorted(live)) or 'none left'}.")
+            active = {**slot["data"], "phase": "active", "epoch": str(int(epoch) + 1), "runID": uuid.uuid4().hex,
+                      "operation": "release", "planSHA256": plan_digest(recorded)}
+            journal.update(phase="releasing", before=slot, active=active)
+            save_record(path, journal, durable=True)
+            slot = self.reservation_slot(system, ref, slot, active)
+        else:
+            # Resume (OK-241 WP-6-R1) only the recorded intent, from the exact slot states it can leave behind.
+            before, active = journal["before"], journal["active"]
+            idle = {**{key: active[key] for key in ("managementUID", "epoch")}, "phase": "idle"}
+            same = slot["metadata"].get("uid") == before["metadata"]["uid"] and not slot["metadata"].get("deletionTimestamp")
+            if active.get("planSHA256") != plan_digest(recorded):
+                raise Stop("the recorded reservations differ from the release intent; preserve the checkpoint")
+            if same and slot["metadata"].get("resourceVersion") == before["metadata"]["resourceVersion"] \
+                    and slot["data"] == before["data"]:
+                print("RESUMING the recorded release: the lifecycle slot is still exactly as before the claim")
+                slot = self.reservation_slot(system, ref, slot, active)   # interrupted before the claim landed
+            elif same and slot["data"] == idle and not live:
+                journal["phase"] = "done"                                 # the final idle write landed, its reply was lost
+                save_record(path, journal, durable=True)
+                return
+            elif not same or slot["data"] != active:
+                raise Stop("the release no longer holds its lifecycle slot; preserve the checkpoint")
+        for name, obj in live.items():
+            journal["deleting"] = name
+            save_record(path, journal, durable=True)
+            options = {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {
+                "uid": obj["metadata"]["uid"], "resourceVersion": obj["metadata"]["resourceVersion"]}}
+            try:
+                run(*self.k, "delete", "--raw", f"/api/v1/namespaces/{system}/configmaps/{name}", "-f", "-",
+                    input=json.dumps(options), capture=True)
+            except subprocess.CalledProcessError:
+                pass
+            if self.get(f"configmap/{name}", "-n", system, missing=True) is not None:
+                raise Stop(f"release of reservation {name} is unconfirmed; run make destroy again")
+            journal["released"].append(name)
+            journal.pop("deleting")
+            save_record(path, journal, durable=True)
+        idle = {**{key: journal["active"][key] for key in ("managementUID", "epoch")}, "phase": "idle"}
+        self.reservation_slot(system, ref, slot, idle)
+        journal["phase"] = "done"
+        save_record(path, journal, durable=True)
+
+    def recover(self, lab=None):
+        """make recover: dispatch strictly by the recorded checkpoint to the existing recovery of that operation.
+        Nothing unrecorded is adopted; anything else is reported for reconciliation."""
+        if self.management_only:
+            receipt = read_record(self.receipt)
+            if receipt and receipt.get("ready") is not True and receipt.get("bootstrapGuard"):
+                self.bootstrap()       # the standalone Guard resume of the recorded bootstrap
+                return
+            print("NOTHING TO RECOVER: the management bootstrap has no interrupted Guard step")
+            return
+        if lab != self.lab:
+            raise Stop("recovery differs from the Day-0 workspace")
+        reset = read_record(self.work / "host-reuse/reset-state.json")
+        upgrade = read_record(self.work / "upgrade/state.json")
+        scale = read_record(self.directory / "protected-scale.json")
+        phase = (reset or {}).get("phase")
+        if phase == "opened":
+            self.reset("reset-recover", lab)   # before the delete: Guard, namespace and role labels back
+        elif phase in ("deleting", "delete-unknown") or (phase == "released" and not reset.get("cleaned")):
+            self.reset("hard-reset", lab)      # after the UID-bound delete: the recorded reset resumes
+        elif upgrade and upgrade.get("stage") in ("verified", "closure-pending"):
+            if upgrade.get("authorizationSHA"):
+                os.environ["OKX_CLOSE_RUN_ID"] = upgrade.get("runId", "")
+                self.lifecycle("close-recover", lab, upgrade=True)
+            else:
+                self.lifecycle("close", lab, upgrade=True)
+        elif upgrade and upgrade.get("stage") not in (None, "", "closed"):
+            raise Stop("an upgrade run is in progress: continue it with make upgrade")
+        elif scale and scale.get("phase") not in ("DONE",):
+            raise Stop("a protected scale-out is unresolved; preserve its journal, grant and slot for reconciliation")
+        else:
+            print(f"NOTHING TO RECOVER: {lab} has no interrupted reset, upgrade closure or scale-out")
+
+    def demo_authorize_host(self, plan_path, checkpoint_path, host_name):
+        scope, _ = day0_contract(os.environ["OKC_DAY0_SCOPE"])
+        journal = read_record(self.directory / "demo-provision.json")
+        authority = scope["demoAuthority"]
+        if (os.environ.get("WP917_DEMO") != "1" or not journal or journal["phase"] != "active"
+                or any(journal[key] != authority[key] for key in ("uid", "data"))
+                or scope["operation"] != "provision" or scope["namespace"] != self.lab
+                or scope["hashes"] != {key: digest(Path(path).read_bytes()) for key, path in (
+                    ("inventory", self.inventory), ("intent", os.environ["OKC_CLUSTER"]), ("knownHosts", self.known))}
+                or Path(checkpoint_path) != self.work / "host-reuse/topology-state.json"):
+            raise Stop("host placement handoff has no original active provisioning authority")
+        self.demo = authority
+        self.check_demo_slot()
+        _, reservation_uids = self.reservation_plan(self.lab, require_bound=True)
+        plan = decode_record(Path(plan_path).read_text(), "native provisioning plan")
+        checkpoint = read_record(Path(checkpoint_path))
+        if (not checkpoint or checkpoint["phase"] != "applied" or not plan.get("providerPlacement")
+                or checkpoint["placementHostUIDs"] != scope["hostUIDs"]):
+            raise Stop("host placement handoff differs from the original native checkpoint")
+        namespace = self.get(f"namespace/{self.lab}")
+        cluster = self.get(f"clusters.cluster.x-k8s.io/{self.lab}", "-n", self.lab)
+        host = self.get(f"{BYOHOST}/{host_name}", "-n", self.lab)
+        if (namespace["metadata"]["uid"] != scope["namespaceUID"]
+                or provider_placement_patch(plan, checkpoint, namespace, cluster, host) == []):
+            raise Stop("host placement is outside its original namespace or is already authorized")
+        original, _ = self.reservation_authority()
+        keys, endpoint = reservation_keys({"hosts": self.hosts, "scope": plan["scope"]}, original,
+                                          lambda name: enroll.pinned_fingerprint(name, self.known))
+        if set(reservation_uids) != {*keys.values(), endpoint}:
+            raise Stop("administrator host placement lacks its original asset and endpoint reservation")
+        [role] = self.hosts[host_name]["roles"]
+        request = {"namespace": self.lab, "namespaceUID": scope["namespaceUID"],
+                   "clusterUID": checkpoint["clusterUID"], "hostUID": scope["hostUIDs"][host_name],
+                   "hostRV": host["metadata"]["resourceVersion"], "host": host_name, "role": role,
+                   "generation": checkpoint["runId"], "asset": keys[host_name], "reservationUIDs": reservation_uids}
+        path = self.directory / f"demo-placement-{host_name}.json"
+        if read_record(path):
+            raise Stop("original host placement was already attempted; no retry")
+        save_record(path, {"phase": "submitting", "scope": request, "slot": authority}, durable=True)
+        result = self.demo_admin_request("host", request, authority)
+        if result != {"uid": request["hostUID"], "generation": request["generation"]}:
+            raise Stop("gateway administrator placement readback differs from the original intent")
+        self.check_demo_slot()
+        save_record(path, {"phase": "done", "scope": request, "slot": authority}, durable=True)
+
     def bootstrap(self):
-        print(f"== Check management and bootstrap scope for {self.lab}", flush=True)
+        if self.management_only:
+            print("== Check standalone management bootstrap scope", flush=True)
+        else:
+            print(f"== Check management and bootstrap scope for {self.lab}", flush=True)
         record = read_record(self.receipt)
         fresh_intent = None
+        guard_bundle_sha = direct_plan = None
         if self.mode == "fresh":
-            gateway = run(self.remote, "bootstrap-discover", capture=True).strip()
-            if not re.fullmatch(r"fresh|resume:[a-f0-9-]{36}:[a-f0-9]{64}", gateway):
-                raise Stop("unrecognized Day-0 gateway discovery result")
-            if gateway == "fresh" and (record or Path(self.kubeconfig).exists()):
-                raise Stop("gateway has no management cluster but local bootstrap evidence exists")
-            if gateway != "fresh" and Path(self.kubeconfig).is_file():
-                if f"resume:{self.identity()}:{self.ca}" != gateway:
-                    raise Stop("local management identity differs from the gateway checkpoint")
-            if record and gateway != f"resume:{record['scope']['managementUID']}:{record['scope']['caSHA256']}":
-                raise Stop("gateway identity differs from local bootstrap scope")
+            if self.direct_management:
+                self.lockfile("INPLACE_GUARD_LOCK")
+                self.lockfile("INPLACE_EXTENSION_LOCK")
+                if Path(self.kubeconfig).is_symlink():
+                    raise Stop("direct management kubeconfig must not be a symlink")
+                guard_bundle_sha = self.prepare_guard_bundle()
+                if record:
+                    prior_sha = (record.get("guardBundleSHA256") if record["ready"] else
+                                 (record.get("bootstrapGuard") or {}).get("inputs", {}).get("guardBundleSHA256"))
+                    if prior_sha != guard_bundle_sha:
+                        raise Stop("rendered Guard bundle differs from the original bootstrap approval")
+                fresh_intent = bootstrap_inputs(guard_bundle_sha)
+                os.environ["OKC_DAY0_GUARD_BUNDLE_SHA256"] = guard_bundle_sha
+                direct_plan = plan_digest(fresh_intent)
+                os.environ["OKC_DAY0_DIRECT_PLAN"] = direct_plan   # for the bound child processes
+                os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"] = json.dumps(fresh_intent)
+            audit_args = ("--api-audit", self.api_audit_sha256) if self.api_audit_sha256 else ()
+            discovered = run(self.remote, "bootstrap-discover", *audit_args, capture=True).strip()
+            if not re.fullmatch(r"fresh|resume:[a-f0-9-]{36}:[a-f0-9]{64}", discovered):
+                raise Stop("unrecognized Day-0 management discovery result")
+            if discovered == "fresh" and (record or Path(self.kubeconfig).exists()):
+                raise Stop("installation host has no management cluster but local bootstrap evidence exists")
+            if discovered != "fresh" and Path(self.kubeconfig).is_file():
+                if f"resume:{self.identity()}:{self.ca}" != discovered:
+                    raise Stop("local management identity differs from the remote checkpoint")
+            if record and discovered != f"resume:{record['scope']['managementUID']}:{record['scope']['caSHA256']}":
+                raise Stop("management identity differs from local bootstrap scope")
             if not record:
-                if gateway == "fresh":
+                if fresh_intent is None and (discovered == "fresh" or audit_args):
                     fresh_intent = bootstrap_inputs()
                 self.bundle("capi_bundle", "CAPI_LOCK")
                 self.bundle("byoh_bundle", "BYOH_LOCK")
                 options = {}
                 if fresh_intent is not None:
-                    if bootstrap_inputs() != fresh_intent:
+                    if bootstrap_inputs(guard_bundle_sha) != fresh_intent:
                         raise Stop("fresh bootstrap inputs changed during staging")
-                    print(f"Prepare fresh management with pinned CAPI and BYOH, then set up "
-                          f"the unarmed No-Replacement Guard, namespace {self.lab}, topology gates and scoped grants for "
-                          f"{', '.join(sorted(self.hosts))}.", flush=True)
+                    if self.direct_management:
+                        host = [self.tools.get(key) for key in ("MGMT_HOST_OS", "MGMT_DOCKER_IO_VERSION",
+                                                                "MGMT_CONTAINERD_VERSION", "MGMT_RUNC_VERSION")]
+                        if not all(host):
+                            raise Stop("tools.env must pin the management host OS and packages")
+                        print(f"Prepare the {host[0]} management host under its lock: hold docker.io {host[1]}, "
+                              f"containerd {host[2]} and runc {host[3]} (installed only if absent) and persist "
+                              "the inotify limits.", flush=True)
+                    if self.management_only:
+                        print("Prepare management with pinned CAPI and BYOH, topology gates, global BYOH RBAC "
+                              "hardening and the No-Replacement Guard with an empty registry.", flush=True)
+                    else:
+                        print(f"Prepare management with pinned CAPI and BYOH, then set up "
+                              f"the unarmed No-Replacement Guard, namespace {self.lab}, topology gates and scoped grants for "
+                              f"{', '.join(sorted(self.hosts))}.", flush=True)
                     options["env"] = {**os.environ, "OKC_DAY0_BOOTSTRAP_INPUTS": json.dumps(fresh_intent)}
-                run(self.remote, "bootstrap", "--byoh", "--day0-scope", gateway,
-                    **options)
+                run(self.remote, "bootstrap", "--byoh", "--day0-scope", discovered, *audit_args, **options)
+                expected = discovered
+                if self.direct_management:
+                    expected = run(self.remote, "bootstrap-discover", *audit_args, capture=True).strip()
+                    if not expected.startswith("resume:") or (discovered != "fresh" and expected != discovered):
+                        raise Stop("direct management identity differs after installation")
                 run(self.remote, "kubeconfig")
-                if gateway != "fresh" and f"resume:{self.identity()}:{self.ca}" != gateway:
-                    raise Stop("resumed management identity differs from the gateway checkpoint")
+                if expected != "fresh" and f"resume:{self.identity()}:{self.ca}" != expected:
+                    raise Stop("installed management identity differs from the remote checkpoint")
+                if discovered != "fresh" and not self.direct_management:
+                    fresh_intent = None
+            else:
+                fresh_intent = None
         self.identity()
+        if self.api_audit_sha256:
+            self.verify_management_audit()
         controllers = self.providers(require_gates=self.mode == "existing" or bool(record and record.get("ready")))
+        if self.management_only:
+            self.finish_management_bootstrap(record, controllers, guard_bundle_sha, direct_plan)
+            return
         namespace = self.get(f"namespace/{self.lab}", missing=True)
+        demo = os.environ.get("WP917_DEMO") == "1"
+        marker_key = "byoh.infrastructure.cluster.x-k8s.io/placement-required"
+        if demo:
+            if self.mode != "existing":
+                raise Stop("the shared lifecycle requires an existing management cluster")
+            self.verify_placement_provider(None)
+            if namespace and namespace["metadata"].get("labels", {}).get(marker_key) != "true":
+                raise Stop("the workload namespace must have opted in to placement at creation")
         if record and (namespace is None or record["scope"] != self.scope(namespace)):
             raise Stop("Day-0 bootstrap scope changed")
         if record and record.get("ready"):
@@ -596,7 +1711,7 @@ class Deployment:
         print(f"Day-0 management {self.api}, namespace {self.lab}, scoped hosts {', '.join(sorted(self.hosts))}")
         if not hardened:
             print("This management cluster has no enrolled hosts. Bootstrap will harden the global BYOH bindings.")
-        guard_inputs = (fresh_intent or bootstrap_inputs()) if self.mode == "fresh" else None
+        guard_inputs = (fresh_intent or bootstrap_inputs(guard_bundle_sha)) if self.mode == "fresh" else None
         if record and record.get("bootstrapGuard") and record["bootstrapGuard"]["inputs"] != guard_inputs:
             raise Stop("accepted bootstrap guard inputs changed")
         if guard_inputs is not None and not (record and record.get("bootstrapGuard")):
@@ -604,34 +1719,48 @@ class Deployment:
         if fresh_intent is None:
             confirm(f"Prepare namespace {self.lab} and its scoped BYOH grants."
                     + (" Install the No-Replacement Guard with an empty registry." if guard_inputs else ""))
-        elif namespace or marker or bootstrap_inputs() != fresh_intent:
-            raise Stop("fresh bootstrap scope changed after gateway confirmation")
+        elif namespace or marker or bootstrap_inputs(guard_bundle_sha) != fresh_intent:
+            raise Stop("fresh bootstrap scope changed after confirmation")
         if self.identity() != management_uid:
             raise Stop("management identity changed during approval")
+        created_uid = None
         if namespace is None:
-            run(*self.k, "create", "namespace", self.lab)
+            if demo:
+                slot = self.get("configmap/lifecycle-operation", "-n", "okx-lifecycle-system")
+                meta, data = slot["metadata"], slot["data"]
+                if (meta.get("deletionTimestamp") or slot.get("immutable")
+                        or data != {"managementUID": management_uid, "phase": "idle", "epoch": data.get("epoch")}
+                        or not re.fullmatch(r"0|[1-9][0-9]{0,15}", data["epoch"])):
+                    raise Stop("namespace creation requires the original idle lifecycle slot")
+                intent = self.directory / "demo-namespace.json"
+                if read_record(intent):
+                    raise Stop("original administrator namespace creation was already attempted")
+                authority = {"uid": meta["uid"], "rv": meta["resourceVersion"], "data": data}
+                save_record(intent, {"phase": "submitting", "slot": authority}, durable=True)
+                created_uid = self.demo_admin_request("namespace", {"namespace": self.lab}, authority)["uid"]
+                save_record(intent, {"phase": "done", "slot": authority, "namespaceUID": created_uid}, durable=True)
+            else:
+                run(*self.k, "create", "namespace", self.lab)
         scope = self.scope()
+        if created_uid is not None and (not created_uid or scope["namespaceUID"] != created_uid):
+            raise Stop("ordinary management readback differs from the administrator's namespace")
         if (scope_before and scope_before != scope) or scope["managementUID"] != management_uid:
             raise Stop("bootstrap scope changed before writes")
         checkpoint = {"scope": scope, "ready": False}
         if guard_inputs is not None:
-            if bootstrap_inputs() != guard_inputs:
+            if bootstrap_inputs(guard_bundle_sha) != guard_inputs:
                 raise Stop("bootstrap guard inputs changed during approval")
             checkpoint["bootstrapGuard"] = {"inputs": guard_inputs, "scope": scope}
-        save_record(self.receipt, checkpoint)
+        save_record(self.receipt, checkpoint, durable=bool(self.direct_management))
         for dep, patch in patches:
             if patch:
-                meta = dep["metadata"]
-                if self.scope() != scope or (fresh_intent is not None and bootstrap_inputs() != fresh_intent):
+                if self.scope() != scope or (fresh_intent is not None and bootstrap_inputs(guard_bundle_sha) != fresh_intent):
                     raise Stop("bootstrap scope changed before feature-gate write")
-                run(*self.k, "-n", meta["namespace"], "patch", f"deployment/{meta['name']}",
-                    "--type=json", "-p", json.dumps(patch))
-                run(*self.k, "-n", meta["namespace"], "rollout", "status",
-                    f"deployment/{meta['name']}", "--timeout=300s")
+                Deployment.patch_topology_gate(self, dep, patch)
         if self.mode == "fresh":
             self.providers(require_gates=True)
         if (self.scope() != scope or self.get(BYOHOST, "-n", self.lab)["items"]
-                or (fresh_intent is not None and bootstrap_inputs() != fresh_intent)):
+                or (fresh_intent is not None and bootstrap_inputs(guard_bundle_sha) != fresh_intent)):
             raise Stop("bootstrap scope changed before grant setup")
         if not hardened and self.get(f"{BYOHOST},{BKC}", "-A")["items"]:
             raise Stop("enrolled or enrolling hosts appeared before global BYOH hardening")
@@ -640,16 +1769,94 @@ class Deployment:
         self.grant("verify")
         if guard_inputs is not None:
             plan = self.bootstrap_guard_plan(self.lab)
-            run(self.remote, "inplace", self.lab, "bootstrap-guard", env={
-                **os.environ, "OKC_PYTHON": sys.executable,
-                "OKC_DAY0_BOOTSTRAP_GUARD_SHA256": plan_digest(plan),
-                "OKC_DAY0_BOOTSTRAP_GUARD_UIDS": f"{scope['managementUID']} {scope['namespaceUID']}",
-            })
+            Deployment.install_bootstrap_guard(self, self.lab, plan)
             self.guard_ready()
-        save_record(self.receipt, {"scope": scope, "ready": True})
+        completed = {"scope": scope, "ready": True}
+        if guard_bundle_sha is not None:
+            completed["guardBundleSHA256"] = guard_bundle_sha
+        save_record(self.receipt, completed, durable=bool(self.direct_management))
         print(f"BOOTSTRAP PASS: {self.lab}")
 
-    def guard_ready(self):
+    def management_bootstrap_scope(self):
+        uid = self.identity()
+        if self.api != self.direct_management[1]:
+            raise Stop("management API differs from the direct bootstrap target")
+        return {"managementUID": uid, "caSHA256": self.ca, "api": self.api,
+                "apiAuditSHA256": self.api_audit_sha256}
+
+    def finish_management_bootstrap(self, record, controllers, bundle_sha, direct_plan):
+        if not bundle_sha or not direct_plan:
+            raise Stop("standalone management bootstrap requires its approved Guard bundle and plan")
+        scope = self.management_bootstrap_scope()
+        inputs = bootstrap_inputs(bundle_sha)
+        plan = {"scope": scope, "inputs": inputs}
+        if (plan_digest(inputs) != direct_plan or
+                (record is not None and (type(record.get("ready")) is not bool
+                                         or record["scope"] != scope or record["bootstrapGuard"] != plan))):
+            raise Stop("standalone management approval or identity changed")
+        verify_rbac = (*PYTHON, ROOT / "lib/byoh_grants.py")
+        kubeconfig = ("--kubeconfig", self.kubeconfig, "--context", self.context)
+        if record is not None and record["ready"]:
+            run(*verify_rbac, "verify-management", *kubeconfig)
+            self.guard_ready(verify_serving=True)
+            print("BOOTSTRAP PASS: existing verified management")
+            return
+
+        def verify_scope():
+            if (self.management_bootstrap_scope() != scope
+                    or plan_digest(bootstrap_inputs(bundle_sha)) != direct_plan
+                    or self.get(f"{BYOHOST},{BKC},clusters.cluster.x-k8s.io", "-A")["items"]):
+                raise Stop("standalone bootstrap requires the original management with no workloads or enrollments")
+
+        verify_scope()
+        if record is None:
+            self.require_guard_absent()
+            record = {"scope": scope, "ready": False, "bootstrapGuard": plan}
+            save_record(self.receipt, record, durable=True)
+        else:
+            self.bootstrap_guard_plan(SYSTEM_NS)
+        for dep in controllers:
+            patch = topology_patch(dep)
+            if patch:
+                verify_scope()
+                self.patch_topology_gate(dep, patch)
+        self.providers(require_gates=True)
+        verify_scope()
+        run(*verify_rbac, "harden-management", *kubeconfig)
+        self.install_bootstrap_guard(SYSTEM_NS, self.bootstrap_guard_plan(SYSTEM_NS))
+        verify_scope()
+        registry = self.guard_ready(verify_serving=True)
+        if json.loads(registry["data"]["registry.json"]) != {"registrations": []}:
+            raise Stop("standalone bootstrap Guard registry is not empty")
+        verify_scope()
+        save_record(self.receipt, {**record, "ready": True, "guardBundleSHA256": bundle_sha}, durable=True)
+        print("BOOTSTRAP PASS: standalone management")
+
+    def patch_topology_gate(self, dep, patch):
+        meta = dep["metadata"]
+        run(*self.k, "-n", meta["namespace"], "patch", f"deployment/{meta['name']}",
+            "--type=json", "-p", json.dumps(patch))
+        run(*self.k, "-n", meta["namespace"], "rollout", "status",
+            f"deployment/{meta['name']}", "--timeout=300s")
+
+    def install_bootstrap_guard(self, label, plan):
+        inputs, scope = plan["inputs"], plan["scope"]
+        direct_inputs = ({
+            "OKC_DAY0_BOOTSTRAP_INPUTS": json.dumps(inputs),
+            "OKC_DAY0_DIRECT_PLAN": plan_digest(inputs),
+            "OKC_DAY0_GUARD_BUNDLE_SHA256": inputs["guardBundleSHA256"],
+            "OKC_DAY0_GUARD_PLAN": json.dumps(plan),
+        } if self.direct_management else {})
+        uids = [scope["managementUID"]]
+        if "namespaceUID" in scope:
+            uids.append(scope["namespaceUID"])
+        run(self.remote, "inplace", label, "bootstrap-guard", env={
+            **os.environ, **direct_inputs, "OKC_PYTHON": sys.executable,
+            "OKC_DAY0_BOOTSTRAP_GUARD_SHA256": plan_digest(plan),
+            "OKC_DAY0_BOOTSTRAP_GUARD_UIDS": " ".join(uids),
+        })
+
+    def guard_ready(self, *, deployment_snapshot=False, verify_serving=False):
         namespace = "okx-inplace-system"
         deployment = self.get("deployment/no-replacement-guard", "-n", namespace, missing=True)
         webhook = self.get("validatingwebhookconfiguration/okx-no-replacement-guard", missing=True)
@@ -689,10 +1896,1427 @@ class Deployment:
                 or hook["clientConfig"].get("service", {}).get("name") != "no-replacement-guard-webhook-service"
                 for hook in webhook["webhooks"])):
             raise Stop("the guard must have six fail-closed webhooks with injected CA")
+        pod_spec = spec["template"]["spec"]
+        [container] = pod_spec["containers"]
+        scale_names = SCALE_ACTORS
+        scale_actors = [item for item in container.get("env", []) if item["name"] in scale_names]
+        if scale_actors:
+            hooks = {hook["name"]: hook for hook in webhook["webhooks"]}
+            machine = hooks["vmachine.no-replacement.openkubes.org"]
+            prerequisites = hooks["vbyomachine.no-replacement.openkubes.org"]
+            required = {
+                ("infrastructure.cluster.x-k8s.io", "v1beta1", "byohosts", ("UPDATE",)),
+                ("infrastructure.cluster.x-k8s.io", "v1beta1", "byomachines", ("CREATE", "DELETE", "UPDATE")),
+                ("infrastructure.cluster.x-k8s.io", "v1beta1", "k8sinstallerconfigs", ("CREATE", "DELETE", "UPDATE")),
+                ("bootstrap.cluster.x-k8s.io", "v1beta2", "kubeadmconfigs", ("CREATE", "DELETE", "UPDATE")),
+                ("bootstrap.cluster.x-k8s.io", "v1beta2", "kubeadmconfigs/status", ("UPDATE",)),
+            }
+            observed = {(group, version, resource, tuple(sorted(rule["operations"])))
+                        for rule in prerequisites["rules"] if rule.get("scope") == "Namespaced"
+                        for group in rule["apiGroups"] for version in rule["apiVersions"]
+                        for resource in rule["resources"]}
+            protected_route = {"matchLabels": {"safety.openkubes.org/in-place-only": "true"}}
+            actors = {item["name"]: item.get("value", "") for item in scale_actors}
+            if (observed != required or len(prerequisites["rules"]) != len(required)
+                    or machine.get("sideEffects") != "NoneOnDryRun" or prerequisites.get("sideEffects") != "None"
+                    or any(hook.get("namespaceSelector") != protected_route or hook.get("objectSelector")
+                           or hook.get("matchConditions") for hook in (machine, prerequisites))
+                    or machine["clientConfig"]["service"].get("path") != "/validate-cluster-x-k8s-io-v1beta2-machine-no-replacement"
+                    or prerequisites["clientConfig"]["service"].get("path") != "/validate-infrastructure-cluster-x-k8s-io-v1beta1-byomachine-no-replacement"
+                    or len(scale_actors) != len(scale_names) or set(actors) != set(scale_names) or len(set(actors.values())) != len(scale_names)
+                    or any(not re.fullmatch(r"system:serviceaccount:[a-z0-9][a-z0-9-]*:[a-z0-9][a-z0-9-]*", value)
+                           for value in actors.values())
+                    or actors["BYOH_SCALE_CLAIM_USER"] != f'system:serviceaccount:{namespace}:{pod_spec["serviceAccountName"]}'):
+                raise Stop("the pinned Guard does not expose the exact protected-scale admission route and principals")
+        if verify_serving:
+            service_name = "no-replacement-guard-webhook-service"
+            slices = self.get("endpointslices.discovery.k8s.io", "-n", namespace, "-l",
+                              f"kubernetes.io/service-name={service_name}")["items"]
+            service = self.get(f"service/{service_name}", "-n", namespace)
+            service_meta, service_spec = service["metadata"], service["spec"]
+            service_uid = service_meta["uid"]
+            if (not service_uid or service_meta.get("deletionTimestamp")
+                    or service_spec.get("selector") != labels or service_spec.get("publishNotReadyAddresses")
+                    or [(p["port"], p.get("targetPort"), p.get("protocol")) for p in service_spec["ports"]]
+                    != [(443, 9443, "TCP")]
+                    or any(hook["clientConfig"]["service"].get("port", 443) != 443 for hook in webhook["webhooks"])):
+                raise Stop("the Guard webhook Service does not match the pinned routing")
+            pod_uids = {(pod["metadata"]["name"], pod["metadata"]["uid"]) for pod in pods}
+            serving = set()
+            for item in slices:
+                meta = item["metadata"]
+                if meta.get("deletionTimestamp") or not any(
+                        owner.get("uid") == service_uid and owner.get("name") == service_name
+                        and owner.get("apiVersion") == "v1" and owner.get("kind") == "Service"
+                        and owner.get("controller") is True for owner in meta.get("ownerReferences", [])):
+                    raise Stop("Guard webhook EndpointSlice is outside the verified Service")
+                if item["endpoints"] and [(p["port"], p.get("protocol")) for p in item["ports"]] != [(9443, "TCP")]:
+                    raise Stop("Guard webhook EndpointSlice uses an unexpected target port")
+                for endpoint in item["endpoints"]:
+                    conditions = endpoint.get("conditions", {})
+                    if conditions.get("ready") is False and conditions.get("serving") is not True:
+                        continue
+                    target = endpoint.get("targetRef", {})
+                    identity = (target.get("name"), target.get("uid"))
+                    if (target.get("kind") != "Pod" or target.get("namespace") != namespace
+                            or identity not in pod_uids or conditions.get("ready") is not True
+                            or conditions.get("terminating") is True):
+                        raise Stop("Guard webhook still routes to an unverified or terminating pod")
+                    serving.add(identity)
+            if serving != pod_uids:
+                raise Stop("Guard webhook endpoints do not cover the verified rollout")
         [registry] = [v["configMap"]["name"] for v in spec["template"]["spec"]["volumes"] if v["name"] == "registry"]
         body = self.get(f"configmap/{registry}", "-n", namespace)
         if body["metadata"].get("deletionTimestamp") or not isinstance(json.loads(body["data"]["registry.json"]).get("registrations"), list):
             raise Stop("the guard registry is unavailable")
+
+        return (deployment, body) if deployment_snapshot else body
+
+    def reservation_slot(self, namespace, slot, before, after):
+        """Change only the operation record and accept exact readback on response loss."""
+        meta = before["metadata"]
+        patch = [{"op": "test", "path": f"/metadata/{key}", "value": meta[key]}
+                 for key in ("uid", "resourceVersion")]
+        patch.append({"op": "replace", "path": "/data", "value": after})
+        try:
+            run(*self.k, "-n", namespace, "patch", slot, "--type=json", "-p", json.dumps(patch), capture=True)
+        except subprocess.CalledProcessError:
+            pass
+        live = self.get(slot, "-n", namespace)
+        if (live["metadata"].get("uid") != meta["uid"] or live["metadata"].get("deletionTimestamp")
+                or live["data"] != after):
+            raise Stop("lifecycle slot write is unresolved; preserve the reservation checkpoint")
+        return live
+
+    def reservation_authority(self):
+        source = os.environ.get("OKX_RESERVATION_AUTHORITY", "")
+        expected = os.environ.get("OKX_RESERVATION_AUTHORITY_SHA256", "")
+        if not source or not re.fullmatch(r"[a-f0-9]{64}", expected):
+            raise Stop("no reservation authority: set reservation.sha256 in day0.yaml to its independently verified "
+                       "digest (the management workspace names the file)")
+        with open(source, "rb", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise Stop("reservation authority must be an owner-only regular file")
+            raw = handle.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024 or digest(raw) != expected:
+            raise Stop("reservation authority digest differs from the approved digest")
+        return decode_record(raw.decode("utf-8"), "reservation authority"), expected
+
+    def protected_scale_preflight(self, lab, *, reserve=False, execute=False):
+        if lab != self.lab:
+            raise Stop("protected scale differs from the Day-0 workspace")
+        scope = self.checked_scope(allow_protected=True)
+        self.verify_placement_provider(scope)
+        authority, checksum = self.reservation_authority()
+        _, reserved = self.reservation_plan(lab, require_bound=True)
+        addition = read_record(Path(os.environ["OKX_SCALE_ADDITION"]))
+        if not addition or plan_digest(addition) != os.environ["OKX_SCALE_ADDITION_SHA256"]:
+            raise Stop("additional host binding differs from the independently approved digest")
+        plan = protected_scale_plan(doc(os.environ["OKC_CLUSTER"], "Cluster"),
+                                    doc(os.environ["OKX_SCALE_CLUSTER"], "scaled Cluster"),
+                                    doc(self.inventory, "inventory"), authority, addition, read_documents(PROFILE))
+        if execute:
+            self.protected_scale_worker(plan, addition, scope)
+        sysname = "okx-lifecycle-system"
+        if plan["endpointReservation"] not in reserved:
+            raise Stop("workload endpoint differs from the original reservation")
+        reservation = self.get(f'configmap/{plan["assetReservation"]}', "-n", sysname, missing=True)
+        if reserve and reservation is not None:
+            raise Stop("additional physical asset already has a reservation")
+        slot = self.get("configmap/lifecycle-operation", "-n", sysname)
+        if (slot["metadata"].get("deletionTimestamp") or slot["data"].get("phase") != "idle"
+                or slot["data"].get("managementUID") != scope["managementUID"]):
+            raise Stop("the original lifecycle authority is not idle")
+        guard_deploy, registry_record = self.guard_ready(deployment_snapshot=True, verify_serving=True)
+        registry = registry_entries(registry_record["data"]["registry.json"])
+        if execute:
+            [guard_container] = guard_deploy["spec"]["template"]["spec"]["containers"]
+            actors = {item["name"]: item.get("value", "") for item in guard_container.get("env", [])}
+            if not actors.get("BYOH_SCALE_CLAIM_USER") or not actors.get("BYOH_SCALE_BOOTSTRAP_USER"):
+                raise Stop("the pinned live Guard has no native protected-scale capability")
+            self.providers(require_gates=True, scale_actors=actors)
+        enrolled_scopes = self.guard_sibling_protection(registry, "")
+        if lab not in enrolled_scopes or not all(item["protected"] for item in enrolled_scopes.values()):
+            raise Stop("protected scale requires protection on the target and registered siblings")
+        state = read_record(self.work / "host-reuse/topology-state.json")
+        cluster = self.get(f"clusters.cluster.x-k8s.io/{lab}", "-n", lab)
+        if (not state or state["phase"] != "done" or state["clusterUID"] != cluster["metadata"]["uid"]
+                or cluster["metadata"].get("deletionTimestamp") or registry[lab]["clusterUID"] != state["clusterUID"]
+                or state.get("placementHostUIDs") != self.enrolled_host_uids(self.known)):
+            raise Stop("protected scale requires the original completed provision and Guard registration")
+        labels = cluster["metadata"].get("labels", {})
+        if labels.get("ok-lab.kubernauts.io/provision-run") != state.get("runId") or not state.get("runId"):
+            raise Stop("live placement generation differs from the original provision")
+        groups = cluster["spec"]["topology"]["workers"]["machineDeployments"]
+        if len(groups) != 1 or groups[0]["name"] != plan["workerGroup"] or groups[0]["replicas"] != plan["currentReplicas"]:
+            raise Stop("live Cluster worker intent differs from the original declaration")
+        workloads = self.get("machinedeployments.cluster.x-k8s.io,machinesets.cluster.x-k8s.io,"
+                             "machines.cluster.x-k8s.io", "-n", lab)["items"]
+        [md] = [obj for obj in workloads if obj["kind"] == "MachineDeployment"]
+        deployment_uid = md["metadata"]["uid"]
+        [ms] = [obj for obj in workloads if obj["kind"] == "MachineSet"
+                and owned_by(obj, md, controller=True)]
+        set_uid = ms["metadata"]["uid"]
+        machines = [obj for obj in workloads if obj["kind"] == "Machine"
+                    and owned_by(obj, ms, controller=True)]
+        baseline = sorted(obj["metadata"]["uid"] for obj in machines)
+        if (not owned_by(md, cluster)
+                or md["metadata"]["labels"].get(TOPOLOGY_GROUP_LABEL) != plan["workerGroup"]
+                or not deployment_uid or not set_uid or len(set(baseline)) != plan["currentReplicas"]
+                or any(not obj["metadata"]["uid"] or obj["metadata"].get("deletionTimestamp")
+                       for obj in (md, ms, *machines))
+                or any(obj["spec"].get("replicas") != plan["currentReplicas"]
+                       or obj["status"].get("readyReplicas") != plan["currentReplicas"]
+                       for obj in (md, ms))
+                or any(not obj["status"].get("nodeRef", {}).get("name") for obj in machines)):
+            raise Stop("native worker owner chain or Ready baseline changed")
+        plan.update(managementUID=scope["managementUID"], namespaceUID=scope["namespaceUID"],
+                    clusterUID=state["clusterUID"], placementGeneration=state["runId"],
+                    machineDeploymentUID=deployment_uid, machineSetUID=set_uid, baselineMachines=baseline,
+                    originalAuthoritySHA256=checksum, originalReservationUIDs=reserved,
+                    lifecycleSlotUID=slot["metadata"]["uid"], execution="blocked")
+        if reserve:
+            return self.reserve_scale_asset(lab, plan, slot)
+        if execute:
+            if reservation is None:
+                raise Stop("scale requires the completed original worker reservation")
+            receipt = self.protected_scale_reservation(plan, reservation)
+            self.protected_scale_permissions(plan, slot)
+            return plan, slot, receipt, addition, state, registry
+        shown = plan
+        if reservation is not None:
+            receipt = self.protected_scale_reservation(plan, reservation)
+            shown = {**plan, "reservationUID": receipt["reservationUID"]}
+        print(json.dumps(shown, sort_keys=True))
+        return plan, reservation is not None
+
+
+    def protected_scale_permissions(self, plan, slot):
+        target = plan["host"]
+        namespace = ("-n", self.lab)
+        csr = f"{CSR}/byoh-csr-{self.lab}.{target}"
+        checks = [
+            ("patch", "configmap/lifecycle-operation", "-n", "okx-lifecycle-system"),
+            ("patch", f"clusters.cluster.x-k8s.io/{self.lab}", *namespace),
+            ("create", "subjectaccessreviews.authorization.k8s.io"),
+            ("create", BKC, *namespace),
+            ("delete", f"{BKC}/ok-lab-enroll-{target}", *namespace),
+            ("get", csr),
+            ("patch", csr, "--subresource=approval"),
+            ("approve", f"signers.certificates.k8s.io/{enroll.SIGNER}"),
+            ("get", "secrets", "-n", "kube-system"),
+        ]
+        for kind in ("roles", "rolebindings"):
+            checks.extend((("create", f"{kind}.rbac.authorization.k8s.io", *namespace),
+                           ("patch", f"{kind}.rbac.authorization.k8s.io/byoh-host-{target}", *namespace)))
+        for check in checks:
+            self.require_scale_permission(self.k, check, "management operator")
+        authority = {"uid": slot["metadata"]["uid"], "rv": slot["metadata"]["resourceVersion"], "data": slot["data"]}
+        if self.demo_admin_request("scale-permissions", {"namespace": self.lab, "plan": plan},
+                                   authority) != {"permissions": "verified"}:
+            raise Stop("gateway administrator and scoped approver permissions are not verified")
+
+    @staticmethod
+    def require_scale_permission(kube, check, identity):
+        try:
+            allowed = run(*kube, "auth", "can-i", *check, capture=True).strip()
+        except subprocess.CalledProcessError:
+            allowed = None
+        if allowed != "yes":
+            raise Stop(f"{identity} lacks verified protected-scale permission: {' '.join(check)}")
+
+    def protected_scale_closure_preflight(self, lab):
+        plan, slot, reservation, addition, provision, registry = self.protected_scale_preflight(lab, execute=True)
+        if read_record(self.directory / "protected-scale.json"):
+            raise Stop("protected scale has an original journal; preserve it for reconciliation")
+        if self.demo_admin_binding()["workloads"][lab].get("scaleAddition") != {"planSHA256": plan_digest(plan)}:
+            raise Stop("the pinned administrator binding must authorize the entire protected scale plan")
+        with tempfile.TemporaryDirectory(prefix="protected-scale-check-", dir=self.directory) as tmp:
+            directory = Path(tmp)
+            self.protected_scale_inputs(directory, plan, provision)
+            try:
+                self.protected_scale_readiness(directory, plan, "baseline")
+            except SystemExit as exc:
+                if exc.code != 2:
+                    raise
+                raise Stop("protected scale requires a healthy original workload") from None
+        retained = self.protected_scale_existing_worker(plan, reservation, addition, slot)
+        audit_hosts = [*self.hosts, plan["host"]] if retained else self.hosts
+        self.protected_scale_siblings(registry, lab, audit_hosts)
+        self.grant("verify-secret-denials", hosts=audit_hosts)
+        if retained:
+            print("PROTECTED SCALE ENROLLMENT REUSE VERIFIED: original enrolled worker is unclaimed and bootstrap access is closed")
+        print("PROTECTED SCALE CLOSURE PREFLIGHT PASS: pinned Guard and worker SSH identity, reservation, original workloads and management/workload permission checks")
+
+    def protected_scale_enrollment_scope(self):
+        record = read_record(self.directory / "protected-scale.json")
+        if not record or record["phase"] != "ENROLLING":
+            raise Stop("worker enrollment is outside its original protected scale phase")
+        plan, sealed = record["plan"], record["slot"]
+        live = self.protected_scale_slot(sealed)
+        if live["data"]["phase"] != "active" or live["data"]["operation"] != "protected-scale" or live["data"]["planSHA256"] != plan_digest(plan):
+            raise Stop("protected worker enrollment authority changed")
+        scope = self.checked_scope(allow_protected=True)
+        if (scope["namespaceUID"], scope["managementUID"]) != (plan["namespaceUID"], plan["managementUID"]):
+            raise Stop("protected worker enrollment namespace or management identity changed")
+        addition = read_record(Path(os.environ["OKX_SCALE_ADDITION"]))
+        if (not addition or plan_digest(addition) != record["additionSHA256"]
+                or record["additionSHA256"] != os.environ["OKX_SCALE_ADDITION_SHA256"]):
+            raise Stop("protected worker input changed")
+        worker = self.protected_scale_worker(plan, addition, scope)
+        self.protected_scale_reservation(plan)
+        cluster = self.get(f"clusters.cluster.x-k8s.io/{self.lab}", "-n", self.lab)
+        if (cluster["metadata"]["uid"] != plan["clusterUID"] or cluster["metadata"].get("deletionTimestamp")
+                or cluster["metadata"].get("labels", {}).get("ok-lab.kubernauts.io/provision-run") != plan["placementGeneration"]):
+            raise Stop("protected worker enrollment Cluster changed")
+        return {**scope, "hosts": {plan["host"]: worker}}
+
+    def protected_scale_worker(self, plan, addition, scope):
+        [worker] = host_inventory({plan["host"]: addition["inventory"]}, self.pool).values()
+        if (plan["host"] in scope["hosts"] or worker["roles"] != ["worker"] or not worker["eligible"]
+                or worker["machineID"] != plan["assetBinding"]["machineID"]):
+            raise Stop("protected worker identity differs from the original reserved asset")
+        if enroll.pinned_fingerprint(worker["address"], self.known) != plan["assetBinding"]["sshFingerprint"]:
+            raise Stop("protected worker SSH identity differs from its reserved asset")
+        return worker
+
+    def protected_scale_existing_worker(self, plan, reservation, addition, before):
+        target = plan["host"]
+        resource = f"{BYOHOST}/{target}"
+        path = self.directory / f"host-{target}.json"
+        record = read_record(path)
+        host = self.get(resource, "-n", self.lab, missing=True)
+        if record is None and host is None:
+            return None
+        check_enrolled_host(host, record or {})
+        scope = self.checked_scope(allow_protected=True)
+        if (scope["managementUID"], scope["namespaceUID"]) != (plan["managementUID"], plan["namespaceUID"]):
+            raise Stop("preserved worker management or namespace changed")
+        worker = self.protected_scale_worker(plan, addition, scope)
+        proof = record.get("tokenProof") or {}
+        if (record.get("complete") is not True or record.get("agentPersistent") is not True
+                or record.get("identity") != worker
+                or record.get("sshFingerprint") != plan["assetBinding"]["sshFingerprint"]
+                or not record.get("requestUID") or proof.get("requestUID") != record["requestUID"]
+                or not 0 < proof.get("authenticatedAt", 0) <= proof.get("deniedAt", 0) < proof.get("expires", 0)
+                or not re.fullmatch(r"[a-f0-9]{64}", record.get("certSHA256", ""))):
+            raise Stop("preserved worker lacks matching, complete enrollment and pre-expiry revocation evidence")
+        enrollment = {"hostUID": record["hostUID"], "requestUID": record["requestUID"],
+                      "certSHA256": record["certSHA256"], "bootstrapDeniedAt": proof["deniedAt"]}
+        epoch = before["data"].get("epoch", "")
+        if not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch):
+            raise Stop("invalid original lifecycle epoch for enrollment reuse")
+        archive = self.directory / f"protected-scale-epoch-{epoch}.reconciled-before-grant.json"
+        previous = read_record(archive)
+        if (not previous or set(previous) != {"additionSHA256", "baseline", "enrollment", "grantIntent",
+                "phase", "placementIntent", "plan", "reservation", "secretAccess", "siblings", "slot"}
+                or previous["phase"] != "INDETERMINATE" or previous["secretAccess"] != "DENIED"
+                or previous["plan"] != plan or previous["reservation"] != reservation
+                or previous["additionSHA256"] != plan_digest(addition) or previous["enrollment"] != enrollment):
+            raise Stop("worker enrollment is outside the reconciled pre-grant operation")
+        prior, placement, intent = previous["slot"], previous["placementIntent"], previous["grantIntent"]
+        old_run = prior["data"].get("runID", "")
+        if (prior["uid"] != before["metadata"]["uid"] or prior["uid"] != plan["lifecycleSlotUID"]
+                or not re.fullmatch(r"[a-f0-9]{32}", old_run)
+                or prior["data"] != {**before["data"], "phase": "active", "operation": "protected-scale",
+                                     "runID": old_run, "planSHA256": plan_digest(plan)}
+                or placement.get("plan") != plan or placement.get("namespace") != self.lab
+                or placement.get("hostUID") != enrollment["hostUID"]
+                or placement.get("reservationUID") != reservation["reservationUID"]
+                or placement.get("reservationRunID") != reservation["slot"]["data"]["runID"]
+                or intent.get("operationID") != old_run or intent.get("hostUID") != enrollment["hostUID"]
+                or intent.get("planSHA256") != plan_digest(plan)):
+            raise Stop("archived enrollment, placement or grant intent does not bind the original reservation")
+        if self.protected_scale_reservation(plan) != reservation:
+            raise Stop("preserved worker reservation changed")
+        for kind in ("configmap", "role", "rolebinding"):
+            if self.get(f"{kind}/okx-grant-scale-{old_run}", "-n", self.lab, missing=True) is not None:
+                raise Stop("previous operation still has a scale grant or temporary permission")
+
+        def verify_placement(current):
+            check_enrolled_host(current, record)
+            meta, spec = current["metadata"], current.get("spec") or {}
+            prefix = "byoh.infrastructure.cluster.x-k8s.io/"
+            expected = {"hostUID": enrollment["hostUID"], "namespaceUID": plan["namespaceUID"],
+                        "clusterUID": plan["clusterUID"], "role": "worker", "generation": plan["placementGeneration"]}
+            if ((meta.get("namespace"), meta.get("name")) != (self.lab, target)
+                    or any(spec.get(key) for key in ("byoMachineRef", "bootstrapSecret", "installationSecret",
+                                                     "resetRequested", "inPlaceUpgrade"))
+                    or decode_record(meta.get("annotations", {}).get(prefix + "placement-authorization", "{}"),
+                                     "preserved worker placement") != expected
+                    or meta.get("labels", {}).get(prefix + "placement-generation") != plan["placementGeneration"]
+                    or meta.get("labels", {}).get(prefix + "placement-role") != "worker"):
+                raise Stop("preserved worker placement changed or the host is no longer unclaimed")
+
+        verify_placement(host)
+        if self.get(f"{BKC}/ok-lab-enroll-{target}", "-n", self.lab, missing=True) is not None:
+            raise Stop("preserved worker still has a bootstrap enrollment request")
+        # These helpers observe the running agent and authenticate with its existing key in place.
+        self.select_enrollment_host(target, worker, self.enrollment_agent_hashes())
+        enroll.verify_registered()
+        if enroll.token_meta(enroll.token_id(record["requestUID"])):
+            raise Stop("preserved worker still has a bootstrap token")
+        day0_authn.host_certificate(scope, record["certSHA256"])
+        enroll.ssh(f"test ! -e {enroll.TMPKEY} && test ! -L {enroll.TMPKEY}")
+        enroll.verify_boot_link()
+        self.grant("verify-secret-denials", hosts=(target,))
+        if self.checked_scope(allow_protected=True) != scope or read_record(path) != record or read_record(archive) != previous:
+            raise Stop("preserved enrollment evidence changed during verification")
+        verify_placement(self.get(resource, "-n", self.lab, missing=True))
+        return {"worker": worker, "enrollment": enrollment, "archiveSHA256": digest(archive.read_bytes())}
+
+    def protected_scale_slot(self, expected):
+        slot = self.get("configmap/lifecycle-operation", "-n", "okx-lifecycle-system")
+        if (slot["metadata"]["uid"] != expected["uid"] or slot["metadata"].get("deletionTimestamp")
+                or slot["data"] != expected["data"] or slot.get("immutable")):
+            raise Stop("protected scale has lost the original lifecycle slot")
+        return slot
+
+    def protected_scale(self, lab):
+        system, slot_ref = "okx-lifecycle-system", "configmap/lifecycle-operation"
+        journal_path = self.directory / "protected-scale.json"
+        if read_record(journal_path):
+            raise Stop("protected scale already attempted; retain the original slot, grant and evidence")
+        plan, before, reservation, addition, provision, registry = self.protected_scale_preflight(lab, execute=True)
+        epoch = before["data"].get("epoch", "")
+        if (not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch) or
+                before["data"] != {"phase": "idle", "managementUID": plan["managementUID"], "epoch": epoch}):
+            raise Stop("protected scale requires the original idle lifecycle slot")
+        target = plan["host"]
+        if self.demo_admin_binding()["workloads"][lab].get("scaleAddition") != {"planSHA256": plan_digest(plan)}:
+            raise Stop("the pinned administrator binding must authorize the entire protected scale plan")
+        retained = self.protected_scale_existing_worker(plan, reservation, addition, before)
+        audit_hosts = [*self.hosts, target] if retained else self.hosts
+        if int(epoch) == 10**16 - 1:
+            raise Stop("protected scale lifecycle epoch cannot advance")
+        active = {**before["data"], "phase": "active", "operation": "protected-scale",
+                  "epoch": str(int(epoch) + 1), "runID": uuid.uuid4().hex, "planSHA256": plan_digest(plan)}
+        authority = {"uid": before["metadata"]["uid"], "data": active}
+        record = {"plan": plan, "slot": authority, "additionSHA256": plan_digest(addition), "reservation": reservation}
+
+        def persist(phase):
+            record["phase"] = phase
+            save_record(journal_path, record, durable=True)
+
+        def scope_current():
+            self.protected_scale_slot(authority)
+            if self.checked_scope(allow_protected=True)["namespaceUID"] != plan["namespaceUID"]:
+                raise Stop("protected scale namespace changed")
+
+        with tempfile.TemporaryDirectory(prefix="protected-scale-", dir=self.directory) as tmp:
+            directory = Path(tmp)
+            self.protected_scale_inputs(directory, plan, provision)
+            try:
+                baseline = self.protected_scale_readiness(directory, plan, "baseline")
+            except SystemExit as exc:
+                if exc.code != 2:
+                    raise
+                raise Stop("protected scale requires a healthy original workload") from None
+            sibling_identities = self.protected_scale_siblings(registry, lab, audit_hosts)
+            self.grant("verify-secret-denials", hosts=audit_hosts)
+            worker_action = "Reuse the verified enrollment of" if retained else "Enroll and authorize only"
+            confirm(f"Scale protected Cluster {lab} from {plan['currentReplicas']} to {plan['targetReplicas']} workers. "
+                    f"{worker_action} {target}. Retain the original Machines and sibling protection.")
+            if (self.protected_scale_preflight(lab, execute=True) != (plan, before, reservation, addition, provision, registry)
+                    or self.protected_scale_existing_worker(plan, reservation, addition, before) != retained):
+                raise Stop("protected scale inputs changed after confirmation")
+            record.update(baseline=baseline, siblings=sibling_identities)
+            persist("ACQUIRING")
+            may_have_secret_grants = False
+            try:
+                self.reservation_slot(system, slot_ref, before, active)
+                if retained:
+                    scope_current()
+                    if self.protected_scale_existing_worker(plan, reservation, addition, before) != retained:
+                        raise Stop("preserved worker enrollment changed before scale")
+                    worker = retained["worker"]
+                    fleet = {**self.hosts, target: worker}
+                    record["enrollment"] = retained["enrollment"]
+                    record["enrollmentReuseSHA256"] = retained["archiveSHA256"]
+                    host_uid = retained["enrollment"]["hostUID"]
+                else:
+                    persist("ENROLLING")
+                    scope = self.protected_scale_enrollment_scope()
+                    worker = scope["hosts"][target]
+                    fleet = {**self.hosts, **scope["hosts"]}
+                    may_have_secret_grants = True
+                    self.grant("apply", hosts=(target,))
+                    self.grant("verify", hosts=fleet)
+                    self.enroll_fleet(scope, self.protected_scale_enrollment_scope,
+                                      self.directory / "protected-scale-enrollment.json", fleet)
+                    [host_uid] = self.enrolled_host_uids(self.known, hosts=scope["hosts"]).values()
+                    enrollment = read_record(self.directory / f"host-{target}.json")
+                    proof = enrollment["tokenProof"]
+                    if (proof["requestUID"] != enrollment["requestUID"] or
+                            not proof["authenticatedAt"] <= proof["deniedAt"] < proof["expires"] or
+                            not enrollment.get("agentPersistent")):
+                        raise Stop("the worker lacks original pre-expiry credential denial and persisted certificate evidence")
+                    record["enrollment"] = {"hostUID": host_uid, "requestUID": enrollment["requestUID"],
+                                            "certSHA256": enrollment["certSHA256"], "bootstrapDeniedAt": proof["deniedAt"]}
+                scope_current()
+                host = self.get(f"{BYOHOST}/{target}", "-n", lab)
+                if host["metadata"]["uid"] != host_uid:
+                    raise Stop("the enrolled worker identity changed before placement")
+                request = {"namespace": lab, "plan": plan, "hostUID": host_uid, "hostRV": host["metadata"]["resourceVersion"],
+                           "reservationUID": reservation["reservationUID"], "reservationRunID": reservation["slot"]["data"]["runID"]}
+                if not retained:
+                    record["placementIntent"] = request
+                    persist("PLACING")
+                    if self.demo_admin_request("scale-host", request, authority) != {"uid": host_uid, "generation": plan["placementGeneration"]}:
+                        raise Stop("original worker placement is unresolved")
+                self.protected_scale_render(directory, plan, worker, host_uid)
+                scope_current()
+                start = datetime.now(timezone.utc).replace(microsecond=0)
+                valid_until = start + timedelta(seconds=1500)
+                approved = {key: plan[key] for key in ("managementUID", "namespaceUID", "clusterUID",
+                            "machineDeploymentUID", "machineSetUID", "lifecycleSlotUID", "placementGeneration",
+                            "currentReplicas", "targetReplicas", "baselineMachines")}
+                approved.update(planSHA256=active["planSHA256"], operationID=active["runID"],
+                                reservationUID=reservation["reservationUID"], hostName=target, hostUID=host_uid,
+                                notBefore=start.strftime("%Y-%m-%dT%H:%M:%SZ"), notAfter=valid_until.strftime("%Y-%m-%dT%H:%M:%SZ"))
+                record["grantIntent"] = approved
+                persist("ISSUING")
+                request["hostRV"] = self.get(f"{BYOHOST}/{target}", "-n", lab)["metadata"]["resourceVersion"]
+                created = self.demo_admin_request("scale-grant", {**request, "grant": approved}, authority)
+                if set(created) != {"grantUID", "roleUID", "bindingUID"} or not all(created.values()):
+                    raise Stop("original scale grant or claim permissions are unresolved")
+                record["grantIdentities"] = created
+                scope_current()
+                self.grant("verify-secret-denials", hosts=fleet)
+                may_have_secret_grants = False
+                resource = f"configmap/okx-grant-scale-{active['runID']}"
+                grant = self.get(resource, "-n", lab)
+                if (grant["metadata"]["uid"] != created["grantUID"] or
+                        grant["data"] != {"scaleOut": json.dumps(approved, sort_keys=True, separators=(",", ":"))}):
+                    raise Stop("the original scale grant was replaced or already consumed")
+                patch = read_record(directory / "scale-patch.json")
+                raw = run(*self.k, "-n", lab, "patch", "cluster", lab, "--type=json", "-p", json.dumps(patch),
+                          "--dry-run=server", "-o", "json", capture=True)
+                save_record(directory / "cluster-admitted.json", decode_record(raw, "admitted scale"))
+                cmd_topology_scale_admission(directory / "scale-plan.json", directory / "cluster-admitted.json", plan["clusterUID"])
+                scope_current()
+                if time() >= valid_until.timestamp():
+                    raise Stop("original scale grant expired before topology submission")
+                record["patchIntent"] = patch
+                persist("SUBMITTING")
+                scope_current()
+                if self.get(resource, "-n", lab) != grant or time() >= valid_until.timestamp():
+                    raise Stop("original scale grant changed or expired during topology checkpoint persistence")
+                run(*self.k, "-n", lab, "patch", "cluster", lab, "--type=json", "-p", json.dumps(patch))
+                persist("CONVERGING")
+                deadline = monotonic() + min(1200, max(0, valid_until.timestamp() - time()))
+                while True:
+                    scope_current()
+                    if monotonic() >= deadline:
+                        raise Stop("protected scale readiness did not converge while the original grant was valid")
+                    may_have_secret_grants = True
+                    self.grant("apply", hosts=(target,))
+                    try:
+                        outcome = self.protected_scale_readiness(directory, plan, "scale")
+                        break
+                    except SystemExit as exc:
+                        if exc.code != 2:
+                            raise
+                        sleep(5)
+                cmd_topology_scale_finish(directory / "baseline-outcome.json", directory / "scale-outcome.json")
+                claim = self.get(resource, "-n", lab)
+                bootstrap = self.protected_scale_claim(claim, grant, outcome, target)
+                self.revoke_scale_bootstrap(directory, bootstrap, scope_current, record, persist)
+                if self.protected_scale_siblings(registry, lab) != sibling_identities:
+                    raise Stop("protected sibling identities or readiness changed")
+                self.grant("revoke-secrets", hosts=(target,))
+                self.grant("verify-secret-denials", hosts=fleet)
+                self.grant("verify", hosts=fleet)
+                may_have_secret_grants = False
+                slot = self.protected_scale_slot(authority)
+                closing = {**authority, "data": {**active, "phase": "closing"}}
+                record.update(outcome=outcome, baseline=baseline, siblings=sibling_identities, claim=claim["data"]["claim"],
+                              closingSlot=closing)
+                persist("CLOSING")
+                closed_slot = self.reservation_slot(system, slot_ref, slot, closing["data"])
+                request["hostRV"] = self.get(f"{BYOHOST}/{target}", "-n", lab)["metadata"]["resourceVersion"]
+                result = self.demo_admin_request("scale-close", {**request, "grant": approved, "created": created}, closing)
+                if result != {"grantUID": created["grantUID"], "claimWriterDenied": True}:
+                    raise Stop("the original claim writer permission is not proven revoked")
+                self.grant("verify-secret-denials", hosts=fleet)
+                if self.protected_scale_siblings(registry, lab, fleet) != sibling_identities:
+                    raise Stop("protected siblings changed during grant closure")
+                record["closure"] = result
+                persist("VERIFIED")
+                self.reservation_slot(system, slot_ref, closed_slot,
+                                      {"phase": "idle", "epoch": active["epoch"], "managementUID": active["managementUID"]})
+                persist("DONE")
+            except BaseException:
+                if may_have_secret_grants:
+                    record["secretAccess"] = "UNCLEAR"
+                persist("INDETERMINATE")
+                if may_have_secret_grants:
+                    try:
+                        scope_current()
+                        self.grant("revoke-secrets", hosts=(target,))
+                        self.grant("verify-secret-denials", hosts=fleet)
+                        record["secretAccess"] = "DENIED"
+                        persist("INDETERMINATE")
+                    except (Stop, ValueError, OSError, subprocess.CalledProcessError):
+                        print("STOP: worker Secret grant revocation is unresolved; retain the slot", file=sys.stderr)
+                raise
+        print(f"PROTECTED SCALE PASS: {lab}, original identities preserved, scoped grants closed")
+
+    def protected_scale_inputs(self, directory, plan, provision):
+        root = (self.work / "host-reuse").resolve(strict=True)
+        log = Path(provision["log"]).resolve(strict=True)
+        if log.parent != root:
+            raise Stop("sealed provisioning evidence is outside the original workspace")
+        names = {"plan.json", "intent.json", "profile.json", "cni.json", "hostmap.json", "outcome.json"}
+        manifest = {}
+        for line in (log / "SHA256SUMS").read_text().splitlines():
+            checksum, name = line.split()
+            if name in manifest or name not in names or not re.fullmatch(r"[a-f0-9]{64}", checksum):
+                raise Stop("invalid original provisioning manifest")
+            manifest[name] = checksum
+        if set(manifest) != names:
+            raise Stop("original provisioning manifest is incomplete")
+        for name, checksum in manifest.items():
+            raw = (log / name).read_bytes()
+            if digest(raw) != checksum:
+                raise Stop("sealed provisioning evidence changed")
+            (directory / name).write_bytes(raw)
+        outcome = read_record(directory / "outcome.json")
+        if not outcome or outcome.get("clusterUID") != plan["clusterUID"]:
+            raise Stop("original provisioning outcome differs from the original Cluster")
+        saved = read_record(directory / "plan.json")
+        if (saved["placement"] != plan["originalPlacement"] or saved["runId"] != plan["placementGeneration"]
+                or saved.get("providerPlacement") is not True or saved["scope"]["namespace"] != self.lab
+                or set(saved["eligible"]) != self.hosts.keys()
+                or provision["namespaceUID"] != plan["namespaceUID"] or provision["clusterUID"] != plan["clusterUID"]):
+            raise Stop("protected scale differs from the original native provision")
+        (directory / "plan.json").rename(directory / "baseline-plan.json")
+        (directory / "hostmap.json").rename(directory / "baseline-hosts.json")
+        if {name: value["uid"] for name, value in read_record(directory / "baseline-hosts.json").items()} != provision["placementHostUIDs"]:
+            raise Stop("provisioned host identities differ from the original checkpoint")
+        save_record(directory / "observed.json", {"namespaceUID": plan["namespaceUID"], "seenMachines": provision.get("seenMachines", [])})
+        self.protected_scale_objects(directory)
+
+    def protected_scale_objects(self, directory):
+        kinds = ("clusters.cluster.x-k8s.io,machines.cluster.x-k8s.io,machinesets.cluster.x-k8s.io,"
+                 f"byomachines.{enroll.INFRA},{BYOHOST},machinehealthchecks.cluster.x-k8s.io,"
+                 "machinedeployments.cluster.x-k8s.io,kubeadmcontrolplanes.controlplane.cluster.x-k8s.io,"
+                 "clusterresourcesets.addons.cluster.x-k8s.io,clusterresourcesetbindings.addons.cluster.x-k8s.io")
+        save_record(directory / "objects.json", self.get(kinds, "-n", self.lab))
+
+    def protected_scale_render(self, directory, plan, worker, host_uid):
+        rendered = read_record(directory / "baseline-plan.json")
+        worker = deepcopy(worker)
+        worker["placementLabels"]["ok-lab.kubernauts.io/placement"] = plan["originalPlacement"]
+        rendered["eligible"][plan["host"]] = worker
+        rendered["scope"]["machineDeployments"][plan["workerGroup"]]["replicas"] = plan["targetReplicas"]
+        [group] = rendered["topology"]["workers"]["machineDeployments"]
+        if group["name"] != plan["workerGroup"] or group["replicas"] != plan["currentReplicas"]:
+            raise Stop("sealed worker topology differs from the approved scale")
+        group["replicas"] = plan["targetReplicas"]
+        save_record(directory / "plan.json", rendered)
+        save_record(directory / "scale-templates.json", self.get(f"byomachinetemplates.{enroll.INFRA}", "-n", self.lab))
+        self.protected_scale_objects(directory)
+        cmd_topology_scale(directory, plan["clusterUID"])
+        actual = read_record(directory / "scale-hosts.json")
+        expected = {name: value["uid"] for name, value in read_record(directory / "baseline-hosts.json").items()}
+        expected[plan["host"]] = host_uid
+        if {name: value["uid"] for name, value in actual.items()} != expected:
+            raise Stop("effective scale selectors or ByoHost identities differ from the original and new cohorts")
+        patch = read_record(directory / "scale-patch.json")
+        if patch[2:] != [{"op": "replace", "path": "/spec/topology/workers/machineDeployments/0/replicas",
+                           "value": plan["targetReplicas"]}]:
+            raise Stop("native scale admission would update more than the authorized worker count")
+
+    def protected_scale_readiness(self, directory, plan, phase):
+        self.protected_scale_objects(directory)
+        rendered = directory / f"{phase}-plan.json"
+        observed = directory / "observed.json"
+        objects = directory / "objects.json"
+        cmd_topology_observe(rendered, objects, plan["clusterUID"], observed)
+        save_record(directory / "workload-secret.json", self.get(f"secret/{self.lab}-kubeconfig", "-n", self.lab))
+        kubeconfig = directory / "workload.kubeconfig"
+        cmd_topology_kubeconfig(rendered, objects, plan["clusterUID"], directory / "workload-secret.json", kubeconfig)
+        workload = [self.k[0], "--kubeconfig", kubeconfig, "--request-timeout=30s"]
+        if run(*workload, "get", "--raw=/readyz", capture=True).strip() != "ok":
+            raise Stop("workload API readiness could not be verified using its bound TLS identity")
+        if phase == "baseline":
+            for verb in ("get", "create", "update", "delete"):
+                self.require_scale_permission(workload, (verb, "secrets", "-n", "kube-system"),
+                                              "verified workload bootstrap identity")
+            self.require_scale_permission(workload, ("get", "configmap/cluster-info", "-n", "kube-public"),
+                                          "verified workload bootstrap identity")
+        for file, query in (("nodes.json", ("get", "nodes")), ("addons.json", ("-n", "kube-system", "get", "daemonsets,deployments"))):
+            value = run(*workload, *query, "-o", "json", capture=True)
+            save_record(directory / file, decode_record(value, file))
+        output = StringIO()
+        with redirect_stdout(output):
+            cmd_topology_ready(rendered, objects, directory / f"{phase}-hosts.json", plan["clusterUID"],
+                               directory / "nodes.json", directory / "addons.json", observed)
+        result = decode_record(output.getvalue(), "scale readiness")
+        save_record(directory / f"{phase}-outcome.json", result)
+        return result
+
+    def protected_scale_siblings(self, registry, target, audit_hosts=None):
+        current = registry_entries(self.guard_ready(verify_serving=True)["data"]["registry.json"])
+        if current != registry or not all(item["protected"] for item in self.guard_sibling_protection(registry, "").values()):
+            raise Stop("protected scale Guard registry or sibling protection changed")
+        kinds = ("clusters.cluster.x-k8s.io,machines.cluster.x-k8s.io,machinedeployments.cluster.x-k8s.io,"
+                 f"kubeadmcontrolplanes.controlplane.cluster.x-k8s.io,byomachines.{enroll.INFRA},{BYOHOST}")
+        snapshots = {}
+        for namespace in sorted(set(registry) - {target}):
+            identities = {}
+            for obj in self.get(kinds, "-n", namespace)["items"]:
+                meta, spec, status = obj["metadata"], obj.get("spec") or {}, obj.get("status") or {}
+                key = f'{obj["kind"]}/{meta["name"]}'
+                if key in identities or not meta.get("uid") or meta.get("deletionTimestamp"):
+                    raise Stop("protected sibling resource identity changed")
+                node = (status.get("nodeRef") or {}).get("name")
+                if obj["kind"] == "Machine" and (not node or not spec.get("providerID")):
+                    raise Stop("protected sibling Machine is not bound to a workload Node")
+                if obj["kind"] in ("MachineDeployment", "KubeadmControlPlane") and (
+                        not spec.get("replicas") or status.get("readyReplicas") != spec["replicas"]):
+                    raise Stop("protected sibling topology is not Ready")
+                identities[key] = {"uid": meta["uid"], "node": node, "providerID": spec.get("providerID"),
+                                   "claim": spec.get("byoMachineRef"), "replicas": spec.get("replicas")}
+            if not any(key.startswith("Machine/") for key in identities):
+                raise Stop("protected sibling has no verified Machine")
+            snapshots[namespace] = identities
+            if audit_hosts is not None:
+                sibling_hosts = [name.split("/", 1)[1] for name in identities if name.startswith("ByoHost/")]
+                if not sibling_hosts:
+                    raise Stop("protected sibling has no verified ByoHost identities")
+                context = grants.CONTEXT
+                try:
+                    grants.CONTEXT = self.context
+                    grants.secret_denials(self.kubeconfig, target, audit_hosts, target_ns=namespace)
+                    grants.secret_denials(self.kubeconfig, namespace, sibling_hosts, target_ns=target)
+                except grants.Stop as error:
+                    raise Stop(f"protected scale cross-namespace Secret audit failed: {error}") from None
+                finally:
+                    grants.CONTEXT = context
+        return snapshots
+
+    def protected_scale_claim(self, claim, grant, outcome, host):
+        data = claim["data"]
+        if (claim["metadata"]["uid"] != grant["metadata"]["uid"] or claim["metadata"].get("deletionTimestamp")
+                or set(data) != {"scaleOut", "claim"} or data["scaleOut"] != grant["data"]["scaleOut"]):
+            raise Stop("scale claim differs from the original grant")
+        consumed = decode_record(data["claim"], "scale claim")
+        mapped = outcome["claims"][host]
+        if (mapped["machineUID"] != consumed["machineUID"] or mapped["byoMachineUID"] != consumed["infrastructureUID"]
+                or not consumed["admissionUID"] or not re.fullmatch(r"[a-f0-9]{64}", consumed["requestSHA256"])):
+            raise Stop("joined worker is not the admitted native Machine")
+        bootstrap = self.get(f'kubeadmconfigs.bootstrap.cluster.x-k8s.io/{consumed["name"]}', "-n", self.lab)
+        meta = bootstrap["metadata"]
+        owners = [ref for ref in meta.get("ownerReferences", []) if ref.get("controller") is True]
+        if (meta["uid"] != consumed["bootstrapUID"] or meta.get("deletionTimestamp")
+                or (meta["namespace"], meta["name"]) != (self.lab, consumed["name"])
+                or len(owners) != 1
+                or any(owners[0].get(key) != value for key, value in {
+                    "uid": mapped["machineUID"], "name": consumed["name"], "kind": "Machine",
+                    "apiVersion": "cluster.x-k8s.io/v1beta2"}.items())):
+            raise Stop("joined worker bootstrap clone differs from the native claim")
+        return bootstrap
+
+    def revoke_scale_bootstrap(self, directory, bootstrap, scope_current, record, persist):
+        """Revoke only the workload token from the completed, claim-bound native bootstrap."""
+        token = bootstrap["spec"]["joinConfiguration"]["discovery"]["bootstrapToken"]["token"]
+        if not re.fullmatch(r"[a-z0-9]{6}\.[a-z0-9]{16}", token):
+            raise Stop("the completed native bootstrap has no valid exact workload token")
+        path = directory / "workload.kubeconfig"
+        raw = path.read_bytes()
+        endpoint = endpoint_url(read_record(directory / "scale-plan.json"))
+        strict_workload_kubeconfig(raw, endpoint)
+        ca = base64.b64decode(yaml.load(raw, Loader=UniqueKeyLoader)["clusters"][0]["cluster"]["certificate-authority-data"],
+                              validate=True)
+        workload = (self.k[0], "--kubeconfig", path, "--request-timeout=30s")
+        identifier, _, password = token.partition(".")
+        name = f"bootstrap-token-{identifier}"
+        url = f"/api/v1/namespaces/kube-system/secrets/{name}"
+        secret = decode_record(run(*workload, "get", "--raw", url, capture=True), "native workload bootstrap Secret")
+        data = secret["data"]
+        expires = datetime.fromisoformat(base64.b64decode(data["expiration"], validate=True).decode())
+        namespace = secret["metadata"]
+        if (secret.get("type") != "bootstrap.kubernetes.io/token" or namespace.get("deletionTimestamp")
+                or (namespace["namespace"], namespace["name"]) != ("kube-system", name)
+                or (base64.b64decode(data["token-id"], validate=True), base64.b64decode(data["token-secret"], validate=True))
+                != (identifier.encode(), password.encode()) or expires.tzinfo is None or expires.timestamp() <= time()):
+            raise Stop("the workload bootstrap Secret does not match the live native credential")
+        def probe():
+            return day0_authn.bootstrap_review(endpoint, ca, token, "system:bootstrappers:kubeadm:default-node-token")
+
+        if probe() != 201:
+            raise Stop("the original workload bootstrap token did not prove pre-revocation authentication")
+        record["nativeBootstrapRevocation"] = {"bootstrapUID": bootstrap["metadata"]["uid"],
+                                              "secretUID": namespace["uid"], "resourceVersion": namespace["resourceVersion"]}
+        persist("REVOKING_BOOTSTRAP")
+        scope_current()
+        if time() >= expires.timestamp():
+            raise Stop("workload bootstrap token expired before UID-bound revocation")
+        intent = {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {
+            "uid": namespace["uid"], "resourceVersion": namespace["resourceVersion"]}}
+        run(*workload, "delete", "--raw", url, "-f", "-", input=json.dumps(intent), capture=True)
+        deadline = min(expires.timestamp(), time() + 30)
+        while time() < deadline:
+            if probe() == 401 and time() < deadline:
+                record["nativeBootstrapRevocation"]["preExpiryDenied"] = True
+                persist("BOOTSTRAP_REVOKED")
+                return
+            sleep(1)
+        raise Stop("workload bootstrap token rejection was not verified before expiry")
+
+    @staticmethod
+    def protected_scale_reservation_data(plan, authority_uid, operation_id):
+        return {"namespaceUID": plan["namespaceUID"], "clusterUID": plan["clusterUID"],
+                "authoritySHA256": plan["originalAuthoritySHA256"], "authorityUID": authority_uid,
+                "managementUID": plan["managementUID"], "assetBinding": json.dumps(plan["assetBinding"], sort_keys=True),
+                "assetID": plan["assetID"], "operationID": operation_id}
+
+    def protected_scale_reservation(self, plan, reservation=None):
+        """Read back the original add-only reservation without adopting a live replacement."""
+        receipt = read_record(self.directory / "protected-scale-reservation.json")
+        if not receipt or receipt["phase"] != "done" or receipt["plan"] != plan:
+            raise Stop("scale reservation does not match the original completed append")
+        original = receipt["slot"]
+        operation = original["data"]
+        if (original["uid"] != plan["lifecycleSlotUID"] or operation["phase"] != "active"
+                or operation["operation"] != "scale-reserve" or operation["planSHA256"] != plan_digest(plan)
+                or operation["managementUID"] != plan["managementUID"] or not re.fullmatch(r"[a-f0-9]{32}", operation["runID"])):
+            raise Stop("scale reservation has no original operation authority")
+        system = "okx-lifecycle-system"
+        catalog = self.get("configmap/reservation-authority", "-n", system)
+        if (catalog.get("immutable") is not True or not catalog["metadata"].get("uid")
+                or catalog["metadata"].get("deletionTimestamp")
+                or catalog["data"] != {"managementUID": plan["managementUID"],
+                                       "authoritySHA256": plan["originalAuthoritySHA256"]}):
+            raise Stop("scale reservation catalogue changed")
+        if reservation is None:
+            reservation = self.get(f'configmap/{plan["assetReservation"]}', "-n", system)
+        expected = self.protected_scale_reservation_data(plan, catalog["metadata"]["uid"], operation["runID"])
+        if (not receipt["reservationUID"] or reservation["metadata"]["uid"] != receipt["reservationUID"]
+                or reservation["metadata"].get("deletionTimestamp")
+                or reservation.get("immutable") is not True or reservation["data"] != expected):
+            raise Stop("scale reservation identity or physical scope changed")
+        return receipt
+
+    def reserve_scale_asset(self, lab, plan, slot):
+        """Append one asset and reserve it in the same immutable object."""
+        ref, system = "configmap/lifecycle-operation", "okx-lifecycle-system"
+        journal = self.directory / "protected-scale-reservation.json"
+        if read_record(journal):
+            raise Stop("scale reservation already attempted; retain the original operation")
+        cm = self.get("configmap/reservation-authority", "-n", system)
+        epoch = slot["data"]["epoch"]
+        if (slot.get("immutable") or not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch)
+                or slot["data"] != {"phase": "idle", "epoch": epoch, "managementUID": plan["managementUID"]}
+                or cm.get("immutable") is not True or cm["metadata"].get("deletionTimestamp")
+                or cm["data"] != {"managementUID": plan["managementUID"],
+                                  "authoritySHA256": plan["originalAuthoritySHA256"]}):
+            raise Stop("scale reservation requires the verified idle authority and base catalog")
+        next_epoch = str(int(epoch) + 1)
+        if len(next_epoch) > 16:
+            raise Stop("lifecycle epoch cannot advance")
+        active = {**slot["data"], "phase": "active", "epoch": next_epoch, "runID": uuid.uuid4().hex,
+                  "operation": "scale-reserve", "planSHA256": plan_digest(plan)}
+        authority = {"uid": slot["metadata"]["uid"], "data": active}
+        binding = self.demo_admin_binding()
+        if binding["workloads"][lab].get("scaleAddition") != {"planSHA256": plan_digest(plan)}:
+            raise Stop("the pinned administrator binding must authorize the entire append plan")
+        request = {"namespace": lab, "plan": plan}
+        confirm(f"Reserve the single authorized worker {plan['host']} for protected Cluster {lab}. "
+                "This appends one physical asset and leaves the existing catalog unchanged.")
+        if self.checked_scope(allow_protected=True)["namespaceUID"] != plan["namespaceUID"]:
+            raise Stop("scale reservation namespace changed before submission")
+        save_record(journal, {"phase": "submitting", "plan": plan, "slot": authority}, durable=True)
+        try:
+            live = self.reservation_slot(system, ref, slot, active)
+            result = self.demo_admin_request("scale-reserve", request, authority)
+            if set(result) != {"uid"} or not result["uid"]:
+                raise Stop("scale reservation lacks exact administrator creation evidence")
+            added = self.get(f'configmap/{plan["assetReservation"]}', "-n", system)
+            expected = self.protected_scale_reservation_data(plan, cm["metadata"]["uid"], active["runID"])
+            if (added["metadata"]["uid"] != result["uid"] or added["metadata"].get("deletionTimestamp")
+                    or added.get("immutable") is not True or added["data"] != expected):
+                raise Stop("scale reservation readback differs from the original append")
+        except BaseException:
+            # The original reserve attempt may still take effect. An occupied
+            # slot and this immutable scope are the evidence for operator review.
+            save_record(journal, {"phase": "INDETERMINATE", "plan": plan, "slot": authority}, durable=True)
+            raise
+        receipt = {"phase": "verified", "plan": plan, "slot": authority, "reservationUID": result["uid"]}
+        save_record(journal, receipt, durable=True)
+        self.reservation_slot(system, ref, live, {**slot["data"], "epoch": next_epoch})
+        save_record(journal, {**receipt, "phase": "done"}, durable=True)
+        print("PROTECTED SCALE ASSET RESERVED")
+
+    def demo_commission(self, lab):
+        # make commission: the management administrator, in the management workspace (OK-241 WP-6, D4).
+        if not self.management_only and (lab != self.lab or self.mode != "existing"):
+            raise Stop("commissioning runs in the management workspace")
+        authority, checksum = self.reservation_authority()
+        mgmt = self.identity()
+        self.verify_placement_provider(None)
+        namespace = "okx-lifecycle-system"
+        data = {"managementUID": mgmt, "authoritySHA256": checksum}
+        catalog = {"apiVersion": "v1", "kind": "ConfigMap", "immutable": True, "data": data,
+                   "metadata": {"name": "reservation-authority", "namespace": namespace}}
+        slot = {"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "lifecycle-operation", "namespace": namespace},
+                "data": {"managementUID": mgmt, "epoch": "0", "phase": "idle"}}
+        def absent():
+            return self.get(f"namespace/{namespace}", missing=True) is None
+
+        if not absent():
+            raise Stop("coordination namespace already exists; preserve the original commissioning state")
+        confirm("Management administrator: commission the approved reservation authority and the management-wide "
+                "lifecycle slot, once. Both are kept for the lifetime of this management and are never recreated.")
+        if self.identity() != mgmt or self.reservation_authority() != (authority, checksum) or not absent():
+            raise Stop("commissioning scope changed during authorization")
+        run(*self.k, "create", "namespace", namespace)
+        for obj in (catalog, slot):
+            if self.identity() != mgmt:
+                raise Stop("management identity changed during commissioning")
+            run(*self.k, "create", "-f", "-", input=json.dumps(obj), capture=True)
+            observed = self.get("configmap/" + obj["metadata"]["name"], "-n", namespace)
+            if (not observed["metadata"].get("uid") or observed["metadata"].get("deletionTimestamp")
+                    or observed.get("immutable", False) != obj.get("immutable", False)
+                    or observed["data"] != obj["data"]):
+                raise Stop("coordination object failed exact commissioning readback")
+        print("COMMISSIONED: reservation authority and lifecycle slot")
+
+    @contextmanager
+    def demo_operation(self, operation):
+        """One successful operation per slot claim. Any abnormal exit retains authority."""
+        scope = self.checked_scope()
+        if scope.get("apiAuditSHA256") and operation in ("enroll", "provision"):
+            self.verify_management_audit()
+        self.verify_placement_provider(scope)
+        reservation = self.reservation_plan(self.lab, require_bound=True)
+        namespace, ref = "okx-lifecycle-system", "configmap/lifecycle-operation"
+        before = self.get(ref, "-n", namespace)
+        meta, data = before["metadata"], before["data"]
+        epoch = data.get("epoch", "")
+        if ((meta.get("namespace"), meta.get("name")) != (namespace, "lifecycle-operation")
+                or not meta.get("uid") or meta.get("deletionTimestamp") or before.get("immutable")
+                or not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch)
+                or data != {"managementUID": scope["managementUID"], "epoch": epoch, "phase": "idle"}):
+            raise Stop("the lifecycle slot is unavailable; preserve the operation for reconciliation")
+        path = self.directory / f"demo-{operation}.json"
+        if read_record(path) is not None:
+            raise Stop("this operation was already attempted; preserve the operation for reconciliation")
+        if operation == "enroll":
+            if (self.get(f"{BYOHOST},{BKC},clusters.cluster.x-k8s.io", "-n", self.lab)["items"]
+                    or any(read_record(self.directory / f"host-{name}.json") for name in self.hosts)):
+                raise Stop("enrollment needs a fresh scoped cohort")
+        if operation in ("provision", "protect"):
+            previous = "enroll" if operation == "provision" else "provision"
+            receipt = read_record(self.directory / f"demo-{previous}.json")
+            if not receipt or receipt["phase"] != "done" or receipt["evidence"]["reservations"] != reservation[1]:
+                raise Stop(f"{operation} requires the original completed {previous} operation")
+        if operation == "provision" and any((self.work / "host-reuse" / state).exists()
+                                           for state in ("topology-state.json", "reset-state.json")):
+            raise Stop("provisioning requires a fresh native lifecycle")
+        active = {**data, "phase": "active", "epoch": str(int(epoch) + 1), "runID": uuid.uuid4().hex,
+                  "operation": operation, "planSHA256": plan_digest({
+                      "operation": operation, "scope": scope, "intent": doc(Path(os.environ["OKC_CLUSTER"]), "Cluster"),
+                      "reservation": reservation, "trust": digest(Path(self.known).read_bytes()),
+                  })}
+        if len(active["epoch"]) > 16:
+            raise Stop("the lifecycle epoch cannot advance")
+        original = {"uid": meta["uid"], "data": active}
+        save_record(path, {"phase": "acquiring", **original}, durable=True)
+        live = self.reservation_slot(namespace, ref, before, active)
+        self.demo = original
+        save_record(path, {"phase": "active", **original}, durable=True)
+        yield
+        self.check_demo_slot()
+        if self.checked_scope(allow_protected=operation == "protect") != scope:
+            raise Stop("the operation scope changed at completion")
+        if self.reservation_plan(self.lab, require_bound=True) != reservation:
+            raise Stop("reservation or intent changed at completion")
+        self.grant("verify-secret-denials", capture=True)
+        evidence = {"reservations": reservation[1]}
+        if operation == "enroll":
+            if self.get(BKC, "-n", self.lab)["items"]:
+                raise Stop("bootstrap requests remain after enrollment")
+            evidence["hosts"] = self.enrolled_host_uids(self.known)
+        else:
+            state = read_record(self.work / "host-reuse/topology-state.json")
+            cluster = self.get(f"clusters.cluster.x-k8s.io/{self.lab}", "-n", self.lab)
+            if (not state or state.get("phase") != "done" or state.get("clusterUID") != cluster["metadata"]["uid"]
+                    or state.get("placementHostUIDs") != self.enrolled_host_uids(self.known)
+                    or cluster["metadata"].get("deletionTimestamp")):
+                raise Stop("the native topology did not verify at completion")
+            evidence["clusterUID"] = state["clusterUID"]
+            if operation == "protect":
+                ns = self.get(f"namespace/{self.lab}")["metadata"]
+                if (ns["uid"] != scope["namespaceUID"]
+                        or ns.get("labels", {}).get("safety.openkubes.org/in-place-only") != "true"):
+                    raise Stop("protection did not verify at completion")
+        self.check_demo_slot()
+        save_record(path, {"phase": "verified", **original, "evidence": evidence}, durable=True)
+        self.reservation_slot(namespace, ref, live, {**data, "epoch": active["epoch"]})
+        save_record(path, {"phase": "done", **original, "evidence": evidence}, durable=True)
+        self.demo = None
+        print(f"{operation.upper()} COMPLETE: {self.lab}")
+
+    def check_demo_slot(self):
+        if self.demo:
+            live = self.get("configmap/lifecycle-operation", "-n", "okx-lifecycle-system")
+            if (live["metadata"].get("uid") != self.demo["uid"] or live["metadata"].get("deletionTimestamp")
+                    or live["data"] != self.demo["data"]):
+                raise Stop("the lifecycle authority changed; preserve the operation for reconciliation")
+
+    def reservation_plan(self, lab, *, acquire=False, require_bound=False):
+        if lab != self.lab:
+            raise Stop("reservation plan differs from the Day-0 workspace")
+        authority, expected = self.reservation_authority()
+        scope = self.checked_scope(allow_protected=True)
+        if not os.environ.get("OKC_CLUSTER"):
+            raise Stop("reservation verification needs cluster.yaml in the deployment directory")
+        cluster_path = Path(os.environ["OKC_CLUSTER"])
+        inventory = doc(self.inventory, "inventory")
+        eligible = {name: host for name, host in host_inventory(inventory, self.pool).items() if host["eligible"]}
+        if eligible != scope["hosts"]:
+            raise Stop("inventory drifted from the authorized enrollment fleet")
+        cluster = doc(cluster_path, "Cluster")
+        plan = provision_plan(cluster, inventory, read_documents(PROFILE))
+        target = plan["scope"]
+        if (target["namespace"], target["name"], target["hostPool"]) != (lab, lab, self.pool):
+            raise Stop("reservation intent is outside the verified Day-0 scope")
+        # Enroll reserves the entire eligible fleet. Provision can pick a
+        # smaller cohort from it, but cannot enroll an unreserved asset.
+        plan["hosts"] = scope["hosts"]
+        pins = {host["address"]: enroll.pinned_fingerprint(host["address"], self.known) for host in eligible.values()}
+        hosts, endpoint = reservation_keys(plan, authority, pins.__getitem__)
+        namespace = "okx-lifecycle-system"
+        catalog = self.get("configmap/reservation-authority", "-n", namespace, missing=True)
+        if catalog is None:
+            if acquire or require_bound:
+                raise Stop("management administrator must establish the immutable reservation authority")
+            owner = None
+        else:
+            meta = catalog["metadata"]
+            if ((meta["namespace"], meta["name"]) != (namespace, "reservation-authority")
+                    or not meta.get("uid") or meta.get("deletionTimestamp") or catalog.get("immutable") is not True
+                    or catalog.get("data") != {"authoritySHA256": expected, "managementUID": scope["managementUID"]}):
+                raise Stop("live reservation authority differs from the approved management and catalog")
+            owner = {"namespaceUID": scope["namespaceUID"], "authoritySHA256": expected,
+                     "authorityUID": meta["uid"], "managementUID": scope["managementUID"]}
+
+        observed_uids = {}
+
+        def observe(name):
+            record = self.get(f"configmap/{name}", "-n", namespace, missing=True)
+            if record is None:
+                observed_uids.pop(name, None)
+                return "absent"
+            meta, data = record["metadata"], record["data"]
+            if (owner is None or (meta["namespace"], meta["name"]) != (namespace, name)
+                    or not meta.get("uid") or meta.get("deletionTimestamp") or data != owner
+                    or record.get("immutable") is not True):
+                raise Stop(f"reservation {name} has a different owner or authority; reconcile before proceeding")
+            observed_uids[name] = meta["uid"]
+            return "bound"
+
+        def recheck():
+            if (self.checked_scope(allow_protected=True) != scope or doc(self.inventory, "inventory") != inventory
+                    or doc(cluster_path, "Cluster") != cluster
+                    or self.get("configmap/reservation-authority", "-n", namespace, missing=True) != catalog
+                    or any(enroll.pinned_fingerprint(host, self.known) != pin for host, pin in pins.items())):
+                raise Stop("reservation scope changed during verification")
+
+        status = {name: observe(name) for name in sorted([*hosts.values(), endpoint])}
+        recheck()
+        journal = self.directory / "reservation-operation.json"
+        saved = read_record(journal)
+        plan = plan_digest({"owner": owner, "keys": sorted(status), "intent": cluster})
+        if saved and saved.get("plan") != plan:
+            raise Stop("reservation differs from the original durable operation; reconcile it explicitly")
+        recorded_uids = saved.get("reservationUIDs", {}) if saved else {}
+
+        def check_recorded_uids():
+            if (not isinstance(recorded_uids, dict) or set(recorded_uids) - status.keys()
+                    or any(not uid or observed_uids.get(name) != uid for name, uid in recorded_uids.items())):
+                raise Stop("recorded reservation UID changed; reconcile the original reservation")
+
+        check_recorded_uids()
+        if acquire and not saved and observed_uids:
+            raise Stop("existing reservations have no original operation record; reconciliation is required")
+        if acquire and ("absent" in status.values() or saved and saved["phase"] != "done"):
+            def check_empty():
+                if self.get(f"{BYOHOST},{BKC},clusters.cluster.x-k8s.io", "-n", lab)["items"]:
+                    raise Stop("new reservations require a namespace without enrollment or workload objects")
+
+            def persist():
+                save_record(journal, saved, durable=True)
+
+            slot = "configmap/lifecycle-operation"
+            live = self.get(slot, "-n", namespace)
+            m = live["metadata"]
+            data = live["data"]
+            if ((m["namespace"], m["name"]) != (namespace, "lifecycle-operation")
+                    or not m.get("uid") or m.get("deletionTimestamp") or live.get("immutable")
+                    or data.get("managementUID") != scope["managementUID"]
+                    or not re.fullmatch(r"0|[1-9][0-9]{0,15}", data.get("epoch", ""))):
+                raise Stop("invalid management-wide lifecycle slot")
+            if not saved:
+                check_empty()
+                if data != {"managementUID": scope["managementUID"], "epoch": data["epoch"], "phase": "idle"}:
+                    raise Stop("another lifecycle operation holds the slot; resolve it explicitly")
+                confirm(f"Reserve {len(hosts)} physical assets and one API listener for {lab} under the verified authority.")
+                recheck()
+                next_epoch = str(int(data["epoch"]) + 1)
+                if len(next_epoch) > 16:
+                    raise Stop("lifecycle epoch cannot advance; administrator reconciliation required")
+                active = {**data, "epoch": next_epoch, "phase": "active",
+                          "runID": uuid.uuid4().hex, "planSHA256": plan, "operation": "reserve"}
+                saved = {"phase": "acquiring", "plan": plan, "before": live, "active": active,
+                         "reservationUIDs": recorded_uids}
+                persist()
+            if (saved["plan"] != plan or saved["before"]["metadata"]["uid"] != m["uid"]
+                    or saved["phase"] not in ("acquiring", "closing")):
+                raise Stop("reservation differs from the original durable operation; reconcile it explicitly")
+            active = saved["active"]
+            idle = {"managementUID": scope["managementUID"], "epoch": active["epoch"], "phase": "idle"}
+            if saved["phase"] == "acquiring":
+                check_empty()
+                recheck()
+                if data != active:
+                    original = saved["before"]
+                    if data != original["data"] or m["resourceVersion"] != original["metadata"]["resourceVersion"]:
+                        raise Stop("original lifecycle slot claim is not reconciled; do not take over")
+                    live = self.reservation_slot(namespace, slot, original, active)
+                for name in status:
+                    if self.get(slot, "-n", namespace) != live:
+                        raise Stop("lifecycle authority changed; reservation operation is unresolved")
+                    check_empty()
+                    recheck()
+                    if observe(name) == "absent":
+                        body = {"apiVersion": "v1", "kind": "ConfigMap", "immutable": True, "data": owner,
+                                "metadata": {"name": name, "namespace": namespace}}
+                        try:
+                            run(*self.k, "create", "-f", "-", input=json.dumps(body), capture=True)
+                        except subprocess.CalledProcessError:
+                            if observe(name) != "bound":
+                                raise Stop("reservation creation is unconfirmed; retry the same verified scope")
+                    if observe(name) != "bound":
+                        raise Stop("reservation readback failed; retry the same verified scope")
+                    check_recorded_uids()
+                    if name not in recorded_uids:
+                        recorded_uids[name] = observed_uids[name]
+                        persist()
+                saved.update(phase="closing", closeFrom=live)
+                persist()
+            status = {name: observe(name) for name in status}
+            check_recorded_uids()
+            if set(status.values()) != {"bound"} or recorded_uids != observed_uids:
+                raise Stop("reservation batch is incomplete; retry the same verified scope")
+            check_empty()
+            recheck()
+            current = self.get(slot, "-n", namespace)
+            if current != saved["closeFrom"]:
+                if (current["metadata"].get("uid") != m["uid"] or current["metadata"].get("deletionTimestamp")
+                        or current["data"] != idle):
+                    raise Stop("reservation closure is unresolved; preserve the checkpoint")
+            else:
+                self.reservation_slot(namespace, slot, current, idle)
+            saved["phase"] = "done"
+            persist()
+        if require_bound:
+            if set(status.values()) != {"bound"}:
+                raise Stop("all authoritative host and listener reservations must be bound before enrollment")
+            if not saved or saved.get("phase") != "done" or recorded_uids != observed_uids:
+                raise Stop("enrollment requires the completed original UID-bound reservation record")
+            return plan, recorded_uids
+        print(json.dumps({"managementUID": scope["managementUID"], "namespaceUID": scope["namespaceUID"],
+                          "authoritySHA256": expected, "assets": hosts, "endpoint": endpoint,
+                          "observedReservations": status}, sort_keys=True))
+
+    def register_guard(self, lab):
+        """Verify the administrator's exact target before planning registration."""
+        if lab != self.lab:
+            raise Stop("Guard registration differs from the Day-0 workspace")
+        scope = self.checked_scope(allow_protected=True, allow_inventory_subset=True)
+        state = read_record(self.work / "host-reuse/topology-state.json")
+        resource = f"clusters.cluster.x-k8s.io/{lab}"
+        cluster = self.get(resource, "-n", lab)
+        meta = cluster["metadata"]
+        if (not state or state.get("phase") != "done" or state.get("clusterUID") != meta["uid"]
+                or (meta["namespace"], meta["name"]) != (lab, lab) or meta.get("deletionTimestamp")
+                or not cluster["spec"].get("topology")):
+            raise Stop("Guard registration requires the completed native provisioning checkpoint")
+        deployment, record = self.guard_ready(deployment_snapshot=True, verify_serving=True)
+        original = record["data"]["registry.json"]
+        try:
+            entries = registry_entries(original)
+            desired = register_in_registry(original, lab, meta["uid"])
+        except BundleStop as exc:
+            raise Stop(str(exc)) from exc
+
+        def guard_scope():
+            namespace = self.get(f"namespace/{lab}")["metadata"]
+            if (self.checked_scope(allow_protected=True, allow_inventory_subset=True) != scope
+                    or self.get(resource, "-n", lab)["metadata"] != meta
+                    or namespace.get("uid") != scope["namespaceUID"] or namespace.get("deletionTimestamp")):
+                raise Stop("Guard registration scope changed during verification")
+            if "safety.openkubes.org/in-place-only" in namespace.get("labels", {}):
+                raise Stop("cannot change the Guard registry for an already protected target")
+
+        if (self.checked_scope(allow_protected=True, allow_inventory_subset=True) != scope
+                or self.get(resource, "-n", lab)["metadata"] != meta):
+            raise Stop("Guard registration scope changed during verification")
+        path = self.directory / "guard-registration-plan.json"
+        pending = read_record(path)
+        plan = {"managementUID": scope["managementUID"], "namespaceUID": scope["namespaceUID"],
+                "clusterUID": meta["uid"], "deployment": {key: deployment["metadata"][key]
+                                                           for key in ("uid", "resourceVersion")},
+                "registry": {key: record["metadata"][key] for key in ("name", "uid", "resourceVersion")},
+                "originalRegistry": json.loads(original), "desiredRegistry": desired}
+        plan["deploymentSpecSHA256"] = plan_digest(deployment["spec"])
+        if pending and "submission" in pending:
+            if any(plan[key] != pending[key] for key in ("managementUID", "namespaceUID", "clusterUID")):
+                raise Stop("Guard switch differs from its original management or workload identity")
+            self.submit_guard_registration(lab, path, pending, plan, deployment, record, guard_scope)
+            return
+        if pending and "switchIntent" in pending:
+            if any(plan[key] != pending[key] for key in ("managementUID", "namespaceUID", "clusterUID")):
+                raise Stop("Guard switch differs from its original management or workload identity")
+            intent = pending["switchIntent"]
+            authority = intent["authority"]
+            if (not isinstance(authority, dict) or set(authority) != {"uid", "epoch", "runID"}
+                    or not isinstance(authority["uid"], str) or not authority["uid"]):
+                raise Stop("invalid original Guard lifecycle authority")
+            slot_ref = "configmap/lifecycle-operation"
+            slot_namespace = "okx-lifecycle-system"
+            slot = self.get(slot_ref, "-n", slot_namespace)
+            frozen_plan = {key: value for key, value in pending.items() if key != "switchIntent"}
+            expected_slot = {"managementUID": plan["managementUID"], "phase": "active",
+                             "epoch": authority["epoch"], "runID": authority["runID"],
+                             "operation": "register-guard",
+                             "planSHA256": plan_digest({"guardPlan": frozen_plan,
+                                                       "registry": intent["registry"], "patch": intent["patch"]})}
+            slot_meta = slot["metadata"]
+            if ((slot_meta.get("namespace"), slot_meta.get("name")) != (slot_namespace, "lifecycle-operation")
+                    or slot_meta.get("deletionTimestamp") or slot_meta.get("uid") != authority["uid"]
+                    or not re.fullmatch(r"[1-9][0-9]{0,15}", authority["epoch"])
+                    or not re.fullmatch(r"[a-f0-9]{32}", authority["runID"]) or slot["data"] != expected_slot):
+                raise Stop("original Guard lifecycle authority is unresolved; do not take over")
+            original_record = self.get(f'configmap/{pending["registry"]["name"]}', "-n", "okx-inplace-system")
+            try:
+                verdict = guard_switch_readback(pending, deployment, record, original_record, lab)
+            except BundleStop as exc:
+                raise Stop(str(exc)) from exc
+            if (self.guard_ready(deployment_snapshot=True, verify_serving=True) != (deployment, record)
+                    or self.get(slot_ref, "-n", slot_namespace) != slot):
+                raise Stop("Guard deployment, registry or authority changed during recovery verification")
+            raise Stop(f"recorded Guard switch is {verdict}; preserve the intent pending lifecycle reconciliation")
+        if pending and pending != plan:
+            raise Stop("Guard registry or scope differs from the original preparation; preserve it for reconciliation")
+        if self.guard_ready(deployment_snapshot=True, verify_serving=True) != (deployment, record):
+            raise Stop("Guard deployment or registry changed during verification")
+        if desired["registrations"] == list(entries.values()):
+            print(f"GUARD REGISTRATION VERIFIED: {lab}")
+            return
+        if not pending:
+            save_record(path, plan, durable=True)
+        guard_scope()
+        strategy = deployment["spec"].get("strategy", {})
+        if (strategy.get("type") != "RollingUpdate"
+                or strategy.get("rollingUpdate", {}).get("maxUnavailable") not in (0, "0", "0%")
+                and not (strategy.get("rollingUpdate", {}).get("maxUnavailable") == "25%"
+                         and deployment["spec"]["replicas"] < 4)):
+            raise Stop("Guard rollout must retain all available webhook replicas")
+        siblings = self.guard_sibling_protection(entries, lab)
+        with tempfile.TemporaryDirectory(prefix="guard-registration-", dir=self.directory) as directory:
+            directory = Path(directory)
+            source = directory / "registry.json"
+            source.write_text(json.dumps(desired))
+            run("bash", ROOT / "scripts/host-reuse/render-guard-registry.sh",
+                self.lockfile("INPLACE_GUARD_LOCK"), self.lockfile("INPLACE_EXTENSION_LOCK"),
+                lab, source, directory / "rendered")
+            [body] = [obj for obj in read_documents(directory / "rendered/guard-registry.yaml")
+                      if obj["kind"] == "ConfigMap"]
+        guard_namespace = "okx-inplace-system"
+        name = body["metadata"]["name"]
+        if (body["metadata"].get("namespace") != guard_namespace
+                or not re.fullmatch(r"okx-no-replacement-registry-[a-z0-9]+", name)
+                or name == plan["registry"]["name"] or body.get("binaryData")
+                or set(body["data"]) != {"registry.json"}
+                or registry_entries(body["data"]["registry.json"]) != registry_entries(json.dumps(desired))):
+            raise Stop("rendered Guard registry differs from the verified plan")
+        body = {"apiVersion": "v1", "kind": "ConfigMap", "immutable": True, "data": body["data"],
+                "metadata": {"name": name, "namespace": guard_namespace}}
+        if self.get(f"configmap/{name}", "-n", guard_namespace, missing=True):
+            raise Stop("rendered Guard registry exists without the original create intent")
+        before = self.get("configmap/lifecycle-operation", "-n", "okx-lifecycle-system")
+        epoch = before["data"].get("epoch", "")
+        if (not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch)
+                or before["data"] != {"phase": "idle", "epoch": epoch, "managementUID": plan["managementUID"]}):
+            raise Stop("another lifecycle operation holds the slot or the management identity differs")
+        next_epoch = str(int(epoch) + 1)
+        if len(next_epoch) > 16:
+            raise Stop("lifecycle epoch cannot advance")
+        patch = guard_pointer_patch(deployment["spec"], plan, name)
+        confirm(f"Management administrator: register {lab} with the installed Guard. "
+                f"Preserve {len(entries)} existing registrations. Workload protection is a separate operation.")
+        guard_scope()
+        if self.guard_ready(deployment_snapshot=True, verify_serving=True) != (deployment, record):
+            raise Stop("Guard deployment or registry changed during confirmation")
+        active = {"phase": "active", "epoch": next_epoch, "managementUID": plan["managementUID"],
+                  "operation": "register-guard", "runID": uuid.uuid4().hex,
+                  "planSHA256": plan_digest({"guardPlan": plan, "body": body, "patch": patch, "siblings": siblings})}
+        pending = {**plan, "submission": {"phase": "acquiring", "before": before, "active": active,
+                                         "body": body, "patch": patch, "siblings": siblings}}
+        save_record(path, pending, durable=True)
+        self.submit_guard_registration(lab, path, pending, plan, deployment, record, guard_scope)
+
+    def guard_sibling_protection(self, entries, lab):
+        observed = {}
+        for namespace, entry in entries.items():
+            if namespace == lab:
+                continue
+            meta = self.get(f"namespace/{namespace}")["metadata"]
+            if not meta.get("uid") or meta.get("name") != namespace or meta.get("deletionTimestamp"):
+                raise Stop("a registered sibling namespace is unavailable")
+            labels = meta.get("labels", {})
+            protected = "safety.openkubes.org/in-place-only" in labels
+            observed[namespace] = {"uid": meta["uid"], "protected": protected,
+                                   "label": labels.get("safety.openkubes.org/in-place-only")}
+            if not protected:
+                continue
+            cluster = self.get(f'clusters.cluster.x-k8s.io/{entry["clusterName"]}', "-n", namespace)["metadata"]
+            if (cluster["uid"] != entry["clusterUID"] or cluster.get("deletionTimestamp")
+                    or (cluster.get("namespace"), cluster.get("name")) != (namespace, entry["clusterName"])):
+                raise Stop("a protected sibling no longer matches its Guard registration")
+            machines = self.get("machines.cluster.x-k8s.io", "-n", namespace, "-l",
+                                f'cluster.x-k8s.io/cluster-name={entry["clusterName"]}')["items"]
+            candidates = sorted(m["metadata"]["name"] for m in machines if not m["metadata"].get("deletionTimestamp"))
+            if not candidates:
+                raise Stop("no live Machine can prove sibling Guard protection")
+            try:
+                run(*self.k, "-n", namespace, "delete", "machines.cluster.x-k8s.io", candidates[0],
+                    "--dry-run=server", capture=True, stderr=subprocess.PIPE)
+            except subprocess.CalledProcessError as exc:
+                if 'admission webhook "vmachine.no-replacement.openkubes.org" denied the request' in (exc.stderr or ""):
+                    continue
+            raise Stop("the Guard did not prove denial of a protected sibling's Machine deletion")
+        return observed
+
+    def submit_guard_registration(self, lab, path, pending, plan, deployment, record, guard_scope):
+        """Resume only the original slot, create-only stage and pointer CAS."""
+        slot_namespace, slot_ref = "okx-lifecycle-system", "configmap/lifecycle-operation"
+        guard_namespace = "okx-inplace-system"
+        submission = pending["submission"]
+        body, patch, before, active, siblings = (submission[key] for key in ("body", "patch", "before", "active", "siblings"))
+        frozen = {key: value for key, value in pending.items() if key not in ("submission", "switchIntent")}
+        name = body["metadata"]["name"]
+        slot_uid = before["metadata"]["uid"]
+        idle = {"managementUID": plan["managementUID"], "epoch": active["epoch"], "phase": "idle"}
+        if (not slot_uid or active != {**idle, "phase": "active", "operation": "register-guard",
+                                       "runID": active["runID"],
+                                       "planSHA256": plan_digest({"guardPlan": frozen, "body": body, "patch": patch,
+                                                                  "siblings": siblings})}
+                or not re.fullmatch(r"[a-f0-9]{32}", active["runID"])
+                or not re.fullmatch(r"[1-9][0-9]{0,15}", active["epoch"])
+                or before["data"] != {**idle, "epoch": str(int(active["epoch"]) - 1)}):
+            raise Stop("invalid original Guard registration authority")
+
+        def read_slot():
+            slot = self.get(slot_ref, "-n", slot_namespace)
+            meta = slot["metadata"]
+            if ((meta.get("namespace"), meta.get("name")) != (slot_namespace, "lifecycle-operation")
+                    or meta.get("deletionTimestamp") or meta.get("uid") != slot_uid or slot.get("immutable")):
+                raise Stop("original Guard lifecycle slot identity changed")
+            return slot
+
+        def persist(phase):
+            submission["phase"] = phase
+            save_record(path, pending, durable=True)
+
+        phase = submission["phase"]
+        slot = read_slot()
+        if phase == "done":
+            if registry_entries(record["data"]["registry.json"]).get(lab) != {
+                    "namespace": lab, "clusterName": lab, "clusterUID": plan["clusterUID"]}:
+                raise Stop("current Guard registry lost the original registration")
+            print(f"GUARD REGISTRATION VERIFIED: {lab}")
+            return
+
+        guard_scope()
+        if phase == "acquiring":
+            if plan != frozen or self.guard_ready(deployment_snapshot=True, verify_serving=True) != (deployment, record):
+                raise Stop("original Guard registry or deployment changed before staging")
+            if slot["data"] != active:
+                if slot != before:
+                    raise Stop("original Guard slot acquisition is unresolved; do not take over")
+                slot = self.reservation_slot(slot_namespace, slot_ref, before, active)
+            persist("staging")
+            phase = "staging"
+        if phase not in ("staging", "submitting", "closing"):
+            raise Stop("unknown Guard registration phase")
+        if slot["data"] != active and not (phase == "closing" and slot["data"] == idle):
+            raise Stop("original Guard lifecycle authority is unresolved; do not take over")
+
+        if phase == "staging":
+            if (plan != frozen or self.guard_ready(deployment_snapshot=True, verify_serving=True) != (deployment, record)
+                    or read_slot() != slot or patch != guard_pointer_patch(deployment["spec"], frozen, name)):
+                raise Stop("original Guard deploy or slot changed before registry stage")
+            staged = self.get(f"configmap/{name}", "-n", guard_namespace, missing=True)
+            if staged is None:
+                try:
+                    run(*self.k, "create", "--field-manager=ok-lab-inplace", "-f", "-",
+                        input=json.dumps(body), capture=True)
+                except subprocess.CalledProcessError:
+                    pass
+                staged = self.get(f"configmap/{name}", "-n", guard_namespace, missing=True)
+            if (not staged or staged.get("immutable") is not True or staged.get("binaryData")
+                    or staged["data"] != body["data"] or staged["metadata"].get("deletionTimestamp")
+                    or not staged["metadata"].get("uid")
+                    or any(staged["metadata"].get(key) != value for key, value in body["metadata"].items())):
+                raise Stop("original immutable Guard stage is unresolved")
+            pending["switchIntent"] = {"registry": {"uid": staged["metadata"]["uid"], "name": name},
+                                       "patch": patch, "authority": {"uid": slot_uid, "epoch": active["epoch"],
+                                                                    "runID": active["runID"]}}
+            guard_scope()
+            if self.guard_sibling_protection(registry_entries(record["data"]["registry.json"]), lab) != siblings:
+                raise Stop("sibling protection changed before the Guard switch")
+            if (read_slot() != slot or self.guard_ready(deployment_snapshot=True, verify_serving=True) != (deployment, record)
+                    or self.get(f"configmap/{name}", "-n", guard_namespace) != staged):
+                raise Stop("Guard authority, deployment or stage changed before submission")
+            persist("submitting")
+            guard_scope()
+            if (read_slot() != slot or self.get("deployment/no-replacement-guard", "-n", guard_namespace) != deployment
+                    or self.get(f"configmap/{name}", "-n", guard_namespace) != staged):
+                raise Stop("Guard authority, deployment or stage changed at submission; preserve the intent")
+            try:
+                run(*self.k, "-n", guard_namespace, "patch", "deployment/no-replacement-guard",
+                    "--field-manager=ok-lab-inplace", "--type=json", "-p", json.dumps(patch), capture=True)
+            except subprocess.CalledProcessError as exc:
+                raise Stop("Guard switch response is unresolved; retry registration in the original workspace") from exc
+            run(*self.k, "-n", guard_namespace, "rollout", "status", "deployment/no-replacement-guard", "--timeout=300s")
+            deployment, record = self.guard_ready(deployment_snapshot=True, verify_serving=True)
+
+        intent = pending["switchIntent"]
+        if (intent["patch"] != patch or intent["registry"]["name"] != name
+                or intent["authority"] != {"uid": slot_uid, "epoch": active["epoch"], "runID": active["runID"]}):
+            raise Stop("Guard switch differs from the original submission")
+        original = self.get(f'configmap/{frozen["registry"]["name"]}', "-n", guard_namespace)
+        outcome = guard_switch_readback(pending, deployment, record, original, lab)
+        if outcome != "observed":
+            raise Stop(f"recorded Guard switch is {outcome}; keep the original intent and lifecycle slot")
+        if self.guard_sibling_protection(registry_entries(original["data"]["registry.json"]), lab) != siblings:
+            raise Stop("sibling protection changed during the Guard switch")
+        guard_scope()
+        if (self.guard_ready(deployment_snapshot=True, verify_serving=True) != (deployment, record) or read_slot() != slot):
+            raise Stop("Guard or lifecycle authority changed before closure")
+        persist("closing")
+        if slot["data"] == active:
+            self.reservation_slot(slot_namespace, slot_ref, slot, idle)
+        persist("done")
+        print(f"GUARD REGISTRATION VERIFIED: {lab}")
 
     def require_guard_absent(self):
         for resource in ("namespace/okx-inplace-system",
@@ -700,17 +3324,48 @@ class Deployment:
             if self.get(resource, missing=True):
                 raise Stop("the guard is already present or partially installed; inspect the existing installation")
 
+    def prepare_guard_bundle(self, uid=None):
+        action = "prepare-reset-guard" if uid is not None else "prepare-bootstrap-guard"
+        label = SYSTEM_NS if self.management_only else self.lab
+        result = run(self.remote, "inplace", label, action, capture=True,
+                     env={**os.environ, "OKC_DAY0_RESET_GUARD_UID": uid or "", "OKC_DAY0_GUARD_BUNDLE_SHA256": ""}).splitlines()
+        if not result or not re.fullmatch(r"[a-f0-9]{64}", result[-1]):
+            raise Stop("could not verify the rendered Guard bundle digest")
+        return result[-1]
+
     def bootstrap_guard_plan(self, lab):
-        if self.mode != "fresh" or lab != self.lab:
+        if self.mode != "fresh" or lab != (SYSTEM_NS if self.management_only else self.lab):
             raise Stop("expected the matching Day-0 bootstrap-managed cluster")
         receipt = read_record(self.receipt)
-        plan = {"scope": self.scope(), "inputs": bootstrap_inputs()}
-        if not receipt or receipt["ready"] or receipt.get("bootstrapGuard") != plan:
+        approved_inputs = ((receipt or {}).get("bootstrapGuard") or {}).get("inputs", {})
+        bundle_sha = approved_inputs.get("guardBundleSHA256")
+        if self.direct_management and (not bundle_sha or bundle_sha != os.environ.get("OKC_DAY0_GUARD_BUNDLE_SHA256")):
+            raise Stop("bootstrap Guard bundle differs from the authorized checkpoint")
+        inputs = bootstrap_inputs(bundle_sha)
+        if not receipt or receipt["ready"] or approved_inputs != inputs:
+            raise Stop("bootstrap guard inputs differ from the authorized checkpoint")
+        scope = self.management_bootstrap_scope() if self.management_only else self.scope()
+        plan = {"scope": scope, "inputs": inputs}
+        if receipt["bootstrapGuard"] != plan:
             raise Stop("bootstrap guard scope differs from the authorized checkpoint")
         if self.get("clusters.cluster.x-k8s.io", "-A")["items"]:
             raise Stop("bootstrap guard requires a management cluster without workloads")
-        if self.get("namespace/okx-inplace-system", missing=True):
-            for obj in self.get("configmaps", "-n", "okx-inplace-system")["items"]:
+        namespace = self.get(f"namespace/{SYSTEM_NS}", missing=True)
+        # Existing standalone Guard objects are resumed only through the host's CREATE checkpoints below.
+        if self.management_only and not namespace and (
+                self.get("deployment/no-replacement-guard", "-n", SYSTEM_NS, missing=True)
+                or self.get("validatingwebhookconfiguration/okx-no-replacement-guard", missing=True)):
+            raise Stop("standalone Guard webhook exists without its namespace; preserve the checkpoint and reconcile")
+        if namespace:
+            if self.management_only:
+                if (namespace["metadata"].get("deletionTimestamp") is not None
+                        or namespace.get("status", {}).get("phase") != "Active"):
+                    raise Stop("standalone Guard namespace is not Active")
+                audit = ("--api-audit", self.api_audit_sha256) if self.api_audit_sha256 else ()
+                discovered = run(self.remote, "bootstrap-discover", *audit, capture=True).strip()
+                if discovered != f"resume:{scope['managementUID']}:{scope['caSHA256']}":
+                    raise Stop("standalone Guard namespace could not be verified against the host checkpoint")
+            for obj in self.get("configmaps", "-n", SYSTEM_NS)["items"]:
                 if (obj["metadata"]["name"].startswith("okx-no-replacement-registry-")
                         and json.loads(obj["data"]["registry.json"]) != {"registrations": []}):
                     raise Stop("bootstrap guard cannot replace a nonempty registry")
@@ -731,47 +3386,81 @@ class Deployment:
         self.require_guard_absent()
         if not self.get("crd/certificates.cert-manager.io", missing=True):
             raise Stop("cert-manager is required by the existing guard installer")
-        return {"scope": scope, "clusterUID": meta["uid"],
-                "gateway": digest(Path(os.environ["OK_LAB_MGMT_CONTRACT"]).read_bytes()),
+        target = ({"target": self.direct_management} if self.direct_management else
+                  {"gateway": digest(Path(os.environ["OK_LAB_MGMT_CONTRACT"]).read_bytes())})
+        if self.direct_management:
+            target["inputs"] = bootstrap_inputs()
+        return {"scope": scope, "clusterUID": meta["uid"], **target,
                 "trust": digest(Path(self.known).read_bytes())}
 
     def install_reset_guard(self, lab):
         plan = self.reset_guard_plan(lab)
-        run(self.remote, "inplace", lab, "guard",
-            env={**os.environ, "OKC_DAY0_RESET_GUARD_SHA256": plan_digest(plan), "OKC_PYTHON": sys.executable})
+        env = {**os.environ, "OKC_PYTHON": sys.executable}
+        if self.direct_management:
+            plan["bundleSHA256"] = self.prepare_guard_bundle(plan["clusterUID"])
+            env.update(OKC_DAY0_BOOTSTRAP_INPUTS=json.dumps(plan["inputs"]),
+                       OKC_DAY0_DIRECT_PLAN=plan_digest(plan["inputs"]), OKC_DAY0_RESET_GUARD_UID=plan["clusterUID"],
+                       OKC_DAY0_GUARD_BUNDLE_SHA256=plan["bundleSHA256"], OKC_DAY0_GUARD_PLAN=json.dumps(plan))
+        env["OKC_DAY0_RESET_GUARD_SHA256"] = plan_digest(plan)
+        run(self.remote, "inplace", lab, "guard", env=env)
 
     def enroll_hosts(self):
         with report_progress(f"verify enrollment scope and grants for {self.lab}"):
             scope = self.checked_scope()
+            if scope.get("apiAuditSHA256") and not self.demo:
+                self.verify_management_audit()
+            inventory = doc(self.inventory, "inventory")
+            namespace = self.get(f"namespace/{self.lab}")["metadata"]
+            if namespace.get("uid") != scope["namespaceUID"] or namespace.get("deletionTimestamp"):
+                raise Stop("enrollment namespace identity changed")
+            if (any("selected" in host for host in inventory.values())
+                    or "byoh.infrastructure.cluster.x-k8s.io/placement-required" in namespace.get("labels", {})
+                    or read_record(self.directory / "reservation-operation.json") is not None):
+                self.reservation_plan(self.lab, require_bound=True)
+                if not getattr(self, "demo", None):
+                    raise Stop("shared enrollment requires coordinated authorization and positive host-effect fencing")
             self.grant("verify")
-        if self.known != str(self.home / "known_hosts") or not Path(self.known).is_file():
-            raise Stop("enrollment requires the pinned workspace known_hosts file")
-        bundle = self.bundle("byoh_agent", "BYOH_AGENT_LOCK", os.environ.get("OKC_AGENT_DIR") or None)
+        def scope_check():
+            if self.eligible(self.inventory) != self.hosts or self.checked_scope() != scope:
+                raise Stop("enrollment fleet or management scope changed")
+            return scope
+
+        self.enroll_fleet(scope, scope_check, self.directory / "enroll-authorization.json", self.hosts)
+
+    def enrollment_agent_hashes(self):
         rows = [line.split() for line in self.lockfile("BYOH_AGENT_LOCK").read_text().splitlines()]
         [agent] = [row[2] for row in rows if row and row[0] == "binary"]
         [unit] = [row[2] for row in rows if row and row[0] == "file"]
+        return agent, unit
+
+    def select_enrollment_host(self, name, host, hashes, bundle=None):
+        agent, unit = hashes
+        enroll.A = SimpleNamespace(kubeconfig=self.kubeconfig, context=self.context, namespace=self.lab,
+                                   host=name, address=host["address"], machine_id=host["machineID"],
+                                   known_hosts=self.known, api=self.api, agent_dir=bundle,
+                                   agent_sha256=agent, unit_sha256=unit, day0=True,
+                                   csr_audit=self.directory / f"csr-{name}.log")
+
+    def enroll_fleet(self, scope, scope_check, path, allowed_hosts):
+        if self.known != str(self.home / "known_hosts") or not Path(self.known).is_file():
+            raise Stop("enrollment requires the pinned workspace known_hosts file")
+        bundle = self.bundle("byoh_agent", "BYOH_AGENT_LOCK", os.environ.get("OKC_AGENT_DIR") or None)
+        agent, unit = self.enrollment_agent_hashes()
         existing = self.get(BYOHOST, "-n", self.lab)["items"]
-        if {obj["metadata"]["name"] for obj in existing} - self.hosts.keys():
+        if {obj["metadata"]["name"] for obj in existing} - allowed_hosts.keys():
             raise Stop("the Day-0 namespace contains foreign or excluded ByoHosts")
 
-        def select(name, host):
-            enroll.A = SimpleNamespace(kubeconfig=self.kubeconfig, context=self.context, namespace=self.lab,
-                                       host=name, address=host["address"], machine_id=host["machineID"],
-                                       known_hosts=self.known, api=self.api, agent_dir=bundle,
-                                       agent_sha256=agent, unit_sha256=unit, day0=True,
-                                       csr_audit=self.directory / f"csr-{name}.log")
-
         def current_plan():
-            if self.eligible(self.inventory) != self.hosts or self.checked_scope() != scope:
+            if scope_check() != scope:
                 raise Stop("enrollment fleet or management scope changed")
             return {"lab": self.lab, "scope": scope, "trust": digest(Path(self.known).read_bytes()),
                     "tools": digest((MGMT / "tools.env").read_bytes()), "agent": [agent, unit]}
 
-        fleet = sorted(self.hosts.items())
+        fleet = sorted(scope["hosts"].items())
         plan = current_plan()
         pending = False
         for name, host in fleet:
-            select(name, host)
+            self.select_enrollment_host(name, host, (agent, unit), bundle)
             with report_progress(f"preflight {name} ({', '.join(host['roles'])})"):
                 record = read_record(self.directory / f"host-{name}.json")
                 if record:
@@ -784,11 +3473,12 @@ class Deployment:
             pending |= not (record and record.get("complete"))
         if current_plan() != plan:
             raise Stop("enrollment plan changed during verification")
-        path = self.directory / "enroll-authorization.json"
         authorization = authorize_fleet(path, plan) if pending else None
         authorization_digest = plan_digest(authorization) if pending else None
 
         def authorized():
+            if getattr(self, "demo", None):
+                self.check_demo_slot()
             failures = []
             enroll.check_host(enroll.host_facts(), failures)
             if failures:
@@ -800,12 +3490,16 @@ class Deployment:
             return receipt["expires"]
 
         for name, host in fleet:
-            select(name, host)
+            self.select_enrollment_host(name, host, (agent, unit), bundle)
             with report_progress(f"verify or enroll {name} ({', '.join(host['roles'])})"):
-                enroll_one(self, name, host, authorized=authorized, authorization_digest=authorization_digest)
+                enroll_one(self, name, host, authorized=authorized, authorization_digest=authorization_digest, scope_check=scope_check)
         with report_progress(f"verify final scoped grants for {self.lab}"):
-            self.grant("verify")
-        print(f"ENROLL PASS: {self.lab} ({len(self.hosts)} verified identities)")
+            self.grant("verify") if allowed_hosts == self.hosts else self.grant("verify", hosts=allowed_hosts)
+        print(f"ENROLL PASS: {self.lab} ({len(fleet)} verified identities)")
+
+    def verify_management_audit(self):
+        pods = self.get("pods", "-n", "kube-system", "-l", "component=kube-apiserver")
+        api_audit.verify_api_servers(pods, 1 if self.mode == "fresh" else None)
 
     def provision(self, operation="provision", lab=""):
         if lab and lab != self.lab:
@@ -814,6 +3508,8 @@ class Deployment:
         inventory = doc(self.inventory, "inventory")
         _, explicit = placement_hosts(inventory, host_inventory(inventory, self.pool))
         scope = self.checked_scope(allow_inventory_subset=True) if explicit else self.checked_scope()
+        if scope.get("apiAuditSHA256") and (operation != "provision" or not self.demo):
+            self.verify_management_audit()
         with tempfile.TemporaryDirectory(prefix="provision-", dir=self.directory) as directory:
             files = {"OKC_INVENTORY": self.inventory, "OKC_CLUSTER": Path(os.environ["OKC_CLUSTER"]),
                      "OKC_KNOWN_HOSTS": Path(self.known)}
@@ -831,7 +3527,7 @@ class Deployment:
         lock = self.lockfile("BYOH_LOCK").read_text().splitlines()
         capability = [line.split()[2:] for line in lock if line.split()[:2] == ["meta", "placement_contract"]]
         if capability != [["native-v1"]]:
-            raise Stop("explicit placement requires a qualified BYOH_LOCK with placement_contract native-v1")
+            raise Stop("explicit placement requires a qualified BYOH lock with placement_contract native-v1")
         self.byoh_provider()
         namespace, _, _, _ = self.byoh_pin()
         resource = f"validatingwebhookconfiguration/{namespace.removesuffix('-system')}-validating-webhook-configuration"
@@ -870,8 +3566,8 @@ class Deployment:
                     or conditions[0].get("name") != "placement-mode-present"
                     or " ".join(conditions[0].get("expression", "").split()) != expression))):
                 raise Stop("live BYOH placement webhook has unexpected request filters")
-        live = self.get(f"namespace/{self.lab}")["metadata"]
-        if (live.get("uid") != scope["namespaceUID"] or live.get("deletionTimestamp")
+        live = self.get(f"namespace/{self.lab}")["metadata"] if scope is not None else None
+        if live is not None and (live.get("uid") != scope["namespaceUID"] or live.get("deletionTimestamp")
                 or live.get("labels", {}).get("byoh.infrastructure.cluster.x-k8s.io/placement-required") != "true"):
             raise Stop("explicit placement requires its original UID-bound, opted-in namespace")
         self.require_secret_review_permission()
@@ -899,7 +3595,8 @@ class Deployment:
             raise Stop("selected hosts differ from verified bootstrap enrollment")
         if explicit and operation in ("provision", "scale"):
             self.verify_placement_provider(scope)
-            raise Stop("explicit placement requires the coordinated UID-bound provisioning and reset rollout; do not use legacy placement")
+            if operation != "provision" or not getattr(self, "demo", None) or selected != scope["hosts"]:
+                raise Stop("explicit placement requires the coordinated UID-bound provisioning and reset rollout; do not use legacy placement")
         if not explicit and "hosts" in scope and scope["hosts"] != self.hosts:
             raise Stop("partial inventory requires explicit host selection")
         host_uids = self.enrolled_host_uids(known_hosts, selected) if explicit else self.enrolled_host_uids(known_hosts)
@@ -991,7 +3688,7 @@ class Deployment:
                     or saved["machineID"] != current["machineID"] or saved["role"] != current["role"]
                     or saved["pool"] != self.pool):
                 raise Stop("retirement inventory differs from the sealed reset scope")
-            run(sys.executable, "-I", ROOT / "scripts/host-reuse/host_reuse_judge.py", "released", "/dev/stdin",
+            run(*PYTHON, ROOT / "scripts/host-reuse/host_reuse_judge.py", "released", "/dev/stdin",
                 self.work / "host-reuse/reset-state.json", name, input=json.dumps(obj), capture=True)
         actual, evidence_seal = self.retirement_recovery(reset, scope)
         self.grant("verify", capture=True, hosts=hosts)
@@ -1011,7 +3708,7 @@ class Deployment:
     def retirement_recovery(self, reset, scope):
         without_backup = os.environ.get("OKX_RETIRE_WITHOUT_BACKUP", "")
         if without_backup not in ("", "1"):
-            raise Stop("RETIRE_WITHOUT_BACKUP must be 1 or omitted")
+            raise Stop("retirement without a backup must be enabled explicitly or omitted")
         recovery = reset.get("recoveryBackup")
         if without_backup:
             if ("recoveryBackup" not in reset or recovery is not None or reset.get("snapshot") != ""
@@ -1040,7 +3737,7 @@ class Deployment:
                 or recovery_dir.stat().st_mode & 0o077 or snapshot.is_symlink() or not snapshot.is_file()
                 or snapshot.stat().st_uid != os.getuid() or snapshot.stat().st_mode & 0o077):
             raise Stop("retirement recovery evidence is outside the approved private backup directory")
-        run(sys.executable, "-I", ROOT / "scripts/upgrade/upgrade_judge.py", "backup-age",
+        run(*PYTHON, ROOT / "scripts/upgrade/upgrade_judge.py", "backup-age",
             recovery["snapshotCapturedAt"], str(int(time())), "86400")
         expected = recovery.get("snapshotSha")
         with snapshot.open("rb") as source:
@@ -1120,7 +3817,7 @@ class Deployment:
         for key, value in pins.items():
             key = "OKC_" + key
             if key != "OKC_KNOWN_HOSTS" and os.environ.get(key) not in (None, "", value):
-                raise Stop(f"explicit {key[4:]} does not match Day-0 configuration")
+                raise Stop("explicit management pins do not match Day-0 configuration")
             inputs[key] = value
         contract = Path(known_hosts).with_name("day0-scope.json")
         data = {
@@ -1131,6 +3828,8 @@ class Deployment:
         }
         if operation in ("provision", "scale", "handoff-check"):
             data["operation"] = operation
+            if scope.get("apiAuditSHA256"):
+                data["apiAuditSHA256"] = scope["apiAuditSHA256"]
             data["hashes"] = {key: digest(Path(path).read_bytes()) for key, path in (
                 ("inventory", inputs["OKC_INVENTORY"]), ("intent", inputs["OKC_CLUSTER"]),
                 ("knownHosts", known_hosts),
@@ -1149,6 +3848,9 @@ class Deployment:
                 data["gateway"] = {"path": gateway, "sha256": digest(Path(gateway).read_bytes()),
                                    "route": os.environ.get("OK_LAB_GW_VIA", "")}
             args = (self.lab, operation)
+        if getattr(self, "demo", None):
+            self.check_demo_slot()
+            data["demoAuthority"] = self.demo
         save_record(contract, data)
         run(engine, *args, env={**os.environ, **inputs, "OKC_DAY0_SCOPE": str(contract),
                                  "OKC_DAY0_SCOPE_SHA256": digest(contract.read_bytes())})
@@ -1196,7 +3898,7 @@ def authorize_fleet(path, plan):
     return authorization
 
 
-def approved_csr(deployment, path, record, obj, csr, *, host_exists=False, authorized=None):
+def approved_csr(deployment, path, record, obj, csr, *, host_exists=False, authorized=None, scope_check=None):
     if not csr or enroll.csr_state(csr) == "Pending":
         if not obj or host_exists or not record.get("starting"):
             raise Stop("pending CSR has no matching original enrollment start")
@@ -1211,7 +3913,7 @@ def approved_csr(deployment, path, record, obj, csr, *, host_exists=False, autho
             raise Stop("pending CSR differs from the original approval")
         if authorized is None:
             confirm(f"Approve the verified enrollment certificate request for {enroll.A.host} in {deployment.lab}.")
-        deployment.checked_scope()
+        (scope_check or deployment.checked_scope)()
         facts = check_host(record, record["identity"])
         if authorized is not None and facts.get("enabled") != "disabled":
             raise Stop("BYOH agent must be disabled before CSR approval")
@@ -1316,29 +4018,30 @@ def check_enrolled_host(host, record):
         raise Stop("recorded ByoHost is deleting")
 
 
-def revalidate_enrollment(deployment, resource, record, scope):
-    if deployment.checked_scope() != scope:
+def revalidate_enrollment(deployment, resource, record, scope, *, scope_check=None):
+    if (scope_check or deployment.checked_scope)() != scope:
         raise Stop("management scope changed during enrollment verification")
     check_enrolled_host(deployment.get(resource, "-n", deployment.lab, missing=True), record)
 
 
-def persist_fresh_enrollment(deployment, resource, record, scope, authorized):
+def persist_fresh_enrollment(deployment, resource, record, scope, authorized, *, scope_check=None):
     proof = record["tokenProof"]
     if (proof["requestUID"] != record["requestUID"] or not proof.get("deniedAt")
             or not proof["authenticatedAt"] <= proof["deniedAt"] < proof["expires"]
             or enroll.bkc() or enroll.token_meta(enroll.token_id(record["requestUID"]))):
         raise Stop("agent persistence requires verified revocation of the original bootstrap credential")
-    revalidate_enrollment(deployment, resource, record, scope)
+    revalidate_enrollment(deployment, resource, record, scope, scope_check=scope_check)
     day0_authn.host_certificate(scope, record["certSHA256"])
     record["certificateAuthenticatedAt"] = time()
     deployment.byoh_provider()
     enroll.verify_registered(recover_certificate=record["certSHA256"], authorized=authorized)
-    revalidate_enrollment(deployment, resource, record, scope)
+    revalidate_enrollment(deployment, resource, record, scope, scope_check=scope_check)
     enroll.registered_service("enable", record["certSHA256"], authorized=authorized)
     record["agentPersistent"] = True
 
 
-def enroll_one(deployment, name, identity, *, authorized=None, authorization_digest=None):
+def enroll_one(deployment, name, identity, *, authorized=None, authorization_digest=None, scope_check=None):
+    checked_scope = scope_check or deployment.checked_scope
     path = deployment.directory / f"host-{name}.json"
     record = read_record(path)
     resource = f"{BYOHOST}/{name}"
@@ -1355,7 +4058,7 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
         save_record(path, record)
     facts = check_host(record, identity)
     if record.get("complete"):
-        scope = deployment.checked_scope()
+        scope = checked_scope()
         check_enrolled_host(host, record)
         enroll.verify_registered()
         if installed_certificate() != [record["certSHA256"], "-"]:
@@ -1366,7 +4069,7 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
             day0_authn.host_certificate(scope, record["certSHA256"])
         if record.get("agentPersistent"):
             enroll.verify_boot_link()
-        revalidate_enrollment(deployment, resource, record, scope)
+        revalidate_enrollment(deployment, resource, record, scope, scope_check=scope_check)
         return
     if host and not record.get("approval"):
         raise Stop(f"{name} has an unrecorded ByoHost")
@@ -1391,7 +4094,7 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
                 identity["machineID"], authorization_digest)
             authorized()
         enroll.stage_files(resume=True, **({"authorized": authorized} if authorized is not None else {}))
-        deployment.checked_scope()
+        checked_scope()
         deployment.byoh_provider()
 
         def record_request(uid):
@@ -1421,7 +4124,7 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
         record["starting"] = True
         save_record(path, record)
         if facts.get("active") != "active":
-            deployment.checked_scope()
+            checked_scope()
             deployment.byoh_provider()
             if authorized is not None:
                 authorized()
@@ -1432,16 +4135,16 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
         csr = deployment.get(f"{CSR}/{enroll.csr_name()}")
     if not csr:
         raise Stop("original enrollment CSR disappeared")
-    scope = deployment.checked_scope()
+    scope = checked_scope()
     if authorized is not None and not record.get("tokenProof"):
         observe_bootstrap(path, record, obj, scope)
-    approved_csr(deployment, path, record, obj, csr, host_exists=bool(host), authorized=authorized)
+    approved_csr(deployment, path, record, obj, csr, host_exists=bool(host), authorized=authorized, scope_check=scope_check)
 
     print(f"== {name}: wait for BYOH registration", flush=True)
     run(*deployment.k, "-n", deployment.lab, "wait", "--for=create", resource, "--timeout=180s")
     host = deployment.get(resource, "-n", deployment.lab)
     csr = deployment.get(f"{CSR}/{enroll.csr_name()}")
-    approved_csr(deployment, path, record, obj, csr, host_exists=True, authorized=authorized)
+    approved_csr(deployment, path, record, obj, csr, host_exists=True, authorized=authorized, scope_check=scope_check)
     cert = base64.b64decode(csr["status"]["certificate"], validate=True)
     cert_hash = digest(cert)
     if not cert or installed_certificate() != [cert_hash, "-"] or record.get("certSHA256", cert_hash) != cert_hash:
@@ -1454,7 +4157,7 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
         raise Stop(f"{name} has an attached, deleting or replaced ByoHost")
     record.update(hostUID=uid, certSHA256=cert_hash)
     save_record(path, record)
-    deployment.checked_scope()
+    checked_scope()
     check_host(record, identity)
     revoke_checks = {}
     if authorized is not None:
@@ -1465,10 +4168,10 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
         revoke_checks["remove_credential"] = remove_credential
     enroll.revoke(request_uid=record["requestUID"], **revoke_checks)
     if authorized is not None:
-        persist_fresh_enrollment(deployment, resource, record, scope, authorized)
+        persist_fresh_enrollment(deployment, resource, record, scope, authorized, scope_check=scope_check)
     else:
         enroll.verify_registered()
-    revalidate_enrollment(deployment, resource, record, scope)
+    revalidate_enrollment(deployment, resource, record, scope, scope_check=scope_check)
     record["complete"] = True
     save_record(path, record)
 
@@ -1479,16 +4182,52 @@ def main():
         if sys.argv[1:] == ["init"]:
             init_workspace()
             return 0
-        if sys.argv[1:] == ["check-bootstrap-inputs"]:
-            if json.loads(os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"]) != bootstrap_inputs():
-                raise Stop("fresh Day-0 bootstrap inputs changed")
+        if len(sys.argv) in (2, 3) and sys.argv[1] == "check-bootstrap-inputs":
+            expected_audit = sys.argv[2] if len(sys.argv) == 3 else None
+            guard = expected_audit in ("--bootstrap-guard", "--reset-guard")
+            approved = json.loads(os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"])
+            inputs = bootstrap_inputs(approved.get("guardBundleSHA256"))
+            if (approved != inputs
+                    or ("target" in inputs and os.environ.get("OKC_DAY0_DIRECT_PLAN") != plan_digest(inputs))
+                    or ("target" in inputs and not guard and "guardBundleSHA256" not in inputs)
+                    or (not guard
+                        and api_audit.policy_digest(doc(os.environ["OKC_DAY0_CONFIG"], "deployment")) != expected_audit)):
+                raise Stop("Day-0 bootstrap inputs changed")
+            if guard:
+                approval = json.loads(os.environ["OKC_DAY0_GUARD_PLAN"])
+                bootstrap = expected_audit == "--bootstrap-guard"
+                key = "OKC_DAY0_BOOTSTRAP_GUARD_SHA256" if bootstrap else "OKC_DAY0_RESET_GUARD_SHA256"
+                bundle_sha = inputs.get("guardBundleSHA256") if bootstrap else approval.get("bundleSHA256")
+                if ("target" not in inputs or approval["inputs"] != inputs or plan_digest(approval) != os.environ[key]
+                        or not bundle_sha or bundle_sha != os.environ["OKC_DAY0_GUARD_BUNDLE_SHA256"]):
+                    raise Stop("Guard bundle digest differs from the authorized plan")
             return 0
         if len(sys.argv) == 7 and sys.argv[1] == "check-host-tools-authorization":
             check_host_tools_authorization(*sys.argv[2:])
             return 0
-        home = Path(os.environ.get("OK_LAB_HOME") or Path.home() / ".ok-scaleway-lab")
-        os.environ["OK_LAB_HOME"] = str(home)
+        if not os.environ.get("OK_LAB_HOME"):
+            raise Stop("run Day-0 targets from a deployment workspace")
+        home = Path(os.environ["OK_LAB_HOME"])
+        # Always the kubectl and kustomize that make init installed from their tools.env pins (OK-241 WP-4, T-08):
+        # never one from PATH or from the environment.
+        tools = workspace_tools.verify_tools(home)
+        os.environ.update(OK_LAB_KUBECTL=str(tools["kubectl"]), OK_LAB_KUSTOMIZE=str(tools["kustomize"]))
         config = home / "day0.yaml"
+        operation = sys.argv[1]
+        owner_only_dir(home)                 # before any workspace content is read
+        workspace = doc(config, "deployment") if owner_controlled(config, stat.S_ISREG, mask=0o022) else {}
+        if not (config.exists() or config.is_symlink()) and (home / "Makefile").is_symlink():
+            # A workspace that make init created keeps its own day0.yaml; nothing replaces it (OK-241 WP-5-R3).
+            raise Stop("the workspace has no day0.yaml; restore it, no other configuration replaces it")
+        sealed_trust = None
+        if workspace.get("kind") in ("management", "workload"):
+            refuse_make_settings()           # before a setting selects anything
+            if operation in INTERNAL_OPERATIONS:   # ignored, never trusted: the workspace files are read again
+                sealed_trust = os.environ.get("OKC_KNOWN_HOSTS")
+                for key in WORKSPACE_FILES:
+                    os.environ.pop(key, None)
+            workspace_files(home, workspace, {key: os.environ.get(key, "") for key in WORKSPACE_FILES})
+        explicit_inventory = os.environ.get("OKC_INVENTORY")
         for key, paths in {
             "OKC_DAY0_CONFIG": [config],
             "OKC_INVENTORY": [home / f"inventory.{ext}" for ext in ("yaml", "yml", "json")],
@@ -1499,30 +4238,67 @@ def main():
                     if candidate.exists() or candidate.is_symlink():
                         os.environ[key] = str(candidate)
                         break
-        for name in ("OKC_DAY0_CONFIG", "OKC_INVENTORY"):
-            if not os.environ.get(name):
-                raise Stop(f"set {name.removeprefix('OKC_')}")
-        operation = sys.argv[1]
-        if operation in ("provision", "provision-plan", "scale", "handoff-check") and not os.environ.get("OKC_CLUSTER"):
-            raise Stop("set CLUSTER or provide cluster.yaml in the Day-0 workspace")
+        if not os.environ.get("OKC_DAY0_CONFIG"):
+            raise Stop("the deployment directory has no day0.yaml")
         selected_config = Path(os.environ["OKC_DAY0_CONFIG"])
+        trusted_ancestors(selected_config)
+        if not owner_controlled(selected_config, stat.S_ISREG, mask=0o022):   # the leaf, without following it
+            raise Stop("day0.yaml must be a regular file, not a symlink, that only its owner can change")
+        configured = doc(selected_config, "deployment")
+        if configured.get("kind") in ("management", "workload") and selected_config != config:
+            raise Stop("a management or workload configuration is read only from its own workspace")
+        if configured.get("kind") in ("management", "workload"):
+            for key, label in (("OKC_INVENTORY", "the inventory"), ("OKC_CLUSTER", "cluster.yaml"),
+                               ("OKC_KNOWN_HOSTS", "known_hosts")):
+                if os.environ.get(key):
+                    contained(home, os.environ[key], label)
+            contained(home, home / "known_hosts", "known_hosts")
+        standalone = management_only(configured)
+        if configured.get("kind") in ("management", "workload"):
+            workspace_inputs(configured, home, sys.argv[3] if operation == "upgrade" and len(sys.argv) > 3 else None)
+            if operation == "scale-out" and configured["kind"] == "workload":
+                scale_out_inputs(home, configured)
+        elif operation in ("commission", "authorize", "scale-out", "destroy", "recover"):
+            raise Stop("this target belongs to workspaces created by make init")
+        if standalone:
+            if operation not in MANAGEMENT_OPERATIONS:
+                raise Stop("use a workload workspace for this target")
+            if explicit_inventory or os.environ.get("OKX_EXPLICIT_LAB"):
+                raise Stop("a management workspace takes no lab or inventory")
+            # Internal approval readbacks must not pick up a discovered inventory.
+            os.environ.pop("OKC_INVENTORY", None)
+        elif not os.environ.get("OKC_INVENTORY"):
+            raise Stop("the deployment directory has no inventory.yaml")
+        if operation in ("provision", "provision-plan", "reservation-plan", "reserve", "scale", "handoff-check") and not os.environ.get("OKC_CLUSTER"):
+            raise Stop("the deployment directory has no cluster.yaml")
         if (Path.cwd() == home.resolve() and config.exists() and selected_config.resolve() != config.resolve()
                 and doc(selected_config, "deployment") != doc(config, "deployment")):
-            raise Stop("explicit DAY0_CONFIG conflicts with the current deployment directory")
+            raise Stop("the selected configuration conflicts with the day0.yaml of the current deployment directory")
         explicit_lab = os.environ.get("OKX_EXPLICIT_LAB")
         if explicit_lab or operation == "provision-plan":
             configured = doc(selected_config, "deployment")
             resolved_lab(explicit_lab, configured.get("lab"))
         if operation == "provision-plan":
             plan = provision_plan(doc(os.environ["OKC_CLUSTER"], "Cluster"),
-                                  doc(os.environ["OKC_INVENTORY"], "inventory"), read_documents(PROFILE))
+                                  doc(os.environ["OKC_INVENTORY"], "inventory"), read_documents(PROFILE),
+                                  audit_sha256=api_audit.policy_digest(configured))
             scope = plan["scope"]
             if (scope["name"], scope["namespace"], scope["hostPool"]) != (
                     configured.get("lab"), configured.get("lab"), configured.get("hostPool")):
                 raise Stop("Cluster intent does not match the Day-0 scope")
             print(json.dumps(plan, indent=2, sort_keys=True))
             return 0
-        deployment = Deployment()
+        guard_check = operation in ("check-reset-guard-scope", "check-bootstrap-guard-scope")
+        requested_target = os.environ.get("OKC_DAY0_MANAGEMENT_HOST"), os.environ.get("OKC_DAY0_MANAGEMENT_API")
+        deployment = Deployment()   # reads <workspace>/known_hosts: Day-0 never reads the engine's copy
+        if sealed_trust:
+            # Only the sealed engine contract compares its bound trust pin with this value (OK-241 WP-5-R3).
+            os.environ["OKC_KNOWN_HOSTS"] = sealed_trust
+        if guard_check and requested_target != (deployment.direct_management or (None, None)):
+            raise Stop("Guard installation target differs from the verified management configuration")
+        if operation == "demo-authorize-host":
+            deployment.demo_authorize_host(*sys.argv[2:])
+            return 0
         if operation == "check-retirement-scope":
             lab, selection = sys.argv[2:]
             print(json.dumps(deployment.retirement_plan(lab or deployment.lab, selection), sort_keys=True))
@@ -1530,6 +4306,8 @@ def main():
         if operation == "check-reset-guard-scope":
             lab, bundle_uid = sys.argv[2:]
             plan = deployment.reset_guard_plan(lab)
+            if deployment.direct_management:
+                plan["bundleSHA256"] = os.environ["OKC_DAY0_GUARD_BUNDLE_SHA256"]
             if plan["clusterUID"] != bundle_uid or plan_digest(plan) != os.environ["OKC_DAY0_RESET_GUARD_SHA256"]:
                 raise Stop("authorized guard scope changed or the bundle belongs to another Cluster UID")
             return 0
@@ -1537,8 +4315,9 @@ def main():
             [lab] = sys.argv[2:]
             plan = deployment.bootstrap_guard_plan(lab)
             scope = plan["scope"]
+            uids = scope["managementUID"] if standalone else f"{scope['managementUID']} {scope['namespaceUID']}"
             if (plan_digest(plan) != os.environ["OKC_DAY0_BOOTSTRAP_GUARD_SHA256"]
-                    or f"{scope['managementUID']} {scope['namespaceUID']}" != os.environ["OKC_DAY0_BOOTSTRAP_GUARD_UIDS"]):
+                    or uids != os.environ["OKC_DAY0_BOOTSTRAP_GUARD_UIDS"]):
                 raise Stop("bootstrap guard authorization changed")
             return 0
         observer = operation == "upgrade" and sys.argv[3:] in (["monitor"], ["status"])
@@ -1548,37 +4327,87 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             started = monotonic()
             try:
+                if not deployment.management_only and operation in (
+                        "bootstrap", "reservation-plan", "reserve", "enroll", "provision", "scale", "scale-out"):
+                    deployment.trust_inventory()
+                if operation in SOURCE_OPERATIONS and not observer:
+                    deployment.artifact_source()
+                elif operation == "lifecycle-status":
+                    print("ARTIFACTS " + (f"DEVELOPMENT {BYOH_SOURCE_URL}@{deployment.artifacts['commit']}"
+                                          " (source cache; not GA evidence)" if deployment.artifacts
+                                          else "UNMANAGED: OK_LAB_BYOH_REPO"), flush=True)
                 if operation in RESET_OPERATIONS:
                     lab, *host = sys.argv[2:]
                     deployment.reset(operation, resolved_lab(lab, deployment.lab), *host)
                 elif operation in ("scale", "handoff-check"):
-                    deployment.provision(operation, *sys.argv[2:])
+                    if operation == "scale" and any(os.environ.get(key) for key in
+                            ("OKX_SCALE_ADDITION", "OKX_SCALE_ADDITION_SHA256", "OKX_SCALE_CLUSTER")):
+                        deployment.protected_scale(resolved_lab(sys.argv[2], deployment.lab))
+                    else:
+                        deployment.provision(operation, *sys.argv[2:])
                 elif operation == "retire-enrollments":
                     lab, selection = sys.argv[2:]
                     if lab and lab != deployment.lab:
                         raise Stop("retirement lab differs from Day-0 configuration")
-                    run("bash", ROOT / "scripts/host-reuse/retire-enrollments.sh", selection, deployment.lab,
-                        env={**os.environ, "OKC_DAY0_RETIRE": "1", "OKC_PYTHON": sys.executable,
-                             "OKC_DAY0_RETIRE_EVIDENCE": str(deployment.directory / "retirement")})
+                    deployment.retire_enrollments(selection)
+                elif operation == "commission":
+                    deployment.demo_commission(None)
+                elif operation == "authorize":
+                    deployment.authorize(os.environ.get("OKC_AUTHORIZE_WORKLOAD", ""))
+                elif operation == "recover":
+                    deployment.recover(None if deployment.management_only else resolved_lab(sys.argv[2], deployment.lab))
+                elif operation in ("scale-out", "destroy"):
+                    getattr(deployment, operation.replace("-", "_"))(resolved_lab(sys.argv[2], deployment.lab))
+                elif operation == "lifecycle-status" and deployment.management_only:
+                    print(f"MANAGEMENT {deployment.identity()}", flush=True)
+                    deployment.print_audit_coverage()
                 elif operation in ("protect", "lifecycle-status"):
-                    deployment.lifecycle(operation, resolved_lab(sys.argv[2], deployment.lab))
+                    with (deployment.demo_operation(operation)
+                          if operation == "protect" and os.environ.get("WP917_DEMO") == "1" else nullcontext()):
+                        deployment.lifecycle(operation, resolved_lab(sys.argv[2], deployment.lab))
+                    if operation == "lifecycle-status":
+                        deployment.print_audit_coverage()
                 elif operation == "upgrade":
                     lab, action = sys.argv[2:]
+                    if action == "start" and deployment.kind == "workload":
+                        action = "run"   # make upgrade: prerequisites, the approved run and its closure (OK-241 WP-6)
                     mode = os.environ.get("OKX_APPROVAL_MODE", "")
                     if action == "run" and mode == "automatic":
                         action = "automatic-run"
                     elif action == "run" and mode not in ("", "manual"):
-                        raise Stop("APPROVAL_MODE must be manual or automatic")
+                        raise Stop("the upgrade approval must be manual or automatic")
                     deployment.lifecycle(action, resolved_lab(lab, deployment.lab), upgrade=True)
+                elif operation == "protected-scale-plan":
+                    lab = resolved_lab(sys.argv[2], deployment.lab)
+                    if os.environ.get("OKX_CHECK_SCALE_CLOSURE") == "1":
+                        deployment.protected_scale_closure_preflight(lab)
+                    else:
+                        deployment.protected_scale_preflight(lab)
+                elif operation == "demo-commission":
+                    deployment.demo_commission(resolved_lab(sys.argv[2], deployment.lab))
+                elif operation in ("reservation-plan", "reserve"):
+                    lab = resolved_lab(sys.argv[2], deployment.lab)
+                    if operation == "reserve" and os.environ.get("OKX_SCALE_ADDITION"):
+                        deployment.protected_scale_preflight(lab, reserve=True)
+                    else:
+                        deployment.reservation_plan(lab, acquire=operation == "reserve")
+                elif operation == "register-guard":
+                    deployment.register_guard(resolved_lab(sys.argv[2], deployment.lab))
                 elif operation == "install-reset-guard":
                     deployment.install_reset_guard(resolved_lab(sys.argv[2], deployment.lab))
                 else:
-                    {"bootstrap": deployment.bootstrap, "enroll": deployment.enroll_hosts,
-                     "provision": deployment.provision}[operation]()
+                    with (deployment.demo_operation(operation)
+                          if operation in ("enroll", "provision") and os.environ.get("WP917_DEMO") == "1"
+                          else nullcontext()):
+                        {"bootstrap": deployment.bootstrap, "enroll": deployment.enroll_hosts,
+                         "provision": deployment.provision}[operation]()
+                    if (operation == "bootstrap" and deployment.management_only) or (
+                            operation == "provision" and not deployment.management_only):
+                        deployment.install_audit_collector()   # last: the API servers exist and are verified
             finally:
                 print(f"TIMING day0={operation} elapsedSeconds={monotonic() - started:.2f}", file=sys.stderr)
         return 0
-    except (Stop, ValueError, TypeError, KeyError, OSError, EOFError, subprocess.CalledProcessError) as error:
+    except (Stop, BundleStop, ValueError, TypeError, KeyError, OSError, EOFError, subprocess.CalledProcessError) as error:
         # Keep command arguments and captured output out of failure reports.
         if isinstance(error, subprocess.CalledProcessError):
             error = f"{Path(error.cmd[0]).name} failed (exit {error.returncode})"
