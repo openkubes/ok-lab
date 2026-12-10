@@ -5,7 +5,8 @@ inside. An operator types Make commands and edits YAML; every decision underneat
 
 ## Inputs come only from the workspace files
 
-`day0.yaml`, `inventory.yaml`, `cluster.yaml` and `known_hosts` of the workspace are the only inputs. Make settings
+`day0.yaml`, `inventory.yaml`, `cluster.yaml` and `known_hosts` of the workspace are the only inputs, and each must
+resolve inside the workspace through every link of the file and its directories. Make settings
 and environment values are refused on every entry, including the repository root and direct calls. Day-0's own
 re-entries from its engines take no selection at all: they read the workspace files again and compare them with the
 hashes Day-0 sealed before it started the engine. A workspace that `make init` created never falls back to another
@@ -33,14 +34,19 @@ The Management Administrator owns the management cluster and its trust roots; th
 Lifecycle operations claim the management-wide slot with UID and resourceVersion preconditions, record their intent
 durably before acting and judge a lost response by reading back. They resume only what they recorded and never adopt
 an unrecorded or ambiguous resource; anything else stops for reconciliation (`make recover`). Every changing step asks
-for `Okay` once; declining changes nothing.
+for `Okay` once; declining changes no host, no management object and no workload record. The one local step that can
+come before `Okay` is pinning a host key whose fingerprint the operator wrote in YAML, when the plan needs that host;
+the audit collector's key is pinned only after `Okay`.
 
 ## Scale-out keeps one source of truth
 
 `cluster.yaml` and `inventory.yaml` describe the desired topology. Day-0 keeps a sealed copy of the state that the
 administrator binding authorizes; the one added host and the target intent are the difference to it. The administrator
 authorizes that plan, the protected engines reserve and scale, and only after verification does the administrator seal
-the new state as the next baseline. A failure or a decline leaves the authorized state unchanged.
+the new state as the next baseline. A failure or a decline leaves the authorized state unchanged. The binding, never a
+sealed copy of another state, decides the baseline, and a completed scale-out answers only its own request. The
+engines bind every workload operation to the fleet of the completed bootstrap, so a scaled-out workload stops before
+any change until GA blocker S-1 is closed.
 
 ## Destroy removes only the workload
 

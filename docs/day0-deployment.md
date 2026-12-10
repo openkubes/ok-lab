@@ -528,13 +528,14 @@ targets and credentials.
 | --- | --- | --- |
 | management | `make commission` | Administrator: create the immutable reservation catalog and the lifecycle slot once, from `reservation` in `day0.yaml`. |
 | management | `make authorize WORKLOAD=/absolute/workload` | Administrator: seal `admin/<lab>.json` for one workload and print its digest for the workload's `administrator.sha256`. |
-| workload | `make scale-out` | One worker per run on the protected path (see below). |
+| workload | `make scale-out` | One worker on the protected path (see below); once per workload in this release (GA blocker S-1). |
 | workload | `make upgrade` | The approved in-place run to `upgrade.kubernetesVersion`: prerequisites, run, closure. |
 | workload | `make destroy` | Native reset (withdraws the Guard registration and protection), hard clean and verification, retirement of the enrollments, release of the recorded reservations. The management cluster, the namespace and its receipts and the infrastructure stay. |
 | both | `make recover` | Continue only the recorded interrupted step: reset recovery or resume, upgrade closure, the standalone Guard step of bootstrap. |
 | workload | `make scale-in` | Not available in this release (post-GA); it changes nothing. |
 
-Every changing step shows its plan and asks for `Okay`; declining changes nothing.
+Every changing step shows its plan and asks for `Okay`; declining changes no host, no management object and no
+workload record. Before `Okay` Make may only pin a host key whose fingerprint is in YAML, when the plan needs that host.
 
 **Scale-out.** `cluster.yaml` and `inventory.yaml` stay the only description of the topology and the hosts. Add
 one worker to `inventory.yaml` with its `machine_id`, `ssh_fingerprint` and the physical `asset_id`, and raise the
@@ -543,7 +544,12 @@ the baseline that the administrator binding authorizes (Day-0 keeps a sealed cop
 The administrator authorizes the plan with `make authorize WORKLOAD=...`; set the printed digest as
 `administrator.sha256` and run `make scale-out` again. It pins the new host key, reserves the asset and scales with
 the protected engine. After the verified scale-out the administrator runs `make authorize` once more, which seals
-the new files as the next baseline. On failure or a declined step the authorized baseline stays as it was.
+the new files as the next baseline. On failure or a declined step the authorized baseline stays as it was. A rerun
+before that seal reports `SCALE-OUT VERIFIED` for the same request only; a journal of another request stops.
+
+**Limit (GA blocker S-1).** The engines bind every workload operation to the fleet of the completed bootstrap. Once a
+scale-out has completed, the workload's lifecycle commands (reset, destroy, upgrade, protect, a further scale-out) stop
+before any change with `GA blocker S-1` until the release that closes it.
 
 **Workload upgrade.** `make upgrade-check` reports the in-place prerequisites. Until GA blocker B-1 is closed,
 `make upgrade` stops before any change and says so.
@@ -610,15 +616,19 @@ audit:
 ```
 
 `make bootstrap` ends by joining the management API server, and `make provision`
-ends by joining the workload's control-plane API servers. After one `Okay`, Make
-pins the collector key from `sshFingerprint`, takes each API server's host key
-only from the workspace `known_hosts`, and installs:
+ends by joining the workload's control-plane API servers. Before `Okay` Make only
+checks an existing collector pin; after one `Okay`, it pins the collector key from
+`sshFingerprint`, takes each API server's host key only from the workspace
+`known_hosts`, and installs:
 
 - on each API server host, a read-only forced command (`okx-audit-export`) and
   the collector's key restricted to it (`restrict,command=...`);
 - on the collector, one systemd observer per API server running the command
   above, and a timer that archives each rotated segment once and never replaces
   a stored one. A differing copy stops that unit.
+
+An observer that reconnects reads the active log again from its start, so the
+followed copy can repeat lines; the archived rotated segments are exact copies.
 
 `make status` (management) and `make lifecycle-status` (workload) read the
 coverage back from the collector: `AUDIT COVERED` needs an active observer and

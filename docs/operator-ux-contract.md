@@ -2,7 +2,9 @@
 
 OpenKubes is operated with Make and YAML only. There are two roles and two kinds of workspace. Every command runs
 inside its workspace without arguments, except `make init` and `make authorize`. Every change shows its plan and asks
-for `Okay`; declining changes nothing. The rationale is in [day0-security.md](day0-security.md).
+for `Okay`; declining changes no host, no management object and no workload record. Before `Okay`, Make may only pin
+a host key whose fingerprint you wrote in YAML, when the command needs that host to plan. The rationale is in
+[day0-security.md](day0-security.md).
 
 ## Workspaces
 
@@ -29,7 +31,7 @@ make init WORKSPACE=/absolute/cluster-a MANAGEMENT=/absolute/mgmt   # once per w
 | --- | --- |
 | `make reserve`, `make enroll`, `make provision`, `make register-guard`, `make protect` | The Day-0 sequence, in this order. `make provision` ends by joining the control-plane API servers to the audit collector. |
 | `make lifecycle-status` | Read-only: lifecycle state and audit coverage. |
-| `make scale-out` | One worker per run. Add the host to `inventory.yaml` (with `asset_id` and `ssh_fingerprint`) and raise the worker replicas in `cluster.yaml` by one. The first run prints the plan for the Management Administrator. |
+| `make scale-out` | One worker. Add the host to `inventory.yaml` (with `asset_id` and `ssh_fingerprint`) and raise the worker replicas in `cluster.yaml` by one. The first run prints the plan for the Management Administrator; after `make authorize` the next run reserves and scales, and a rerun reports `SCALE-OUT VERIFIED`. In this release a workload is scaled out once: afterwards its lifecycle commands stop (GA blocker S-1). |
 | `make upgrade` | Workload Upgrade to `upgrade.kubernetesVersion`. Not available yet (GA blocker B-1): it stops before any change. |
 | `make reset` | Native reset, hard clean and clean-host verification. |
 | `make destroy` | Removes the workload: reset, retirement of its enrollments, release of its reservations. Management, the namespace receipts and the infrastructure stay. |
@@ -94,5 +96,9 @@ to reconcile. Never delete workspace files or `workload-*/day0` records to retry
 | `management administrator must establish the immutable reservation authority` | The administrator runs `make commission` once. |
 | `workload upgrade is not available yet for this workload (GA blocker B-1)` | Nothing changed. Wait for the release that closes B-1. |
 | `scale-in is not available in this release` | Nothing changed. |
-| `authorization declined` | Nothing changed. |
+| `authorization declined` | Nothing changed; a host key you declared in YAML may already be pinned. |
+| `resolves outside its workspace` | Keep `inventory.yaml`, `cluster.yaml` and `known_hosts` as files inside the workspace. |
+| `the completed scale-out belongs to other workspace files` | Restore `inventory.yaml` and `cluster.yaml` to the scaled-out state; the administrator seals it. |
+| `do not cover the added worker in this release (GA blocker S-1)` | Nothing changed. Wait for the release that closes S-1. |
+| `is unconfirmed; run make destroy again` | Run `make destroy` again; it resumes the recorded release. |
 | `preserve the operation for reconciliation` | Do not retry. Run `make recover` or reconcile as reported. |
