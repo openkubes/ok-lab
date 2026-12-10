@@ -5380,8 +5380,9 @@ class WorkspaceKinds(unittest.TestCase):
         self.assertFalse(self.calls.exists())
 
     def test_the_collector_joins_pinned_api_servers_with_a_read_only_key(self):
-        """T-07 and T-12: one confirmation; the collector's own pin first; host keys only from the pinned known_hosts;
-        the audited host gets only the forced-command key; a decline or an unpinned API server changes nothing."""
+        """T-07 and T-12: one confirmation; the collector's pin is checked read-only before it and written only after
+        Okay (WP-7-R1); host keys only from the pinned known_hosts; the audited host gets only the forced-command
+        key; a decline or an unpinned API server changes nothing."""
         known = self.path / "known_hosts"
         key = self.path / "host-key"
         ORIGINAL_SUBPROCESS(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
@@ -5396,29 +5397,74 @@ class WorkspaceKinds(unittest.TestCase):
 
         fake = SimpleNamespace(audit_collector=lambda: collector, api_audit_sha256="a" * 64, known=known,
                                audit_sources=lambda: {"management": ("192.0.2.10", "/root/ok-lab/api-audit")},
-                               trust_host=lambda host, pin, source: calls.append(("pin", host, pin)),
+                               trust_host=lambda host, fingerprint, source, pin=True: calls.append(
+                                   ("pin" if pin else "check", host, fingerprint)),
                                admin_ssh=admin_ssh, print_audit_coverage=lambda: calls.append("coverage"))
         with patch.object(d, "okay", return_value=False), self.assertRaisesRegex(d.Stop, "authorization declined"):
             d.Deployment.install_audit_collector(fake)
-        self.assertEqual(calls, [("pin", "192.0.2.50", collector["sshFingerprint"])])
+        self.assertEqual(calls, [("check", "192.0.2.50", collector["sshFingerprint"])])
         calls.clear()
         with patch.object(d, "okay", return_value=True) as asked, redirect_stdout(io.StringIO()) as out:
             d.Deployment.install_audit_collector(fake)
         self.assertEqual(asked.call_count, 1)
         self.assertIn("read-only forced-command key", asked.call_args.args[0])
         self.assertEqual([call if isinstance(call, str) else call[0] for call in calls],
-                         ["pin", "192.0.2.50", "192.0.2.10", "192.0.2.50", "coverage"])
+                         ["check", "pin", "192.0.2.50", "192.0.2.10", "192.0.2.50", "coverage"])
+        self.assertIn(collector["sshFingerprint"], asked.call_args.args[0])
         self.assertIn(f"grep -qxF 'restrict,command=\"{d.audit_collector.EXPORT}\" {' '.join(public.split()[:2])} "
-                      "okx-audit-collector'", calls[2][1])
+                      "okx-audit-collector'", calls[3][1])
         self.assertIn("systemctl enable --now okx-audit-follow@management.service okx-audit-segments@management.timer",
-                      calls[3][1])
+                      calls[4][1])
         self.assertIn("AUDIT COLLECTOR INSTALLED: management -> 192.0.2.50:/srv/okx-audit", out.getvalue())
         calls.clear()
         fake.audit_sources = lambda: {"management": ("192.0.2.11", "/root/ok-lab/api-audit")}
         with patch.object(d, "okay", return_value=True) as asked, \
                 self.assertRaisesRegex(d.Stop, "audited host management has no pinned host key"):
             d.Deployment.install_audit_collector(fake)
-        self.assertEqual((asked.call_count, [call[0] for call in calls]), (0, ["pin"]))
+        self.assertEqual((asked.call_count, [call[0] for call in calls]), (0, ["check"]))
+
+    def test_a_declined_collector_install_leaves_known_hosts_byte_identical(self):
+        """Codex WP-5..9 acceptance (WP-7, medium), with the real trust_host and a real known_hosts file: declining
+        writes nothing, also not the collector pin; Okay pins it before the first remote call; an existing pin that
+        differs from YAML stops before the confirmation and before any write."""
+        known = self.path / "known_hosts"
+        existing = b"192.0.2.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + b"D" * 43 + b"\n"
+        known.write_bytes(existing)
+        known.chmod(0o600)
+        fingerprint = "SHA256:" + "A" * 43
+        flow = object.__new__(d.Deployment)
+        flow.known, flow.home, flow.api_audit_sha256 = str(known), self.path, "a" * 64
+        flow.audit_collector = lambda: {"sshHost": "192.0.2.50", "sshFingerprint": fingerprint, "path": "/srv/okx-audit"}
+        flow.audit_sources = lambda: {"management": ("192.0.2.10", "/root/ok-lab/api-audit")}
+        remote = []
+        flow.admin_ssh = lambda host, *args, **kwargs: remote.append((host, known.read_bytes())) or "ssh-ed25519 AAAA x\n"
+        flow.print_audit_coverage = lambda: None
+        pinned = existing + b"192.0.2.50 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + b"E" * 43 + b"\n"
+        real_run = d.run
+
+        def run(*args, **kwargs):
+            if Path(args[0]).name == "remote.sh" and args[1] == "trust-host":
+                known.write_bytes(pinned)
+                return ""
+            return real_run(*args, **kwargs)
+
+        with patch.object(d, "run", side_effect=run), patch.object(
+                d.enroll, "pinned_fingerprint", side_effect=lambda host, path: fingerprint if host == "192.0.2.50"
+                else "SHA256:" + "D" * 43):
+            with patch.object(d, "okay", return_value=False), self.assertRaisesRegex(d.Stop, "authorization declined"):
+                flow.install_audit_collector()
+            self.assertEqual((known.read_bytes(), remote), (existing, []))
+            with patch.object(d, "okay", return_value=True), patch.object(d.audit_collector, "authorized_key",
+                                                                         return_value="k"), \
+                    redirect_stdout(io.StringIO()):
+                flow.install_audit_collector()
+            self.assertEqual(known.read_bytes(), pinned)
+            self.assertEqual(remote[0], ("192.0.2.50", pinned))   # pinned before the first remote call
+        with patch.object(d.enroll, "pinned_fingerprint", return_value="SHA256:" + "F" * 43), \
+                patch.object(d, "okay") as asked, self.assertRaisesRegex(d.Stop, "differs from audit.collector"):
+            flow.install_audit_collector()
+        asked.assert_not_called()
+        self.assertEqual(known.read_bytes(), pinned)
 
     def test_status_reports_audit_coverage_only_from_the_collector(self):
         collector = {"sshHost": "192.0.2.50", "sshFingerprint": "SHA256:" + "A" * 43, "path": "/srv/okx-audit"}

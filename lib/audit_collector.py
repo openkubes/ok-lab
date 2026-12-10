@@ -95,7 +95,7 @@ ssh_pinned() {{
     -o VerifyHostKeyDNS=no -o BatchMode=yes -o ServerAliveInterval=30 "root@$HOST" "$@"
 }}
 case "$mode" in
-follow) exec ssh_pinned follow >> "$archive/api.ndjson" 2>> "$archive/observer.log" ;;
+follow) ssh_pinned follow >> "$archive/api.ndjson" 2>> "$archive/observer.log" ;;
 segments)
   ssh_pinned segments > "$archive/.segments"
   while read -r name; do

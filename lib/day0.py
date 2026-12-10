@@ -823,9 +823,10 @@ class Deployment:
         if self.kind in ("management", "workload") and Path(sys.prefix).resolve() != (self.home / ".venv").resolve():
             raise Stop("this workspace runs only in the .venv that make init prepared: run make init")
 
-    def trust_host(self, host, fingerprint, source):
+    def trust_host(self, host, fingerprint, source, *, pin=True):
         """Pin host's key from the fingerprint the operator read independently (console) and recorded in YAML,
-        with the existing trust-host check. An existing pin must equal it; nothing is trusted on first use."""
+        with the existing trust-host check. An existing pin must equal it; nothing is trusted on first use.
+        pin=False only checks: an existing pin must equal the fingerprint, and nothing is written."""
         if fingerprint is not None and not (isinstance(fingerprint, str)
                                             and re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", fingerprint)):
             raise Stop(f"{source} must be the SHA256 host key fingerprint read from the host's console")
@@ -839,6 +840,8 @@ class Deployment:
         if listed is None or (listed.returncode == 1 and not listed.stdout.strip()):
             if fingerprint is None:
                 raise Stop(f"the host key of {host} is not pinned: set {source}")
+            if not pin:
+                return
             run(MGMT / "remote.sh", "trust-host", host, fingerprint, env={**os.environ, "OK_LAB_HOME": str(self.home)})
         pinned = enroll.pinned_fingerprint(host, str(known))   # exactly one ED25519 key, or a stop
         if fingerprint is not None and pinned != fingerprint:
@@ -1208,8 +1211,9 @@ class Deployment:
         if not self.api_audit_sha256:
             raise Stop("off-host API audit collection requires apiAudit: true in this workspace")
         sources, known = self.audit_sources(), str(self.known)
-        host = collector["sshHost"]
-        self.trust_host(host, collector["sshFingerprint"], "audit.collector.sshFingerprint")
+        host, fingerprint = collector["sshHost"], collector["sshFingerprint"]
+        # Read-only until Okay (OK-241 WP-7-R1): an existing pin must already match; a new one is written after Okay.
+        self.trust_host(host, fingerprint, "audit.collector.sshFingerprint", pin=False)
         lines = []
         for source, (address_, _) in sources.items():
             try:
@@ -1217,9 +1221,10 @@ class Deployment:
             except subprocess.CalledProcessError:
                 raise Stop(f"audited host {source} has no pinned host key") from None
             lines += [line for line in found.splitlines() if " ssh-ed25519 " in line and not line.startswith("#")]
-        confirm(f"Install the off-host API audit collector on {host} for {', '.join(sources)}. Each audited host gets "
-                f"a read-only forced-command key; the collector keeps the logs and rotated segments under "
-                f"{collector['path']}.")
+        confirm(f"Install the off-host API audit collector on {host} (host key {fingerprint}) for "
+                f"{', '.join(sources)}. Each audited host gets a read-only forced-command key; the collector keeps the "
+                f"logs and rotated segments under {collector['path']}.")
+        self.trust_host(host, fingerprint, "audit.collector.sshFingerprint")
         public = self.admin_ssh(host, known, "sh -s", input=audit_collector.collector_install(
             collector["path"], {}, [], "key")).strip().splitlines()[-1]
         for source, (address_, logs) in sources.items():

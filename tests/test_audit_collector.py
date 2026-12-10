@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -124,6 +125,45 @@ class HostScripts(unittest.TestCase):
         self.assertIn(f"segment {SEGMENT} differs", result.stderr)
         self.assertEqual(stored.read_text(), "first\n")
         self.assertNotEqual(subprocess.run(["sh", str(pull), "segments", "../x"], env=env).returncode, 0)
+
+    def test_the_rendered_follow_unit_archives_the_audit_bytes(self):
+        """Codex WP-5..9 acceptance (WP-7, high): the follow mode of the rendered pull script, run by /bin/sh as the
+        unit runs it, starts the pinned SSH transport and the bytes of the audited host's log reach the archive.
+        The fake ssh plays the audited host with the rendered forced command, and records its options."""
+        logs, archive, etc, fake = (self.path / name for name in ("remote", "archive", "etc", "bin"))
+        for directory in (logs, etc / "sources", fake):
+            directory.mkdir(parents=True)
+        (etc / "sources/management.env").write_text(ac.source_env("192.0.2.10"))
+        (logs / "api.ndjson").write_text('{"stage":"ResponseComplete","n":1}\n')
+        export = self.path / "export"
+        export.write_text(ac.export_script(str(logs)))
+        options = self.path / "ssh-options"
+        (fake / "ssh").write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {options}\n'
+                                  f'while [ "$#" -gt 0 ]; do case "$1" in root@*) shift; break ;; esac; shift; done\n'
+                                  f'SSH_ORIGINAL_COMMAND="$*" exec sh {export}\n')
+        (fake / "ssh").chmod(0o755)
+        pull = self.path / "pull"
+        pull.write_text(ac.pull_script(str(archive)).replace(ac.ETC, str(etc)))
+        follow = subprocess.Popen(["/bin/sh", str(pull), "follow", "management"], start_new_session=True,
+                                  env={"PATH": f"{fake}:/usr/bin:/bin"}, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (os.killpg(follow.pid, 9) if follow.poll() is None else None, follow.wait()))
+        target = archive / "management/api.ndjson"
+        with open(logs / "api.ndjson", "a") as log:
+            log.write('{"stage":"ResponseComplete","n":2}\n')
+        expected = (logs / "api.ndjson").read_text()
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and (not target.exists() or target.read_text() != expected):
+            self.assertIsNone(follow.poll(), follow.stderr.read() if follow.poll() is not None else "")
+            time.sleep(0.1)
+        self.assertEqual(target.read_text(), expected)
+        self.assertEqual((archive / "management/observer.log").read_text(), "")
+        recorded = options.read_text()
+        for option in ("-F /dev/null", f"UserKnownHostsFile={etc}/known_hosts", f"-i {etc}/id_ed25519",
+                       "StrictHostKeyChecking=yes",
+                       "HostKeyAlgorithms=ssh-ed25519", "BatchMode=yes", "root@192.0.2.10 follow"):
+            self.assertIn(option, recorded)
+        self.assertEqual((archive / "management").stat().st_mode & 0o777, 0o700)
+        os.killpg(follow.pid, 9)
 
     def test_rendered_install_scripts_are_valid_and_idempotent(self):
         for script in (ac.collector_install("/srv/okx-audit", {}, [], "key"),
