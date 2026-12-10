@@ -707,7 +707,7 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
     if mode == "provision":
         if contract.get("demoAuthority"):
             if not plan.get("placement"):
-                raise ValueError("the shared demo requires explicit host placement")
+                raise ValueError("the shared lifecycle requires explicit host placement")
             plan["providerPlacement"] = True
             for obj in plan["profile"]:
                 if obj["kind"] == "ByoMachineTemplate":
@@ -756,7 +756,7 @@ def cmd_topology_target(plan_file, config_file, api, ca_sha):
         control_planes = [host for host in plan["eligible"].values() if host["roles"] == ["control-plane"]]
         if (len(control_planes) != 1 or plan["scope"]["controlPlaneReplicas"] != 1
                 or ep != {"host": control_planes[0]["address"], "port": 6443}):
-            raise ValueError("the demo endpoint must be the selected singleton control-plane address on TCP 6443")
+            raise ValueError("the workload endpoint must be the selected singleton control-plane address on TCP 6443")
         try:
             with socket.create_connection((ep["host"], ep["port"]), timeout=5):
                 raise ValueError("the reserved direct endpoint is already serving")

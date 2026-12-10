@@ -30,15 +30,27 @@ retire-enrollments: export OKX_RETIRE_WITHOUT_BACKUP = $(RETIRE_WITHOUT_BACKUP)
 # point directly. Never fall through to the legacy lab from that directory.
 ifneq ($(makefile_dir),$(working_dir))
 
-.PHONY: help
+.PHONY: help help-recovery
 help:
-	@echo 'Create workspaces from the reviewed checkout: make init WORKSPACE=/absolute/mgmt, then'
-	@echo '  make init WORKSPACE=/absolute/workload MANAGEMENT=/absolute/mgmt for each workload cluster'
-	@echo 'Day-0 deployment: bootstrap enroll provision-plan reservation-plan reserve provision scale register-guard protect lifecycle-status'
-	@echo 'Reset and reuse: reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard'
-	@echo 'Upgrade: upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover'
-	@echo 'Management administrator: commission, authorize WORKLOAD=/absolute/workload'
-	@echo 'Workload lifecycle: scale-out upgrade destroy recover (scale-in is post-GA)'
+	@echo 'Management workspace (Management Administrator):'
+	@echo '  make bootstrap                          install and verify the management cluster, then join the audit collector'
+	@echo '  make commission                         once: the reservation authority and the lifecycle slot'
+	@echo '  make authorize WORKLOAD=/abs/workload   seal the administrator binding of one workload; prints its digest'
+	@echo '  make status                             read-only: management identity and audit coverage'
+	@echo '  make recover                            continue the recorded interrupted bootstrap step'
+	@echo 'Workload workspace (Workload Operator):'
+	@echo '  make reserve enroll provision register-guard protect    the Day-0 sequence, in this order'
+	@echo '  make lifecycle-status                   read-only: lifecycle state and audit coverage'
+	@echo '  make scale-out | upgrade | reset | destroy | recover'
+	@echo '  make scale-in                           not available in this release'
+	@echo 'Recovery and diagnostics: make help-recovery.  Contract: docs/operator-ux-contract.md'
+
+help-recovery:
+	@echo 'Granular targets (unchanged; use them only as a recovery step asks for):'
+	@echo '  provision-plan reservation-plan protected-scale-plan scale handoff-check install-reset-guard retire-enrollments'
+	@echo '  native-reset hard-reset verify-clean reset-recover'
+	@echo '  upgrade-check upgrade-prepare upgrade-run upgrade-host upgrade-status upgrade-monitor upgrade-verify'
+	@echo '  upgrade-close upgrade-close-recover'
 
 # Post-GA (OK-241 D2): no Day-0 code runs, nothing is read or written.
 .PHONY: scale-in

@@ -1416,7 +1416,7 @@ day0_protect() {
 	[ "$(judge managers "$TMPD/guard-deploy.json" "$TMPD/guard-cm.json")" = ok ] ||
 		stop "the guard does not have the expected field manager"
 	if ! jq -e --slurpfile want "$TMPD/protect-registry" '. == $want[0]' "$TMPD/registry.live" >/dev/null; then
-		if demo_authority; then stop "demo protection cannot modify the shared Guard registry"; fi
+		if demo_authority; then stop "protection cannot modify the shared Guard registry"; fi
 		guard_apply "$TMPD/protect-registry" protect
 	fi
 	cluster_state "$uid"
@@ -1483,7 +1483,7 @@ demo_slot() {
 	if demo_authority; then
 		kjson "$TMPD/demo-slot.json" -n okx-lifecycle-system get configmap/lifecycle-operation
 		judge day0-demo-slot "$OKC_DAY0_SCOPE" "$TMPD/demo-slot.json" ||
-			stop "original demo lifecycle authority is unavailable"
+			stop "the original lifecycle authority is unavailable"
 	fi
 }
 
@@ -1822,7 +1822,7 @@ provision_finish() {
 		day0_scope
 		topology_objects
 		judge topology-observe "$TMPD/plan.json" "$TMPD/objects.json" "$CL_UID" "$PSTATE" &&
-			topology_early && topology_ready || stop "demo topology changed after grant closure"
+			topology_early && topology_ready || stop "topology changed after grant closure"
 	fi
 	cp "$TMPD/outcome.json" "$LOGD/outcome.json"
 	(cd "$LOGD" && shasum -a 256 plan.json intent.json profile.json cni.json hostmap.json outcome.json > SHA256SUMS)
@@ -1891,7 +1891,7 @@ cmd_provision() {
 	if jq -e 'has("placement")' "$TMPD/plan.json" >/dev/null; then
 		demo_authority && jq -e '.providerPlacement == true' "$TMPD/plan.json" >/dev/null ||
 			stop "explicit placement requires the coordinated UID-bound provisioning and reset rollout"
-		[ ! -e "$RSTATE" ] && [ ! -e "$PSTATE" ] || stop "demo provision requires fresh lifecycle state"
+		[ ! -e "$RSTATE" ] && [ ! -e "$PSTATE" ] || stop "provisioning requires fresh lifecycle state"
 	fi
 	reset_phase=$(rget phase) || stop "the reset checkpoint is unreadable"
 	case "$reset_phase" in
@@ -2027,7 +2027,7 @@ sys.exit(ids(sys.argv[1]) != ids(sys.argv[2]))' "$TMPD/hostmap.json" "$TMPD/fina
 		for h in $HOSTS; do
 			day0_scope
 			"$PYTHON_CMD" -I "$ROOT/lib/day0.py" demo-authorize-host "$TMPD/plan.json" "$PSTATE" "$h" ||
-				stop "native host authorization is unresolved; abort the demo"
+				stop "native host authorization is unresolved; preserve the operation for reconciliation"
 		done
 	fi
 	provision_finish

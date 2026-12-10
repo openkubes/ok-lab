@@ -1132,7 +1132,7 @@ class Deployment:
             result = self.admin_ssh(gateway, known, command, input=json.dumps(
                 {"operation": operation, "scope": scope, "slot": slot, "binding": binding}))
         except subprocess.CalledProcessError as exc:
-            raise Stop("gateway administrator request did not complete; stop the demonstration") from exc
+            raise Stop("management administrator request did not complete; preserve the operation for reconciliation") from exc
         return json.loads(result)
 
     @staticmethod
@@ -1609,10 +1609,10 @@ class Deployment:
         marker_key = "byoh.infrastructure.cluster.x-k8s.io/placement-required"
         if demo:
             if self.mode != "existing":
-                raise Stop("the shared demo requires an existing management cluster")
+                raise Stop("the shared lifecycle requires an existing management cluster")
             self.verify_placement_provider(None)
             if namespace and namespace["metadata"].get("labels", {}).get(marker_key) != "true":
-                raise Stop("demo namespace must have opted in at creation")
+                raise Stop("the workload namespace must have opted in to placement at creation")
         if record and (namespace is None or record["scope"] != self.scope(namespace)):
             raise Stop("Day-0 bootstrap scope changed")
         if record and record.get("ready"):
@@ -2683,7 +2683,7 @@ class Deployment:
     def demo_commission(self, lab):
         # make commission: the management administrator, in the management workspace (OK-241 WP-6, D4).
         if not self.management_only and (lab != self.lab or self.mode != "existing"):
-            raise Stop("demo commissioning requires an existing management workspace")
+            raise Stop("commissioning runs in the management workspace")
         authority, checksum = self.reservation_authority()
         mgmt = self.identity()
         self.verify_placement_provider(None)
@@ -2699,8 +2699,8 @@ class Deployment:
 
         if not absent():
             raise Stop("coordination namespace already exists; preserve the original commissioning state")
-        confirm("Commission the approved shared reservation authority and lifecycle slot. "
-                "Confirm exclusive management, workload and host access for the disposable demonstration.")
+        confirm("Management administrator: commission the approved reservation authority and the management-wide "
+                "lifecycle slot, once. Both are kept for the lifetime of this management and are never recreated.")
         if self.identity() != mgmt or self.reservation_authority() != (authority, checksum) or not absent():
             raise Stop("commissioning scope changed during authorization")
         run(*self.k, "create", "namespace", namespace)
@@ -2713,7 +2713,7 @@ class Deployment:
                     or observed.get("immutable", False) != obj.get("immutable", False)
                     or observed["data"] != obj["data"]):
                 raise Stop("coordination object failed exact commissioning readback")
-        print("DEMO COORDINATION COMMISSIONED")
+        print("COMMISSIONED: reservation authority and lifecycle slot")
 
     @contextmanager
     def demo_operation(self, operation):
@@ -2731,29 +2731,29 @@ class Deployment:
                 or not meta.get("uid") or meta.get("deletionTimestamp") or before.get("immutable")
                 or not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch)
                 or data != {"managementUID": scope["managementUID"], "epoch": epoch, "phase": "idle"}):
-            raise Stop("demo lifecycle slot is unavailable; stop the demonstration")
+            raise Stop("the lifecycle slot is unavailable; preserve the operation for reconciliation")
         path = self.directory / f"demo-{operation}.json"
         if read_record(path) is not None:
-            raise Stop("demo operation already attempted; do not retry or take over")
+            raise Stop("this operation was already attempted; preserve the operation for reconciliation")
         if operation == "enroll":
             if (self.get(f"{BYOHOST},{BKC},clusters.cluster.x-k8s.io", "-n", self.lab)["items"]
                     or any(read_record(self.directory / f"host-{name}.json") for name in self.hosts)):
-                raise Stop("demo enrollment needs a fresh scoped cohort")
+                raise Stop("enrollment needs a fresh scoped cohort")
         if operation in ("provision", "protect"):
             previous = "enroll" if operation == "provision" else "provision"
             receipt = read_record(self.directory / f"demo-{previous}.json")
             if not receipt or receipt["phase"] != "done" or receipt["evidence"]["reservations"] != reservation[1]:
-                raise Stop(f"demo {operation} requires the original completed {previous} operation")
+                raise Stop(f"{operation} requires the original completed {previous} operation")
         if operation == "provision" and any((self.work / "host-reuse" / state).exists()
                                            for state in ("topology-state.json", "reset-state.json")):
-            raise Stop("demo provisioning requires a fresh native lifecycle")
+            raise Stop("provisioning requires a fresh native lifecycle")
         active = {**data, "phase": "active", "epoch": str(int(epoch) + 1), "runID": uuid.uuid4().hex,
                   "operation": operation, "planSHA256": plan_digest({
                       "operation": operation, "scope": scope, "intent": doc(Path(os.environ["OKC_CLUSTER"]), "Cluster"),
                       "reservation": reservation, "trust": digest(Path(self.known).read_bytes()),
                   })}
         if len(active["epoch"]) > 16:
-            raise Stop("demo lifecycle epoch cannot advance")
+            raise Stop("the lifecycle epoch cannot advance")
         original = {"uid": meta["uid"], "data": active}
         save_record(path, {"phase": "acquiring", **original}, durable=True)
         live = self.reservation_slot(namespace, ref, before, active)
@@ -2762,14 +2762,14 @@ class Deployment:
         yield
         self.check_demo_slot()
         if self.checked_scope(allow_protected=operation == "protect") != scope:
-            raise Stop("demo scope changed at completion")
+            raise Stop("the operation scope changed at completion")
         if self.reservation_plan(self.lab, require_bound=True) != reservation:
-            raise Stop("demo reservation or intent changed at completion")
+            raise Stop("reservation or intent changed at completion")
         self.grant("verify-secret-denials", capture=True)
         evidence = {"reservations": reservation[1]}
         if operation == "enroll":
             if self.get(BKC, "-n", self.lab)["items"]:
-                raise Stop("bootstrap requests remain after demo enrollment")
+                raise Stop("bootstrap requests remain after enrollment")
             evidence["hosts"] = self.enrolled_host_uids(self.known)
         else:
             state = read_record(self.work / "host-reuse/topology-state.json")
@@ -2777,26 +2777,26 @@ class Deployment:
             if (not state or state.get("phase") != "done" or state.get("clusterUID") != cluster["metadata"]["uid"]
                     or state.get("placementHostUIDs") != self.enrolled_host_uids(self.known)
                     or cluster["metadata"].get("deletionTimestamp")):
-                raise Stop("demo native topology did not verify at completion")
+                raise Stop("the native topology did not verify at completion")
             evidence["clusterUID"] = state["clusterUID"]
             if operation == "protect":
                 ns = self.get(f"namespace/{self.lab}")["metadata"]
                 if (ns["uid"] != scope["namespaceUID"]
                         or ns.get("labels", {}).get("safety.openkubes.org/in-place-only") != "true"):
-                    raise Stop("demo protection did not verify at completion")
+                    raise Stop("protection did not verify at completion")
         self.check_demo_slot()
         save_record(path, {"phase": "verified", **original, "evidence": evidence}, durable=True)
         self.reservation_slot(namespace, ref, live, {**data, "epoch": active["epoch"]})
         save_record(path, {"phase": "done", **original, "evidence": evidence}, durable=True)
         self.demo = None
-        print(f"DEMO {operation.upper()} QUIESCENT: {self.lab}")
+        print(f"{operation.upper()} COMPLETE: {self.lab}")
 
     def check_demo_slot(self):
         if self.demo:
             live = self.get("configmap/lifecycle-operation", "-n", "okx-lifecycle-system")
             if (live["metadata"].get("uid") != self.demo["uid"] or live["metadata"].get("deletionTimestamp")
                     or live["data"] != self.demo["data"]):
-                raise Stop("demo lifecycle authority changed; stop the demonstration")
+                raise Stop("the lifecycle authority changed; preserve the operation for reconciliation")
 
     def reservation_plan(self, lab, *, acquire=False, require_bound=False):
         if lab != self.lab:

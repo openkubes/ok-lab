@@ -1,4 +1,4 @@
-"""Gateway-side Day-0 demo placement handoff. No administrator credential leaves Kind."""
+"""Management-side Day-0 placement handoff of the management administrator. No administrator credential leaves Kind."""
 import base64
 from datetime import datetime, timezone
 import hashlib
