@@ -80,22 +80,33 @@ def parse(plan):
     return steps
 
 
-# Day-0's own reading of a management workspace's reservation authority (lib/day0.py, the management branch of
-# workspace_inputs): one YAML document with unique keys, kind management, reservation with exactly authority and
-# sha256, and the authority file named, checked and contained by management_reservation. Any error: no exemption.
+# Day-0's own reading of a management workspace's reservation authority, call for call as lib/day0.py main reads it
+# before any engine runs: an owner-only workspace (owner_only_dir), day0.yaml below ancestors no other user can change
+# (trusted_ancestors) and itself a regular file, not a symlink, that only its owner can change (owner_controlled,
+# without following it); one YAML document with unique keys (doc) of kind management; known_hosts inside the workspace
+# (contained); a fresh management without lab or hostPool (management_only); and its inputs (workspace_inputs: no
+# workload settings, reservation with exactly authority and sha256, the authority named, checked and contained by
+# management_reservation). Any refusal: no exemption.
 AUTHORITY = """
-import json, sys
+import json, os, stat, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import day0
 home = Path(sys.argv[2])
+config = home / "day0.yaml"
 try:
-    config = day0.doc(home / "day0.yaml", "deployment")
-    if config.get("kind") != "management":
+    day0.owner_only_dir(home)
+    day0.trusted_ancestors(config)
+    if not day0.owner_controlled(config, stat.S_ISREG, mask=0o022):
+        raise ValueError("day0.yaml must be a regular file, not a symlink, that only its owner can change")
+    configured = day0.doc(config, "deployment")
+    if configured.get("kind") != "management":
         raise ValueError("not a management workspace")
-    reservation = day0.object_at(config.get("reservation"), "reservation", "authority", "sha256")
-    location = day0.management_reservation(home, config)
-    print(json.dumps({"name": reservation["authority"], "location": str(location)}))
+    day0.contained(home, home / "known_hosts", "known_hosts")
+    day0.management_only(configured)
+    day0.workspace_inputs(configured, home)
+    location = os.environ["OKX_RESERVATION_AUTHORITY"]
+    print(json.dumps({"name": configured["reservation"]["authority"], "location": location}))
 except Exception:
     print("null")
 """

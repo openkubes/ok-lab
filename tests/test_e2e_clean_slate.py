@@ -20,11 +20,13 @@ sys.path.insert(0, str(ROOT / "tests"))
 import e2e_clean_slate as e2e  # noqa: E402
 import workspace_seed  # noqa: E402
 
+# A management day0.yaml that linked Make reads (Day-0 management_only: a fresh management without lab or hostPool).
+FRESH = "kind: management\nmanagement: {mode: fresh}\n"
 FAKE_MAKE = """#!/bin/sh
 # Records each call; plays the effect of the target inside its workspace.
 { printf 'cwd=%s args=%s\\n' "$(pwd -P)" "$*"; env | sort | sed 's/^/env /'; } >> CALLS_FILE
 case "$1" in
-init) for a in "$@"; do case "$a" in WORKSPACE=*) w=${a#WORKSPACE=}; mkdir -p "$w"; echo 'kind: management' > "$w/day0.yaml"; ln -s "$(pwd -P)/Makefile" "$w/Makefile";; esac; done ;;
+init) for a in "$@"; do case "$a" in WORKSPACE=*) w=${a#WORKSPACE=}; mkdir -p -m 700 "$w"; echo 'kind: management' > "$w/day0.yaml"; ln -s "$(pwd -P)/Makefile" "$w/Makefile";; esac; done ;;
 bootstrap) mkdir -p mgmt; echo ready > mgmt/management.json; echo "BOOTSTRAP PASS" ;;
 fail) exit 3 ;;
 esac
@@ -127,8 +129,9 @@ class Harness(unittest.TestCase):
         def operator(step):   # the operator edits only the YAML inputs, and the authority file day0.yaml names
             if step == 2:
                 (self.mgmt / "authority.json").write_text("{}")
-                (self.mgmt / "day0.yaml").write_text("kind: management\nreservation: {authority: authority.json, "
+                (self.mgmt / "day0.yaml").write_text(FRESH + "reservation: {authority: authority.json, "
                                                      f'sha256: "{hashlib.sha256(b"{}").hexdigest()}"}}\n')
+                (self.mgmt / "day0.yaml").chmod(0o600)   # as Day-0 requires, whatever the runner's umask
 
         code, err, record = self.run_plan(plan, operator, tree=self.tree)
         self.assertEqual((code, record["result"]), (0, "PASS"), err)
@@ -437,42 +440,45 @@ class Harness(unittest.TestCase):
         consulted only when every change has the shape of an operator input (runs), in the verified .venv."""
         digest = hashlib.sha256(b"{}").hexdigest()
         good = f'reservation:\n  authority: "reservation authority.json"\n  sha256: "{digest}"\n'
-        declared = 'kind: management\nreservation: {{authority: {}, sha256: "' + digest + '"}}\n'
+
+        def declared(name):
+            return FRESH + f'reservation: {{authority: {name}, sha256: "{digest}"}}\n'
+
         cases = (
             # label, day0.yaml text, entry the change touches, expected PASS, Day-0 consulted
-            ("quoted name with a space, created", "kind: management\n" + good, "reservation authority.json", True,
+            ("quoted name with a space, created", FRESH + good, "reservation authority.json", True,
              True),
-            ("quoted name with a space, edited", "kind: management\n" + good, "reservation authority.json", True,
+            ("quoted name with a space, edited", FRESH + good, "reservation authority.json", True,
              True),
             ("comment in a workload config", "kind: workload\nlab: fixture\n# authority: .venv/runtime\n",
              ".venv/runtime", False, False),
-            ("comment in a management config", f"kind: management\n# reservation: {{authority: x.json, sha256: "
+            ("comment in a management config", FRESH + f"# reservation: {{authority: x.json, sha256: "
              f'"{digest}"}}\n', "x.json", False, True),
-            ("duplicate key", f'kind: management\nreservation: {{authority: x.json, authority: y.json, sha256: "{digest}"}}\n',
+            ("duplicate key", FRESH + f'reservation: {{authority: x.json, authority: y.json, sha256: "{digest}"}}\n',
              "x.json", False, True),
-            ("two documents", f'kind: management\n---\nreservation: {{authority: x.json, sha256: "{digest}"}}\n',
+            ("two documents", FRESH + f'---\nreservation: {{authority: x.json, sha256: "{digest}"}}\n',
              "x.json", False, True),
-            ("no sha256", "kind: management\nreservation: {authority: x.json}\n", "x.json", False, True),
-            ("invalid sha256", "kind: management\nreservation: {authority: x.json, sha256: abc}\n", "x.json", False,
+            ("no sha256", FRESH + "reservation: {authority: x.json}\n", "x.json", False, True),
+            ("invalid sha256", FRESH + "reservation: {authority: x.json, sha256: abc}\n", "x.json", False,
              True),
-            ("extra reservation key", f'kind: management\nreservation: {{authority: x.json, sha256: "{digest}", '
+            ("extra reservation key", FRESH + f'reservation: {{authority: x.json, sha256: "{digest}", '
              'path: x.json}\n', "x.json", False, True),
-            ("absolute name", declared.format("/tmp/x.json"), "x.json", False, True),
-            ("parent name", declared.format("../x.json"), "x.json", False, True),
+            ("absolute name", declared("/tmp/x.json"), "x.json", False, True),
+            ("parent name", declared("../x.json"), "x.json", False, True),
             ("workload kind", f'kind: workload\nreservation: {{authority: x.json, sha256: "{digest}"}}\n',
              "x.json", False, True),
-            ("executable dependency", declared.format(".venv/runtime"), ".venv/runtime", False, False),
-            ("state file", declared.format("mgmt/management.json"), "mgmt/management.json", False, False),
-            ("trust file", declared.format("known_hosts"), "known_hosts", False, False),
-            ("hidden name", declared.format(".x.json"), ".x.json", False, False),
-            ("link to a protected file", declared.format("link.json"), ".venv/runtime", False, False),
-            ("directory", declared.format("folder.json"), "folder.json", False, False),
-            ("created as a directory", declared.format("new.json"), "new.json", False, False),
-            ("directory replaced by a file", declared.format("folder.json"), "folder.json", False, False),
-            ("FIFO", declared.format("pipe.json"), "pipe.json", False, False),
-            ("socket", declared.format("s.json"), "s.json", False, False),
-            ("device (lstat)", declared.format("device.json"), "device.json", False, False),
-            ("operator input replaced by a link", "kind: management\n" + good, "day0.yaml", False, False),
+            ("executable dependency", declared(".venv/runtime"), ".venv/runtime", False, False),
+            ("state file", declared("mgmt/management.json"), "mgmt/management.json", False, False),
+            ("trust file", declared("known_hosts"), "known_hosts", False, False),
+            ("hidden name", declared(".x.json"), ".x.json", False, False),
+            ("link to a protected file", declared("link.json"), ".venv/runtime", False, False),
+            ("directory", declared("folder.json"), "folder.json", False, False),
+            ("created as a directory", declared("new.json"), "new.json", False, False),
+            ("directory replaced by a file", declared("folder.json"), "folder.json", False, False),
+            ("FIFO", declared("pipe.json"), "pipe.json", False, False),
+            ("socket", declared("s.json"), "s.json", False, False),
+            ("device (lstat)", declared("device.json"), "device.json", False, False),
+            ("operator input replaced by a link", FRESH + good, "day0.yaml", False, False),
         )
         lstat = os.lstat
         for number, (label, text, touched, passes, runs) in enumerate(cases):
@@ -491,6 +497,7 @@ class Harness(unittest.TestCase):
                 if "edited" in label:
                     (workspace / touched).write_text("{}")
                 (workspace / "day0.yaml").write_text(text)
+                (workspace / "day0.yaml").chmod(0o600)
                 target = workspace / touched
 
                 def change(step, target=target, label=label):
@@ -538,6 +545,69 @@ class Harness(unittest.TestCase):
                 self.verified()
         self.assertEqual(sorted(p.name for p in (self.root / "lib").rglob("__pycache__")), [])   # no bytecode written
 
+    def test_the_authority_counts_only_as_linked_make_reads_it(self):
+        """Codex R5 acceptance (WP-9, medium) and the review of the whole authority path: the harness grants the
+        authority exemption only from a configuration that Day-0 itself would read when Make runs it. A pre-existing
+        symlinked day0.yaml, a day0.yaml that others may change, a workspace that is not owner-only, one below a
+        directory that others may change, a management day0.yaml with workload settings or a lab, and known_hosts
+        resolving outside the workspace all stop the run before the second Make call, with and without a .venv; the
+        same valid configuration passes."""
+        digest = hashlib.sha256(b"{}").hexdigest()
+        text = FRESH + f'reservation:\n  authority: "reservation authority.json"\n  sha256: "{digest}"\n'
+
+        def linked(workspace):   # Codex's case: the link and its target outside stay unchanged between the steps
+            outside = workspace.parent / f"{workspace.name}-copy.yaml"
+            outside.write_text(text)
+            outside.chmod(0o600)
+            (workspace / "day0.yaml").unlink()
+            (workspace / "day0.yaml").symlink_to(outside)
+
+        cases = (
+            # label, change before the run, expected PASS
+            ("valid", None, True),
+            ("symlinked day0.yaml", linked, False),
+            ("day0.yaml writable by the group", lambda w: (w / "day0.yaml").chmod(0o620), False),
+            ("workspace not owner-only", lambda w: w.chmod(0o750), False),
+            ("workspace below a directory others may change", None, False),
+            ("management day0.yaml with workload settings",
+             lambda w: (w / "day0.yaml").write_text(text + "upgrade: {windowHours: 6}\n"), False),
+            ("management day0.yaml with a lab", lambda w: (w / "day0.yaml").write_text(text + "lab: fixture\n"),
+             False),
+            ("known_hosts resolving outside the workspace",
+             lambda w: (w / "known_hosts").symlink_to(w.parent / "outside-known-hosts"), False),
+        )
+        for venv in (True, False):
+            for number, (label, before, passes) in enumerate(cases):
+                with self.subTest(venv=venv, case=label):
+                    parent = self.path / f"linked-make-{int(venv)}-{number}"
+                    parent.mkdir()
+                    # Only the owner may change it, whatever the runner's umask; one case: world-writable, not sticky.
+                    parent.chmod(0o777 if label == "workspace below a directory others may change" else 0o755)
+                    workspace = self.seeded_workspace(f"{parent.name}/mgmt", venv=venv)
+                    (workspace / "day0.yaml").write_text(text)
+                    (workspace / "day0.yaml").chmod(0o600)
+                    if before:
+                        before(workspace)
+                    authority = workspace / "reservation authority.json"
+
+                    def change(step, authority=authority):   # the operator creates the authority between steps
+                        if step == 2:
+                            authority.write_text("{}")
+                            authority.chmod(0o600)
+
+                    shutil.rmtree(self.path / "evidence", ignore_errors=True)
+                    self.calls.unlink(missing_ok=True)
+                    code, err, record, launches = self.observed_run(
+                        self.plan(f"{workspace}: make status", f"{workspace}: make status"), change, tree=self.tree)
+                    calls = [line for line in self.calls.read_text().splitlines() if line.startswith("cwd=")]
+                    if passes:
+                        self.assertEqual((code, record["result"], len(calls)), (0, "PASS", 2), err)
+                    else:
+                        self.assertEqual((code, len(calls)), (1, 1), record["result"])
+                        self.assertEqual(record["result"],
+                                         f"FAIL: step 2: the workspaces changed outside Make: {authority}")
+                    self.verified()
+
     def test_nothing_runs_before_its_trust_is_established(self):
         """Codex R4 acceptance (WP-9, high): the harness establishes integrity before it executes anything to decide
         an exemption. A changed executable dependency is rejected before execution: with the authority edit in the
@@ -550,8 +620,9 @@ class Harness(unittest.TestCase):
 
         def declare(workspace):
             (workspace / "authority.json").write_text("{}")
-            (workspace / "day0.yaml").write_text(f'kind: management\nreservation: {{authority: authority.json, '
+            (workspace / "day0.yaml").write_text(FRESH + f'reservation: {{authority: authority.json, '
                                                  f'sha256: "{digest}"}}\n')
+            (workspace / "day0.yaml").chmod(0o600)
 
         def pyyaml(workspace):   # Codex's inert modification of the installed, recorded PyYAML module
             module = next((workspace / ".venv/lib").glob("python*/site-packages/yaml/__init__.py"))
@@ -610,7 +681,7 @@ class Harness(unittest.TestCase):
                 python3.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
                 python3.chmod(0o755)
                 workspace = self.seeded_workspace(f"trust-{number}")
-                (workspace / "day0.yaml").write_text("kind: management\n")
+                (workspace / "day0.yaml").write_text(FRESH)
                 shutil.rmtree(self.path / "evidence", ignore_errors=True)
                 self.calls.unlink(missing_ok=True)
                 original, count = e2e.state, {"n": 0}
