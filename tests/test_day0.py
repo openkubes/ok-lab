@@ -4680,6 +4680,79 @@ class WorkspaceKinds(unittest.TestCase):
         self.assertIn("a management or workload configuration is read only from its own workspace", err)
         planner.assert_not_called()
 
+    def test_every_workspace_input_resolves_inside_its_workspace(self):
+        """Codex WP-5..9 acceptance (WP-5, high): the inventory, Cluster intent and SSH trust a workspace names are
+        read only if they resolve inside it, through a symlinked file or a symlinked directory. Direct entry and
+        make both stop before the planner; symlinks within the workspace keep working."""
+        env = self.handed_over()
+        home = self.workload
+        outside = self.path / "elsewhere"
+        outside.mkdir(mode=0o700)
+        for name in ("inventory.yaml", "cluster.yaml"):
+            data = d.doc(home / name, name)
+            (outside / name).write_text(json.dumps({**data, "marker": "outside"}))
+            (home / name).write_text(json.dumps({**data, "marker": "workspace"}))
+        inside = home / "intents"
+        inside.mkdir(mode=0o700)
+        with patch.object(d, "provision_plan") as planner:
+            self.assertEqual(self.direct_plan(home, {})[1], {"inventory": "workspace", "intent": "workspace"})
+        for name in ("inventory.yaml", "cluster.yaml"):
+            original = (home / name).read_bytes()
+            for shape in ("file", "directory", "inside"):
+                with self.subTest(name=name, shape=shape):
+                    (home / name).unlink()
+                    if shape == "file":
+                        (home / name).symlink_to(outside / name)
+                    elif shape == "directory":
+                        (home / "linked").symlink_to(outside)
+                        (home / name).symlink_to(Path("linked") / name)
+                    else:
+                        (inside / name).write_bytes(original)
+                        (home / name).symlink_to(Path("intents") / name)
+                    code, seen, err = self.direct_plan(home, {})
+                    result = ORIGINAL_SUBPROCESS(["make", "provision-plan", f"PYTHON={PY}"], cwd=home, env=env,
+                                                 text=True, capture_output=True)
+                    if shape == "inside":
+                        self.assertEqual((code, seen), (0, {"inventory": "workspace", "intent": "workspace"}), err)
+                    else:
+                        self.assertEqual(code, 1, err)
+                        self.assertEqual(seen, {})
+                        self.assertIn("resolves outside its workspace", err)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("resolves outside its workspace", result.stderr)
+                        self.assertNotIn("outside", result.stdout)
+                    (home / name).unlink()
+                    if (home / "linked").is_symlink():
+                        (home / "linked").unlink()
+                    (home / name).write_bytes(original)
+        (home / "known_hosts").symlink_to(outside / "known_hosts")
+        (outside / "known_hosts").write_text("")
+        code, seen, err = self.direct_plan(home, {})
+        self.assertEqual((code, seen), (1, {}), err)
+        self.assertIn("known_hosts resolves outside its workspace", err)
+        self.assertFalse(self.calls.exists())
+
+    def test_state_and_binding_directories_are_contained(self):
+        """The same rule for the directories a workspace writes and reads on its own: the scale-out baseline under
+        workload-<lab>/day0 and the administrator binding under the management workspace's admin/. A symlinked
+        directory stops before anything is read or written through it."""
+        self.handed_over()
+        config = d.doc(self.workload / "day0.yaml", "deployment")
+        outside = self.path / "elsewhere"
+        (outside / "day0" / "baseline").mkdir(parents=True, mode=0o700)
+        for name in ("inventory.yaml", "cluster.yaml"):
+            shutil.copyfile(self.workload / name, outside / "day0" / "baseline" / name)
+            (outside / "day0" / "baseline" / name).chmod(0o600)
+        (self.workload / f"workload-{config['lab']}").symlink_to(outside)
+        with patch.dict(os.environ, {"OKC_INVENTORY": str(self.workload / "inventory.yaml"),
+                                     "OKC_CLUSTER": str(self.workload / "cluster.yaml")}):
+            with self.assertRaisesRegex(d.Stop, "the scale-out baseline resolves outside its workspace"):
+                d.scale_out_inputs(self.workload, config)
+        self.assertFalse((outside / "day0" / "scale-out-addition.json").exists())
+        (self.mgmt / "admin").symlink_to(outside)
+        with patch.dict(os.environ, {}), self.assertRaisesRegex(d.Stop, "administrator binding resolves outside"):
+            d.workspace_inputs({**config, "administrator": {"sha256": "a" * 64}}, self.workload)
+
     # ---- OK-241 WP-6: operator lifecycle commands (T-07, T-09) ----
 
     FINGERPRINT = "SHA256:" + "B" * 43

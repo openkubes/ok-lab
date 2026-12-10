@@ -405,7 +405,8 @@ def workspace_inputs(config, home, action=None):
             inputs.update(OKX_RESERVATION_AUTHORITY=str(management_reservation(management)),
                           OKX_RESERVATION_AUTHORITY_SHA256=sha256_value(reservation.get("sha256"), "reservation.sha256"))
         if administrator:
-            inputs.update(WP917_ADMIN_BINDING=str(management / "admin" / f"{lab}.json"),
+            inputs.update(WP917_ADMIN_BINDING=str(contained(management, management / "admin" / f"{lab}.json",
+                                                            "the administrator binding")),
                           WP917_ADMIN_BINDING_SHA256=sha256_value(administrator.get("sha256"), "administrator.sha256"))
         inputs["OKX_RETIRE_WITHOUT_BACKUP"] = flag(retirement.get("withoutBackup"), "retirement.withoutBackup")
         inputs["OKX_VERIFY_RESET_BACKUP"] = flag(reset.get("verifyBackup"), "reset.verifyBackup")
@@ -473,6 +474,14 @@ INTERNAL_OPERATIONS = ("demo-authorize-host", "check-retirement-scope", "check-r
                        "check-bootstrap-guard-scope")
 
 
+def contained(home, path, label):
+    """An authoritative workspace input resolves, through every symlink of the file and of its directories, inside
+    its own workspace (OK-241 WP-5-R4). Symlinks within the workspace keep working; nothing outside is read."""
+    if not Path(os.path.realpath(path)).is_relative_to(os.path.realpath(home)):
+        raise Stop(f"{label} resolves outside its workspace; a workspace reads only its own files")
+    return Path(path)
+
+
 def workspace_files(home, config, inherited):
     """A management or workload workspace reads its configuration, inventory, Cluster intent and SSH trust only
     from its own files, also when Day-0 is entered directly or from the repository root. An inherited selection
@@ -488,7 +497,7 @@ def scale_out_inputs(home, config):
     added host and the target intent are their difference from the baseline the administrator binding authorizes,
     which Day-0 sealed (Deployment.seal_baseline). The unchanged engines read that baseline as the original inventory
     and intent; the administrator binding verifies it before any use."""
-    baseline = home / f"workload-{config['lab']}" / "day0" / "baseline"
+    baseline = contained(home, home / f"workload-{config['lab']}" / "day0" / "baseline", "the scale-out baseline")
     files = {name: baseline / name for name in ("inventory.yaml", "cluster.yaml")}
     if not all(owner_controlled(path, stat.S_ISREG) for path in files.values()):
         raise Stop("no authorized baseline is recorded for scale-out; Day-0 seals it when the workspace files match "
@@ -1238,8 +1247,8 @@ class Deployment:
         lab = dns_label(config.get("lab"), "lab")
         inventory, cluster = doc(present[0], "inventory"), doc(cluster_path, "Cluster")
         current = {"inventorySHA256": digest(present[0].read_bytes()), "intentSHA256": digest(cluster_path.read_bytes())}
-        state = path / f"workload-{lab}" / "day0"
-        target = self.home / "admin" / f"{lab}.json"
+        state = contained(path, path / f"workload-{lab}" / "day0", "the workload state")
+        target = contained(self.home, self.home / "admin" / f"{lab}.json", "the administrator binding")
         previous = read_record(target)
         sealed = previous["workloads"][lab] if previous else None
         authority, checksum = self.reservation_authority()
@@ -4176,6 +4185,12 @@ def main():
         configured = doc(selected_config, "deployment")
         if configured.get("kind") in ("management", "workload") and selected_config != config:
             raise Stop("a management or workload configuration is read only from its own workspace")
+        if configured.get("kind") in ("management", "workload"):
+            for key, label in (("OKC_INVENTORY", "the inventory"), ("OKC_CLUSTER", "cluster.yaml"),
+                               ("OKC_KNOWN_HOSTS", "known_hosts")):
+                if os.environ.get(key):
+                    contained(home, os.environ[key], label)
+            contained(home, home / "known_hosts", "known_hosts")
         standalone = management_only(configured)
         if configured.get("kind") in ("management", "workload"):
             workspace_inputs(configured, home, sys.argv[3] if operation == "upgrade" and len(sys.argv) > 3 else None)
