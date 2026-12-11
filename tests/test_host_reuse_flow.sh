@@ -11,7 +11,7 @@
 set -uo pipefail
 case "${1:-}" in
   '') [ "$#" = 0 ] || exit 2 ;;
-  --reset-guard) [ "$#" = 1 ] || exit 2 ;;
+  --reset-guard | --coordinated-destroy) [ "$#" = 1 ] || exit 2 ;;
   *) exit 2 ;;
 esac
 R=$(cd "$(dirname "$0")/.." && pwd)
@@ -198,6 +198,108 @@ printf '%s\n' "$OLDREG" > "$T/oldreg.json"
 bash "$R/scripts/host-reuse/render-guard-registry.sh" "$R/scripts/mgmt/$(tv INPLACE_GUARD_LOCK)" "$R/scripts/mgmt/$(tv INPLACE_EXTENSION_LOCK)" ha1 "$T/oldreg.json" "$T/oldrender" > /dev/null 2>&1
 OLDCM=$(sed -n 's/^  name: \(okx-no-replacement-registry-.*\)$/\1/p' "$T/oldrender/guard-registry.yaml" | head -1)
 [ -n "$OLDCM" ] || { ko "the guard objects could not be rendered"; echo "RESULT: $PASS passed, $FAIL failed"; exit 1; }
+
+if [ "${1:-}" = --coordinated-destroy ]; then
+  scenario; day0_workspace; native_checkpoint subset
+  cat > "$B/destroy-python" <<EOF
+#!/bin/bash
+case " \$* " in
+  *" check-destroy-guard "*) exec python3 "$FAKE" destroy-guard "\${@: -2}" ;;
+  *) exec python3 "\$@" ;;
+esac
+EOF
+  chmod 700 "$B/destroy-python"
+  export FAKE_DAY0_RESET=1 OKC_PYTHON="$B/destroy-python" OKC_DAY0_CONFIG="$OKLAB_WORKSPACE/day0.yaml"
+  export OKC_MGMT_CONTEXT=day0-management OKC_MGMT_API=https://management.example.test:6443
+  export OKC_MGMT_CA_SHA256; OKC_MGMT_CA_SHA256=$(printf 'fixture-ca' | shasum -a 256 | cut -d' ' -f1)
+  export OKC_MGMT_KUBECONFIG="$OKLAB_WORKSPACE/mgmt/kubeconfig" OKC_KNOWN_HOSTS="$OKLAB_WORKSPACE/known_hosts"
+  mkdir -m 700 "$T/contract"
+  export OKC_DAY0_SCOPE="$T/contract/day0-scope.json"
+  python3 - "$R" <<'PYDESTROY' || exit 1
+import hashlib, json, os, runpy, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+model = runpy.run_path(str(root / "tests/fake_host_reuse.py"))
+judge = runpy.run_path(str(root / "scripts/host-reuse/host_reuse_judge.py"))
+home = Path(os.environ["OKLAB_WORKSPACE"]) / "workload-ha1"
+topology = json.loads((home / "host-reuse/topology-state.json").read_text())
+scope = json.loads((home / "day0/management.json").read_text())["scope"]
+state = model["load"]()
+state["knobs"]["sibling_cluster"] = True
+state["knobs"]["destroy_lost_switch"] = True
+peer = {"namespace": "sibling", "clusterName": "ha1", "clusterUID": "b0000000-0000-4000-8000-000000000001"}
+registry = json.loads(state["guard"]["registry"])
+registry["registrations"].append(peer)
+state["guard"]["registry"] = json.dumps(registry)
+state["destroy_peer"] = peer
+state["destroy_selectors"] = {}
+for name, host in state["hosts"].items():
+    if name not in topology["placementHostUIDs"]:
+        continue
+    prefix = judge["PROVIDER_PLACEMENT_PREFIX"]
+    role, generation = host["role"], topology["runId"]
+    selectors = {prefix + "placement-role": role, prefix + "placement-generation": generation}
+    state["destroy_selectors"][name] = {**host["placement"], **selectors}
+    host["placement"].update(selectors)
+    host.setdefault("annotations", {})[prefix + "placement-authorization"] = json.dumps({
+        "hostUID": host["uid"], "namespaceUID": scope["namespaceUID"], "clusterUID": topology["clusterUID"],
+        "role": role, "generation": generation}, separators=(",", ":"))
+slot = {"managementUID": scope["managementUID"], "epoch": "8", "runID": "a" * 32,
+        "phase": "active", "operation": "destroy", "planSHA256": "b" * 64}
+state["destroy_slot"] = model["obj"]("ConfigMap", "lifecycle-operation", "slot-uid", ns="okx-lifecycle-system", data=slot)
+model["save"](state)
+deployment, original, _ = model["guard_objects"](state)
+scope = {"managementMode": "existing", "managementUID": scope["managementUID"],
+         "namespace": "ha1", "namespaceUID": scope["namespaceUID"], "cluster": "ha1", "operation": "hard-reset",
+         "placementSubset": True, "placementClusterUID": topology["clusterUID"],
+         "hosts": {name: scope["hosts"][name] for name in topology["placementHostUIDs"]},
+         "hostUIDs": topology["placementHostUIDs"], "auditHosts": sorted(scope["hosts"]), "selectedHost": "",
+         "pins": {key: os.environ["OKC_" + key] for key in
+                  ("MGMT_KUBECONFIG", "MGMT_CONTEXT", "MGMT_API", "MGMT_CA_SHA256", "KNOWN_HOSTS")},
+         "knownHostsSHA256": hashlib.sha256(Path(os.environ["OKC_KNOWN_HOSTS"]).read_bytes()).hexdigest(),
+         "demoAuthority": {"uid": "slot-uid", "data": slot},
+         "destroyGuard": {"deploymentUID": deployment["metadata"]["uid"], "registryUID": original["metadata"]["uid"],
+                          "registryName": original["metadata"]["name"], "specSHA256": judge["guard_spec_digest"](deployment)}}
+path = Path(os.environ["OKC_DAY0_SCOPE"])
+path.touch(mode=0o600)
+path.write_text(json.dumps(scope))
+PYDESTROY
+  export OKC_DAY0_SCOPE_SHA256
+  sha_scope() { OKC_DAY0_SCOPE_SHA256=$(shasum -a 256 "$OKC_DAY0_SCOPE" | cut -d' ' -f1); }
+  sha_scope
+  before=$(st hosts)
+  hr hard-reset <<< Okay
+  [ "$?" != 0 ] && [ "$(rphase)" = opened ] && [ "$(calls 'delete --raw')" = 0 ] &&
+    grep -q 'the Guard switch landed but its reply was lost' "$T/o" &&
+    ok "coordinated reset retains its exact pointer intent after a lost response" || { ko "Guard switch loss"; cat "$T/o"; }
+  jq '.operation = "reset-recover"' "$OKC_DAY0_SCOPE" > "$T/updated"; cat "$T/updated" > "$OKC_DAY0_SCOPE"; sha_scope
+  hr reset-recover <<< Okay
+  recovery_rc=$?
+  cohort_state() { jq -Sc 'map_values(del(.rv, .placement["ok-lab.kubernauts.io/role"]))'; }
+  [ "$recovery_rc" = 0 ] && [ "$(rphase)" = recovered ] && grep -q 'RECOVERED:' "$T/o" &&
+    [ "$(st hosts | cohort_state)" = "$(cohort_state <<< "$before")" ] &&
+    ok "coordinated recovery restores the original Guard and quarantined labels while retaining provider authorization" ||
+    { ko "coordinated pre-delete recovery"; cat "$T/o"; diff -u <(cohort_state <<< "$before") <(st hosts | cohort_state); }
+  jq '.operation = "hard-reset"' "$OKC_DAY0_SCOPE" > "$T/updated"; cat "$T/updated" > "$OKC_DAY0_SCOPE"; sha_scope
+  python3 "$FAKE" set knobs.destroy_lost_switch false
+  python3 "$FAKE" set knobs.delete_error_no_effect true
+  printf 'Okay\nOkay\n' | hr hard-reset
+  [ "$?" != 0 ] && [ "$(rphase)" = recovered ] && grep -q 'reset-delete-fence' "$T/o" &&
+    ok "coordinated recovery fences the unresolved UID-and-version-bound delete before restoring protection" ||
+    { ko "coordinated Cluster delete fence"; cat "$T/o"; }
+  python3 "$FAKE" set knobs.delete_error_no_effect false
+  python3 "$FAKE" set knobs.delete_error_after_effect true
+  printf 'Okay\nOkay\nOkay\n' | hr hard-reset
+  [ "$?" = 0 ] && [ "$(rphase)" = released ] && [ "$(st cluster)" = null ] &&
+    [ "$(st guard.registry | jq -Sc '.registrations')" = "$(st destroy_peer | jq -Sc '[.]')" ] &&
+    grep -q 'the delete took effect' "$T/o" && grep -q 'RESET PASS: ha1' "$T/o" &&
+    ok "coordinated reset observes an already-landed delete, then cleans and verifies only the original cohort" ||
+    { ko "coordinated native reset after delete"; cat "$T/o"; }
+  echo "RESULT: $PASS passed, $FAIL failed"
+  [ "$FAIL" = 0 ]
+  exit
+fi
 
 # The real Make and Day-0 entry points use only the workspace inputs. Kubernetes,
 # SSH and cleanup are modeled. No resolver executable, state, or snapshot exists.

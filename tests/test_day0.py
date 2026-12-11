@@ -2143,7 +2143,7 @@ day0_scope -
     def test_retirement_audits_original_enrollment_and_live_identities(self):
         flow = object.__new__(d.Deployment)
         flow.lab, flow.pool = "lab", "pool"
-        flow.work, flow.known = self.path, str(self.path / "known")
+        flow.directory, flow.work, flow.known = self.path, self.path, str(self.path / "known")
         Path(flow.known).write_text("fixture ledger")
         cohort = {"selected": {"address": "192.0.2.1", "role": "worker", "machineID": "machine-id"}}
         flow.hosts = cohort
@@ -5381,8 +5381,9 @@ class WorkspaceKinds(unittest.TestCase):
             slot["data"] = after
             return slot
 
-        fake = SimpleNamespace(directory=state, k=["kubectl"], management_uid=self.UID, get=get,
-                               reservation_slot=reservation_slot)
+        fake = object.__new__(d.Deployment)
+        fake.directory, fake.k, fake.management_uid = state, ["kubectl"], self.UID
+        fake.get, fake.reservation_slot = get, reservation_slot
         live["asset-a"]["metadata"]["uid"] = "foreign"
         with self.assertRaisesRegex(d.Stop, "differs from its recorded identity"):
             d.Deployment.release_reservations(fake, "cluster-a")

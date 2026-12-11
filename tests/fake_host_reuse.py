@@ -136,6 +136,8 @@ def mgmt_objects(s):
     out[0]["metadata"]["resourceVersion"] = s.get("ns_rv", "1")
     if s["ns_label"]:
         out[0]["metadata"]["labels"] = {PROTECT: "true"}
+    if s.get("destroy_slot"):
+        out[0]["metadata"].setdefault("labels", {})["byoh.infrastructure.cluster.x-k8s.io/placement-required"] = "true"
     if "ns_annotations" in s:
         out[0]["metadata"]["annotations"] = s["ns_annotations"]
     c = s["cluster"]
@@ -143,6 +145,8 @@ def mgmt_objects(s):
         o = obj("Cluster", LAB, c["uid"], "cluster.x-k8s.io/v1beta2", spec={"controlPlaneEndpoint": {"host": "172.16.0.10", "port": 6443}})
         o["spec"]["controlPlaneRef"] = s["snapshot_ownership"]["cluster"]["spec"].get("controlPlaneRef")
         o["metadata"]["creationTimestamp"] = c["created"]
+        if s.get("destroy_slot"):
+            o["metadata"].update(resourceVersion=c.get("rv", "1"), annotations=c.get("annotations", {}))
         if "topology" in c:
             o["spec"]["topology"] = c["topology"]
             o["metadata"]["labels"] = c["labels"]
@@ -164,6 +168,8 @@ def mgmt_objects(s):
     for m in s["machines"]:
         out.append(obj("Machine", m["name"], m["uid"], "cluster.x-k8s.io/v1beta2", spec={}, status={"phase": "Running", "nodeRef": {"name": m["host"]}}))
         out.append(obj("ByoMachine", m["name"], m["bmuid"], INFRA, spec={"providerID": "byoh://" + m["host"]}))
+        if s.get("destroy_slot"):
+            out[-1]["spec"]["selector"] = {"matchLabels": s["destroy_selectors"][m["host"]]}
     for name, h in sorted(s["hosts"].items()):
         o = obj("ByoHost", name, h["uid"], INFRA, spec={}, status={})
         o["metadata"]["resourceVersion"] = h.get("rv", "1")
@@ -213,6 +219,8 @@ def guard_objects(s, managed=True):
         dep["metadata"]["annotations"] = g["annotations"]
     cm["metadata"]["uid"] = g.get("cm_uid", "g-2")
     cm["metadata"]["resourceVersion"] = g.get("cm_rv", "1")
+    if s.get("destroy_slot"):
+        cm["immutable"] = True
     if g.get("cm_annotations"):
         cm["metadata"]["annotations"] = g["cm_annotations"]
     if mf:
@@ -428,6 +436,24 @@ def kubectl(argv):
         if [op["value"] for op in ops[:2]] != [meta["uid"], meta["resourceVersion"]]:
             fail("Error from server (Conflict): guard fence precondition failed")
         guard = s["guard"]
+        if len(ops) == 4:
+            if kind != "deployment" or ops[2]["value"] != guard["cm"]:
+                fail("Error from server (Conflict): Guard registry pointer changed")
+            staged = guard_map(s, ops[3]["value"])
+            if not staged or not staged.get("immutable"):
+                fail("the destination registry must have been staged immutably")
+            before = json.loads(guard["registry"])["registrations"]
+            after = json.loads(staged["data"]["registry.json"])["registrations"]
+            if [r for r in before if r["namespace"] != LAB] != [r for r in after if r["namespace"] != LAB]:
+                fail("sibling Guard registration changed")
+            guard.setdefault("maps", {})[guard["cm"]] = guard_objects(s)[1]
+            guard.update(cm=staged["metadata"]["name"], cm_uid=staged["metadata"]["uid"],
+                         cm_rv=staged["metadata"]["resourceVersion"], registry=staged["data"]["registry.json"].strip(),
+                         rv=str(int(meta["resourceVersion"]) + 1))
+            save(s)
+            if s["knobs"].get("destroy_lost_switch") and len(after) < len(before):
+                fail("the Guard switch landed but its reply was lost")
+            return
         annotations = dict(meta.get("annotations", {}))
         if ops[-1]["path"] == "/metadata/annotations":
             annotations = ops[-1]["value"]
@@ -442,6 +468,15 @@ def kubectl(argv):
         if guard_map(s, name):
             print("configmap/" + name)
         return
+    if a == "-n okx-lifecycle-system get configmap/lifecycle-operation -o json" and s.get("destroy_slot"):
+        return emit(s["destroy_slot"])
+    if a.startswith(f"-n {LAB} patch clusters.cluster.x-k8s.io {LAB} ") and s.get("destroy_slot"):
+        tests = json.loads(args[-1])
+        cluster = s["cluster"]
+        if not cluster or [op["value"] for op in tests[:2]] != [cluster["uid"], cluster.get("rv", "1")]:
+            fail("Error from server (Conflict): Cluster fence precondition failed")
+        cluster.update(rv=str(int(cluster.get("rv", "1")) + 1), annotations=tests[-1]["value"])
+        return save(s)
     # ---- reads
     if args[:2] == ["get", "--raw"]:
         return print('{"gitVersion": "fake"}')
@@ -602,7 +637,7 @@ def kubectl(argv):
                 h["placement"], h["rv"] = desired, rv
             else:
                 protected = PROTECT in desired
-                registered = f'"namespace": "{LAB}"' in s["guard"]["registry"]
+                registered = any(entry["namespace"] == LAB for entry in json.loads(s["guard"]["registry"])["registrations"])
                 if protected != registered:
                     fail("Error from server: guard refused the protection label")
                 s["ns_label"], s["ns_rv"] = protected, rv
@@ -677,6 +712,8 @@ def kubectl(argv):
             save(s)
         if not s["cluster"] or opts["preconditions"]["uid"] != s["cluster"]["uid"]:
             fail("Error from server (Conflict): the UID in the precondition does not match the UID in record")
+        if s.get("destroy_slot") and opts["preconditions"].get("resourceVersion") != s["cluster"].get("rv", "1"):
+            fail("Error from server (Conflict): stale Cluster delete resourceVersion")
         keep = []
         for m in s["machines"]:
             h = s["hosts"][m["host"]]
@@ -686,6 +723,8 @@ def kubectl(argv):
                 continue
             h["lastReset"] = {"byoMachineUID": m["bmuid"], "time": now()}
             h["bm"] = None
+            if s.get("destroy_slot"):
+                h["inplace"] = None
             for sec in (m["name"], m["name"] + "-installation"):
                 s["secrets"].remove(sec)
         s["machines"] = keep
@@ -841,6 +880,15 @@ def main():
         return print(cur if isinstance(cur, str) else json.dumps(cur))
     if kind == "kubectl":
         return kubectl(argv)
+    if kind == "destroy-guard":
+        state = load()
+        run_id, action = argv
+        entries = json.loads(state["guard"]["registry"])["registrations"]
+        if (state["destroy_slot"]["data"]["runID"] != run_id
+                or [entry for entry in entries if entry["namespace"] != LAB] != [state["destroy_peer"]]
+                or action == "withdrawn" and any(entry["namespace"] == LAB for entry in entries)):
+            fail("fixture Guard no longer verifies the original sibling registration")
+        return
     if kind == "ssh":
         return ssh(argv)
     if kind == "grants":
