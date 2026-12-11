@@ -24,7 +24,10 @@ class ReleaseRuntime(unittest.TestCase):
         packaged_bin = self.bundle_directory / "bin"
         packaged_bin.mkdir()
         self.packaged_python = packaged_bin / "python3"
-        self.packaged_python.write_text("test runtime interpreter\n")
+        self.python_binary = self.bundle_directory / "python/bin/python3.12"
+        self.python_binary.parent.mkdir(parents=True)
+        self.python_binary.write_text("test runtime interpreter\n")
+        self.packaged_python.symlink_to("../python/bin/python3.12")
         self.verifier = self.scratch / "ok"
         self.verifier.write_text("# test verifier fixture\n")
         self.verifier.chmod(0o700)
@@ -98,6 +101,7 @@ class ReleaseRuntime(unittest.TestCase):
               patch.object(workspace_tools, "initialize") as initialize):
             workspace_tools.main(["init"])
         self.assertEqual(initialize.call_args.kwargs["artifacts"], runtime.artifacts)
+        self.assertEqual(initialize.call_args.kwargs["base"], str(self.python_binary))
         self.manifest["complete"] = False
         self.write_manifest()
         with self.assertRaisesRegex(release.Stop, "incomplete"):

@@ -669,17 +669,18 @@ def main(argv):
         return 0
     [operation] = argv
     home = workspace()
+    release_python = (runtime.directory / "bin/python3").resolve(strict=True) if runtime else None
     if operation == "init":
-        if runtime is not None and Path(sys.executable).resolve() != (runtime.directory / "bin/python3").resolve():
+        if release_python is not None and Path(sys.executable).resolve() != release_python:
             raise Stop("make init needs the authenticated release interpreter")
-        initialize(home, interruptions=Interruptions(restore=False),
+        # venv records the invoking executable's directory as its home. Use the actual Python
+        # installation directory, so the packaged bin/python3 launcher symlink cannot misdirect it.
+        initialize(home, base=str(release_python) if release_python else sys.executable,
+                   interruptions=Interruptions(restore=False),
                    artifacts=runtime.artifacts if runtime else None)   # shows the Day-0 message on success
     elif operation == "check-venv":
         owner_only_dir(home)
-        if runtime is None:
-            print(verify_venv(home))
-        else:
-            print(verify_venv(home, expected_base=runtime.directory / "bin/python3"))
+        print(verify_venv(home, expected_base=release_python))
     else:
         raise Stop("expected init or check-venv")
     return 0
