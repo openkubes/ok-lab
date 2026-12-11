@@ -23,6 +23,40 @@ workload API TCP frontend for all three control planes are prerequisites.
 Use a single disjoint IPv4 pod CIDR and Service CIDR. Reserve hosts in the
 inventory to exclude them from enrollment and placement.
 
+### Verify workload access and networking
+
+From the workload workspace after successful provisioning and with the lifecycle
+slot idle, run `make kubeconfig`. OKLab checks the completed Cluster UID, the
+referenced control plane's ownership of the CAPI kubeconfig and CA Secrets,
+the declared API endpoint and TLS readiness. It exports
+`<cluster>.kubeconfig` with mode `0600` and prints the absolute path and a
+command with an explicit kubeconfig and context. An identical private file
+can be reused. If credentials have changed, move the old file to a private
+backup before retrying. Keep this credential file out of Git and evidence
+archives. The user's global kubeconfig and current context are untouched.
+
+After registering and protecting the workload, choose an approved TCP egress
+destination that should be reachable from every workload node. Add to the
+workload's `day0.yaml`:
+
+```yaml
+networkCheck: {egressHost: approved-egress.example.test}
+```
+
+Run `make network-check` and review the plan before entering `Okay`.
+It uses the reviewed BYOH source already cached in the workload workspace.
+It checks TLS API readiness, Cilium on each node, Pod-to-Pod and Pod-to-Service
+traffic, cluster DNS, and TCP egress to port 443 from each node. A one-node
+cluster records zero cross-node probes. The egress check measures TCP
+reachability. HTTPS application and NetworkPolicy qualification remain separate.
+
+The test uses the dedicated `okx-netcheck` namespace and refuses an existing
+one. It removes its own fixture using the namespace UID and verifies that the
+namespace is gone. If cleanup is unconfirmed after a failure or interruption,
+keep the receipt and reconcile the reported namespace with the recorded run
+and UID before retrying. The private, credential-free result is in
+`workload-<cluster>/network-check/`. This is development evidence.
+
 ### Select a workload placement
 
 The inventory defines the enrollment scope. Keep that scope when running
@@ -164,7 +198,7 @@ later. Configurations without a workspace kind keep using `OK_LAB_BYOH_REPO`
 and report `ARTIFACTS UNMANAGED`; `OK_LAB_BYOH_REPO` together with `artifacts`
 stops. Set `OK_LAB_DOCKER_CONTEXT` when the existing
 default is unsuitable. Previously verified bundles can be staged in
-`$OK_LAB_HOME/mgmt/artifacts/`; a present but invalid bundle blocks rather
+`$OKLAB_WORKSPACE/mgmt/artifacts/`; a present but invalid bundle blocks rather
 than being replaced. No OpenTofu initialization is required.
 
 Set up the private workspace and pin the gateway in fresh mode and each host
@@ -237,7 +271,7 @@ versions, per-host selections and recovery run IDs where required.
 
 `PYTHON`, `INVENTORY` and `CLUSTER` are optional overrides. An explicit
 `LAB` must match `day0.yaml`. When running from the deployment directory,
-`OK_LAB_HOME` must refer to that same directory and an alternate
+`OKLAB_WORKSPACE` must refer to that same directory and an alternate
 `DAY0_CONFIG` must describe the same deployment. Management, enrollment
 and lifecycle identity checks still run. The original repository-root
 invocation remains available for explicit workspaces and legacy workflows.
@@ -275,10 +309,105 @@ slot of the management cluster; there is no separate switch. Protected
 scale-out and the benchmark options are not workspace inputs; `make scale-out`
 follows separately.
 
+### Prepare existing BYOH hosts
+
+After management `BOOTSTRAP PASS` and before `make commission`, write `hosts.yaml`
+in the management workspace. Supply each address and an ED25519 SHA-256
+fingerprint verified independently, for example from the host console or an
+approved host record. OKLab authenticates SSH with that fingerprint and gathers
+the hostname, machine ID, fingerprint and boot state. If you already have a
+trusted machine ID, add `machine_id` as a quoted 32-digit hexadecimal string to
+require a match. Keep each `asset_id` stable. It defaults to the declared hostname.
+
+```yaml
+hosts:
+  edge-a:
+    private_ip: 192.0.2.21
+    ssh_fingerprint: "SHA256:<verified fingerprint>"
+    reboot: true
+  edge-b:
+    private_ip: 192.0.2.22
+    ssh_fingerprint: "SHA256:<verified fingerprint>"
+workloads:
+  example-workload:
+    edge-a: control-plane
+    edge-b: worker
+listeners:
+  example-api:
+    - {host: 192.0.2.21, port: 6443}
+```
+
+Declare every host and listener planned for the authority. Hosts without a workload
+assignment are included in the authority and excluded from workload inventories.
+Workload keys name the later workspace directories. Role assignments describe
+inventory membership. The supported topology and replica checks still run from
+each workload's `cluster.yaml`.
+
+```sh
+make hosts-plan
+make hosts-prepare
+```
+
+`make hosts-plan` verifies the declared targets without issuing service or host
+changes. `make hosts-prepare` requires `Okay` for the printed list. It only reboots
+unused hosts with both a pending reboot marker (`/run/reboot-required`) and
+`reboot: true`. It confirms each new boot ID and the original identity before
+advancing. It refuses to prepare the management host, and it stops if it finds
+existing enrollment, workload or local Kubernetes state. Host preparation does
+not upgrade packages. If a reboot cannot be verified, keep the receipt and run
+`make hosts-plan` again after the host is reachable. A request with an unresolved
+outcome is never automatically repeated.
+
+Review the generated owner-only `authority.json` and the inventories under
+`mgmt/host-preparation/<workload>/`. They are created only after the hosts pass
+the checks, and existing conflicting files stop preparation. Independently
+verify the authority against the trusted records and set its digest in
+management `day0.yaml`. Run `make commission` separately to seal it. A new
+`make init WORKSPACE=… MANAGEMENT=…` whose workspace directory matches a
+declared workload imports its verified `inventory.yaml`. It preserves any
+inventory already present. After setting the workload intent, authorize it
+from management and record the authorization digest in the workload YAML.
+Then run `make bootstrap` in that workload workspace before `make reserve`.
+
+### Tear down and reinstall standalone management
+
+Finish workload teardown in each workload workspace first. A management teardown
+requires positive readback that workloads, outstanding enrollments and reservations
+are absent. An unresolved lifecycle operation, unrelated workload on management,
+unavailable API or changed management identity stops the plan.
+
+From the management workspace, run `make destroy`. Review the host, API endpoint,
+management UID and Kind container ID, then type `Okay` to approve that exact
+teardown. On the host, the runner locks the operation, verifies the same identity
+and rechecks the empty management scope. It fences new OKLab lifecycle operations
+before removing the exact Kind control-plane container and its anonymous volumes.
+Shared networks, named volumes, images, system packages, SSH, host networking, and
+the underlying machine stay in place.
+
+Require `MANAGEMENT DESTROYED`. The runner verifies that the original container,
+its Kind cluster and the management API listener are gone. The host retains its
+bootstrap state, kubeconfig and audit evidence under `/root/ok-lab/teardown/<UID>`.
+The operator workspace retains its active installation records and administrator
+bindings under `mgmt/teardown/<UID>` as private archives. Keep these directories
+restricted. The workspace keeps its configuration, verified artifact cache and
+SSH trust. An interrupted or unverified teardown keeps its receipt. Run `make
+destroy` again from the same reviewed checkout and workspace to reconcile it.
+
+After the verified result, run `make bootstrap` in the same management workspace
+to build a fresh management cluster. A new management UID requires its own
+commissioning and new workload workspaces bound to its receipt. Preserve the old
+workload workspaces as evidence. Existing bootstrap checks still apply to the
+host, including its checks for unrelated Kind clusters and listeners.
+
 ### Fresh management on a dedicated host
 
 For a standalone installation, create a management workspace from the
-reviewed checkout. It contains only management settings:
+reviewed checkout. The host can come from any infrastructure provider. Set up
+ordinary routed SSH and HTTPS reachability and verify host identities
+independently. Keep both workspaces outside any infrastructure home. The host
+handoff uses the inventory and explicit SSH and API endpoints.
+
+The management workspace contains only management settings:
 
 ```sh
 make init WORKSPACE=/absolute/private/mgmt
@@ -359,7 +488,9 @@ endpoint using a non-loopback, locally assigned IPv4 address and explicit port.
 The targets may use different addresses. The operator needs SSH and API
 reachability, and enrolled hosts need API reachability. Normal routed access
 is sufficient. The dedicated host path uses no gateway contract or services.
-Use `mode: fresh` with `gatewayContract` to select the original gateway installation.
+The original combined gateway procedure is historical. New management workspaces
+use the dedicated host and API above. Reopening an existing combined deployment
+requires its explicit contract and its separate OKLab workspace.
 
 Prepare a dedicated Ubuntu 24.04 LTS AMD64 host with root SSH access, Bash,
 Python 3, curl, iproute2, tar and util-linux `flock`. Docker is not required
@@ -426,15 +557,15 @@ For initial SSH pinning, or when using the repository-root invocation,
 select the workspace explicitly:
 
 ```sh
-export OK_LAB_HOME=/absolute/private/operator
-export DAY0_CONFIG="$OK_LAB_HOME/day0.yaml"
+export OKLAB_WORKSPACE=/absolute/private/operator
+export DAY0_CONFIG="$OKLAB_WORKSPACE/day0.yaml"
 export PYTHON=/absolute/path/to/python-with-pyyaml
-install -d -m 700 "$OK_LAB_HOME"
+install -d -m 700 "$OKLAB_WORKSPACE"
 scripts/mgmt/remote.sh trust-host "$ADDRESS" "$CONSOLE_FINGERPRINT"
 
-make bootstrap INVENTORY="$OK_LAB_HOME/inventory.yaml"
-make enroll INVENTORY="$OK_LAB_HOME/inventory.yaml"
-make provision INVENTORY="$OK_LAB_HOME/inventory.yaml" CLUSTER="$OK_LAB_HOME/cluster.yaml"
+make bootstrap INVENTORY="$OKLAB_WORKSPACE/inventory.yaml"
+make enroll INVENTORY="$OKLAB_WORKSPACE/inventory.yaml"
+make provision INVENTORY="$OKLAB_WORKSPACE/inventory.yaml" CLUSTER="$OKLAB_WORKSPACE/cluster.yaml"
 ```
 
 On an uninterrupted fresh run, each target displays its plan and requests the
@@ -486,7 +617,7 @@ readiness, host claims and add-on progress. `PROVISION PASS` is the lab
 installation gate.
 
 Keep the same inventory, private workspace and live identities on retry. The
-Day-0 records under `$OK_LAB_HOME/workload-<lab>/day0/` bind management and
+Day-0 records under `$OKLAB_WORKSPACE/workload-<lab>/day0/` bind management and
 namespace UIDs, fleet, SSH identity, bootstrap request, CSR and ByoHost UIDs.
 They contain no tokens or private keys. A lost response resumes against the
 same recorded request or certificate. An expired bootstrap request, unexpected
@@ -519,8 +650,14 @@ external writers atomic. The host-side expiry check is immediately before the
 mutation. It cannot make the clock test and the OS or systemd operation one
 atomic action. The protected host directories and exclusive root access are
 part of the cleanup trust boundary.
-The existing provisioning checkpoint still governs a partial Cluster create.
-Protection activation and full network qualification remain separate.
+If provisioning stops after the Cluster UID and all host placements were
+confirmed, keep the workspace and evidence in place and run `make provision`
+again. Review the resume prompt and type `Okay` to continue the original
+operation. The run verifies the original lifecycle slot, Cluster and host UIDs,
+reservations and artifacts, and confirms a fresh Secret revocation fence before
+starting temporary grants. It keeps the existing Cluster and reservations.
+An unconfirmed Cluster creation, incomplete host placement or changed authority
+stops for reconciliation. Protection and network qualification follow provisioning.
 
 The previous explicit-parameter `make provision` path remains available
 without `DAY0_CONFIG`. It also supports previously enrolled fleets. The
@@ -757,7 +894,7 @@ accepts only the management it bootstrapped.
 
 Use the original private workspace, management and enrollment receipts, and SSH
 trust ledger for the same lab. The reset targets read `day0.yaml` and prefer
-`inventory.yaml`, then `inventory.yml` or `inventory.json` in `OK_LAB_HOME`.
+`inventory.yaml`, then `inventory.yml` or `inventory.json` in `OKLAB_WORKSPACE`.
 Use `DAY0_CONFIG` and `INVENTORY` for explicit paths. They check the recorded
 management, namespace, and ByoHost identities with the same strict SSH policy
 as Day-0 provisioning. No infrastructure provisioning state is required.

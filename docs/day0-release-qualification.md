@@ -127,6 +127,7 @@ it runs in:
 /abs/mgmt: make commission
 /abs/checkout: make init WORKSPACE=/abs/cluster-a MANAGEMENT=/abs/mgmt
 /abs/mgmt: make authorize WORKLOAD=/abs/cluster-a
+/abs/cluster-a: make bootstrap
 /abs/cluster-a: make reserve
 ```
 

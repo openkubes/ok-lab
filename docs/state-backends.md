@@ -1,5 +1,10 @@
 # Scaleway adapter state
 
+> Historical infrastructure tooling. The standalone OKLab operator workflow
+> uses Make and private workspaces. For new Scaleway infrastructure, see
+> [ok-scaleway-lab](https://gitlab.com/kubernauts/ok-scaleway-lab).
+
+
 New standalone deployments use local OpenTofu state for both stacks. Run
 `bin/lab mgmt init` and `bin/lab workload <lab> init` with the same private
 `OK_LAB_HOME`. State lives in `mgmt/state/terraform.tfstate` and

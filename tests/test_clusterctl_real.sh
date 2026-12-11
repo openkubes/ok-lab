@@ -13,7 +13,8 @@ set -uo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd)
 CTX=${OK_LAB_TEST_DOCKER_CONTEXT:-colima}
 IMG=registry.k8s.io/cluster-api/clusterctl@sha256:74c0d650b036103ab99dd35d023a7c56db8e601bd9e16ffa40d07b0922cbb89c   # v1.14.4 linux/arm64 of index f90d5946…
-ART=${OK_LAB_ARTIFACTS:-${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}/mgmt/artifacts}
+ART=${OK_LAB_ARTIFACTS:-}
+[ -n "$ART" ] || { echo "SKIP: specify verified bundles with OK_LAB_ARTIFACTS"; exit 3; }
 LOCK=$R/scripts/mgmt/capi-v1.14.4.lock BUN=$ART/capi-v1.14.4
 PASS=0 FAIL=0
 ok() { PASS=$((PASS + 1)); echo "PASS | $*"; }

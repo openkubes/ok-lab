@@ -600,7 +600,11 @@ echo "2: eth0 inet ${FAKE_BIND:-192.0.2.15}/24 scope global eth0"
 EOF
 cat > "$B/stat" <<'EOF'
 #!/usr/bin/env bash
-echo 0:700
+case "$2:${!#}" in
+  %u:%a:*/os-release) echo "${FAKE_OS_RELEASE_STAT:-0:644}" ;;
+  %u:*/os-release) echo 0 ;;
+  *) echo 0:700 ;;
+esac
 EOF
 cat > "$B/ss" <<'EOF'
 #!/usr/bin/env bash
@@ -729,6 +733,41 @@ if ! prepare && grep -q 'direct management requires ubuntu-24.04 (found debian-1
   ok "direct installation refuses a host OS other than the pinned release"
 else ko "direct host OS pin"; cat "$T/o"; fi
 printf 'NAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu\n' > "$OK_LAB_OS_RELEASE"
+
+release_root=$(cd -P -- "$T" && pwd -P)/os-release-layout
+mkdir -p "$release_root/etc" "$release_root/usr/lib"
+release_link=$release_root/etc/os-release
+release_file=$release_root/usr/lib/os-release
+cp "$OK_LAB_OS_RELEASE" "$release_file"
+ln -s ../usr/lib/os-release "$release_link"
+if ! OK_LAB_OS_RELEASE=$release_link prepare && grep -q 'unowned management API listener' "$T/o" &&
+    grep -qx 'apt-mark hold docker.io containerd runc' "$FAKE_LOG"; then
+  ok "direct installation recognizes Ubuntu through its standard os-release symlink"
+else ko "standard os-release symlink"; cat "$T/o"; fi
+
+reject_os_release() {
+  ! OK_LAB_OS_RELEASE=$release_link prepare && grep -q 'cannot identify the management host OS' "$T/o" &&
+    ! grep -Eq '^apt-|^systemctl enable' "$FAKE_LOG"
+}
+mv "$release_file" "$release_root/elsewhere"
+reject_os_release && ok "direct installation refuses a broken os-release link before package changes" ||
+  { ko "broken os-release symlink"; cat "$T/o"; }
+rm "$release_link"
+ln -s ../elsewhere "$release_link"
+reject_os_release && ok "direct installation refuses an unexpected os-release target even with valid Ubuntu content" ||
+  { ko "unexpected os-release symlink"; cat "$T/o"; }
+rm "$release_link"
+ln -s ../usr/lib/os-release "$release_link"
+ln -s ../../elsewhere "$release_file"
+reject_os_release && ok "direct installation refuses a second os-release symlink" ||
+  { ko "chained os-release symlink"; cat "$T/o"; }
+rm "$release_file"
+mv "$release_root/elsewhere" "$release_file"
+if FAKE_OS_RELEASE_STAT=501:644 reject_os_release && FAKE_OS_RELEASE_STAT=0:664 reject_os_release &&
+    FAKE_OS_RELEASE_STAT=0:646 reject_os_release; then
+  ok "direct installation requires a root-owned os-release target protected from group and other writes"
+else ko "untrusted os-release permissions"; cat "$T/o"; fi
+
 mkdir "$T/nopin"; cp -R "$workspace_a/." "$T/nopin/"
 grep -v '^MGMT_RUNC_VERSION' "$workspace_a/tools.env" > "$T/nopin/tools.env"
 tar -cf "$T/nopin.tar" -C "$T/nopin" .

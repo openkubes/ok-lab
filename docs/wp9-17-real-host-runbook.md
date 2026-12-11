@@ -1,6 +1,8 @@
 # WP9.17 real-host development demonstration
 
-**Status: ready for a separately authorized disposable demonstration after the focused checks.** Use a single authorized operator and an exclusive execution window. Stop the entire run on any failure, lost or ambiguous response, or unexplained lifecycle effect. Keep the existing slot and journals. Do not retry a failed lifecycle operation, clear a slot or grant takeover authority.
+**Status: historical Scaleway demonstration.** For current installations use the
+[standalone operator contract](operator-ux-contract.md). The historical steps
+below document their original reviewed checkout. Use a single authorized operator and an exclusive execution window. Stop the entire run on any failure, lost or ambiguous response, or unexplained lifecycle effect. Keep the existing slot and journals. Do not retry a failed lifecycle operation, clear a slot or grant takeover authority.
 
 ## Existing Scaleway environment
 

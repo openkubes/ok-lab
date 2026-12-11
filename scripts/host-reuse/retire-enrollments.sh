@@ -13,9 +13,9 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 host_helper="$root/retire-enrollment-host.sh"
 selection=${1:-}
 repo=$(cd "$root/../.." && pwd -P)
-OK_LAB_HOME=${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}
-export OK_LAB_HOME
-if [ -z "${TRANSITION:-}" ] && { [ -n "${OKC_DAY0_CONFIG:-}" ] || [ -e "$OK_LAB_HOME/day0.yaml" ] || [ -L "$OK_LAB_HOME/day0.yaml" ]; } &&
+python3 -I -B -X pycache_prefix=/dev/null "$repo/lib/workspace_tools.py" check-workspace || exit 1
+export OKLAB_WORKSPACE
+if [ -z "${TRANSITION:-}" ] && { [ -n "${OKC_DAY0_CONFIG:-}" ] || [ -e "$OKLAB_WORKSPACE/day0.yaml" ] || [ -L "$OKLAB_WORKSPACE/day0.yaml" ]; } &&
     [ -z "${OKC_DAY0_RETIRE:-}" ]; then
   exec "${OKC_PYTHON:-python3}" -I "${SOURCE_ONLY[@]}" "$repo/lib/day0.py" retire-enrollments "${2:-}" "$selection"
 fi

@@ -66,16 +66,17 @@ print(json.dumps({"gateway_public_ip": "192.0.2.10", "wireguard_gateway_ip": "19
 PY
 EOF
 chmod +x "$B"/*
-export PATH="$B:$PATH" OK_LAB_HOME=$T/home OK_LAB_BIN=$B/lab FAKE_LOG=$T/log FAKE_SCAN_KEY=$T/hostkey.pub FAKE_ADMIN='["203.0.113.10/32"]'
+export PATH="$B:$PATH" OKLAB_WORKSPACE=$T/home OK_LAB_BIN=$B/lab FAKE_LOG=$T/log FAKE_SCAN_KEY=$T/hostkey.pub FAKE_ADMIN='["203.0.113.10/32"]'
+export OK_LAB_HOME=$T/infra
 mkdir -p "$OK_LAB_HOME/wg"; printf 'cHJpdmF0ZS1rZXktZm9yLXRlc3RzLW9ubHktMDAwMDA=\n' > "$OK_LAB_HOME/wg/mac.key"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null   # scratch repo: no user hooks, signing or global config
 G=$T/repo; mkdir -p "$G/scripts"; cp -R "$R/scripts/mgmt" "$R/scripts/node" "$R/scripts/host-reuse" "$G/scripts/"
 printf '*.bak\n__pycache__/\n' > "$G/.gitignore"
 g() { git -C "$G" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false "$@"; }
-# CAPI bundle mode (Gate B7.2): a small fake lock in the scratch repository and its bundle under $OK_LAB_HOME
-mkdir -p "$G/lib"; cp "$R/lib/capi_bundle.py" "$G/lib/"
-install -d -m 700 "$OK_LAB_HOME/mgmt"
-CB=$OK_LAB_HOME/mgmt/artifacts/capi-v1.14.4; mkdir -p "$CB/bin" "$CB/repo/cluster-api/v1.14.4"
+# CAPI bundle mode (Gate B7.2): a small fake lock in the scratch repository and its bundle under $OKLAB_WORKSPACE
+mkdir -p "$G/lib"; cp "$R/lib/capi_bundle.py" "$R/lib/workspace_tools.py" "$R/lib/byoh_enroll.py" "$G/lib/"
+install -d -m 700 "$OKLAB_WORKSPACE/mgmt"
+CB=$OKLAB_WORKSPACE/mgmt/artifacts/capi-v1.14.4; mkdir -p "$CB/bin" "$CB/repo/cluster-api/v1.14.4"
 echo fake-clusterctl > "$CB/bin/clusterctl"; echo "# core" > "$CB/repo/cluster-api/v1.14.4/core-components.yaml"
 sh256() { shasum -a 256 "$1" | cut -d' ' -f1; }
 Z=sha256:$(printf z | shasum -a 256 | cut -d' ' -f1)
@@ -86,9 +87,9 @@ Z=sha256:$(printf z | shasum -a 256 | cut -d' ' -f1)
 printf 'LOCK_SHA256=%s\nCLUSTERCTL_BUILD_PROVENANCE=ATTESTED\n' "$(sh256 "$G/scripts/mgmt/capi-v1.14.4.lock")" > "$CB/PROVENANCE.txt"
 (cd "$CB" && shasum -a 256 bin/clusterctl repo/cluster-api/v1.14.4/core-components.yaml) > "$CB/SHA256SUMS"
 sed -i.o "s/^CAPI_LOCK_SHA256=.*/CAPI_LOCK_SHA256=$(sh256 "$G/scripts/mgmt/capi-v1.14.4.lock")/" "$G/scripts/mgmt/tools.env"; rm -f "$G/scripts/mgmt/tools.env.o"
-# BYOH bundle (--byoh, Gate B9.2): a small fake lock in the scratch repository and its bundle under $OK_LAB_HOME
+# BYOH bundle (--byoh, Gate B9.2): a small fake lock in the scratch repository and its bundle under $OKLAB_WORKSPACE
 cp "$R/lib/byoh_bundle.py" "$G/lib/"
-BYB=$OK_LAB_HOME/mgmt/artifacts/byoh-15b668d; BC=15b668d4ced7fae2ee78b9175f23cf23c031f90a BA=sha256:$(printf ba | shasum -a 256 | cut -d' ' -f1)
+BYB=$OKLAB_WORKSPACE/mgmt/artifacts/byoh-15b668d; BC=15b668d4ced7fae2ee78b9175f23cf23c031f90a BA=sha256:$(printf ba | shasum -a 256 | cut -d' ' -f1)
 mkdir -p "$BYB/manifest"
 printf 'kind: Deployment\nmetadata:\n  name: byoh-controller-manager\n  namespace: byoh-system\nspec:\n  template:\n    spec:\n      containers:\n      - env:\n        - name: MANUAL_CSR_APPROVAL\n          value: enable\n        image: ghcr.io/openkubes/byoh-controller@%s\n' "$BA" > "$BYB/manifest/byoh-components.yaml"
 { printf 'meta source_repo openkubes/ok-baremetal-byoh\nmeta source_commit %s\nmeta source_tree %s\nmeta build_provenance REPRODUCED\nmeta manual_csr_approval enable\nmeta namespace byoh-system\n' "$BC" "${BC%????????}00000000"
@@ -107,13 +108,14 @@ remote wg-config > "$T/o" 2>&1; grep -q "is not pinned" "$T/o" && ! grep -q '^SS
   ok "first contact without a pinned host key is refused before any SSH" || { ko "unpinned"; cat "$T/o"; }
 remote trust-host 192.0.2.10 > "$T/o" 2>&1; grep -q usage "$T/o" && ok "trust-host requires a fingerprint" || ko "trust-host usage"
 FAKE_SCAN_KEY=$T/otherkey.pub remote trust-host 192.0.2.10 "$FP" > "$T/o" 2>&1
-grep -q "MISMATCH" "$T/o" && [ ! -s "$OK_LAB_HOME/known_hosts" ] && ok "a scanned key that differs from the console fingerprint is not pinned" || { ko "mismatch"; cat "$T/o"; }
-remote trust-host 192.0.2.10 "$FP" > "$T/o" 2>&1 && ssh-keygen -F 192.0.2.10 -f "$OK_LAB_HOME/known_hosts" > /dev/null &&
-  [ "$(stat -c %a "$OK_LAB_HOME/known_hosts" 2>/dev/null || stat -f %Lp "$OK_LAB_HOME/known_hosts")" = 600 ] &&
+grep -q "MISMATCH" "$T/o" && [ ! -s "$OKLAB_WORKSPACE/known_hosts" ] && ok "a scanned key that differs from the console fingerprint is not pinned" || { ko "mismatch"; cat "$T/o"; }
+remote trust-host 192.0.2.10 "$FP" > "$T/o" 2>&1 && ssh-keygen -F 192.0.2.10 -f "$OKLAB_WORKSPACE/known_hosts" > /dev/null &&
+  [ "$(stat -c %a "$OKLAB_WORKSPACE/known_hosts" 2>/dev/null || stat -f %Lp "$OKLAB_WORKSPACE/known_hosts")" = 600 ] &&
   ok "matching fingerprint pins the host key (known_hosts mode 600)" || { ko "pin"; cat "$T/o"; }
 remote trust-host 192.0.2.10 "$OTHER_FP" > "$T/o" 2>&1; grep -q "already pinned" "$T/o" && ok "an existing pin is never replaced silently" || ko "re-pin"
 
 : > "$FAKE_LOG"
+cp "$OKLAB_WORKSPACE/known_hosts" "$OK_LAB_HOME/known_hosts"
 FAKE_NOT_READY=1 remote wg-config > "$T/o" 2>&1
 grep -q "gateway is not ready; no WireGuard config written" "$T/o" && grep -q "FAIL private IP" "$T/o" && [ ! -e "$OK_LAB_HOME/wg/ok-lab.conf" ] &&
   ! grep -q "server.pub" "$FAKE_LOG" && ok "M2 a gateway without DHCP lease (not ready) gets no WireGuard trust" || { ko "not ready wg"; cat "$T/o"; }
@@ -132,13 +134,13 @@ if grep -rn -e 'accept-new' -e 'StrictHostKeyChecking=no' -e 'StrictHostKeyCheck
 else ok "no accept-new / StrictHostKeyChecking=no anywhere in scripts"; fi
 
 # ---- M2 bootstrap only on a ready gateway; M8 re-pin after a gateway rebuild -------------------------------------------
-cat "$T/hostkey.pub" | awk '{print "192.168.99.1", $1, $2}' >> "$OK_LAB_HOME/known_hosts"
+cat "$T/hostkey.pub" | awk '{print "192.168.99.1", $1, $2}' >> "$OKLAB_WORKSPACE/known_hosts"
 : > "$FAKE_LOG"
 echo "BOOTSTRAP ok-lab-mgmt" | FAKE_NOT_READY=1 remote bootstrap > "$T/o" 2>&1
 grep -q "gateway is not ready; bootstrap refused" "$T/o" && ! grep -q "kind-up.sh" "$FAKE_LOG" && ok "M2 bootstrap is refused on a gateway that is not ready" || { ko "bootstrap gate"; cat "$T/o"; }
 echo "BOOTSTRAP ok-lab-mgmt" | remote bootstrap > "$T/o" 2>&1
 grep -q "bash /root/ok-lab/kind-up.sh up /root/ok-lab/tools.env" "$FAKE_LOG" && ok "M8 bootstrap on a ready gateway runs the resumable 'kind-up.sh up'" || { ko "bootstrap"; cat "$T/o"; }
-EVB=""; for f in "$OK_LAB_HOME/mgmt/commissioning/"*-remote-bootstrap-up.txt; do EVB=$f; done   # UTC-named: the last is the newest
+EVB=""; for f in "$OKLAB_WORKSPACE/mgmt/commissioning/"*-remote-bootstrap-up.txt; do EVB=$f; done   # UTC-named: the last is the newest
 grep -q "SCP .*scripts/mgmt/capi-v1.14.4.lock root@192.168.99.1:/root/ok-lab/capi.lock" "$FAKE_LOG" && grep -q "SSH .*rm -rf /root/ok-lab/capi-bundle" "$FAKE_LOG" &&
   grep -q "SCP .* -r $CB root@192.168.99.1:/root/ok-lab/capi-bundle" "$FAKE_LOG" && grep -q "== CAPI bundle: $CB" "$T/o" &&
   [ "$(grep -n 'capi-bundle$' "$FAKE_LOG" | tail -1 | cut -d: -f1)" -lt "$(grep -n 'kind-up.sh up' "$FAKE_LOG" | cut -d: -f1)" ] &&
@@ -170,7 +172,7 @@ g checkout -q -- scripts/mgmt/capi-v1.14.4.lock scripts/mgmt/tools.env
 : > "$FAKE_LOG"; echo "BOOTSTRAP ok-lab-mgmt" | remote bootstrap --byoh > "$T/o" 2>&1
 grep -q "not confirmed" "$T/o" && ! grep -qE "kind-up.sh|^SCP" "$FAKE_LOG" && ok "--byoh needs its own confirmation phrase (BOOTSTRAP ok-lab-mgmt BYOH)" || { ko "byoh phrase"; cat "$T/o"; }
 : > "$FAKE_LOG"; echo "BOOTSTRAP ok-lab-mgmt BYOH" | remote bootstrap --byoh > "$T/o" 2>&1
-EVY=""; for f in "$OK_LAB_HOME/mgmt/commissioning/"*-remote-bootstrap-up.txt; do EVY=$f; done
+EVY=""; for f in "$OKLAB_WORKSPACE/mgmt/commissioning/"*-remote-bootstrap-up.txt; do EVY=$f; done
 grep -q "SCP .*scripts/mgmt/byoh-15b668d.lock root@192.168.99.1:/root/ok-lab/byoh.lock" "$FAKE_LOG" && grep -q "SSH .*rm -rf /root/ok-lab/byoh-bundle" "$FAKE_LOG" &&
   grep -q "SCP .* -r $BYB root@192.168.99.1:/root/ok-lab/byoh-bundle" "$FAKE_LOG" && grep -q "SCP .*capi-v1.14.4.lock" "$FAKE_LOG" &&
   grep -q "bash /root/ok-lab/kind-up.sh up /root/ok-lab/tools.env --byoh$" "$FAKE_LOG" && grep -q "BYOH controller: scripts/mgmt/byoh-15b668d.lock" "$T/o" &&
@@ -200,15 +202,15 @@ ok "positional BYOH manifests, a repeated --byoh and --kind-only --byoh are refu
   cp -R "$R/lib/." "$G/lib/"
   g add lib && g commit -qm "Day-0 plan helpers" || exit 1
   export OKC_DAY0_MANAGEMENT_HOST=192.0.2.25 OKC_DAY0_MANAGEMENT_API=https://192.0.2.15:6443 OKC_DAY0_MANAGEMENT_PIN=$FP
-  export OKC_DAY0_CONFIG=$OK_LAB_HOME/day0.yaml OKC_INVENTORY=$OK_LAB_HOME/inventory.yaml
+  export OKC_DAY0_CONFIG=$OKLAB_WORKSPACE/day0.yaml OKC_INVENTORY=$OKLAB_WORKSPACE/inventory.yaml
   printf '%s\n' 'lab: ha1' 'hostPool: ha1' \
     'management: {mode: fresh, sshHost: 192.0.2.25, api: "https://192.0.2.15:6443"}' > "$OKC_DAY0_CONFIG"
   printf '{}\n' > "$OKC_INVENTORY"
-  awk '{print "192.0.2.25", $1, $2}' "$T/hostkey.pub" >> "$OK_LAB_HOME/known_hosts"
+  awk '{print "192.0.2.25", $1, $2}' "$T/hostkey.pub" >> "$OKLAB_WORKSPACE/known_hosts"
   export OK_LAB_MGMT_CONTRACT=$T/unused
   guard_lock=$(sed -n 's/^INPLACE_GUARD_LOCK=byoh-guard-\(.*\)\.lock$/\1/p' "$G/scripts/mgmt/tools.env")
   ext_lock=$(sed -n 's/^INPLACE_EXTENSION_LOCK=byoh-extension-\(.*\)\.lock$/\1/p' "$G/scripts/mgmt/tools.env")
-  reset_bundle=$OK_LAB_HOME/mgmt/artifacts/inplace-$guard_lock-$ext_lock-ha1
+  reset_bundle=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-$guard_lock-$ext_lock-ha1
   guard_bundle=$reset_bundle-bootstrap
   for bundle in "$guard_bundle" "$reset_bundle"; do
     mkdir -p "$bundle/manifest"
@@ -321,7 +323,7 @@ EOF
 printf '{"contexts":[{"name":"kind-ok-lab-mgmt","context":{"cluster":"mgmt"}}],"clusters":[{"name":"mgmt","cluster":{"server":"%s","certificate-authority-data":"%s"}}]}\n' "$OKC_DAY0_MANAGEMENT_API" "$FAKE_GW_CA"
 EOF
   chmod +x "$B/kubectl" "$B/guard-scope"
-  touch "$OK_LAB_HOME/mgmt/kubeconfig"
+  touch "$OKLAB_WORKSPACE/mgmt/kubeconfig"
   export OKC_PYTHON=$B/guard-scope
   export OKC_DAY0_BOOTSTRAP_GUARD_SHA256=$OKC_DAY0_DIRECT_PLAN
   export OKC_DAY0_BOOTSTRAP_GUARD_UIDS="99999999-0000-4000-8000-000000000001 99999999-0000-4000-8000-000000000002"
@@ -395,7 +397,7 @@ PY
     grep -qx "GUARD_BUNDLE_SHA256=$reset_sha" "$receipt" &&
     grep -qx "PAYLOAD_SHA256=$(sh256 "$FAKE_LOG.archive")" "$receipt" || exit 1
   # Standalone uses the same verified payload path with only the management UID.
-  standalone_bundle=$OK_LAB_HOME/mgmt/artifacts/inplace-$guard_lock-$ext_lock-okx-inplace-system-bootstrap
+  standalone_bundle=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-$guard_lock-$ext_lock-okx-inplace-system-bootstrap
   cp -R "$guard_bundle" "$standalone_bundle"
   sed -i.o -e '/^lab:/d' -e '/^hostPool:/d' "$OKC_DAY0_CONFIG"
   unset OKC_INVENTORY
@@ -430,7 +432,7 @@ PYPLAN
   if FAKE_GW_CA=Zml4dHVyZS1jYQ== remote inplace okx-inplace-system bootstrap-guard > "$T/o" 2>&1; then exit 1; fi
   [ ! -s "$FAKE_LOG" ] || exit 1
   echo "VERIFIED: standalone Guard transport binds the management UID and approved plan and rejects config drift with zero SSH calls"
-  rm "$B/python3" "$B/kubectl" "$OK_LAB_HOME/mgmt/kubeconfig"
+  rm "$B/python3" "$B/kubectl" "$OKLAB_WORKSPACE/mgmt/kubeconfig"
   rm -r -- "$guard_bundle" "$reset_bundle" "$standalone_bundle"
   echo "VERIFIED: matching bootstrap and reset Guard staging records the approved bundle and transmitted archive digests"
 ) && ok "direct bootstrap binds approval to the plan and sends every upload only to the pinned host" ||
@@ -466,9 +468,9 @@ users:
 KC
 }
 MGMT_CA=$(printf mgmt-ca | base64); export FAKE_GW_CA=$MGMT_CA
-install -d -m 700 "$OK_LAB_HOME/mgmt"; mkkc "$OK_LAB_HOME/mgmt/kubeconfig" "https://172.16.0.10:6444" "certificate-authority-data: \"$MGMT_CA\""
+install -d -m 700 "$OKLAB_WORKSPACE/mgmt"; mkkc "$OKLAB_WORKSPACE/mgmt/kubeconfig" "https://172.16.0.10:6444" "certificate-authority-data: \"$MGMT_CA\""
 : > "$FAKE_LOG"; remote byoh-grants ha1 plan > "$T/o" 2>&1
-grep -q "GRANT byoh-host-ha1-cp-1 -> byoh:host:ha1:ha1-cp-1 secrets=\[\]" "$T/o" && grep -q "KUBECTL --kubeconfig $OK_LAB_HOME/mgmt/kubeconfig --context kind-ok-lab-mgmt --request-timeout=30s get" "$FAKE_LOG" &&
+grep -q "GRANT byoh-host-ha1-cp-1 -> byoh:host:ha1:ha1-cp-1 secrets=\[\]" "$T/o" && grep -q "KUBECTL --kubeconfig $OKLAB_WORKSPACE/mgmt/kubeconfig --context kind-ok-lab-mgmt --request-timeout=30s get" "$FAKE_LOG" &&
   ! grep -qE "KUBECTL .* (apply|delete) " "$FAKE_LOG" && ! grep -q "Type exactly" "$T/o" &&
   ok "byoh-grants plan: read-only, one grant per lab node (no Secrets without a validated chain), no confirmation" || { ko "grants plan"; cat "$T/o" "$FAKE_LOG"; }
 
@@ -501,7 +503,7 @@ guard_rev=${GUARD_LOCK#byoh-guard-}; guard_rev=${guard_rev%.lock}
 extension_rev=${EXTENSION_LOCK#byoh-extension-}; extension_rev=${extension_rev%.lock}
 bundle_rev=$guard_rev
 [ "$guard_rev" = "$extension_rev" ] || bundle_rev=$guard_rev-$extension_rev
-IB=$OK_LAB_HOME/mgmt/artifacts/inplace-$bundle_rev-ha1
+IB=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-$bundle_rev-ha1
 IUID=99999999-0000-4000-8000-000000000001
 : > "$FAKE_LOG"; remote inplace ha1 everything > "$T/o" 2>&1; grep -q "usage: inplace" "$T/o" && ! grep -qE '^(SSH|SCP|KUBECTL)' "$FAKE_LOG" && ok "inplace: unknown actions are refused" || { ko "inplace usage"; cat "$T/o"; }
 : > "$FAKE_LOG"; echo "INPLACE GUARD ha1" | remote inplace ha1 guard > "$T/o" 2>&1
@@ -509,7 +511,7 @@ grep -q "in-place bundle not ready" "$T/o" && ! grep -qE '^(SSH|SCP)' "$FAKE_LOG
 : > "$FAKE_LOG"; remote inplace ha1 build > "$T/o" 2>&1
 grep -q "has no UID" "$T/o" && [ ! -e "$IB" ] && ok "inplace build: without the live Cluster UID no registry and no bundle are written" || { ko "inplace build uid"; cat "$T/o"; }
 : > "$FAKE_LOG"; FAKE_CLUSTER_UID=$IUID remote inplace ha1 build > "$T/o" 2>&1
-grep -q "KUBECTL --kubeconfig $OK_LAB_HOME/mgmt/kubeconfig --context kind-ok-lab-mgmt -n ha1 get clusters.cluster.x-k8s.io ha1" "$FAKE_LOG" && ! grep -qE "KUBECTL .* (apply|delete|patch|label) " "$FAKE_LOG" &&
+grep -q "KUBECTL --kubeconfig $OKLAB_WORKSPACE/mgmt/kubeconfig --context kind-ok-lab-mgmt -n ha1 get clusters.cluster.x-k8s.io ha1" "$FAKE_LOG" && ! grep -qE "KUBECTL .* (apply|delete|patch|label) " "$FAKE_LOG" &&
   [ "$(cat "$IB.registry.json")" = "{\"registrations\": [{\"namespace\": \"ha1\", \"clusterName\": \"ha1\", \"clusterUID\": \"$IUID\"}]}" ] &&
   grep -q "BUNDLE build $G/scripts/mgmt/$GUARD_LOCK $G/scripts/mgmt/$EXTENSION_LOCK ha1 $IB.registry.json $IB" "$FAKE_LOG" && ! grep -q "Type exactly" "$T/o" &&
   ok "inplace build: reads only the Cluster UID through the explicit management context, writes the registry and builds from the two pinned locks" || { ko "inplace build"; cat "$T/o" "$FAKE_LOG"; }
@@ -522,7 +524,7 @@ grep -q "not confirmed" "$T/o" && ! grep -q '^SCP' "$FAKE_LOG" && ! grep -q "inp
 : > "$FAKE_LOG"; echo "INPLACE GUARD ha1" | FAKE_NOT_READY=1 remote inplace ha1 guard > "$T/o" 2>&1
 grep -q "gateway is not ready; inplace refused" "$T/o" && ! grep -q '^SCP' "$FAKE_LOG" && ok "inplace: refused on a gateway that is not ready" || { ko "inplace ready"; cat "$T/o"; }
 : > "$FAKE_LOG"; echo "INPLACE PROTECT ha1" | remote inplace ha1 protect > "$T/o" 2>&1
-EVI=$(find "$OK_LAB_HOME/mgmt/commissioning" -name '*-remote-inplace-protect.txt' | head -1)
+EVI=$(find "$OKLAB_WORKSPACE/mgmt/commissioning" -name '*-remote-inplace-protect.txt' | head -1)
 grep -q "the No-Replacement guard decides" "$T/o" && grep -q "SCP .*scripts/mgmt/$GUARD_LOCK root@192.168.99.1:/root/ok-lab/inplace-guard.lock" "$FAKE_LOG" &&
   grep -q "SCP .*scripts/mgmt/$EXTENSION_LOCK root@192.168.99.1:/root/ok-lab/inplace-extension.lock" "$FAKE_LOG" && grep -q "SSH .*rm -rf /root/ok-lab/inplace-bundle" "$FAKE_LOG" &&
   grep -q "SCP .* -r $IB root@192.168.99.1:/root/ok-lab/inplace-bundle" "$FAKE_LOG" && grep -q "bash /root/ok-lab/inplace-up.sh apply /root/ok-lab/tools.env ha1 protect" "$FAKE_LOG" &&
@@ -532,7 +534,7 @@ grep -q "the No-Replacement guard decides" "$T/o" && grep -q "SCP .*scripts/mgmt
 : > "$FAKE_LOG"; echo "INPLACE KCP-SURGE-1 ha1" | remote inplace ha1 kcp-surge-0 > "$T/o" 2>&1
 grep -q "not confirmed" "$T/o" && ! grep -qE '^SCP|inplace-up.sh apply' "$FAKE_LOG" && S1=1 || S1=0
 : > "$FAKE_LOG"; echo "INPLACE KCP-SURGE-0 ha1" | remote inplace ha1 kcp-surge-0 > "$T/o" 2>&1
-EVS=$(find "$OK_LAB_HOME/mgmt/commissioning" -name '*-remote-inplace-kcp-surge-0.txt' | head -1)
+EVS=$(find "$OKLAB_WORKSPACE/mgmt/commissioning" -name '*-remote-inplace-kcp-surge-0.txt' | head -1)
 [ "$S1" = 1 ] && grep -q "maxSurge of the KubeadmControlPlane of ha1 to 0" "$T/o" && grep -q "bash /root/ok-lab/inplace-up.sh apply /root/ok-lab/tools.env ha1 kcp-surge-0" "$FAKE_LOG" &&
   [ -n "$EVS" ] && grep -q "^STEP=kcp-surge-0$" "$EVS" &&
   ok "inplace kcp-surge-0: its own phrase INPLACE KCP-SURGE-0 <lab> (the phrase of kcp-surge-1 is refused), says what it changes, evidence names the step" || { ko "inplace kcp-surge"; cat "$T/o" "$FAKE_LOG"; }
@@ -545,7 +547,7 @@ g checkout -q -- "scripts/mgmt/$GUARD_LOCK"
 : > "$FAKE_LOG"; echo "BYOH-GRANTS APPLY ha2" | remote byoh-grants ha1 apply > "$T/o" 2>&1
 grep -q "not confirmed" "$T/o" && ! grep -qE "KUBECTL .* (apply|delete) " "$FAKE_LOG" && ok "byoh-grants apply needs the exact phrase BYOH-GRANTS APPLY <lab>" || { ko "grants confirm"; cat "$T/o"; }
 : > "$FAKE_LOG"; echo "BYOH-GRANTS APPLY ha1" | remote byoh-grants ha1 apply > "$T/o" 2>&1
-EVG=""; for f in "$OK_LAB_HOME/mgmt/commissioning/"*-remote-byoh-grants-apply.txt; do EVG=$f; done
+EVG=""; for f in "$OKLAB_WORKSPACE/mgmt/commissioning/"*-remote-byoh-grants-apply.txt; do EVG=$f; done
 grep -q "KUBECTL .* apply --server-side --field-manager=ok-lab-byoh-grants" "$FAKE_LOG" && ! grep -q "clusterrolebinding" "$FAKE_LOG" &&
   grep -qx "HOSTS=ha1-cp-1,ha1-cp-2,ha1-cp-3,ha1-w-1,ha1-w-2" "$EVG" && grep -q "^SOURCE_REV=" "$EVG" &&
   ok "byoh-grants apply: confirmed, evidence (source revision, hosts), grants applied, broad bindings untouched" || { ko "grants apply"; cat "$T/o" "$FAKE_LOG"; }
@@ -553,7 +555,7 @@ mv "$BYB" "$BYB.away"; : > "$FAKE_LOG"; echo "BYOH-GRANTS ROLLBACK ha1" | remote
 grep -q "BYOH bundle not ready" "$T/o" && ! grep -qE "KUBECTL .* (apply|delete) " "$FAKE_LOG" && ok "byoh-grants rollback only from the verified pinned BYOH manifest" || { ko "grants rollback"; cat "$T/o"; }
 mv "$BYB.away" "$BYB"
 # targeting regressions: wrong or ambiguous management targets are refused before any kubectl call
-KCF=$OK_LAB_HOME/mgmt/kubeconfig; cp "$KCF" "$T/kc.good"
+KCF=$OKLAB_WORKSPACE/mgmt/kubeconfig; cp "$KCF" "$T/kc.good"
 ctx_bad() {   # ctx_bad NAME MESSAGE: plan refused, no kubectl call against any cluster
   : > "$FAKE_LOG"; remote byoh-grants ha1 plan < /dev/null > "$T/o" 2>&1
   grep -q -- "$2" "$T/o" && ! grep -q '^KUBECTL' "$FAKE_LOG" && ok "byoh-grants: $1 is refused before any kubectl call" || { ko "ctx $1"; cat "$T/o" "$FAKE_LOG"; }
@@ -575,7 +577,7 @@ mut() { grep -qE "KUBECTL .* (apply|delete) " "$FAKE_LOG"; }
 : > "$FAKE_LOG"; echo "BYOH-GRANTS REVOKE-SECRETS ha1" | remote byoh-grants ha1 revoke-secrets > "$T/o" 2>&1
 grep -q "not confirmed" "$T/o" && ! mut && ok "emergency revoke needs its own phrase (REVOKE BYOH HOST SECRETS <lab>)" || { ko "revoke phrase"; cat "$T/o"; }
 : > "$FAKE_LOG"; echo "REVOKE BYOH HOST SECRETS ha1" | remote byoh-grants ha1 revoke-secrets > "$T/o" 2>&1
-EVR=""; for f in "$OK_LAB_HOME/mgmt/commissioning/"*-remote-byoh-grants-revoke-secrets.txt; do EVR=$f; done
+EVR=""; for f in "$OKLAB_WORKSPACE/mgmt/commissioning/"*-remote-byoh-grants-revoke-secrets.txt; do EVR=$f; done
 grep -q "revoke-secrets: Secret rules removed from 0 host Roles" "$T/o" && grep -q "KUBECTL .* get roles,rolebindings -n ha1 -l app.kubernetes.io/managed-by=ok-lab-byoh-grants" "$FAKE_LOG" &&
   ! grep -qE "KUBECTL .* get (byohosts|secrets|machines)" "$FAKE_LOG" && grep -qx "SECURITY_DEGRADED=no" "$EVR" &&
   ok "emergency revoke: confirmed, evidence, reads only the managed Roles" || { ko "revoke"; cat "$T/o" "$FAKE_LOG"; }
@@ -585,12 +587,12 @@ grep -q "not confirmed" "$T/o" && ! mut && ok "watch needs the phrase BYOH-GRANT
 grep -q "SECURITY DEGRADED" "$T/o" && grep -q "not confirmed" "$T/o" && ! mut &&
   ok "rollback warns (SECURITY DEGRADED) and is refused with the routine phrase" || { ko "rollback routine phrase"; cat "$T/o"; }
 : > "$FAKE_LOG"; echo "DEGRADE BYOH HOST RBAC ha1" | remote byoh-grants ha1 rollback > "$T/o" 2>&1
-EVD=""; for f in "$OK_LAB_HOME/mgmt/commissioning/"*-remote-byoh-grants-rollback.txt; do EVD=$f; done
+EVD=""; for f in "$OKLAB_WORKSPACE/mgmt/commissioning/"*-remote-byoh-grants-rollback.txt; do EVD=$f; done
 grep -qx "SECURITY_DEGRADED=yes" "$EVD" && grep -q "does not hold exactly the two broad host bindings" "$T/o" && ! mut &&
   ok "rollback: degrade phrase, SECURITY_DEGRADED=yes evidence, manifest sha256 from the lock accepted (the fake manifest is then refused)" || { ko "rollback degrade"; cat "$T/o"; }
 # ---- single-host BYOH enrollment (byoh-enroll, Gate B10.4a) -----------------------------------------------------------
 cp "$R/lib/byoh_agent.py" "$R/lib/byoh_enroll.py" "$G/lib/"
-AGB=$OK_LAB_HOME/mgmt/artifacts/byoh-agent-15b668d; mkdir -p "$AGB/packaging/byoh-hostagent"
+AGB=$OKLAB_WORKSPACE/mgmt/artifacts/byoh-agent-15b668d; mkdir -p "$AGB/packaging/byoh-hostagent"
 python3 - "$AGB/byoh-hostagent-linux-amd64" <<'PY'
 import sys
 h = bytearray(64); h[0:7] = b"\x7fELF\x02\x01\x01"; h[16:18] = (2).to_bytes(2, "little"); h[18:20] = (62).to_bytes(2, "little")
@@ -615,7 +617,7 @@ grep -q "is not a VM of lab ha1" "$T/o" && ! grep -q KUBECTL "$FAKE_LOG" && ok "
 grep -q "Elastic Metal is not enrolled by this helper" "$T/o" && ! grep -q KUBECTL "$FAKE_LOG" && ok "byoh-enroll: Elastic Metal workers are refused (single-VM helper)" || { ko "enroll bm"; cat "$T/o"; }
 : > "$FAKE_LOG"; remote byoh-enroll ha1 ha1-cp-1 plan > "$T/o" 2>&1
 grep -q "host key of 172.16.0.11 is not pinned" "$T/o" && ! grep -q KUBECTL "$FAKE_LOG" && ! nodessh && ok "byoh-enroll: an unpinned host is refused before any kubectl or SSH" || { ko "enroll pin"; cat "$T/o"; }
-awk '{print "172.16.0.11", $1, $2}' "$T/hostkey.pub" >> "$OK_LAB_HOME/known_hosts"
+awk '{print "172.16.0.11", $1, $2}' "$T/hostkey.pub" >> "$OKLAB_WORKSPACE/known_hosts"
 mkkc "$KCF" "https://127.0.0.1:64597" "certificate-authority-data: \"$MGMT_CA\""
 : > "$FAKE_LOG"; remote byoh-enroll ha1 ha1-cp-1 plan > "$T/o" 2>&1
 grep -q "points at https://127.0.0.1:64597" "$T/o" && ! grep -q '^KUBECTL' "$FAKE_LOG" && ! nodessh &&
@@ -641,7 +643,7 @@ grep -q '^SSH -o UserKnownHostsFile=.*/known_hosts -o StrictHostKeyChecking=yes 
 : > "$FAKE_LOG"; echo "BYOH-ENROLL STAGE ha1 ha1-cp-2" | remote byoh-enroll ha1 ha1-cp-1 stage > "$T/o" 2>&1
 grep -q "not confirmed" "$T/o" && ! grep -q '^KUBECTL' "$FAKE_LOG" && ! nodessh && ok "byoh-enroll stage needs the exact phrase BYOH-ENROLL STAGE <lab> <host>" || { ko "enroll phrase"; cat "$T/o"; }
 : > "$FAKE_LOG"; echo "BYOH-ENROLL STAGE ha1 ha1-cp-1" | remote byoh-enroll ha1 ha1-cp-1 stage > "$T/o" 2>&1
-EVE=""; for f in "$OK_LAB_HOME/mgmt/commissioning/"*-remote-byoh-enroll-stage.txt; do EVE=$f; done
+EVE=""; for f in "$OKLAB_WORKSPACE/mgmt/commissioning/"*-remote-byoh-enroll-stage.txt; do EVE=$f; done
 grep -qx "HOST=ha1-cp-1" "$EVE" && grep -qx "ADDRESS=172.16.0.11" "$EVE" && grep -qx "AGENT_SHA256=$(sh256 "$AGB/byoh-hostagent-linux-amd64")" "$EVE" &&
   grep -q "STOP:" "$T/o" && ! grep -qE "KUBECTL .* --context kind-ok-lab-mgmt (create|apply) " "$FAKE_LOG" && ! grep -q "cat > \$t/f" "$FAKE_LOG" &&
   ok "byoh-enroll stage: confirmed, evidence (host, address, agent sha256); a failing precheck stages nothing" || { ko "enroll stage"; cat "$T/o" "$EVE"; }
@@ -656,7 +658,7 @@ for a in "BYOH-ENROLL STAGE ha1 ha1-cp-1" "BYOH-ENROLL RECONFIGURE ha1 ha1-cp-2"
   ok "byoh-enroll reconfigure needs its own phrase BYOH-ENROLL RECONFIGURE <lab> <host> (refused: $a)"
 done
 : > "$FAKE_LOG"; echo "BYOH-ENROLL RECONFIGURE ha1 ha1-cp-1" | remote byoh-enroll ha1 ha1-cp-1 reconfigure > "$T/o" 2>&1
-EVR=""; for f in "$OK_LAB_HOME/mgmt/commissioning/"*-remote-byoh-enroll-reconfigure.txt; do EVR=$f; done
+EVR=""; for f in "$OKLAB_WORKSPACE/mgmt/commissioning/"*-remote-byoh-enroll-reconfigure.txt; do EVR=$f; done
 grep -qx "ACTION=reconfigure" "$EVR" && grep -q "STOP:" "$T/o" && ! grep -q 'umask 022' "$FAKE_LOG" &&
   ok "byoh-enroll reconfigure: confirmed with evidence; a failing precheck changes nothing on the host" || { ko "enroll reconfigure"; cat "$T/o"; }
 # update-agent (rollout step B2): tools.env names the agent the hosts run (BYOH_AGENT_FROM_LOCK) next to the one to install
@@ -674,8 +676,19 @@ grep -q "byoh-agent-0000000.lock does not match BYOH_AGENT_FROM_LOCK_SHA256" "$T
 fromlock byoh-agent-0000000.lock "$(sh256 "$G/scripts/mgmt/byoh-agent-0000000.lock")"; upd "BYOH-ENROLL UPDATE-AGENT ha1 ha1-cp-2"
 grep -q "not confirmed" "$T/o" && ! nodessh && U3=1 || U3=0
 # lib/byoh_enroll.py has its own tests (tests/test_byoh_enroll.py); a stand-in records the arguments remote.sh passes
-printf 'import os, sys\nopen(os.environ["FAKE_LOG"], "a").write("ENROLL " + " ".join(sys.argv[1:]) + "\\n")\n' > "$G/lib/byoh_enroll.py"; g add -A lib; g commit -qm "enroll stand-in"
-upd; EVU=$(find "$OK_LAB_HOME/mgmt/commissioning" -name '*-remote-byoh-enroll-update-agent.txt' | head -1)
+cat > "$G/lib/byoh_enroll.py" <<'PYFIX'
+import os
+import sys
+
+class Stop(Exception):
+    pass
+
+if __name__ == "__main__":
+    with open(os.environ["FAKE_LOG"], "a") as log:
+        log.write("ENROLL " + " ".join(sys.argv[1:]) + "\n")
+PYFIX
+g add -A lib; g commit -qm "enroll stand-in"
+upd; EVU=$(find "$OKLAB_WORKSPACE/mgmt/commissioning" -name '*-remote-byoh-enroll-update-agent.txt' | head -1)
 [ "$U1$U2$U3" = 111 ] && [ -n "$EVU" ] && grep -qx "AGENT_SHA256=$TOBIN" "$EVU" && grep -qx "AGENT_LOCK=byoh-agent-15b668d.lock" "$EVU" &&
   grep -q "^ENROLL update-agent .* --agent-sha256 $TOBIN .* --from-agent-sha256 $FROMBIN\$" "$FAKE_LOG" && [ "$(grep -c '^ENROLL' "$FAKE_LOG")" = 1 ] &&
   ok "byoh-enroll update-agent: the previous lock must differ from the locked one and match its pin; the host is compared with the binary of BYOH_AGENT_FROM_LOCK, the installed agent is the one of BYOH_AGENT_LOCK" ||
@@ -717,7 +730,7 @@ ok "unknown, repeated, contradictory or surplus bootstrap arguments are refused 
 : > "$FAKE_LOG"; echo "BOOTSTRAP ok-lab-mgmt" | OK_LAB_CLUSTERCTL_EXCEPTION=EXC-1 remote bootstrap > "$T/o" 2>&1
 grep -q "is not used: unset it" "$T/o" && ! grep -q "kind-up.sh" "$FAKE_LOG" && ok "an exported OK_LAB_CLUSTERCTL_EXCEPTION is refused (no inherited exception)" || { ko "env exc"; cat "$T/o"; }
 
-# ---- clusterctl exception records ($OK_LAB_HOME/mgmt/exceptions/REF.txt, written by people) -----------------------------
+# ---- clusterctl exception records ($OKLAB_WORKSPACE/mgmt/exceptions/REF.txt, written by people) -----------------------------
 PIN=$(sed -n 's/^CLUSTERCTL_SHA256=//p' "$G/scripts/mgmt/tools.env")
 day() { python3 -c 'import datetime, sys; print(datetime.datetime.now(datetime.timezone.utc).date() + datetime.timedelta(days=int(sys.argv[1])))' "$1"; }
 cat > "$T/rec.py" <<'EOF'
@@ -734,11 +747,11 @@ for o in over:
 open(f, "w").write("".join(f"{k}={v}\n" for k, v in rec.items()))
 EOF
 rec() {   # rec REF [KEY=VALUE overrides; KEY= drops the key]: write a record (mode 600) with valid defaults
-  local ref=$1 f; shift; install -d -m 700 "$OK_LAB_HOME/mgmt/exceptions"; f=$OK_LAB_HOME/mgmt/exceptions/$ref.txt
+  local ref=$1 f; shift; install -d -m 700 "$OKLAB_WORKSPACE/mgmt/exceptions"; f=$OKLAB_WORKSPACE/mgmt/exceptions/$ref.txt
   python3 "$T/rec.py" "$f" "$ref" "$PIN" "$(day -1)" "$(day 14)" "$@"; chmod 600 "$f"
 }
 bx() { : > "$FAKE_LOG"; echo "${2:-BOOTSTRAP ok-lab-mgmt EXCEPTION $1}" | remote bootstrap --clusterctl-exception "$1" > "$T/o" 2>&1; }
-bx EXC-NONE; grep -q "no exception record" "$T/o" && ! grep -q "kind-up.sh" "$FAKE_LOG" && [ ! -e "$OK_LAB_HOME/mgmt/exceptions/EXC-NONE.txt" ] &&
+bx EXC-NONE; grep -q "no exception record" "$T/o" && ! grep -q "kind-up.sh" "$FAKE_LOG" && [ ! -e "$OKLAB_WORKSPACE/mgmt/exceptions/EXC-NONE.txt" ] &&
   ok "a missing exception record is refused (and never created by the script)" || { ko "missing rec"; cat "$T/o"; }
 for c in "EXC-EXP#EXPIRES=$(day -1)#not valid today" "EXC-FUT#APPROVED=$(day 1)#not valid today" "EXC-APR#APPROVER=#lacks APPROVER" \
          "EXC-DIG#DIGEST=sha256:0000#DIGEST=sha256" "EXC-ART#ARTIFACT=kubectl#must name clusterctl" "EXC-REF#REF=OTHER#does not match" \
@@ -748,20 +761,20 @@ for c in "EXC-EXP#EXPIRES=$(day -1)#not valid today" "EXC-FUT#APPROVED=$(day 1)#
   grep -q "$msg" "$T/o" && ! grep -q "kind-up.sh" "$FAKE_LOG" || { ko "exception record $ref accepted or wrong message"; cat "$T/o"; }
 done
 ok "expired, not yet valid, incomplete, wrong-digest, wrong-artifact, mismatched or malformed records are refused (fail-closed)"
-rec EXC-MODE; chmod 644 "$OK_LAB_HOME/mgmt/exceptions/EXC-MODE.txt"; bx EXC-MODE
+rec EXC-MODE; chmod 644 "$OKLAB_WORKSPACE/mgmt/exceptions/EXC-MODE.txt"; bx EXC-MODE
 grep -q "must have mode 600" "$T/o" && ! grep -q "kind-up.sh" "$FAKE_LOG" && ok "an exception record readable by others is refused" || { ko "rec mode"; cat "$T/o"; }
 bx 'x;rm -rf /'; grep -q "must match" "$T/o" && ! grep -q "kind-up.sh" "$FAKE_LOG" && ok "a malformed exception reference never reaches a path or the remote command" || { ko "exc inject"; cat "$T/o"; }
 rec EXC-OK; bx EXC-OK "BOOTSTRAP ok-lab-mgmt"
 grep -q "not confirmed" "$T/o" && ! grep -q "kind-up.sh" "$FAKE_LOG" && ok "the confirmation phrase must name the exception (BOOTSTRAP ok-lab-mgmt EXCEPTION REF)" || { ko "phrase"; cat "$T/o"; }
-RSHA=$(shasum -a 256 "$OK_LAB_HOME/mgmt/exceptions/EXC-OK.txt" | cut -d' ' -f1)
+RSHA=$(shasum -a 256 "$OKLAB_WORKSPACE/mgmt/exceptions/EXC-OK.txt" | cut -d' ' -f1)
 bx EXC-OK; grep -q "bash /root/ok-lab/kind-up.sh up /root/ok-lab/tools.env --clusterctl-exception EXC-OK $RSHA $(day 14)$" "$FAKE_LOG" &&
   ok "a valid record: reference, record sha256 and expiry are passed to the gateway for this one call" || { ko "exc pass"; cat "$T/o"; cat "$FAKE_LOG"; }
-EV=$(grep -l "CLUSTERCTL_EXCEPTION=EXC-OK" "$OK_LAB_HOME/mgmt/commissioning/"*-remote-bootstrap-up.txt 2>/dev/null | tail -1)
+EV=$(grep -l "CLUSTERCTL_EXCEPTION=EXC-OK" "$OKLAB_WORKSPACE/mgmt/commissioning/"*-remote-bootstrap-up.txt 2>/dev/null | tail -1)
 [ -n "$EV" ] && grep -qx "CLUSTERCTL_EXCEPTION_RECORD_SHA256=$RSHA" "$EV" && grep -qx "SOURCE_REV=$(g rev-parse HEAD)" "$EV" &&
   [ "$(stat -c '%a' "$EV" 2>/dev/null || stat -f '%Lp' "$EV")" = 600 ] &&
   ok "local evidence (mode 600): source revision, exception reference and record sha256 before the first copy" || { ko "evidence"; cat "$EV"; }
 sleep 1; rec EXC-OK REASON=edited-after-approval; bx EXC-OK
-NSHA=$(shasum -a 256 "$OK_LAB_HOME/mgmt/exceptions/EXC-OK.txt" | cut -d' ' -f1)
+NSHA=$(shasum -a 256 "$OKLAB_WORKSPACE/mgmt/exceptions/EXC-OK.txt" | cut -d' ' -f1)
 [ "$NSHA" != "$RSHA" ] && grep -q -- "--clusterctl-exception EXC-OK $NSHA" "$FAKE_LOG" &&
   ok "an edited record is re-validated on every call and its new sha256 is sent (the gateway refuses a changed record)" || { ko "changed rec"; cat "$FAKE_LOG"; }
 
@@ -791,12 +804,12 @@ g checkout -q -- scripts/mgmt/remote.sh; echo "# edit" >> "$G/scripts/mgmt/ok-la
 grep -q "ok-lab-gw.sh differs from HEAD" "$T/o" && ! pushed && ok "integrity: reconfigure never pushes an uncommitted ok-lab-gw.sh" || { ko "dirty reconfigure"; cat "$T/o"; }
 g checkout -q -- scripts/mgmt/ok-lab-gw.sh
 : > "$FAKE_LOG"; echo "RECONFIGURE ok-lab-gw" | remote reconfigure > "$T/o" 2>&1
-grep -q "^== source: $(g rev-parse HEAD)" "$T/o" && grep -q "SCP .*ok-lab-gw.sh" "$FAKE_LOG" && ls "$OK_LAB_HOME/mgmt/commissioning/"*-remote-reconfigure.txt > /dev/null 2>&1 &&
+grep -q "^== source: $(g rev-parse HEAD)" "$T/o" && grep -q "SCP .*ok-lab-gw.sh" "$FAKE_LOG" && ls "$OKLAB_WORKSPACE/mgmt/commissioning/"*-remote-reconfigure.txt > /dev/null 2>&1 &&
   ok "integrity: a clean tree pushes; the revision is in the banner and in the reconfigure evidence" || { ko "clean reconfigure"; cat "$T/o"; }
 echo "RECONFIGURE ok-lab-gw" | remote reconfigure extra > "$T/o" 2>&1 && ko "reconfigure with arguments accepted" || ok "reconfigure takes no arguments"
 : > "$FAKE_LOG"; echo "BOOTSTRAP ok-lab-mgmt" | remote bootstrap --kind-only > "$T/o" 2>&1
 grep -q "bash /root/ok-lab/kind-up.sh kind /root/ok-lab/tools.env$" "$FAKE_LOG" && ! grep -q "clusterctl-exception" "$FAKE_LOG" &&
-  ls "$OK_LAB_HOME/mgmt/commissioning/"*-remote-bootstrap-kind.txt > /dev/null 2>&1 &&
+  ls "$OKLAB_WORKSPACE/mgmt/commissioning/"*-remote-bootstrap-kind.txt > /dev/null 2>&1 &&
   ok "kind only needs no provenance exception and leaves evidence of the pushed revision" || { ko "kind-only clean"; cat "$T/o"; }
 # ---- confirmation via stdin is never swallowed by SSH before 'confirm' (Gate 3 regression) ---------------------------
 [ "$(printf 'abc' | { ssh root@192.0.2.99 true; cat; })" = "" ] && [ "$(printf 'abc' | { ssh -n root@192.0.2.99 true; cat; })" = abc ] &&
@@ -819,13 +832,13 @@ grep -q "SSH .*kind-up.sh status" "$FAKE_LOG" && ! grep -q "kind-up.sh reset" "$
 : > "$FAKE_LOG"
 echo "RESET ok-lab-mgmt" | remote bootstrap-reset > "$T/o" 2>&1
 grep -q "kind-up.sh reset --confirm ok-lab-mgmt" "$FAKE_LOG" && ok "M8 bootstrap-reset passes the explicit confirmation to the gateway" || { ko "bootstrap-reset"; cat "$T/o"; }
-echo "no" | remote untrust-host 192.0.2.10 > "$T/o" 2>&1; ssh-keygen -F 192.0.2.10 -f "$OK_LAB_HOME/known_hosts" > /dev/null &&
+echo "no" | remote untrust-host 192.0.2.10 > "$T/o" 2>&1; ssh-keygen -F 192.0.2.10 -f "$OKLAB_WORKSPACE/known_hosts" > /dev/null &&
   ok "M8 untrust-host keeps the pin without the typed confirmation" || ko "untrust without confirm"
-echo "UNTRUST 192.0.2.10" | remote untrust-host 192.0.2.10 > "$T/o" 2>&1; ! ssh-keygen -F 192.0.2.10 -f "$OK_LAB_HOME/known_hosts" > /dev/null &&
+echo "UNTRUST 192.0.2.10" | remote untrust-host 192.0.2.10 > "$T/o" 2>&1; ! ssh-keygen -F 192.0.2.10 -f "$OKLAB_WORKSPACE/known_hosts" > /dev/null &&
   ok "M8 after a gateway rebuild the old pin is removed deliberately (then re-pin with the new console fingerprint)" || ko "untrust"
 
 # ---- M6 Elastic Metal: private staging, management path, enrollment gate ------------------------------------------------
-cat "$T/hostkey.pub" | awk '{print "127.0.0.1", $1, $2}' >> "$OK_LAB_HOME/known_hosts"
+cat "$T/hostkey.pub" | awk '{print "127.0.0.1", $1, $2}' >> "$OKLAB_WORKSPACE/known_hosts"
 : > "$FAKE_LOG"
 echo "PREP cli1" | remote baremetal-prep cli1 > "$T/o" 2>&1; rc=$?
 SUM=$(shasum -a 256 "$R/scripts/node/baremetal-prep.sh" | cut -d' ' -f1)
@@ -834,18 +847,18 @@ SUM=$(shasum -a 256 "$R/scripts/node/baremetal-prep.sh" | cut -d' ' -f1)
   grep -q "echo '$SUM  /root/ok-lab/baremetal-prep.sh' | sudo sha256sum -c --quiet -" "$FAKE_LOG" && ! grep -q "/tmp/ok-lab-baremetal-prep.sh" "$FAKE_LOG" &&
   ok "M6 the script is staged in a private mktemp dir, copied root-owned and sha256-verified before running as root" || { ko "staging"; cat "$T/o" "$FAKE_LOG"; }
 echo "PREP cli1" | FAKE_STAGE=/tmp/../etc remote baremetal-prep cli1 > "$T/o" 2>&1; grep -q "unexpected staging directory" "$T/o" && ok "M6 an unexpected staging path is refused" || ko "stage path"
-cat "$T/hostkey.pub" | awk '{print "172.16.0.41", $1, $2}' >> "$OK_LAB_HOME/known_hosts"
+cat "$T/hostkey.pub" | awk '{print "172.16.0.41", $1, $2}' >> "$OKLAB_WORKSPACE/known_hosts"
 : > "$FAKE_LOG"; echo "PREP cli1" | FAKE_PRIVATE_UP=1 remote baremetal-prep cli1 > "$T/o" 2>&1
 grep -q "via 172.16.0.41" "$T/o" && grep -q "ubuntu@172.16.0.41 sudo install" "$FAKE_LOG" && ok "M6 a repeated preparation uses the private management path (WireGuard), not the public IP" || { ko "private path"; cat "$T/o"; }
-rm -rf "$OK_LAB_HOME/workload-cli1"
-FAKE_BM_UNVERIFIED=1 remote baremetal-verify cli1 > "$T/o" 2>&1; [ ! -e "$OK_LAB_HOME/workload-cli1/baremetal-ready/cli1-bm-1.txt" ] && grep -q "not ready for enrollment" "$T/o" &&
+rm -rf "$OKLAB_WORKSPACE/workload-cli1"
+FAKE_BM_UNVERIFIED=1 remote baremetal-verify cli1 > "$T/o" 2>&1; [ ! -e "$OKLAB_WORKSPACE/workload-cli1/baremetal-ready/cli1-bm-1.txt" ] && grep -q "not ready for enrollment" "$T/o" &&
   ok "M6 a worker failing the host-side guard/network check gets no enrollment approval" || { ko "unverified"; cat "$T/o"; }
-OK_LAB_BM_PUBLIC_PROBE_PORTS=1 remote baremetal-verify cli1 > "$T/o" 2>&1 && [ -f "$OK_LAB_HOME/workload-cli1/baremetal-ready/cli1-bm-1.txt" ] &&
+OK_LAB_BM_PUBLIC_PROBE_PORTS=1 remote baremetal-verify cli1 > "$T/o" 2>&1 && [ -f "$OKLAB_WORKSPACE/workload-cli1/baremetal-ready/cli1-bm-1.txt" ] &&
   ok "M6 a verified worker with closed public Kubernetes ports is approved for enrollment" || { ko "verified"; cat "$T/o"; }
 python3 -c 'import socket, time; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 46250)); s.listen(5); time.sleep(30)' & L=$!
 sleep 0.5
 OK_LAB_BM_PUBLIC_PROBE_PORTS=46250 remote baremetal-verify cli1 > "$T/o" 2>&1; kill "$L" 2>/dev/null
-[ ! -e "$OK_LAB_HOME/workload-cli1/baremetal-ready/cli1-bm-1.txt" ] && grep -q "public 127.0.0.1:46250 is reachable" "$T/o" &&
+[ ! -e "$OKLAB_WORKSPACE/workload-cli1/baremetal-ready/cli1-bm-1.txt" ] && grep -q "public 127.0.0.1:46250 is reachable" "$T/o" &&
   ok "M6 an open public Kubernetes port withdraws the enrollment approval" || { ko "open port"; cat "$T/o"; }
 
 echo "RESULT: $PASS passed, $FAIL failed"

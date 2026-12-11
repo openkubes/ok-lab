@@ -19,16 +19,16 @@
 set -Eeuo pipefail
 umask 077
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-OK_LAB_HOME=${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}
-LAB_BIN=${OK_LAB_BIN:-$ROOT/bin/lab}
+python3 -I -B -X pycache_prefix=/dev/null "$ROOT/lib/workspace_tools.py" check-workspace || exit 1
+LAB_BIN=${OK_LAB_BIN:?the historical network check requires an explicit infrastructure resolver}
 LAB=${1:?usage: network.sh LAB|--mgmt [--kubeconfig FILE] [--no-kind]}; shift
 [ "$LAB" != --mgmt ] || LAB=""
 KCFG="" KIND=1
 while [ $# -gt 0 ]; do
   case "$1" in --kubeconfig) KCFG=${2:?}; shift ;; --no-kind) KIND=0 ;; *) echo "unknown argument $1" >&2; exit 2 ;; esac; shift
 done
-MGMT_KCFG=$OK_LAB_HOME/mgmt/kubeconfig
-SSH_OPTS=(-o "UserKnownHostsFile=$OK_LAB_HOME/known_hosts" -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o BatchMode=yes)
+MGMT_KCFG=$OKLAB_WORKSPACE/mgmt/kubeconfig
+SSH_OPTS=(-o "UserKnownHostsFile=$OKLAB_WORKSPACE/known_hosts" -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o BatchMode=yes)
 TMPD=$(mktemp -d); trap 'rm -rf -- "$TMPD"' EXIT
 FAILS=0
 res() { if [ "$1" = 0 ]; then echo "PASS $2"; else echo "FAIL $2"; FAILS=$((FAILS + 1)); fi; }

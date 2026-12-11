@@ -24,7 +24,7 @@ import byoh_grants as g  # noqa: E402
 from provision_inputs import InputError, PROFILE, provision_plan, read_documents  # noqa: E402
 
 D = os.path.join(R, "clusters", "ha1")
-ART = os.path.expanduser(os.environ.get("OK_LAB_ARTIFACTS", "~/.ok-scaleway-lab/mgmt/artifacts"))
+ART = os.path.expanduser(os.environ.get("OK_LAB_ARTIFACTS", ""))
 BYOH_REPO = os.environ.get("OK_LAB_BYOH_REPO")
 BYOH_COMMIT = "15b668d4ced7fae2ee78b9175f23cf23c031f90a"
 PASS = FAIL = 0
@@ -110,6 +110,8 @@ for n in ("ha1-control-plane", "ha1-md-0"):
 
 # ---- schemas of the verified bundles ----------------------------------------------------------------------------
 def crds():
+    if not ART:
+        return None
     paths = [os.path.join(ART, "capi-v1.14.4", "repo", p) for p in ("cluster-api/v1.14.4/core-components.yaml",
              "control-plane-kubeadm/v1.14.4/control-plane-components.yaml", "bootstrap-kubeadm/v1.14.4/bootstrap-components.yaml")]
     paths.append(os.path.join(ART, "byoh-15b668d", "manifest", "byoh-components.yaml"))
@@ -165,7 +167,7 @@ def validate(x, s, path="", errs=None):
 
 schemas = crds()
 if schemas is None:
-    print("SKIP | CRD schema validation: the verified CAPI/BYOH bundles are not under " + ART)
+    print("SKIP | CRD schema validation: set OK_LAB_ARTIFACTS to the verified CAPI/BYOH bundles")
 else:
     for o in objs:
         if o["kind"] == "ConfigMap":
@@ -255,7 +257,7 @@ check(not any(d["kind"] == "Secret" for d in rdocs) and "hubble" not in {d["meta
       "no Secrets or Hubble TLS material in the render (deterministic, no keys in Git)")
 chart = os.path.join(ART, "cilium-1.20.5.tgz")
 c_url, c_sha = [r[1:] for r in cil_rows if r[0] == "chart"][0]
-if shutil.which("helm") and os.path.exists(chart):
+if ART and shutil.which("helm") and os.path.exists(chart):
     check(sha(chart) == c_sha, "the cached chart has the locked sha256")
     args = cil["helm_render"].replace("<chart>", chart).split()
     r = subprocess.run(args, capture_output=True, text=True, cwd=R)

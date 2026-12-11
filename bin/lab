@@ -19,7 +19,7 @@ umask 077
 export LC_ALL=C
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TOFU_VERSION=1.13.9
-OK_LAB_HOME=${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}
+OK_LAB_HOME=${OK_LAB_HOME:-}
 SCW_API=https://api.scaleway.com
 if [ "${OK_LAB_TEST_LOOPBACK_HTTP:-}" = 1 ]; then SCW_API=${OK_LAB_SCW_API:-$SCW_API}; fi
 SCW_KEYCHAIN=${OK_LAB_SCW_KEYCHAIN_SERVICE:-openkubes-scaleway-secret}
@@ -708,6 +708,11 @@ cmd_wg_keygen() {
 
 # ---- dispatch ------------------------------------------------------------------------------------------------------
 [ $# -ge 1 ] || usage
+case "${1:-}" in -h|--help|help) usage ;; esac
+[[ "$OK_LAB_HOME" = /* ]] || stop "historical infrastructure tooling requires an explicit absolute OK_LAB_HOME"
+[ ! -e "$OK_LAB_HOME/day0.yaml" ] && [ ! -L "$OK_LAB_HOME/day0.yaml" ] ||
+  stop "historical infrastructure tooling requires a directory separate from the OKLab workspace"
+
 check_endpoints
 case "$1" in
   mgmt) shift; load_state_profile; set_identity mgmt ;;

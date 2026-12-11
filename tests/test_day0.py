@@ -374,23 +374,41 @@ class DeploymentDirectory(unittest.TestCase):
         for mode in ("fresh", "existing"):
             with self.subTest(mode=mode):
                 home = target / mode
-                args = ["make", "init", f"WORKSPACE={home}", f"MANAGEMENT_MODE={mode}", f"PYTHON={PY}"]
+                args = ["make", "init", f"WORKSPACE={home}", f"PYTHON={PY}"]
+                if mode == "existing":
+                    args.append("MANAGEMENT_MODE=existing")
+                else:
+                    rejected = ORIGINAL_SUBPROCESS([*args, "MANAGEMENT_MODE=fresh"], cwd=PINNED, env=self.env,
+                                                   text=True, capture_output=True)
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn("omit MANAGEMENT_MODE", rejected.stderr)
+                    self.assertFalse((home / "gateway-contract.json").exists())
                 result = ORIGINAL_SUBPROCESS(args, cwd=PINNED, env=self.env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(home.stat().st_mode & 0o777, 0o700)
                 self.assertEqual((home / "Makefile").resolve(), PINNED / "Makefile")
-                self.assertTrue((home / "cluster.yaml").is_file())
+                config_path = home / "day0.yaml"
+                config = d.doc(config_path, "deployment")
+                self.assertEqual(config["management"]["mode"], mode)
                 self.assertFalse((home / "known_hosts").exists())
-                self.assertEqual((home / "gateway-contract.json").exists(), mode == "fresh")
-                config = d.doc(home / "day0.yaml", "deployment")["management"]
-                self.assertEqual(config["mode"], mode)
+                self.assertFalse((home / "gateway-contract.json").exists())
                 if mode == "fresh":
-                    self.assertEqual(config["gatewayContract"], str(home / "gateway-contract.json"))
-                (home / "inventory.yaml").rename(home / "inventory.yml")
-                (home / "cluster.yaml").write_text("# operator data\n")
+                    self.assertEqual(config["kind"], "management")
+                    self.assertIn("sshHost", config["management"])
+                    self.assertNotIn("gatewayContract", config["management"])
+                    self.assertFalse((home / "cluster.yaml").exists())
+                    original = config_path.read_text() + "\n# operator data\n"
+                    config_path.write_text(original)
+                else:
+                    self.assertTrue((home / "cluster.yaml").is_file())
+                    (home / "inventory.yaml").rename(home / "inventory.yml")
+                    (home / "cluster.yaml").write_text("# operator data\n")
                 again = ORIGINAL_SUBPROCESS(args, cwd=PINNED, env=self.env, text=True, capture_output=True)
                 self.assertEqual(again.returncode, 0, again.stderr)
-                self.assertEqual((home / "cluster.yaml").read_text(), "# operator data\n")
+                if mode == "fresh":
+                    self.assertEqual(config_path.read_text(), original)
+                else:
+                    self.assertEqual((home / "cluster.yaml").read_text(), "# operator data\n")
                 self.assertFalse((home / "inventory.yaml").exists())
                 self.assertFalse((home / "workload-example-ha").exists())
 
@@ -655,7 +673,7 @@ seal "$1"
                 result = self.confirm_retirement(*(["RETIRE_WITHOUT_BACKUP=1"] if explicit_no_backup else []))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual("DATA LOSS" in result.stdout, explicit_no_backup)
-                with patch.dict(os.environ, {"OK_LAB_HOME": str(self.workspace),
+                with patch.dict(os.environ, {"OKLAB_WORKSPACE": str(self.workspace),
                     "OKC_DAY0_CONFIG": str(self.workspace / "day0.yaml"),
                     "OKC_INVENTORY": str(self.workspace / "inventory.yaml")}):
                     agent, unit = fixture_retirement_pins(d.Deployment(), self.reviewed)
@@ -842,7 +860,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
         (self.workspace / "cluster.yaml").rename(self.workspace / "desired.yaml")
         explicit = self.make(
             "provision-plan", "CLUSTER=desired.yaml", f"PYTHON={PY}",
-            f"OK_LAB_HOME={self.workspace}", "LAB=example-ha")
+            f"OKLAB_WORKSPACE={self.workspace}", "LAB=example-ha")
         self.assertEqual(explicit.returncode, 0, explicit.stderr)
         self.assertEqual(json.loads(explicit.stdout), plan)
         self.assertFalse((self.workspace / "workload-example-ha").exists())
@@ -873,7 +891,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
         (self.workspace / "other.yaml").write_text(
             (self.workspace / "day0.yaml").read_text().replace("example-ha", "wrong-lab"))
         for argument, error in (
-            (f"OK_LAB_HOME={self.path}", "the environment selects another deployment directory"),
+            (f"OKLAB_WORKSPACE={self.path}", "the environment selects another deployment directory"),
             ("DAY0_CONFIG=other.yaml", "the selected configuration conflicts"),
             ("LAB=wrong-lab", "the requested lab differs"),
         ):
@@ -894,7 +912,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
         recorder.write_text(
             "#!/bin/sh\n"
             'case " $* " in *" -c import yaml "*) exit 0 ;; esac\n'   # the PyYAML probe, source only (SEC-1)
-            'printf "%s\\n" "$OK_LAB_HOME" "$OKX_EXPLICIT_LAB" '
+            'printf "%s\\n" "$OKLAB_WORKSPACE" "$OKX_EXPLICIT_LAB" '
             '"${OKX_APPROVAL_MODE:-}" "${OKX_CLOSE_RUN_ID:-}" "${K8S_VERSION:-}" "${OKX_VERIFY_RESET_BACKUP:-}" "$@"\n')
         recorder.chmod(0o700)
         for target, arguments, expected, env_values in (
@@ -943,7 +961,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
              ("lifecycle", ("automatic-run", "example-ha"), {"upgrade": True})),
         ):
             with self.subTest(args=args), patch.dict(os.environ, {
-                "OK_LAB_HOME": str(self.workspace), **env
+                "OKLAB_WORKSPACE": str(self.workspace), **env
             }, clear=True), patch.object(d, "Deployment", return_value=selected), patch.object(
                 sys, "argv", ["day0.py", *args]
             ):
@@ -958,7 +976,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
                         artifacts={"url": d.BYOH_SOURCE_URL, "commit": SOURCE_COMMIT})
         selected.artifact_source.side_effect = d.Stop("OK_LAB_BYOH_REPO conflicts with artifacts in day0.yaml")
         for args in (["protect", ""], ["native-reset", ""], ["hard-reset", ""], ["reset-recover", ""]):
-            with self.subTest(args=args), patch.dict(os.environ, {"OK_LAB_HOME": str(self.workspace)}, clear=True), \
+            with self.subTest(args=args), patch.dict(os.environ, {"OKLAB_WORKSPACE": str(self.workspace)}, clear=True), \
                     patch.object(d, "Deployment", return_value=selected), patch.object(sys, "argv", ["day0.py", *args]), \
                     redirect_stderr(StringIO()) as errors:
                 selected.reset_mock()
@@ -975,7 +993,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
                            (["reset-recover", ""], True),
                            (["upgrade", "", "monitor"], False), (["lifecycle-status", ""], False),
                            (["verify-clean", ""], False), (["handoff-check", ""], False), (["provision"], False)):
-            with self.subTest(args=args), patch.dict(os.environ, {"OK_LAB_HOME": str(self.workspace)}, clear=True), \
+            with self.subTest(args=args), patch.dict(os.environ, {"OKLAB_WORKSPACE": str(self.workspace)}, clear=True), \
                     patch.object(d, "Deployment", return_value=selected), patch.object(sys, "argv", ["day0.py", *args]), \
                     redirect_stdout(StringIO()) as shown:
                 selected.reset_mock()
@@ -1741,6 +1759,9 @@ class Day0(unittest.TestCase):
         target.mkdir(parents=True)
         for name in ("remote.sh", "kind-up.sh", "tools.env"):
             shutil.copy2(d.MGMT / name, target / name)
+        (root / "lib").mkdir()
+        for name in ("workspace_tools.py", "byoh_enroll.py"):
+            shutil.copy2(ROOT / "lib" / name, root / "lib" / name)
         gateway = self.path / "gateway"
         gateway.mkdir()
         (gateway / "bootstrap.state").write_text("CLUSTER=ok-lab-mgmt\nSTEP=byoh\n")
@@ -1779,7 +1800,7 @@ class Day0(unittest.TestCase):
         self.mock.kubeconfig = str(self.path / "absent-local-kubeconfig")
         self.mock.remote = target / "remote.sh"
         self.run.side_effect = ORIGINAL_RUN
-        environment = {"PATH": f"{fake}:{os.environ['PATH']}", "OK_LAB_HOME": str(self.path),
+        environment = {"PATH": f"{fake}:{os.environ['PATH']}", "OKLAB_WORKSPACE": str(self.path),
                        "OKC_DAY0_CONFIG": "fixture", "OK_LAB_MGMT_CONTRACT": str(contract),
                        "OK_LAB_GW_VIA": "wg", "OK_LAB_WORK": str(gateway), "OK_LAB_BIN_DIR": str(fake),
                        "FIXTURE_LOG": str(log), "FIXTURE_TLS": str(tls), "FIXTURE_NS": str(ns)}
@@ -1950,7 +1971,7 @@ day0_scope -
         intent = ROOT / "docs/examples/day0-cluster.yaml"
         with patch.dict(os.environ, {
                 "OKC_DAY0_CONFIG": str(config), "OKC_INVENTORY": str(inventory),
-                "OKC_CLUSTER": str(intent), "OK_LAB_HOME": str(self.path),
+                "OKC_CLUSTER": str(intent), "OKLAB_WORKSPACE": str(self.path),
                 "OKC_KNOWN_HOSTS": "", "OKC_MGMT_API": "",
         }):
             flow = d.Deployment()
@@ -2038,7 +2059,7 @@ day0_scope -
         enrolled = d.doc(ROOT / "docs/examples/day0-inventory.yaml", "inventory")
         inventory.write_text(json.dumps(enrolled))
         with patch.dict(os.environ, {
-                "OKC_DAY0_CONFIG": str(config), "OK_LAB_HOME": str(self.path),
+                "OKC_DAY0_CONFIG": str(config), "OKLAB_WORKSPACE": str(self.path),
                 "OKC_INVENTORY": str(inventory), "OKC_KNOWN_HOSTS": "",
                 "OKC_CLUSTER": str(ROOT / "docs/examples/day0-cluster.yaml"),
         }):
@@ -2085,7 +2106,7 @@ day0_scope -
     def test_verified_lifecycle_reuses_the_day0_handoff_for_every_engine(self):
         config = ROOT / "docs/examples/day0-existing.yaml"
         with patch.dict(os.environ, {
-            "OKC_DAY0_CONFIG": str(config), "OK_LAB_HOME": str(self.path),
+            "OKC_DAY0_CONFIG": str(config), "OKLAB_WORKSPACE": str(self.path),
             "OKC_INVENTORY": str(ROOT / "docs/examples/day0-inventory.yaml"),
             "OKC_CLUSTER": str(ROOT / "docs/examples/day0-cluster.yaml"),
             "OKC_KNOWN_HOSTS": "",
@@ -2151,7 +2172,7 @@ day0_scope -
     def test_retirement_requires_original_released_scope_and_recovery_bytes(self):
         config = ROOT / "docs/examples/day0-existing.yaml"
         with patch.dict(os.environ, {
-            "OKC_DAY0_CONFIG": str(config), "OK_LAB_HOME": str(self.path),
+            "OKC_DAY0_CONFIG": str(config), "OKLAB_WORKSPACE": str(self.path),
             "OKC_INVENTORY": str(ROOT / "docs/examples/day0-inventory.yaml"), "OKC_KNOWN_HOSTS": "",
         }):
             flow = d.Deployment()
@@ -2472,6 +2493,105 @@ day0_scope -
                         self.assertEqual(flow.reservation_slot.call_count, 1)
                     with self.assertRaises(d.Stop):
                         execute()
+
+    def test_provision_resumes_only_the_original_active_lifecycle_slot(self):
+        for fault in (None, "slot-uid", "intent", "reservation", "namespace", "unconfirmed-create"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory(dir=self.path) as directory:
+                flow = object.__new__(d.Deployment)
+                flow.lab = LAB
+                flow.directory = flow.work = Path(directory)
+                flow.known = flow.directory / "known_hosts"
+                flow.known.write_text("trusted fixture")
+                intent = flow.directory / "cluster.yaml"
+                intent.write_text("kind: Cluster\n")
+                scope = {"managementUID": "management", "namespaceUID": "namespace"}
+                reservations = {"asset": "assetUID", "listener": "listenerUID"}
+                host_uids = {HOST: "hostUID"}
+                flow.checked_scope = Mock(return_value=scope)
+                flow.verify_placement_provider = Mock()
+                flow.reservation_plan = Mock(return_value=("plan", reservations.copy()))
+                flow.enrolled_host_uids = Mock(return_value=host_uids)
+                flow.grant = Mock()
+                flow.reservation_slot = Mock()
+                with patch.dict(os.environ, {"OKC_CLUSTER": str(intent)}):
+                    active = {"managementUID": "management", "phase": "active", "epoch": "3", "runID": "a" * 32,
+                              "operation": "provision", "planSHA256": flow.demo_plan_digest("provision", scope, ("plan", reservations))}
+                    slot = {"metadata": {"namespace": "okx-lifecycle-system", "name": "lifecycle-operation",
+                                         "uid": "slotUID", "resourceVersion": "8"}, "data": active}
+                    receipt = flow.directory / "demo-provision.json"
+                    d.save_record(receipt, {"phase": "active", "uid": "slotUID", "data": active})
+                    d.save_record(flow.directory / "demo-enroll.json", {"phase": "done", "evidence": {"reservations": reservations}})
+                    state = flow.work / "host-reuse" / "topology-state.json"
+                    state.parent.mkdir(mode=0o700)
+                    checkpoint = {"phase": "applied", "clusterUID": "clusterUID", "namespaceUID": "namespace",
+                                  "placementHostUIDs": host_uids}
+                    if fault == "slot-uid":
+                        slot["metadata"]["uid"] = "replacement"
+                    if fault == "intent":
+                        intent.write_text("kind: Cluster\nmetadata: {name: changed}\n")
+                    if fault == "reservation":
+                        flow.reservation_plan.return_value[1]["asset"] = "replacement"
+                    if fault == "namespace":
+                        checkpoint["namespaceUID"] = "replacement"
+                    if fault == "unconfirmed-create":
+                        checkpoint["phase"] = "started"
+                    d.save_record(state, checkpoint)
+                    flow.get = Mock(side_effect=lambda resource, *_: slot if resource == "configmap/lifecycle-operation"
+                                    else {"metadata": {"uid": "clusterUID"}})
+                    if fault:
+                        with self.assertRaises(d.Stop), flow.demo_operation("provision"):
+                            self.fail("inconsistent recovery was accepted")
+                        flow.reservation_slot.assert_not_called()
+                        flow.grant.assert_not_called()
+                        self.assertEqual(d.read_record(receipt)["phase"], "active")
+                    else:
+                        with flow.demo_operation("provision"):
+                            self.assertEqual(flow.demo, {"uid": "slotUID", "data": active})
+                            flow.reservation_slot.assert_not_called()
+                            d.save_record(state, {**checkpoint, "phase": "done"})
+                        flow.reservation_slot.assert_called_once_with(
+                            "okx-lifecycle-system", "configmap/lifecycle-operation", slot,
+                            {"managementUID": "management", "epoch": "3", "phase": "idle"})
+                        self.assertEqual(d.read_record(receipt)["phase"], "done")
+
+    def test_provision_resume_rechecks_completed_placement_before_allowing_grants(self):
+        flow = object.__new__(d.Deployment)
+        flow.lab, flow.directory, flow.work, flow.known = LAB, self.path, self.path, "fixture-trust"
+        flow.hosts = {HOST: {"roles": ["control-plane"]}}
+        flow.demo = {"uid": "slot", "data": {"planSHA256": "original"}}
+        generation = "a" * 32
+        scope = {"namespaceUID": "namespace", "hostUIDs": {HOST: "host-uid"}}
+        plan = {"scope": {"namespace": LAB}}
+        checkpoint = {"clusterUID": "cluster", "runId": generation}
+        reservations = {"asset": "asset-uid", "endpoint": "endpoint-uid"}
+        flow.demo_provision_handoff = Mock(return_value=(scope, plan, checkpoint, ("digest", reservations)))
+        flow.checked_scope = Mock(return_value=scope)
+        flow.demo_plan_digest = Mock(return_value="original")
+        flow.enrolled_host_uids = Mock(return_value=scope["hostUIDs"])
+        flow.reservation_authority = Mock(return_value=({}, "digest"))
+        flow.check_demo_slot = Mock()
+        flow.get = Mock(side_effect=lambda ref, *_: {"ref": ref})
+        flow.demo_admin_request = Mock()
+        request = {"namespace": LAB, "namespaceUID": "namespace", "clusterUID": "cluster", "hostUID": "host-uid",
+                   "host": HOST, "hostRV": "9", "role": "control-plane", "generation": generation,
+                   "asset": "asset", "reservationUIDs": reservations}
+        path = self.path / f"demo-placement-{HOST}.json"
+        good = {"phase": "done", "scope": request, "slot": flow.demo}
+        with patch.object(d, "reservation_keys", return_value=({HOST: "asset"}, "endpoint")), \
+                patch.object(d, "provider_placement_patch", return_value=[]) as placement:
+            d.save_record(path, good)
+            flow.check_provision_resume("plan", "state")
+            placement.assert_called_once()
+            for record in ({**good, "phase": "submitting"}, {**good, "scope": {**request, "hostUID": "replacement"}},
+                           {**good, "scope": {**request, "reservationUIDs": {"asset": "replacement"}}}):
+                d.save_record(path, record)
+                with self.assertRaisesRegex(d.Stop, "completed host placement"):
+                    flow.check_provision_resume("plan", "state")
+            d.save_record(path, good)
+            placement.return_value = [{"op": "add"}]
+            with self.assertRaisesRegex(d.Stop, "completed host placement"):
+                flow.check_provision_resume("plan", "state")
+        flow.demo_admin_request.assert_not_called()
 
     def test_shared_enrollment_has_reservation_and_host_effect_gates_before_mutation(self):
         flow = object.__new__(d.Deployment)
@@ -2856,7 +2976,7 @@ day0_scope -
         script = r'''
 set -euo pipefail
 ROOT=$1
-OK_LAB_HOME=$2
+OKLAB_WORKSPACE=$2
 INPLACE_BUNDLE_DIR=$2 INPLACE_GUARD_PATH=guard.lock INPLACE_EXTENSION_PATH=extension.lock
 OKC_DAY0_RESET_GUARD_SHA256=fixture OKC_DAY0_CONFIG=fixture OK_LAB_MGMT_CONTRACT=fixture
 inplace_locks() { :; }
@@ -4109,6 +4229,31 @@ class WorkspaceKinds(unittest.TestCase):
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn(reason, refused.stderr)
 
+    def test_workload_init_imports_prepared_inventory_and_keeps_existing_yaml(self):
+        self.management()
+        directory = self.mgmt / "mgmt/host-preparation"
+        inventory = directory / self.workload.name / "inventory.yaml"
+        inventory.parent.mkdir(mode=0o700, parents=True)
+        directory.chmod(0o700)
+        content = "prepared-host: {role: worker, private_ip: 192.0.2.31}\n"
+        d.publish_file(inventory, content)
+        d.save_record(directory / "prepared.json", {"managementUID": self.UID,
+                      "inventories": {self.workload.name: d.digest(content.encode())}})
+        result = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(d.doc(self.workload / "day0.yaml", "deployment")["lab"], self.workload.name)
+        target = self.workload / "inventory.yaml"
+        self.assertEqual(target.read_text(), content)
+        target.write_text(content + "# operator edit\n")
+        result = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.read_text(), content + "# operator edit\n")
+        for operation in ("hosts-plan", "hosts-prepare"):
+            refused = ORIGINAL_SUBPROCESS(["make", operation, f"PYTHON={PY}"], cwd=self.workload,
+                                          env=self.env, text=True, capture_output=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("host preparation runs in a management workspace", refused.stderr)
+
     def test_workload_init_hands_over_exact_receipt_pins(self):
         self.management()
         result = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
@@ -4135,6 +4280,29 @@ class WorkspaceKinds(unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stderr)
         refused = self.init(self.workload, f"MANAGEMENT={self.path}")
         self.assertNotEqual(refused.returncode, 0)
+
+    def test_ig12_standalone_handoff_and_plan_in_clean_environment(self):
+        empty_home = self.path / "operator-home"
+        empty_home.mkdir(mode=0o700)
+        shim_dir = self.path / "denied-infra-bin"
+        shim_dir.mkdir(mode=0o700)
+        calls = self.path / "infrastructure-called"
+        for name in ("tofu", "terraform", "scw", "glab", "lab"):
+            shim = shim_dir / name
+            shim.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(calls))}\nexit 97\n")
+            shim.chmod(0o700)
+        self.env = {"HOME": str(empty_home), "PATH": f"{shim_dir}:{Path(sys.executable).parent}:/usr/bin:/bin"}
+        self.management()
+        result = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = ORIGINAL_SUBPROCESS(["make", "provision-plan", f"PYTHON={PY}"], cwd=self.workload,
+                                     env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan["scope"]["apiEndpoint"]["host"], "192.0.2.10")
+        self.assertFalse(calls.exists())
+        self.assertFalse((empty_home / ".ok-scaleway-lab").exists())
+        self.assertFalse((self.workload / "gateway-contract.json").exists())
 
     def test_base_interpreter_verifies_the_environment_before_anything_in_it_runs(self):
         self.management()
@@ -4422,7 +4590,7 @@ class WorkspaceKinds(unittest.TestCase):
         working = Path.cwd()
         try:
             os.chdir(home)
-            with patch.dict(os.environ, {"OK_LAB_HOME": str(home), **environment}, clear=True), \
+            with patch.dict(os.environ, {"OKLAB_WORKSPACE": str(home), **environment}, clear=True), \
                     patch.object(sys, "argv", ["day0.py", "provision-plan"]), \
                     patch.object(d, "provision_plan", side_effect=recording_plan), \
                     redirect_stderr(io.StringIO()) as stderr, redirect_stdout(io.StringIO()):
@@ -4472,7 +4640,7 @@ class WorkspaceKinds(unittest.TestCase):
         for setting in (f"INVENTORY={outside / 'inventory.yaml'}", f"CLUSTER={outside / 'cluster.yaml'}"):
             with self.subTest(root=setting):
                 result = ORIGINAL_SUBPROCESS(["make", "-C", str(PINNED), "provision", f"PYTHON={PY}", setting],
-                                             env={**env, "OK_LAB_HOME": str(self.workload)}, cwd=self.workload,
+                                             env={**env, "OKLAB_WORKSPACE": str(self.workload)}, cwd=self.workload,
                                              text=True, capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("only from its own directory", result.stderr)
@@ -4541,6 +4709,7 @@ class WorkspaceKinds(unittest.TestCase):
                      "OKC_CLUSTER": str(state / "provision-x" / "OKC_CLUSTER"),
                      "OKC_KNOWN_HOSTS": str(state / "alias-folder" / "marker")}
         for operation, args in (("demo-authorize-host", ["plan.json", "state.json", "host-a"]),
+                                ("check-provision-resume", ["plan.json", "state.json"]),
                                 ("check-retirement-scope", [config["lab"], "all"]),
                                 ("check-reset-guard-scope", [config["lab"], "uid"]),
                                 ("check-bootstrap-guard-scope", [config["lab"]])):
@@ -4554,7 +4723,7 @@ class WorkspaceKinds(unittest.TestCase):
             try:
                 os.chdir(self.workload)
                 with self.subTest(internal=operation), \
-                        patch.dict(os.environ, {"OK_LAB_HOME": str(self.workload), **snapshots}, clear=True), \
+                        patch.dict(os.environ, {"OKLAB_WORKSPACE": str(self.workload), **snapshots}, clear=True), \
                         patch.object(sys, "argv", ["day0.py", operation, *args]), \
                         patch.object(d, "Deployment", side_effect=recording_deployment), \
                         redirect_stderr(io.StringIO()) as stderr, redirect_stdout(io.StringIO()):
@@ -4574,7 +4743,7 @@ class WorkspaceKinds(unittest.TestCase):
         env = self.handed_over()
         home = self.workload
         (home / "known_hosts").write_text("fixture host trust\n")
-        selected = {"OK_LAB_HOME": str(home), "OKC_DAY0_CONFIG": str(home / "day0.yaml"),
+        selected = {"OKLAB_WORKSPACE": str(home), "OKC_DAY0_CONFIG": str(home / "day0.yaml"),
                     "OKC_INVENTORY": str(home / "inventory.yaml"), "OKC_CLUSTER": str(home / "cluster.yaml"), **env}
         with patch.dict(os.environ, selected, clear=True), patch.object(sys, "prefix", str(home / ".venv")):
             outer = d.Deployment()
@@ -4667,7 +4836,7 @@ class WorkspaceKinds(unittest.TestCase):
         for args in (["make", "provision-plan", f"PYTHON={PY}"],
                      ["make", "-C", str(PINNED), "provision", f"PYTHON={PY}", f"DAY0_CONFIG={outside}"]):
             with self.subTest(make=args[1]):
-                result = ORIGINAL_SUBPROCESS(args, env={**env, "OK_LAB_HOME": str(home)}, cwd=home, text=True,
+                result = ORIGINAL_SUBPROCESS(args, env={**env, "OKLAB_WORKSPACE": str(home)}, cwd=home, text=True,
                                              capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("day0.yaml", result.stderr)
@@ -4795,19 +4964,23 @@ class WorkspaceKinds(unittest.TestCase):
         env = self.handed_over()
         for workspace, target, message in (
                 (self.mgmt, "scale-out", "use a workload workspace for this target"),
-                (self.mgmt, "destroy", "use a workload workspace for this target"),
                 (self.workload, "authorize", "make authorize runs in the management workspace")):
             with self.subTest(workspace=workspace.name, target=target):
                 code, err = self.call(workspace, [target, ""], env)
                 self.assertEqual(code, 1, err)
                 self.assertIn(message, err)
+        management = Mock(management_only=True, directory=self.mgmt / "mgmt")
+        with patch.object(d, "Deployment", return_value=management):
+            code, err = self.call(self.mgmt, ["destroy", ""], env)
+        self.assertEqual(code, 0, err)
+        management.destroy_management.assert_called_once_with()
         self.assertFalse(self.calls.exists())
 
     def call(self, home, arguments, env):
         working = Path.cwd()
         try:
             os.chdir(home)
-            with patch.dict(os.environ, {"OK_LAB_HOME": str(home), **env}, clear=True), \
+            with patch.dict(os.environ, {"OKLAB_WORKSPACE": str(home), **env}, clear=True), \
                     patch.object(sys, "argv", ["day0.py", *arguments]), \
                     patch.object(sys, "prefix", str(home / ".venv")), \
                     redirect_stderr(io.StringIO()) as stderr, redirect_stdout(io.StringIO()):
@@ -5498,7 +5671,7 @@ class WorkspaceKinds(unittest.TestCase):
         config = legacy / "day0.yaml"
         config.write_text((ROOT / "docs/examples/day0-existing.yaml").read_text() + "retirement: {withoutBackup: true}\n")
         config.chmod(0o600)
-        with patch.dict(os.environ, {"OKC_DAY0_CONFIG": str(config), "OK_LAB_HOME": str(legacy)}), \
+        with patch.dict(os.environ, {"OKC_DAY0_CONFIG": str(config), "OKLAB_WORKSPACE": str(legacy)}), \
                 self.assertRaisesRegex(d.Stop, "belong to workspaces created by make init"):
             d.Deployment()
 
@@ -5527,7 +5700,7 @@ class WorkspaceKinds(unittest.TestCase):
             seen.clear()
             with self.subTest(operation=operation), patch.object(d, "Deployment", Recording), \
                     patch.object(sys, "argv", ["day0.py", operation, ""]), \
-                    patch.dict(os.environ, {"OK_LAB_HOME": str(self.workload), "OK_LAB_KUBECTL": "/evil/kubectl",
+                    patch.dict(os.environ, {"OKLAB_WORKSPACE": str(self.workload), "OK_LAB_KUBECTL": "/evil/kubectl",
                                             "WP917_DEMO": ""}, clear=False), \
                     redirect_stderr(StringIO()):
                 self.assertEqual(d.main(), 0)
@@ -5759,7 +5932,7 @@ class WorkspaceKinds(unittest.TestCase):
                 with self.assertRaisesRegex(d.Stop, f"{re.escape(str(directory))} must be an owner-only directory"):
                     d.management_pins(str(self.mgmt))
                 read.assert_not_called()
-            environment = {"OKC_DAY0_CONFIG": str(self.workload / "day0.yaml"), "OK_LAB_HOME": str(self.workload),
+            environment = {"OKC_DAY0_CONFIG": str(self.workload / "day0.yaml"), "OKLAB_WORKSPACE": str(self.workload),
                            "OKC_INVENTORY": str(self.workload / "inventory.yaml")}
             with self.subTest(runtime=label), patch.dict(os.environ, environment), \
                     patch.object(d.os, "lstat", foreign), patch.object(d, "run") as run:
@@ -5998,7 +6171,7 @@ class WorkspaceKinds(unittest.TestCase):
         for label, alias in insecure.items():
             with self.subTest(runtime=label):
                 read = Mock(side_effect=AssertionError("workspace content was read through an untrusted alias"))
-                environment = {"OK_LAB_HOME": str(alias / "mgmt"), "PATH": os.environ["PATH"]}
+                environment = {"OKLAB_WORKSPACE": str(alias / "mgmt"), "PATH": os.environ["PATH"]}
                 output = StringIO()
                 with patch.dict(os.environ, environment, clear=True), patch.object(sys, "argv", ["day0.py", "bootstrap"]), \
                         patch.object(d, "doc", read), redirect_stderr(output), redirect_stdout(StringIO()):
@@ -6094,7 +6267,7 @@ class WorkspaceKinds(unittest.TestCase):
                         # The explicit DAY0_CONFIG entry point of the reviewed checkout.
                         result = ORIGINAL_SUBPROCESS(
                             ["make", "bootstrap", f"PYTHON={PY}", f"DAY0_CONFIG={config}"],
-                            cwd=PINNED, env={**env, "OK_LAB_HOME": str(self.mgmt)}, text=True, capture_output=True)
+                            cwd=PINNED, env={**env, "OKLAB_WORKSPACE": str(self.mgmt)}, text=True, capture_output=True)
                     else:
                         result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"],
                                                      cwd=self.mgmt, env=env, text=True, capture_output=True)
@@ -6102,7 +6275,7 @@ class WorkspaceKinds(unittest.TestCase):
                     self.assertIn(reason, result.stderr, target)
                 self.assertFalse(calls.exists(), "no tool may run")
                 read = Mock(side_effect=AssertionError("DAY0_CONFIG was read before its leaf was validated"))
-                with patch.dict(os.environ, {"OK_LAB_HOME": str(self.mgmt), "PATH": os.environ["PATH"]}, clear=True), \
+                with patch.dict(os.environ, {"OKLAB_WORKSPACE": str(self.mgmt), "PATH": os.environ["PATH"]}, clear=True), \
                         patch.object(sys, "argv", ["day0.py", "bootstrap"]), patch.object(d, "doc", read), \
                         redirect_stderr(StringIO()) as output, redirect_stdout(StringIO()):
                     self.assertNotEqual(d.main(), 0)
@@ -6115,15 +6288,302 @@ class WorkspaceKinds(unittest.TestCase):
                                      cwd=self.mgmt, env=env, text=True, capture_output=True)
         self.assertNotIn(reason, result.stderr)
 
+    def test_ig12_refuses_infrastructure_workspace_markers_and_aliases(self):
+        for index, marker in enumerate(("mgmt/mgmt.tfvars", "wg", "workload-ha1/state")):
+            with self.subTest(marker=marker):
+                infrastructure = self.path / f"separate-infra-{index}"
+                check = infrastructure / marker
+                check.parent.mkdir(mode=0o700, parents=True)
+                if marker.endswith(".tfvars"):
+                    check.touch()
+                else:
+                    check.mkdir(mode=0o700)
+                alias = self.path / f"alias-{index}"
+                alias.symlink_to(infrastructure, target_is_directory=True)
+                for target in (infrastructure, infrastructure / "new", alias / "new"):
+                    with self.assertRaisesRegex(d.Stop, "outside INFRA HOME"):
+                        wt.reject_infrastructure_path(target)
+                refused = self.init(alias / "new")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("outside INFRA HOME", refused.stderr)
+                self.assertFalse((infrastructure / "new").exists())
+                self.assertFalse((infrastructure / ".venv").exists())
+
+    def test_ig12_direct_and_linked_commands_stop_before_an_engine_starts(self):
+        infrastructure = self.path / "infra"
+        (infrastructure / "wg").mkdir(mode=0o700, parents=True)
+        workspace = infrastructure / "workspace"
+        workspace.mkdir(mode=0o700)
+        (workspace / "Makefile").symlink_to(PINNED / "Makefile")
+        env = {**self.env, "OKLAB_WORKSPACE": str(workspace), "OK_LAB_HOME": str(self.path)}
+        for command in (
+            ["make", "status", f"PYTHON={PY}"],
+            [PY, "-I", str(PINNED / "lib/day0.py"), "lifecycle-status"],
+            ["bash", str(PINNED / "scripts/mgmt/remote.sh"), "ready"],
+            ["bash", str(PINNED / "scripts/upgrade/upgrade.sh"), "ha1", "status"],
+            ["bash", str(PINNED / "scripts/host-reuse/host-reuse.sh"), "ha1", "status"],
+        ):
+            with self.subTest(command=command):
+                result = ORIGINAL_SUBPROCESS(command, cwd=workspace, env=env, text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("outside INFRA HOME", result.stderr)
+        self.assertEqual({entry.name for entry in workspace.iterdir()}, {"Makefile"})
+
     def test_day0_entry_point_has_no_default_workspace(self):
         legacy_home = self.path / ".ok-scaleway-lab"
         legacy_home.mkdir(mode=0o700)
         shutil.copyfile(ROOT / "docs/examples/day0-existing.yaml", legacy_home / "day0.yaml")
         result = ORIGINAL_SUBPROCESS([sys.executable, "-I", str(ROOT / "lib/day0.py"), "lifecycle-status", ""],
-                                     env=self.env, text=True, capture_output=True)
+                                     env={**self.env, "OK_LAB_HOME": str(legacy_home)}, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("run Day-0 targets from a deployment workspace", result.stderr)
         self.assertFalse((legacy_home / "workload-example-ha").exists())
+
+
+class WorkloadAccess(unittest.TestCase):
+    LAB = "example"
+    UID = "member-cluster"
+    KCP = "example-kcp"
+    CP_UID = "aabb0000-11cc-22dd-33ee-0123456789ab"
+    TARGET = {"apiEndpoint": {"host": "workload.example.test", "port": 6443}}
+    KEY = base64.b64encode(b"credential-marker-ig16").decode()
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.scratch = Path(scratch.name).resolve()
+        self.access = d.workload_access
+        self.raw = json.dumps({
+            "clusters": [{"name": "example", "cluster": {
+                "server": "https://workload.example.test:6443", "certificate-authority-data": "Y2E="}}],
+            "users": [{"name": "example-admin", "user": {
+                "client-certificate-data": "Y2VydA==", "client-key-data": self.KEY}}],
+            "contexts": [{"name": "example-admin@example", "context": {"cluster": "example", "user": "example-admin"}}],
+            "current-context": "example-admin@example",
+        }).encode()
+        self.cluster = {"kind": "Cluster", "metadata": {"namespace": self.LAB, "name": self.LAB, "uid": self.UID},
+                        "spec": {"controlPlaneEndpoint": self.TARGET["apiEndpoint"],
+                                 "controlPlaneRef": {"apiGroup": "controlplane.cluster.x-k8s.io",
+                                                     "kind": "KubeadmControlPlane", "name": self.KCP}},
+                        "status": {"conditions": [{"type": "ControlPlaneInitialized", "status": "True"}]}}
+        self.cp = {"kind": "KubeadmControlPlane", "apiVersion": "controlplane.cluster.x-k8s.io/v1beta2",
+                   "metadata": {"name": self.KCP, "namespace": self.LAB, "uid": self.CP_UID, "ownerReferences": [
+                       {"apiVersion": "cluster.x-k8s.io/v1beta2", "kind": "Cluster", "name": self.LAB, "uid": self.UID}]}}
+        self.secrets = {
+            "kubeconfig": self.secret("kubeconfig", "value", base64.b64encode(self.raw).decode()),
+            "ca": self.secret("ca", "tls.crt", "Y2E="),
+        }
+        self.deployment = SimpleNamespace(lab=self.LAB, k=("/bin/false",), work=self.scratch,
+                                          get=lambda resource, *args: self.cluster if resource.startswith("clusters/") or
+                                          resource.startswith("clusters.") else self.cp)
+
+    def secret(self, suffix, key, value):
+        return {"type": "cluster.x-k8s.io/secret", "metadata": {
+            "name": f"{self.LAB}-{suffix}", "namespace": self.LAB, "resourceVersion": "12",
+            "labels": {"cluster.x-k8s.io/cluster-name": self.LAB}, "ownerReferences": [
+                {"apiVersion": self.cp["apiVersion"], "kind": "KubeadmControlPlane", "name": self.KCP,
+                 "uid": self.CP_UID, "controller": True}]}, "data": {key: value}}
+
+    def credential(self):
+        def read(args):
+            name = next(arg for arg in args if arg.startswith("secret/"))
+            return json.dumps(self.secrets[name.split("-")[-1]])
+
+        with patch.object(self.access, "capture", side_effect=read):
+            return self.access.verified_credential(self.deployment, self.TARGET, self.UID)
+
+    def test_exact_verified_credential_and_refusal_of_drift(self):
+        self.assertEqual(self.credential(), (self.raw, "example-admin@example"))
+        for obj, key, value, reason in (
+            (self.cluster["metadata"], "uid", "replaced", "Cluster identity"),
+            (self.cluster["spec"], "controlPlaneEndpoint", {"host": "other", "port": 6443}, "endpoint"),
+            (self.cp["metadata"]["ownerReferences"][0], "uid", "replaced", "selected Cluster"),
+            (self.secrets["kubeconfig"]["metadata"]["ownerReferences"][0], "uid", "replaced", "OwnerReference"),
+            (self.secrets["kubeconfig"], "type", "Opaque", "Secret type"),
+            (self.secrets["ca"]["metadata"]["ownerReferences"][0], "controller", False, "OwnerReference"),
+            (self.secrets["ca"]["data"], "tls.crt", "d3Jvbmc=", "CA differs"),
+            (self.secrets["kubeconfig"]["data"], "value",
+             base64.b64encode(self.raw.replace(b":6443", b":4443")).decode(), "TLS endpoint"),
+        ):
+            with self.subTest(key=key, reason=reason), patch.dict(obj, {key: value}):
+                with self.assertRaisesRegex((d.Stop, ValueError), reason) as failure:
+                    self.credential()
+                self.assertNotIn(self.KEY, str(failure.exception))
+
+    def test_export_is_private_repeatable_and_refuses_conflicts(self):
+        source, destination = self.scratch / "source", self.scratch / "cluster.kubeconfig"
+        source.write_bytes(self.raw)
+        source.chmod(0o600)
+        self.access.publish(source, destination)
+        self.access.publish(source, destination)
+        self.assertEqual(destination.read_bytes(), self.raw)
+        self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o600)
+        destination.unlink()
+        destination.write_text("existing")
+        destination.chmod(0o600)
+        with self.assertRaisesRegex(d.Stop, "differs"):
+            self.access.publish(source, destination)
+        self.assertEqual(destination.read_text(), "existing")
+        destination.unlink()
+        destination.symlink_to(source)
+        with self.assertRaisesRegex(d.Stop, "private regular file"):
+            self.access.publish(source, destination)
+        self.assertEqual(source.read_bytes(), self.raw)
+
+    def test_export_command_binds_path_context_and_tls_without_showing_credentials(self):
+        home = self.scratch / "operator workspace"
+        home.mkdir(mode=0o700)
+        work = home / "workload-example"
+        directory = work / "day0"
+        directory.mkdir(parents=True, mode=0o700)
+        (work / "host-reuse").mkdir(mode=0o700)
+        deployment = object.__new__(d.Deployment)
+        deployment.lab, deployment.pool, deployment.work = self.LAB, "example-pool", work
+        deployment.home, deployment.directory, deployment.k = home, directory, ("/pinned/kubectl",)
+        deployment.checked_scope = Mock(return_value={"namespaceUID": "original-ns", "managementUID": "management"})
+        slot = {"metadata": {"namespace": "okx-lifecycle-system", "name": "lifecycle-operation", "uid": "slot"},
+                "data": {"managementUID": "management", "epoch": "3", "phase": "idle"}}
+        deployment.get = Mock(return_value=slot)
+        d.save_record(work / "host-reuse/topology-state.json",
+                      {"phase": "done", "clusterUID": self.UID, "namespaceUID": "original-ns"})
+        d.save_record(directory / "demo-provision.json",
+                      {"phase": "done", "uid": "slot", "evidence": {"clusterUID": self.UID}})
+        target = {**self.TARGET, "name": self.LAB, "namespace": self.LAB, "hostPool": deployment.pool}
+        with (patch.dict(os.environ, {"OKC_CLUSTER": str(home / "cluster.yaml")}),
+              patch.object(d, "doc"), patch.object(d, "cluster_scope", return_value=target),
+              patch.object(self.access, "verified_credential", return_value=(self.raw, "example-admin@example")),
+              patch.object(self.access, "capture", return_value="not ready") as call):
+            with self.assertRaisesRegex(d.Stop, "TLS API is not ready"):
+                deployment.workload_access("kubeconfig", self.LAB)
+            final = home / "example.kubeconfig"
+            self.assertFalse(final.exists())
+            call.return_value = "ok"
+            with redirect_stdout(StringIO()) as output:
+                deployment.workload_access("kubeconfig", self.LAB)
+            heading, path, command = output.getvalue().splitlines()
+            self.assertIn(self.LAB, heading)
+            self.assertEqual(path, str(final))
+            self.assertEqual(shlex.split(command), ["/pinned/kubectl", "--kubeconfig", path, "--context",
+                                                    "example-admin@example", "get", "nodes"])
+            self.assertNotIn(self.KEY, output.getvalue())
+            self.assertEqual(final.read_bytes(), self.raw)
+            slot["data"]["phase"] = "active"
+            with self.assertRaisesRegex(d.Stop, "idle lifecycle"):
+                deployment.workload_access("kubeconfig", self.LAB)
+
+    def test_existing_namespace_and_declined_approval_never_create_fixture(self):
+        def probe_files(deployment, scratch):
+            (scratch / "netcheck").mkdir()
+            (scratch / "netcheck/workload.yaml").write_text("kind: Namespace\n")
+            return "pinned-byoh"
+
+        for existing in (True, False):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory(dir=self.scratch) as root:
+                approval = Mock(side_effect=d.Stop("authorization declined"))
+                with (patch.object(self.access, "read_probe_files", side_effect=probe_files),
+                      patch.object(self.access, "node_set", return_value={"node": "uid"}),
+                      patch.object(self.access, "check_cilium"),
+                      patch.object(self.access, "capture", return_value="{}" if existing else "") as call):
+                    with self.assertRaisesRegex(d.Stop, "already exists" if existing else "declined"):
+                        self.access.qualify(self.deployment, ("kubectl",), Path(root), "egress.example.test:443",
+                                            approval, lambda: self.UID, d.save_record)
+                self.assertEqual(approval.call_count, int(not existing))
+                self.assertEqual(call.call_count, 1)
+                self.assertEqual(call.call_args.args[0][1], "get")
+
+    def test_cleanup_refuses_replaced_namespace_and_fences_delete(self):
+        namespace = {"metadata": {"name": self.access.NAMESPACE, "uid": "original", "resourceVersion": "9",
+                                  "labels": {self.access.RUN_LABEL: "this-run"}}}
+        workload = Mock(return_value=json.dumps(namespace))
+        with self.assertRaisesRegex(d.Stop, "ownership is unconfirmed"):
+            self.access.clean_fixture(workload, "this-run", "other")
+        self.assertEqual(workload.call_count, 1)
+        workload.reset_mock()
+        workload.side_effect = [json.dumps(namespace), "{}", ""]
+        self.access.clean_fixture(workload, "this-run", "original")
+        deletion = workload.call_args_list[1]
+        self.assertEqual(deletion.args[:2], ("delete", "--raw"))
+        self.assertEqual(deletion.kwargs["body"]["preconditions"], {"uid": "original", "resourceVersion": "9"})
+        self.assertEqual(workload.call_count, 3)
+
+    def test_egress_requires_yaml_and_does_not_accept_urls_or_shell(self):
+        self.assertEqual(self.access.network_destination({"egressHost": "egress.example.test"}),
+                         "egress.example.test:443")
+        self.assertEqual(self.access.network_destination({"egressHost": "2001:db8::1"}), "[2001:db8::1]:443")
+        for value in (None, "https://egress.example.test", "egress.example.test; hi"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "egressHost"):
+                self.access.network_destination({"egressHost": value})
+
+    def test_qualification_requires_approval_and_records_variable_coverage(self):
+        def probe_files(deployment, scratch):
+            (scratch / "netcheck").mkdir()
+            (scratch / "netcheck/workload.yaml").write_text(yaml.safe_dump_all([
+                {"kind": "Namespace", "metadata": {"name": "okx-netcheck", "labels": {}}},
+                *({"kind": "DaemonSet", "metadata": {"name": name, "uid": name}}
+                  for name in self.access.DAEMONSETS),
+            ]))
+            return "pinned-byoh"
+
+        for count in (1, 2, 4):
+            with self.subTest(nodes=count), tempfile.TemporaryDirectory(dir=self.scratch) as root:
+                names = [f"node-{number}" for number in range(count)]
+                nodes = {name: f"node-uid-{name}" for name in names}
+                pods = {"items": []}
+                rows = []
+                for role, name in zip(("echo", "allowed", "denied"), self.access.DAEMONSETS):
+                    for node in names:
+                        labels = {"app": "echo"} if role == "echo" else {"app": "client", "role": role}
+                        pods["items"].append({
+                            "metadata": {"name": f"{name}-{node}", "labels": labels, "ownerReferences": [
+                                {"kind": "DaemonSet", "apiVersion": "apps/v1", "name": name, "uid": name,
+                                 "controller": True}]}, "spec": {"nodeName": node},
+                            "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
+                        })
+                        if role != "echo":
+                            rows += [f"PASS  {role} {node} -> {target}" for target in
+                                     [*(f"echo {other}" for other in names), "Service", "DNS"]]
+                events = []
+                state = {}
+
+                def read(args, *, body=None, **kwargs):
+                    if args[0] == "/bin/bash":
+                        return "\n".join([*rows, f"RESULT: {len(rows)}/{len(rows)} passed"])
+                    command = args[1:]
+                    events.append(command)
+                    if command[:2] == ("get", "namespace/okx-netcheck"):
+                        return json.dumps(state["namespace"]) if "namespace" in state else ""
+                    if command[0] == "create":
+                        self.assertIn("confirmed", events)
+                        if body["kind"] == "Namespace":
+                            body["metadata"].update(uid="fixture-uid", resourceVersion="51")
+                            state["namespace"] = body
+                        return json.dumps(body)
+                    if "pods" in command:
+                        return json.dumps(pods)
+                    if command[0] == "delete":
+                        del state["namespace"]
+                    return ""
+
+                def approve(plan):
+                    self.assertIn("egress.example.test:443", plan)
+                    events.append("confirmed")
+
+                with (patch.object(self.access, "read_probe_files", side_effect=probe_files),
+                      patch.object(self.access, "node_set", return_value=nodes),
+                      patch.object(self.access, "check_cilium"), patch.object(self.access, "capture", side_effect=read),
+                      redirect_stdout(StringIO()) as output):
+                    self.access.qualify(self.deployment, ("kubectl",), Path(root), "egress.example.test:443",
+                                        approve, lambda: self.UID, d.save_record)
+                self.assertFalse(state)
+                receipt = Path(output.getvalue().splitlines()[0].split(": ", 1)[1])
+                evidence = d.read_record(receipt)
+                self.assertNotIn(self.KEY, receipt.read_text())
+                self.assertEqual(evidence["matrixPassed"], 2 * count * (count + 2))
+                self.assertEqual(evidence["crossNodeProbes"], 2 * count * (count - 1))
+                self.assertCountEqual(evidence["egressNodes"], names)
+                self.assertEqual(evidence["cleanup"], "verified")
+                self.assertEqual(evidence["result"], "PASS")
+
 
 if __name__ == "__main__":
     unittest.main()

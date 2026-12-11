@@ -230,13 +230,13 @@ for p in %s; do test -e "$p" && echo "present=$p"; done
 echo "active=$(systemctl is-active %s 2>/dev/null)"
 echo "enabled=$(systemctl is-enabled %s 2>/dev/null)"
 for p in %s; do test -f "$p" && echo "sha256 $(sha256sum "$p")"; done
-echo end
 '''
 
 
-def host_facts():
+def host_facts(connect=None, extra=""):
     paths = " ".join([BIN, UNIT, DEFAULT, CRED, PERMANENT, TMPKEY])
-    out = ssh(HOST_FACTS % (paths, SERVICE, SERVICE, " ".join([BIN, UNIT, DEFAULT, CRED])))
+    script = HOST_FACTS % (paths, SERVICE, SERVICE, " ".join([BIN, UNIT, DEFAULT, CRED]))
+    out = (connect or ssh)(script + extra + "\necho end\n")
     f = {"present": set(), "sha256": {}}
     for line in out.splitlines():
         if line.startswith("present="):
@@ -248,7 +248,7 @@ def host_facts():
             k, v = line.split("=", 1)
             f[k] = v
     if out.splitlines()[-1:] != ["end"]:
-        raise Stop(f"incomplete facts from {A.host}")
+        raise Stop("incomplete host facts" if connect else f"incomplete facts from {A.host}")
     return f
 
 
@@ -262,14 +262,18 @@ def pinned_fingerprint(address=None, known_hosts=None):
     return fps[0]
 
 
-def check_host(f, fails):
-    expected = getattr(A, "machine_id", None)
+def check_host(f, fails, target=None):
+    if target is None:
+        target, pinned = A, pinned_fingerprint()
+    else:
+        pinned = pinned_fingerprint(target.address, target.known_hosts)
+    expected = getattr(target, "machine_id", None)
     if expected and f.get("machine_id") != expected:
-        fails.append(f"{A.host} machine-id differs from the trusted inventory")
-    if f.get("hostname") != A.host:
-        fails.append(f"{A.address} reports hostname {f.get('hostname')!r}, not {A.host} (the agent registers its hostname)")
-    if f.get("fingerprint") != pinned_fingerprint():
-        fails.append(f"{A.address} host key {f.get('fingerprint')} is not the pinned one")
+        fails.append(f"{target.host} machine-id differs from the trusted inventory")
+    if f.get("hostname") != target.host:
+        fails.append(f"{target.address} reports hostname {f.get('hostname')!r}, not {target.host} (the agent registers its hostname)")
+    if f.get("fingerprint") != pinned:
+        fails.append(f"{target.address} host key {f.get('fingerprint')} is not the pinned one")
 
 
 def default_file():

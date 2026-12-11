@@ -22,22 +22,22 @@
 # Fail closed: every decision is made from a kubectl or SSH read that succeeded (scripts/host-reuse/host_reuse_judge.py);
 # a failed read stops the run before the next change. Nothing is forced (no finalizer removal, no forced delete, no
 # reboot, no signal to a process). One run per lab at a time (lock). Every run writes a log with the commit, the
-# working-tree state and the sha256 of the scripts it used to $OK_LAB_HOME/workload-LAB/host-reuse/<UTC>-<command>/.
+# working-tree state and the sha256 of the scripts it used to $OKLAB_WORKSPACE/workload-LAB/host-reuse/<UTC>-<command>/.
 # Hosts need okx-host-hard-clean: 'make hosts-install-hard-clean' (scripts/mgmt/remote.sh host-tools LAB all install).
 # shellcheck disable=SC2015,SC2029,SC2001
 set -Eeuo pipefail
 umask 077
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-OK_LAB_HOME=${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}
-LAB_BIN=${OK_LAB_BIN:-$ROOT/bin/lab}
+python3 -I -B -X pycache_prefix=/dev/null "$ROOT/lib/workspace_tools.py" check-workspace || exit 1
+LAB_BIN=${OK_LAB_BIN:-}
 KUBECTL=${OK_LAB_KUBECTL:-kubectl}
 SSH=${OK_LAB_SSH:-ssh}
 GRANTS=${OK_LAB_GRANTS:-$ROOT/lib/byoh_grants.py}
 REMOTE=${OK_LAB_REMOTE:-$ROOT/scripts/mgmt/remote.sh}
 DOCKER=("${OK_LAB_DOCKER:-docker}" --context "${OK_LAB_DOCKER_CONTEXT:-colima}")
 JUDGE=$ROOT/scripts/host-reuse/host_reuse_judge.py
-KNOWN=$OK_LAB_HOME/known_hosts
-KC=$OK_LAB_HOME/mgmt/kubeconfig
+KNOWN=$OKLAB_WORKSPACE/known_hosts
+KC=$OKLAB_WORKSPACE/mgmt/kubeconfig
 SSH_OPTS=(-n -o "UserKnownHostsFile=$KNOWN" -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none)
 ROLE_LABEL=ok-lab.kubernauts.io/role
 PROTECT_LABEL=safety.openkubes.org/in-place-only
@@ -81,13 +81,13 @@ LAB=${1:-}; CMD=${2:-}; ARG=${3:-}
 DAY0_RESET_SCOPE=""
 case "$CMD" in
 native-reset | hard-reset | verify-clean | reset-recover | protect | lifecycle-status)
-	if [ -n "${OKC_DAY0_CONFIG:-}" ] || { [[ "$CMD" =~ ^(native-reset|hard-reset|verify-clean|reset-recover)$ ]] && [ -n "${OKC_INVENTORY:-}" ]; } || [ -e "$OK_LAB_HOME/day0.yaml" ] || [ -L "$OK_LAB_HOME/day0.yaml" ]; then
-		export OKC_DAY0_CONFIG=${OKC_DAY0_CONFIG:-$OK_LAB_HOME/day0.yaml} OK_LAB_HOME
+	if [ -n "${OKC_DAY0_CONFIG:-}" ] || { [[ "$CMD" =~ ^(native-reset|hard-reset|verify-clean|reset-recover)$ ]] && [ -n "${OKC_INVENTORY:-}" ]; } || [ -e "$OKLAB_WORKSPACE/day0.yaml" ] || [ -L "$OKLAB_WORKSPACE/day0.yaml" ]; then
+		export OKC_DAY0_CONFIG=${OKC_DAY0_CONFIG:-$OKLAB_WORKSPACE/day0.yaml} OKLAB_WORKSPACE
 		if [ -z "${OKC_DAY0_SCOPE:-}" ]; then
 			if [ -z "${OKC_INVENTORY:-}" ]; then
 				for ext in yaml yml json; do
-					if [ -e "$OK_LAB_HOME/inventory.$ext" ]; then
-						OKC_INVENTORY=$OK_LAB_HOME/inventory.$ext
+					if [ -e "$OKLAB_WORKSPACE/inventory.$ext" ]; then
+						OKC_INVENTORY=$OKLAB_WORKSPACE/inventory.$ext
 						break
 					fi
 				done
@@ -101,8 +101,8 @@ native-reset | hard-reset | verify-clean | reset-recover | protect | lifecycle-s
 	;;
 esac
 if [[ "$LAB" =~ ^(scale|handoff-check)$ ]] && [ -z "${OKC_DAY0_SCOPE:-}" ] &&
-	{ [ -n "${OKC_DAY0_CONFIG:-}" ] || [ -e "$OK_LAB_HOME/day0.yaml" ] || [ -L "$OK_LAB_HOME/day0.yaml" ]; }; then
-	export OK_LAB_HOME
+	{ [ -n "${OKC_DAY0_CONFIG:-}" ] || [ -e "$OKLAB_WORKSPACE/day0.yaml" ] || [ -L "$OKLAB_WORKSPACE/day0.yaml" ]; }; then
+	export OKLAB_WORKSPACE
 	rm -rf -- "$TMPD"
 	exec "$PYTHON_CMD" -I "${SOURCE_ONLY[@]}" "$ROOT/lib/day0.py" "$LAB" "$CMD"
 fi
@@ -128,7 +128,7 @@ if [[ "$LAB" =~ ^(provision|scale|handoff-check)$ ]] && [ -z "$ARG" ] &&
 	trap 'rm -rf -- "$TMPD"' EXIT
 	if [ -n "$requested_lab" ]; then
 		[[ "$requested_lab" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || stop "invalid lab name"
-		lab_dir=$OK_LAB_HOME/workload-$requested_lab
+		lab_dir=$OKLAB_WORKSPACE/workload-$requested_lab
 		if [ -z "${OKC_PYTHON:-}" ] && [ -x "$lab_dir/.venv/bin/python" ]; then
 			PYTHON_CMD=$lab_dir/.venv/bin/python
 		fi
@@ -198,7 +198,7 @@ if [ -n "$DAY0_SCOPE$DAY0_RESET_SCOPE" ]; then
 	          -o UpdateHostKeys=no -o KnownHostsCommand=none -o VerifyHostKeyDNS=no)
 fi
 k() { "$KUBECTL" --kubeconfig "$KC" --context "$KCTX" --request-timeout=30s "$@"; }
-WORKDIR=$OK_LAB_HOME/workload-$LAB
+WORKDIR=$OKLAB_WORKSPACE/workload-$LAB
 HRDIR=$WORKDIR/host-reuse
 RSTATE=$HRDIR/reset-state.json
 PSTATE=$HRDIR/reprovision-state.json
@@ -284,7 +284,9 @@ on_exit() {
 # its own process group, terminates only its own child, and can kill its own group.
 start_watch() {
 	WATCH_CONTROL=$(mktemp -d "$HRDIR/.watch.XXXXXX")
-	python_source "$ROOT/scripts/host-reuse/watch_grants.py" "$WATCH_CONTROL" "$$" "$GRANTS" watch "${GRANT_ARGS[@]}" 		--interval 15 --max-duration $((3 * STAGE_WAIT + 600)) > "$LOGD/grants-watch.log" 2>&1 &
+	# A background shell function inserts a parent between this shell and the supervisor.
+	"$PYTHON_CMD" -I "${SOURCE_ONLY[@]}" "$ROOT/scripts/host-reuse/watch_grants.py" "$WATCH_CONTROL" "$$" \
+		"$GRANTS" watch "${GRANT_ARGS[@]}" --interval 15 --max-duration $((3 * STAGE_WAIT + 600)) > "$LOGD/grants-watch.log" 2>&1 &
 	WATCH_PID=$!
 	local host
 	host=$(hostname) && [ -n "$host" ] || stop "cannot identify this workstation for the grants watch"
@@ -401,6 +403,7 @@ inventory() {
 	if [ -n "$DAY0_RESET_SCOPE" ]; then
 		day0_reset_scope > "$TMPD/hosts"
 	else
+		[ -n "$LAB_BIN" ] || stop "this historical command requires an explicit infrastructure resolver (OK_LAB_BIN)"
 		"$LAB_BIN" workload "$LAB" output -json nodes > "$TMPD/nodes.json" || stop "no inventory of lab $LAB (bin/lab workload $LAB output)"
 		judge inventory "$TMPD/nodes.json" > "$TMPD/hosts" || stop "the inventory of the lab is not usable"
 	fi
@@ -1457,7 +1460,7 @@ print(c[0]["metadata"]["uid"] if len(c) == 1 else "")' "$TMPD/objects.json" "$LA
 		stop "workload protection cannot change a shared Guard registry"; fi
 	if [ -n "$DAY0_RESET_SCOPE" ]; then day0_protect "$uid" "$m"; return; fi
 	[[ "$(tools_value INPLACE_GUARD_LOCK)" =~ ^byoh-guard-([0-9a-f]{7,40})\.lock$ ]] || stop "tools.env INPLACE_GUARD_LOCK is not a guard lock"
-	dir=$OK_LAB_HOME/mgmt/artifacts/inplace-${BASH_REMATCH[1]}-$LAB; reg=$dir.registry.json
+	dir=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-${BASH_REMATCH[1]}-$LAB; reg=$dir.registry.json
 	guard_adopt   # one field manager before the lab's server-side apply
 	if [ -e "$dir" ] && ! grep -q "\"$uid\"" "$reg" 2> /dev/null; then   # a bundle of an earlier Cluster of this name
 		mv "$dir" "$dir.before-$(date -u +%Y%m%dT%H%M%SZ)"; [ ! -f "$reg" ] || mv "$reg" "$reg.before-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -1612,7 +1615,7 @@ provision_hosts() { # read-only enrollment verification before any provisioning 
 	[ -z "${DAY0_SCOPE:-}" ] || trust=(--day0-ssh)
 	lock=$(tools_value BYOH_AGENT_LOCK)
 	[[ "$lock" =~ ^byoh-agent-[a-f0-9]+\.lock$ ]] || stop "agent lock is invalid"
-	bundle=${OKC_AGENT_DIR:-$OK_LAB_HOME/mgmt/artifacts/${lock%.lock}}
+	bundle=${OKC_AGENT_DIR:-$OKLAB_WORKSPACE/mgmt/artifacts/${lock%.lock}}
 	lock=$ROOT/scripts/mgmt/$lock
 	digest=$(shasum -a 256 "$lock" | cut -d' ' -f1)
 	[ "$digest" = "$(tools_value BYOH_AGENT_LOCK_SHA256)" ] || stop "agent lock does not match tools.env"
@@ -1629,11 +1632,12 @@ provision_hosts() { # read-only enrollment verification before any provisioning 
 
 topology_preflight() {
 	day0_scope
-	local byoh_lock byoh_ns byoh_image
+	local byoh_lock byoh_ns byoh_image target_check='topology-target'
+	[ -z "${1:-}" ] || target_check='topology-resume-target'
 	k config view --raw --minify -o json 2> "$TMPD/kerr" |
 		python3 -c 'import json,sys; print(json.dumps({"clusters": json.load(sys.stdin)["clusters"]}))' > "$TMPD/mgmt-config" ||
 		stop "cannot read explicit management context"
-	judge topology-target "$TMPD/plan.json" "$TMPD/mgmt-config" "$OKC_MGMT_API" "$OKC_MGMT_CA_SHA256" ||
+	judge "$target_check" "$TMPD/plan.json" "$TMPD/mgmt-config" "$OKC_MGMT_API" "$OKC_MGMT_CA_SHA256" ||
 		stop "management identity or external endpoint prerequisite failed"
 	rm -f "$TMPD/mgmt-config"
 	[ "$(k get --raw=/readyz)" = ok ] || stop "management API not ready"
@@ -1837,15 +1841,27 @@ provision_finish() {
 	echo "PROVISION PASS (lab readiness): $LAB/$CLUSTER_NAME UID $CL_UID. Protection and networking qualification remain separate."
 }
 
+provision_resume_evidence() {
+	local dir=$1 file
+	(cd "$dir" && shasum -a 256 -c SHA256SUMS) || stop "the recorded provisioning evidence is incomplete"
+	if demo_authority; then
+		for file in plan intent profile cni; do
+			cmp -s "$dir/$file.json" "$TMPD/$file.json" || stop "the authorized $file differs from the original"
+		done
+		[ "$(shasum -a 256 "$dir/intent.json" | cut -d' ' -f1)" = "$(pget intentSHA256)" ] ||
+			stop "the intent digest differs from the provisioning checkpoint"
+	fi
+}
+
 provision_resume() {
 	local dir stage state
 	stage=$(pget phase)
 	case "$stage" in applied | done) ;; *) stop "the recorded preparation has no confirmed Cluster UID; review $PSTATE before retrying" ;; esac
 	CL_UID=$(pget clusterUID)
 	dir=$(pget log)
-	[ -n "$CL_UID" ] && [[ "$dir" == "$HRDIR/"* ]] &&
-		(cd "$dir" && shasum -a 256 -c SHA256SUMS) ||
-		stop "the recorded provisioning evidence is incomplete"
+	[ -n "$CL_UID" ] && [ "${dir%/*}" = "$HRDIR" ] && [ -d "$dir" ] && [ ! -L "$dir" ] ||
+		stop "the recorded provisioning evidence directory is unavailable"
+	provision_resume_evidence "$dir"
 	topology_objects
 	judge topology-provision-resume "$dir/plan.json" "$TMPD/plan.json" "$dir/hostmap.json" "$TMPD/objects.json" "$CL_UID" ||
 		stop "the live resources or requested inputs differ from the recorded provisioning run"
@@ -1865,16 +1881,30 @@ provision_resume() {
 		confirm "RESUME PROVISION $LAB/$CLUSTER_NAME $CL_UID $(pget intentSHA256)"
 	fi
 	day0_scope
+	provision_resume_evidence "$dir"
 	cp "$dir/"{plan,intent,profile,cni,hostmap}.json "$TMPD/"
 	cp "$dir/"{plan,intent,profile,cni,hostmap}.json "$LOGD/"
 	(cd "$LOGD" && shasum -a 256 plan.json intent.json profile.json cni.json hostmap.json > SHA256SUMS)
 	state=$(pget secretAccess)
-	if [ "$state" = unclear ]; then close_reprovision_grants || stop "could not fence the previous grant writer"; fi
+	if [ "$state" = unclear ] && ! demo_authority; then
+		close_reprovision_grants || stop "could not fence the previous grant writer"
+	fi
 	secrets_denied || stop "temporary Secret access is not closed"
 	ns_read; [ "$NS_PROTECTED" = no ] || stop "namespace protection changed during approval"
 	topology_objects
 	judge topology-provision-resume "$dir/plan.json" "$TMPD/plan.json" "$dir/hostmap.json" "$TMPD/objects.json" "$CL_UID" ||
 		stop "the live resources changed during approval"
+	if demo_authority; then
+		kjson "$TMPD/artifacts.json" -n "$LAB" get -f "$TMPD/profile.json" -f "$TMPD/cni.json"
+		judge topology-resume-records "$PSTATE" "$TMPD/objects.json" "$TMPD/artifacts.json" ||
+			stop "provisioning artifact or observed Machine identity changed"
+		python_source "$ROOT/lib/day0.py" check-provision-resume "$TMPD/plan.json" "$PSTATE" ||
+			stop "the original provisioning authority or host placement changed"
+		judge topology-observe "$TMPD/plan.json" "$TMPD/objects.json" "$CL_UID" "$PSTATE" ||
+			stop "observed Machine inventory or Cluster identity changed"
+		close_reprovision_grants || stop "could not verify a fresh revocation fence for the earlier run"
+		day0_scope
+	fi
 	judge state set "$PSTATE" "log=$LOGD"
 	REPRO_ARMED=1
 	start_watch
@@ -1887,18 +1917,23 @@ handoff_namespace() {
 }
 
 cmd_provision() {
-	local h rv class run_id approved labels_text entry reset_phase native old placement_uids patch previous=""
+	local h rv class run_id approved labels_text entry reset_phase native old placement_uids patch previous="" resume=""
 	local -a host_labels
 	lock; start_log
 	if [ -n "$RAW" ]; then raw_topology_begin "$(pget clusterUID)"; fi
 	require_no_old_watch
-	topology_preflight
-	day0_scope
 	if jq -e 'has("placement")' "$TMPD/plan.json" >/dev/null; then
 		demo_authority && jq -e '.providerPlacement == true' "$TMPD/plan.json" >/dev/null ||
 			stop "explicit placement requires the coordinated UID-bound provisioning and reset rollout"
-		[ ! -e "$RSTATE" ] && [ ! -e "$PSTATE" ] || stop "provisioning requires fresh lifecycle state"
+		[ ! -e "$RSTATE" ] && [ ! -L "$RSTATE" ] || stop "provisioning cannot resume a reset checkpoint"
+		if [ -e "$PSTATE" ] || [ -L "$PSTATE" ]; then
+			judge topology-resume-inputs "$OKC_INVENTORY" "$OKC_CLUSTER" "$TMPD" "$PSTATE" >/dev/null ||
+				stop "provisioning requires a confirmed original placement checkpoint"
+			resume=yes
+		fi
 	fi
+	topology_preflight "$resume"
+	day0_scope
 	reset_phase=$(rget phase) || stop "the reset checkpoint is unreadable"
 	case "$reset_phase" in
 	""|recovered|done) ;;

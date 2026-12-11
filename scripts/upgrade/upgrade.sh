@@ -30,7 +30,7 @@
 # The tooling is taken with 'git archive' from the commit of the in-place locks (whose sha256 tools.env pins), never
 # from a working tree, and compared with that commit before every use. OK_LAB_BIN selects the legacy infrastructure
 # output resolver. Repository scripts stay fixed; kubectl, git, python3, jq, ssh, scp, curl and docker come from PATH and are
-# recorded with their sha256. Every run logs to $OK_LAB_HOME/workload-LAB/upgrade/<UTC>-<command>/.
+# recorded with their sha256. Every run logs to $OKLAB_WORKSPACE/workload-LAB/upgrade/<UTC>-<command>/.
 # shellcheck disable=SC2015,SC2029,SC2030,SC2031
 set -Eeuo pipefail
 umask 077
@@ -41,16 +41,16 @@ SOURCE_ONLY=(-B -X pycache_prefix=/dev/null)
 source_only() { "$1" "${SOURCE_ONLY[@]}" "${@:2}"; }
 python_source() { source_only "${OKC_PYTHON:-python3}" -I "$@"; }
 python3() { source_only "$(type -P python3)" "$@"; }
-OK_LAB_HOME=${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}
+python3 -I -B -X pycache_prefix=/dev/null "$ROOT/lib/workspace_tools.py" check-workspace || exit 1
 BYOH=${OK_LAB_BYOH_REPO:-}
-LAB_BIN=${OK_LAB_BIN:-$ROOT/bin/lab}
+LAB_BIN=${OK_LAB_BIN:-}
 REMOTE=$ROOT/scripts/mgmt/remote.sh
 KUBECTL=kubectl
 DOCKER=(docker --context "${OK_LAB_DOCKER_CONTEXT:-colima}")
 JUDGE=$ROOT/scripts/upgrade/upgrade_judge.py
 HRJUDGE=$ROOT/scripts/host-reuse/host_reuse_judge.py
-KNOWN=$OK_LAB_HOME/known_hosts
-KC=$OK_LAB_HOME/mgmt/kubeconfig
+KNOWN=$OKLAB_WORKSPACE/known_hosts
+KC=$OKLAB_WORKSPACE/mgmt/kubeconfig
 INFRA=infrastructure.cluster.x-k8s.io
 GUARD_NS=okx-inplace-system
 APPROVER=okx-upgrade-approver
@@ -140,8 +140,8 @@ check | prepare | start | run) [ -n "$TARGET" ] || stop "K8S_VERSION is required
 host) [ -n "$TARGET" ] && [ -n "$HOST" ] || stop "K8S_VERSION and HOST are required" ;;
 esac
 if [ -z "$RAW" ] && [ -z "${OKC_DAY0_SCOPE:-}" ] &&
-	{ [ -n "${OKC_DAY0_CONFIG:-}" ] || [ -e "$OK_LAB_HOME/day0.yaml" ] || [ -L "$OK_LAB_HOME/day0.yaml" ]; }; then
-	export OK_LAB_HOME
+	{ [ -n "${OKC_DAY0_CONFIG:-}" ] || [ -e "$OKLAB_WORKSPACE/day0.yaml" ] || [ -L "$OKLAB_WORKSPACE/day0.yaml" ]; }; then
+	export OKLAB_WORKSPACE
 	rm -rf -- "$TMPD"
 	exec "${OKC_PYTHON:-python3}" -I "${SOURCE_ONLY[@]}" "$ROOT/lib/day0.py" upgrade "$LAB" "$2"
 fi
@@ -161,7 +161,7 @@ k() { "$KUBECTL" --kubeconfig "$KC" --context "$KCTX" --request-timeout=30s "$@"
 kjson() { local out=$1; shift; k "$@" -o json > "$out" 2> "$TMPD/kerr" || stop "cannot read from the management cluster (kubectl $*): $(tail -1 "$TMPD/kerr")"; }
 w() { "$KUBECTL" --kubeconfig "$TMPD/cluster.kubeconfig" --request-timeout=30s "$@"; }
 wjson() { local out=$1; shift; w "$@" -o json > "$out" 2> "$TMPD/kerr" || stop "cannot read from the workload cluster (kubectl $*): $(tail -1 "$TMPD/kerr")"; }
-WORKDIR=$OK_LAB_HOME/workload-$LAB
+WORKDIR=$OKLAB_WORKSPACE/workload-$LAB
 UPDIR=$WORKDIR/upgrade
 HRDIR=$WORKDIR/host-reuse
 STATE=$UPDIR/state.json
@@ -310,6 +310,9 @@ PY
 	echo "LOCKS guard=$(basename "$GUARD_LOCK") extension=$(basename "$EXT_LOCK") (sha256 as pinned in tools.env)"
 }
 
+legacy_resolver_required() {
+	[ -n "$LAB_BIN" ] || stop "this historical command requires an explicit infrastructure resolver (OK_LAB_BIN)"
+}
 start_log() {
 	local p path
 	LOGD=$UPDIR/$(date -u +%Y%m%dT%H%M%SZ)-$CMD
@@ -323,7 +326,10 @@ start_log() {
 	[ -z "$RAW_SESSION_READY" ] || return 0
 	tooling
 	local legacy_resolver=()
-	[ -n "${OKC_DAY0_SCOPE:-}" ] || legacy_resolver=("$LAB_BIN")
+	if [ -z "${OKC_DAY0_SCOPE:-}" ]; then
+		legacy_resolver_required
+		legacy_resolver=("$LAB_BIN")
+	fi
 	for p in bash "$KUBECTL" git python3 jq ssh scp curl docker shasum "${legacy_resolver[@]}"; do
 		path=$(type -P "$p") || stop "$p is not in PATH"   # the executable, never a function of this script
 		echo "EXECUTABLE $p $path sha256 $(sha "$path")"
@@ -399,6 +405,7 @@ gateway() {
 		day0_upgrade_scope
 		cp "$OK_LAB_MGMT_CONTRACT" "$TMPD/contract.json"
 	else
+		legacy_resolver_required
 		"$LAB_BIN" mgmt output -json management_contract > "$TMPD/contract.json" || stop "no management contract from $LAB_BIN"
 	fi
 	ip=$(jget "$TMPD/contract.json" "$via") && [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || stop "the management contract names no gateway address"
@@ -412,6 +419,7 @@ inventory() {
 		cp "$TMPD/day0-hosts" "$TMPD/hosts"
 		return
 	fi
+	legacy_resolver_required
 	"$LAB_BIN" workload "$LAB" output -json nodes > "$TMPD/inv.json" || stop "no inventory of lab $LAB from $LAB_BIN"
 	python3 -I "$HRJUDGE" inventory "$TMPD/inv.json" > "$TMPD/hosts" || stop "the inventory of the lab is not usable"
 }

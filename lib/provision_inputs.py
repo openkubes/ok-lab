@@ -242,8 +242,14 @@ def placement_hosts(inventory, enrolled):
     return selected, explicit
 
 
-def reservation_keys(plan, authority, fingerprint):
-    """Resolve planner identities using independently authenticated authority records."""
+def reservation_endpoint(row):
+    if not isinstance(row, dict) or set(row) != {"host", "port"} or not is_port(row["port"]):
+        raise InputError("invalid listener authority binding")
+    return address(row["host"], "authority listener address"), row["port"]
+
+
+def reservation_catalog(authority):
+    """Validate the immutable asset and listener catalog."""
     if not isinstance(authority, dict) or set(authority) != {"assets", "listeners"}:
         raise InputError("reservation authority requires assets and listeners")
 
@@ -268,20 +274,21 @@ def reservation_keys(plan, authority, fingerprint):
             raise InputError("ambiguous asset authority binding")
         assets[binding] = key
 
-    def endpoint(row):
-        if not isinstance(row, dict) or set(row) != {"host", "port"} or not is_port(row["port"]):
-            raise InputError("invalid listener authority binding")
-        return address(row["host"], "authority listener address"), row["port"]
-
     listeners = {}
     for key, aliases in entries("listeners"):
         if not isinstance(aliases, list) or not aliases:
             raise InputError("listener authority needs at least one endpoint")
         for alias in aliases:
-            normalized = endpoint(alias)
+            normalized = reservation_endpoint(alias)
             if normalized in listeners:
                 raise InputError("ambiguous listener authority binding")
             listeners[normalized] = key
+    return assets, listeners
+
+
+def reservation_keys(plan, authority, fingerprint):
+    """Resolve planner identities using independently authenticated authority records."""
+    assets, listeners = reservation_catalog(authority)
 
     host_keys = {}
     for name, host in sorted(plan["hosts"].items()):
@@ -293,7 +300,7 @@ def reservation_keys(plan, authority, fingerprint):
         host_keys[name] = "asset-" + hashlib.sha256(key.encode()).hexdigest()
     if len(set(host_keys.values())) != len(host_keys):
         raise InputError("multiple selected hosts resolve to the same asset")
-    listener = listeners.get(endpoint(plan["scope"]["apiEndpoint"]))
+    listener = listeners.get(reservation_endpoint(plan["scope"]["apiEndpoint"]))
     if listener is None:
         raise InputError("no authoritative listener binding for workload endpoint")
     return host_keys, "endpoint-" + hashlib.sha256(listener.encode()).hexdigest()

@@ -6,6 +6,7 @@
                               pinned kubectl and kustomize in bin/, then run the Day-0 scaffolding with that .venv;
                               any failure or controlled interruption restores the workspace as it was
   workspace_tools.py check-venv  read-only: the workspace .venv was prepared from the current lock (every Make target)
+  workspace_tools.py check-workspace  read-only: the selected OKLab path is outside any infrastructure home
 
 Filesystem trust (owner, mode, ACLs, symlinks, ancestors) is shared with lib/day0.py. Downloads are accepted only
 when their digest equals the pin in scripts/mgmt/tools.env; bin/tools.json records the installed binaries.
@@ -164,14 +165,32 @@ def tools_env():
                 if line and not line.startswith("#") and "=" in line)
 
 
+def reject_infrastructure_path(path):
+    """Refuse an infrastructure store and its descendants, including through aliases."""
+    path = Path(path)
+    if not path.is_absolute():
+        raise Stop("select an absolute private deployment directory")
+    try:
+        resolved = path.resolve()
+    except RuntimeError as error:  # Python 3.12 reports a symlink loop as RuntimeError
+        raise Stop("cannot resolve the OKLab deployment path") from error
+    for root in dict.fromkeys((path, *path.parents, resolved, *resolved.parents)):
+        if (root.name.casefold() == ".ok-scaleway-lab"
+                or os.path.lexists(root / "mgmt/mgmt.tfvars")
+                or os.path.lexists(root / "wg")
+                or any(root.glob("workload-*/state"))):
+            raise Stop("OKLab deployment paths must be outside INFRA HOME")
+    return path
+
+
 def workspace():
     """The workspace that `make init` names, with the same rules as the Day-0 entry point."""
     invoked_from = Path.cwd()
-    target = (os.environ.get("OKC_INIT_WORKSPACE") or os.environ.get("OK_LAB_HOME")
+    target = (os.environ.get("OKC_INIT_WORKSPACE") or os.environ.get("OKLAB_WORKSPACE")
               or (str(invoked_from) if invoked_from != ROOT else ""))
     if not target or not Path(target).is_absolute():
         raise Stop("set WORKSPACE to an absolute private deployment directory")
-    home = Path(target)
+    home = reject_infrastructure_path(target)
     if home.resolve().is_relative_to(ROOT):
         raise Stop("the deployment workspace must be outside the checkout")
     return home
@@ -603,6 +622,9 @@ def initialize(home, fetch=download, base=sys.executable, finish=scaffold, inter
 
 
 def main(argv):
+    if argv == ["check-workspace"]:
+        reject_infrastructure_path(os.environ.get("OKLAB_WORKSPACE", ""))
+        return 0
     [operation] = argv
     home = workspace()
     if operation == "init":

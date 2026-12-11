@@ -3,17 +3,17 @@
 profile=$OKX_TEST_UPGRADE_PROFILE
 scenario
 BENCH_LAB=okx-bench-fixture
-OK_LAB_HOME=$(cd "$OK_LAB_HOME" && pwd -P)
-chmod 700 "$OK_LAB_HOME"
-UD=$OK_LAB_HOME/workload-$BENCH_LAB/upgrade
-work=$OK_LAB_HOME/workload-$BENCH_LAB
+OKLAB_WORKSPACE=$(cd "$OKLAB_WORKSPACE" && pwd -P)
+chmod 700 "$OKLAB_WORKSPACE"
+UD=$OKLAB_WORKSPACE/workload-$BENCH_LAB/upgrade
+work=$OKLAB_WORKSPACE/workload-$BENCH_LAB
 mkdir -p "$work/host-reuse"
 setk knobs.disposable '"00000000-0000-4000-8000-000000000001"'
 setk knobs.namespace_uid '"00000000-0000-4000-8000-000000000002"'
 setk topology '{"classRef":{"name":"test-profile"},"version":"v1.36.6","controlPlane":{"replicas":3},"workers":{"machineDeployments":[{"name":"workers","class":"byoh-worker","replicas":2}]},"variables":[{"name":"hostPool","value":"fixture"},{"name":"inPlaceControlPlane","value":true}]}'
 setk kcp.surge 0
 setk cilium '"1.21.0-pre.4"'
-python3 "$FAKE" kubectl --kubeconfig "$OK_LAB_HOME/mgmt/kubeconfig" config view --raw -o json > "$T/context.json"
+python3 "$FAKE" kubectl --kubeconfig "$OKLAB_WORKSPACE/mgmt/kubeconfig" config view --raw -o json > "$T/context.json"
 python3 "$FAKE" lab workload "$BENCH_LAB" output -json nodes > "$T/nodes.json"
 python3 - "$FAKE_DIR/state.json" "$T/context.json" "$T/nodes.json" "$work" \
  "$TB/config/inplace/base/packages-$V.json" "$profile" <<'PY'
@@ -65,9 +65,9 @@ printf '#!/bin/sh\nprintf "fixture journal\\n"\n' > "$B/ssh"
 chmod +x "$B/curl" "$B/ssh"
 bmake() {
   local targets=(upgrade-run APPROVAL_MODE=automatic "VERIFICATION_PROFILE=$profile")
-  if [ "$profile" = raw ]; then targets=(benchmark-upgrade CACHE_MODE=cold "CACHE_EVIDENCE=$OK_LAB_HOME/cache.json"); fi
-  make -s -C "$ROOT" "${targets[@]}" LAB="$BENCH_LAB" RUN_AUTH="$OK_LAB_HOME/auth.json" \
-    INVENTORY="$OK_LAB_HOME/inventory.json" K8S_VERSION="$V" CILIUM_PRERELEASE=1.21.0-pre.4 UPGRADE_WINDOW_HOURS=1 \
+  if [ "$profile" = raw ]; then targets=(benchmark-upgrade CACHE_MODE=cold "CACHE_EVIDENCE=$OKLAB_WORKSPACE/cache.json"); fi
+  make -s -C "$ROOT" "${targets[@]}" LAB="$BENCH_LAB" RUN_AUTH="$OKLAB_WORKSPACE/auth.json" \
+    INVENTORY="$OKLAB_WORKSPACE/inventory.json" K8S_VERSION="$V" CILIUM_PRERELEASE=1.21.0-pre.4 UPGRADE_WINDOW_HOURS=1 \
     PYTHON="${OKX_TEST_YAML_PYTHON:-python3}" </dev/null > "$T/o" 2>&1
 }
 if [ "$profile" = raw ] && [ "${OKX_TEST_RESOLVER_ONLY:-}" = 1 ]; then
@@ -151,7 +151,7 @@ EOF
         ko "closure before expiry"
       fi
       advance_clock
-      mv "$OK_LAB_HOME/auth.json" "$T/unavailable-auth.json"
+      mv "$OKLAB_WORKSPACE/auth.json" "$T/unavailable-auth.json"
       recover_close 00000000-0000-4000-8000-000000000005
       if [ "$?" = 2 ] && grep -q 'original automatic run ID' "$T/o"; then
         ok "closure refuses a different run"

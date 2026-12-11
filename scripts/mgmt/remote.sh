@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Operator actions on the running lab, from the Mac (SSH; addresses come from the OpenTofu outputs via bin/lab).
+# SSH operations from the operator workspace. Historical resolver-based commands require explicit opt-in.
 #
-#   remote.sh trust-host HOST SHA256:FP pin HOST's ed25519 host key in $OK_LAB_HOME/known_hosts, only if it matches the
+#   remote.sh trust-host HOST SHA256:FP pin HOST's ed25519 host key in $OKLAB_WORKSPACE/known_hosts, only if it matches the
 #                                       fingerprint the operator read from the console (gateway: serial console, printed
 #                                       by cloud-init at first boot). Required before the first SSH to any host.
 #   remote.sh untrust-host HOST         remove HOST's pin (gateway rebuilt: new host key)                         [confirm]
 #   remote.sh wg-config                 gateway readiness check, then fetch its WireGuard public key (SSH to the public IP,
-#                                       allowed only from ssh_admin_cidrs) and write $OK_LAB_HOME/wg/ok-lab.conf (mode 600)
+#                                       allowed only from ssh_admin_cidrs) and write $OKLAB_WORKSPACE/wg/ok-lab.conf (mode 600)
 #   remote.sh ready                     operational readiness of the gateway over WireGuard (exit 1 unless all checks pass)
 #   remote.sh reconfigure               push gw.env (Stack A output) + ok-lab-gw and re-run 'ok-lab-gw setup'   [confirm]
 #   remote.sh bootstrap [--clusterctl-exception REF] [--byoh]
@@ -15,7 +15,7 @@
 #                                       tools.env CLUSTERCTL_SOURCE=bundle: the CAPI bundle built on this Mac must match
 #                                       the committed lock (lib/capi_bundle.py verify); lock and bundle are pushed and
 #                                       re-checked on the gateway; no exception. CLUSTERCTL_SOURCE=github (UNVERIFIED):
-#                                       only for one call with a valid exception record $OK_LAB_HOME/mgmt/exceptions/REF.txt
+#                                       only for one call with a valid exception record $OKLAB_WORKSPACE/mgmt/exceptions/REF.txt
 #                                       --byoh: the BYOH bundle (lib/byoh_bundle.py, build provenance REPRODUCED) must
 #                                       match tools.env BYOH_LOCK; lock and bundle are pushed and re-checked on the
 #                                       gateway; confirmation BOOTSTRAP ok-lab-mgmt BYOH. No hosts, no RBAC changes.
@@ -23,10 +23,10 @@
 #
 # reconfigure and bootstrap push only committed sources: every pushed or executing script must be tracked and
 # byte-identical to HEAD, and scripts/mgmt must hold no untracked or ignored files. The revision and the blob ids are
-# printed and written to $OK_LAB_HOME/mgmt/commissioning/ before anything is copied. Offline tests use a scratch repo.
+# printed and written to $OKLAB_WORKSPACE/mgmt/commissioning/ before anything is copied. Offline tests use a scratch repo.
 #   remote.sh bootstrap-reset           delete the kind cluster this bootstrap created (to start over)            [confirm]
 #   remote.sh mgmt-identity KUBECONFIG CONTEXT  read-only: resolve and verify management endpoint and CA pin
-#   remote.sh kubeconfig                fetch the management kubeconfig to $OK_LAB_HOME/mgmt/kubeconfig (mode 600)
+#   remote.sh kubeconfig                fetch the management kubeconfig to $OKLAB_WORKSPACE/mgmt/kubeconfig (mode 600)
 #   remote.sh byoh-grants LAB plan|verify|apply|harden|watch|revoke-secrets|rollback
 #                                       per-host least-privilege RBAC for the BYOH agents of LAB (lib/byoh_grants.py;
 #                                       namespace and cluster = LAB, hosts = the lab's nodes). plan, verify: read-only.
@@ -77,7 +77,7 @@
 #   remote.sh baremetal-prep LAB        guard, VLAN interface (with automatic rollback) and kubelet --node-ip on every
 #                                       Elastic Metal worker of LAB (scripts/node/baremetal-prep.sh)              [confirm]
 #   remote.sh baremetal-verify LAB      enrollment gate: guard and private path verified on the host, public Kubernetes
-#                                       ports closed from outside; writes $OK_LAB_HOME/workload-LAB/baremetal-ready/
+#                                       ports closed from outside; writes $OKLAB_WORKSPACE/workload-LAB/baremetal-ready/
 #
 # Gateway SSH goes to root@<WireGuard gateway IP>; wg-config uses the public IP (first contact before WireGuard).
 # SSH never trusts a key on first use: hosts must be pinned with 'trust-host' (StrictHostKeyChecking=yes).
@@ -91,9 +91,18 @@ SOURCE_ONLY=(-B -X pycache_prefix=/dev/null)
 source_only() { "$1" "${SOURCE_ONLY[@]}" "${@:2}"; }
 python_source() { source_only "${OKC_PYTHON:-python3}" -I "$@"; }
 python3() { source_only "$(type -P python3)" "$@"; }
-OK_LAB_HOME=${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}
-LAB_BIN=${OK_LAB_BIN:-$ROOT/bin/lab}
-KNOWN=$OK_LAB_HOME/known_hosts
+if [ "${1:-}" = wg-config ]; then
+  [[ "${OK_LAB_HOME:-}" = /* ]] || { echo "STOP: historical wg-config requires explicit infrastructure OK_LAB_HOME" >&2; exit 1; }
+  if [ -e "$OK_LAB_HOME/day0.yaml" ] || [ -L "$OK_LAB_HOME/day0.yaml" ]; then
+    echo "STOP: historical wg-config requires a directory separate from the OKLab workspace" >&2
+    exit 1
+  fi
+  KNOWN=$OK_LAB_HOME/known_hosts
+else
+  python3 -I "$ROOT/lib/workspace_tools.py" check-workspace || exit 1
+  KNOWN=$OKLAB_WORKSPACE/known_hosts
+fi
+LAB_BIN=${OK_LAB_BIN:-}
 SSH_OPTS=(-o "UserKnownHostsFile=$KNOWN" -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o BatchMode=yes)
 if [ -n "${OKC_DAY0_CONFIG:-}" ]; then
   SSH_OPTS+=(-F /dev/null -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519
@@ -105,12 +114,18 @@ stop() { echo "STOP: $*" >&2; exit 1; }
 confirm() { local ans; printf 'Type exactly "%s" to continue: ' "$1"; read -r ans || true; [ "$ans" = "$1" ] || stop "not confirmed; nothing was changed"; }
 jget() { python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); [d := d[k] for k in sys.argv[2:]]; print(d if not isinstance(d, (list, dict)) else json.dumps(d))' "$@"; }
 
+# Only historical commands can consume an explicitly selected infrastructure resolver.
+legacy_output() {
+  [ -n "$LAB_BIN" ] || stop "this historical command requires an explicit infrastructure resolver (OK_LAB_BIN)"
+  "$LAB_BIN" "$@"
+}
+
 contract() {
   if [ ! -s "$TMPD/contract.json" ]; then
     if [ -n "${OK_LAB_MGMT_CONTRACT:-}" ]; then
       cat -- "$OK_LAB_MGMT_CONTRACT" > "$TMPD/contract.json" || stop "cannot read management contract"
     else
-      "$LAB_BIN" mgmt output -json management_contract > "$TMPD/contract.json" || stop "cannot resolve management contract"
+      legacy_output mgmt output -json management_contract > "$TMPD/contract.json" || stop "cannot resolve management contract"
     fi
   fi
   echo "$TMPD/contract.json"
@@ -133,7 +148,7 @@ cmd_trust_host() {
   [ "$n" = 1 ] || stop "expected exactly one ed25519 host key from $host, got $n"
   got=$(ssh-keygen -lf "$TMPD/scan" | awk '{print $2}')
   [ "$got" = "$want" ] || stop "host key MISMATCH for $host: scanned $got, console says $want; nothing was pinned"
-  mkdir -p "$OK_LAB_HOME"; chmod 700 "$OK_LAB_HOME"
+  mkdir -p "$OKLAB_WORKSPACE"; chmod 700 "$OKLAB_WORKSPACE"
   cat "$TMPD/scan" >> "$KNOWN"; chmod 600 "$KNOWN"
   echo "Pinned $host ($got) in $KNOWN"
 }
@@ -279,7 +294,7 @@ source_integrity() {
 }
 # evidence KIND LINE...: local record of what is about to be pushed, written before the first copy to the gateway
 evidence() {
-  local d=$OK_LAB_HOME/mgmt/commissioning f
+  local d=$OKLAB_WORKSPACE/mgmt/commissioning f
   install -d -m 700 "$d"; f=$d/$(date -u +%Y%m%dT%H%M%SZ)-remote-$1.txt; shift
   { echo "UTC=$(date -u +%Y%m%dT%H%M%SZ)"; echo "SOURCE_REV=$SOURCE_REV"; echo "SOURCE_BLOBS=${SOURCE_BLOBS# }"; printf '%s\n' "$@"; } > "$f"
   chmod 600 "$f"; echo "== evidence: $f"
@@ -288,7 +303,7 @@ evidence() {
 cmd_reconfigure() {
   [ $# = 0 ] || stop "usage: reconfigure (takes no arguments)"
   source_integrity scripts/mgmt/remote.sh scripts/mgmt/ok-lab-gw.sh
-  "$LAB_BIN" mgmt output -raw gateway_env > "$TMPD/gw.env"
+  legacy_output mgmt output -raw gateway_env > "$TMPD/gw.env"
   echo "== gw.env to push:"; sed 's/^/  /' "$TMPD/gw.env"
   confirm "RECONFIGURE ok-lab-gw"
   evidence reconfigure "COMMAND=reconfigure" "GATEWAY=$(gw_host)" "GW_ENV_SHA256=$(shasum -a 256 "$TMPD/gw.env" | cut -d' ' -f1)"
@@ -301,7 +316,7 @@ cmd_reconfigure() {
 check_exception() {
   local ref=$1 f
   [[ "$ref" =~ ^[A-Za-z0-9._-]{3,80}$ ]] || stop "--clusterctl-exception REF must match [A-Za-z0-9._-]{3,80}"
-  f=$OK_LAB_HOME/mgmt/exceptions/$ref.txt
+  f=$OKLAB_WORKSPACE/mgmt/exceptions/$ref.txt
   [ -f "$f" ] && [ ! -L "$f" ] || stop "no exception record $f (records are written and approved by people, never by this script)"
   [ "$(stat -c '%a' "$f" 2>/dev/null || stat -f '%Lp' "$f")" = 600 ] || stop "exception record $f must have mode 600"
   EXC_EXPIRES=$(python3 - "$f" "$ref" "$(sed -n 's/^CLUSTERCTL_SHA256=//p' "$ROOT/scripts/mgmt/tools.env")" <<'EOF'
@@ -338,23 +353,23 @@ EOF
 }
 
 # CAPI bundle (tools.env CLUSTERCTL_SOURCE=bundle): the lock named in tools.env, and its bundle built on this Mac by
-# lib/capi_bundle.py under $OK_LAB_HOME/mgmt/artifacts/<lock name>; sets CAPI_LOCK_PATH and CAPI_BUNDLE_DIR
+# lib/capi_bundle.py under $OKLAB_WORKSPACE/mgmt/artifacts/<lock name>; sets CAPI_LOCK_PATH and CAPI_BUNDLE_DIR
 tools_value() { sed -n "s/^$1=//p" "${2:-$ROOT/scripts/mgmt/tools.env}" | tail -1; }
 capi_bundle_ready() {
   local lock; lock=$(tools_value CAPI_LOCK)
   [[ "$lock" =~ ^capi-v[0-9]+\.[0-9]+\.[0-9]+\.lock$ ]] || stop "tools.env CAPI_LOCK must name scripts/mgmt/capi-vX.Y.Z.lock"
-  CAPI_LOCK_PATH=$ROOT/scripts/mgmt/$lock CAPI_BUNDLE_DIR=$OK_LAB_HOME/mgmt/artifacts/${lock%.lock}
+  CAPI_LOCK_PATH=$ROOT/scripts/mgmt/$lock CAPI_BUNDLE_DIR=$OKLAB_WORKSPACE/mgmt/artifacts/${lock%.lock}
   [ "$(shasum -a 256 "$CAPI_LOCK_PATH" | cut -d' ' -f1)" = "$(tools_value CAPI_LOCK_SHA256)" ] || stop "$lock does not match CAPI_LOCK_SHA256 of tools.env"
   python3 -I "$ROOT/lib/capi_bundle.py" verify "$CAPI_LOCK_PATH" "$CAPI_BUNDLE_DIR" ||
     stop "CAPI bundle not ready: build it with 'python3 lib/capi_bundle.py build $CAPI_LOCK_PATH $CAPI_BUNDLE_DIR' (nothing was pushed)"
 }
 
 # BYOH bundle (--byoh): the lock named in tools.env BYOH_LOCK and its bundle built on this Mac by lib/byoh_bundle.py
-# under $OK_LAB_HOME/mgmt/artifacts/<lock name>; sets BYOH_LOCK_PATH and BYOH_BUNDLE_DIR
+# under $OKLAB_WORKSPACE/mgmt/artifacts/<lock name>; sets BYOH_LOCK_PATH and BYOH_BUNDLE_DIR
 byoh_bundle_ready() {
   local lock; lock=$(tools_value BYOH_LOCK)
   [[ "$lock" =~ ^byoh-[0-9a-f]{7,40}\.lock$ ]] || stop "tools.env BYOH_LOCK must name scripts/mgmt/byoh-<commit>.lock"
-  BYOH_LOCK_PATH=$ROOT/scripts/mgmt/$lock BYOH_BUNDLE_DIR=$OK_LAB_HOME/mgmt/artifacts/${lock%.lock}
+  BYOH_LOCK_PATH=$ROOT/scripts/mgmt/$lock BYOH_BUNDLE_DIR=$OKLAB_WORKSPACE/mgmt/artifacts/${lock%.lock}
   [ "$(shasum -a 256 "$BYOH_LOCK_PATH" | cut -d' ' -f1)" = "$(tools_value BYOH_LOCK_SHA256)" ] || stop "$lock does not match BYOH_LOCK_SHA256 of tools.env"
   python3 -I "$ROOT/lib/byoh_bundle.py" verify "$BYOH_LOCK_PATH" "$BYOH_BUNDLE_DIR" ||
     stop "BYOH bundle not ready: build it with 'python3 lib/byoh_bundle.py build $BYOH_LOCK_PATH $BYOH_BUNDLE_DIR' (nothing was pushed)"
@@ -574,11 +589,11 @@ print(c.get("server", "-"), "exact" if not extra else "unexpected:" + ",".join(e
 }
 
 cmd_byoh_grants() {
-  local lab=${1:-} action=${2:-} kc=$OK_LAB_HOME/mgmt/kubeconfig hosts phrase degraded=no args=()
+  local lab=${1:-} action=${2:-} kc=$OKLAB_WORKSPACE/mgmt/kubeconfig hosts phrase degraded=no args=()
   [[ "$lab" =~ ^[a-z][a-z0-9-]{0,30}$ ]] && [[ "$action" =~ ^(plan|verify|apply|harden|watch|revoke-secrets|rollback)$ ]] && [ $# = 2 ] ||
     stop "usage: byoh-grants LAB plan|verify|apply|harden|watch|revoke-secrets|rollback"
   [ -f "$kc" ] || stop "no management kubeconfig: run 'remote.sh kubeconfig' first"
-  hosts=$("$LAB_BIN" workload "$lab" output -json nodes | python3 -c 'import json, sys; print(",".join(sorted(json.load(sys.stdin))))')
+  hosts=$(legacy_output workload "$lab" output -json nodes | python3 -c 'import json, sys; print(",".join(sorted(json.load(sys.stdin))))')
   [ -n "$hosts" ] || stop "lab $lab has no nodes"
   mgmt_context "$kc"
   args=(--kubeconfig "$kc" --context "$KCTX" --namespace "$lab" --cluster "$lab" --hosts "$hosts")
@@ -601,11 +616,11 @@ cmd_byoh_grants() {
 }
 
 # BYOH host agent (Gate B10.4a): the lock named in tools.env BYOH_AGENT_LOCK and its bundle built on this Mac by
-# lib/byoh_agent.py under $OK_LAB_HOME/mgmt/artifacts/<lock name>; sets AGENT_LOCK_PATH and AGENT_BUNDLE_DIR
+# lib/byoh_agent.py under $OKLAB_WORKSPACE/mgmt/artifacts/<lock name>; sets AGENT_LOCK_PATH and AGENT_BUNDLE_DIR
 byoh_agent_ready() {
   local lock; lock=$(tools_value BYOH_AGENT_LOCK)
   [[ "$lock" =~ ^byoh-agent-[0-9a-f]{7,40}\.lock$ ]] || stop "tools.env BYOH_AGENT_LOCK must name scripts/mgmt/byoh-agent-<commit>.lock"
-  AGENT_LOCK_PATH=$ROOT/scripts/mgmt/$lock AGENT_BUNDLE_DIR=$OK_LAB_HOME/mgmt/artifacts/${lock%.lock}
+  AGENT_LOCK_PATH=$ROOT/scripts/mgmt/$lock AGENT_BUNDLE_DIR=$OKLAB_WORKSPACE/mgmt/artifacts/${lock%.lock}
   [ "$(shasum -a 256 "$AGENT_LOCK_PATH" | cut -d' ' -f1)" = "$(tools_value BYOH_AGENT_LOCK_SHA256)" ] ||
     stop "$lock does not match BYOH_AGENT_LOCK_SHA256 of tools.env"
   python3 -I "$ROOT/lib/byoh_agent.py" verify "$AGENT_LOCK_PATH" "$AGENT_BUNDLE_DIR" ||
@@ -613,11 +628,11 @@ byoh_agent_ready() {
 }
 
 cmd_byoh_enroll() {
-  local lab=${1:-} host=${2:-} action=${3:-} kc=$OK_LAB_HOME/mgmt/kubeconfig addr args=()
+  local lab=${1:-} host=${2:-} action=${3:-} kc=$OKLAB_WORKSPACE/mgmt/kubeconfig addr args=()
   [[ "$lab" =~ ^[a-z][a-z0-9-]{0,30}$ ]] && [[ "$host" =~ ^[a-z0-9][a-z0-9-]{0,61}$ ]] &&
     [[ "$action" =~ ^(plan|stage|start|csr|revoke|reconfigure|update-agent)$ ]] && [ $# = 3 ] || stop "usage: byoh-enroll LAB HOST plan|stage|start|csr|revoke|reconfigure|update-agent"
   [ -f "$kc" ] || stop "no management kubeconfig: run 'remote.sh kubeconfig' first"
-  "$LAB_BIN" workload "$lab" output -json nodes > "$TMPD/nodes.json"
+  legacy_output workload "$lab" output -json nodes > "$TMPD/nodes.json"
   addr=$(python3 -c 'import json, sys; n = json.load(open(sys.argv[1])).get(sys.argv[2]) or {}
 print(n["private_ip"] if n.get("kind") == "vm" else "")' "$TMPD/nodes.json" "$host")
   [[ "$addr" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || stop "$host is not a VM of lab $lab (Elastic Metal is not enrolled by this helper)"
@@ -778,7 +793,7 @@ cmd_host_tools() {
   local lab=${1:-} target=${2:-} action=${3:-} hosts h rc=0
   [[ "$lab" =~ ^[a-z][a-z0-9-]{0,30}$ ]] && [[ "$target" =~ ^[a-z0-9][a-z0-9-]{0,61}$ ]] && [[ "$action" =~ ^(install|verify)$ ]] && [ $# = 3 ] ||
     stop "usage: host-tools LAB HOST|all install|verify"
-  "$LAB_BIN" workload "$lab" output -json nodes > "$TMPD/nodes.json"
+  legacy_output workload "$lab" output -json nodes > "$TMPD/nodes.json"
   if [ "$target" = all ]; then hosts=$(python3 -c 'import json, sys; print(" ".join(sorted(k for k, v in json.load(open(sys.argv[1])).items() if v.get("kind") == "vm")))' "$TMPD/nodes.json")
   else hosts=$target; fi
   [ -n "$hosts" ] || stop "lab $lab has no VM"
@@ -799,7 +814,7 @@ cmd_host_tools() {
 # Read-only post-install check (Gate B10.6): the installer lock named in tools.env BYOH_INSTALLER_LOCK, passed as data
 # in front of scripts/node/byoh-install-check.sh, which runs on the host over pinned SSH and changes nothing.
 cmd_cilium_ownership() {   # read-only
-  local lab=${1:-} kc=$OK_LAB_HOME/mgmt/kubeconfig
+  local lab=${1:-} kc=$OKLAB_WORKSPACE/mgmt/kubeconfig
   [[ "$lab" =~ ^[a-z][a-z0-9-]{0,30}$ ]] && [ $# = 1 ] || stop "usage: cilium-ownership LAB"
   [ -f "$kc" ] || stop "no management kubeconfig: run 'remote.sh kubeconfig' first"
   mgmt_context "$kc"
@@ -815,7 +830,7 @@ cmd_byoh_install_verify() {
     stop "$lock does not match BYOH_INSTALLER_LOCK_SHA256 of tools.env"
   grep -vE '^(#|$|(meta|artifact|file|deb) [A-Za-z0-9_./:+-]+ [A-Za-z0-9_./:+-]+( [0-9a-f]{64})?$)' "$ROOT/scripts/mgmt/$lock" &&
     stop "$lock holds lines that are not lock data"
-  "$LAB_BIN" workload "$lab" output -json nodes > "$TMPD/nodes.json"
+  legacy_output workload "$lab" output -json nodes > "$TMPD/nodes.json"
   addr=$(python3 -c 'import json, sys; n = json.load(open(sys.argv[1])).get(sys.argv[2]) or {}
 print(n["private_ip"] if n.get("kind") == "vm" else "")' "$TMPD/nodes.json" "$host")
   [[ "$addr" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || stop "$host is not a VM of lab $lab"
@@ -825,9 +840,9 @@ print(n["private_ip"] if n.get("kind") == "vm" else "")' "$TMPD/nodes.json" "$ho
 }
 
 cmd_kubeconfig() {
-  local host out=$OK_LAB_HOME/mgmt/kubeconfig server
+  local host out=$OKLAB_WORKSPACE/mgmt/kubeconfig server
   host=$(management_host) || return 1
-  install -d -m 700 "$OK_LAB_HOME/mgmt"
+  install -d -m 700 "$OKLAB_WORKSPACE/mgmt"
   management_scp "root@$host:/root/ok-lab/mgmt.kubeconfig" "$TMPD/kubeconfig"
   server=$(python3 -c 'import re, sys; m = re.search(r"server:\s*(\S+)", open(sys.argv[1]).read()); print(m.group(1) if m else "")' "$TMPD/kubeconfig")
   [ "$server" = "$(management_api)" ] || stop "kubeconfig server $server is not the expected kind API"
@@ -838,7 +853,7 @@ cmd_kubeconfig() {
 
 cmd_ssh_config() {
   local lab=${1:?usage: ssh-config LAB}
-  "$LAB_BIN" workload "$lab" output -json nodes > "$TMPD/nodes.json"
+  legacy_output workload "$lab" output -json nodes > "$TMPD/nodes.json"
   python3 - "$TMPD/nodes.json" "$KNOWN" <<'EOF'
 import json, sys
 nodes, known = json.load(open(sys.argv[1])), sys.argv[2]
@@ -849,7 +864,7 @@ EOF
 }
 
 bm_list() {   # bm_list LAB > $TMPD/bm.txt: name public private prefix vlan
-  "$LAB_BIN" workload "$1" output -json baremetal > "$TMPD/bm.json"
+  legacy_output workload "$1" output -json baremetal > "$TMPD/bm.json"
   python3 -c 'import json, sys; [print(k, v["public_ipv4"], v["private_ip"], v["prefix"], v["vlan"]) for k, v in sorted(json.load(open(sys.argv[1])).items())]' \
     "$TMPD/bm.json" > "$TMPD/bm.txt"
   [ -s "$TMPD/bm.txt" ] || stop "lab $1 has no baremetal workers"
@@ -888,7 +903,7 @@ cmd_baremetal_prep() {
 cmd_baremetal_verify() {
   local lab=${1:?usage: baremetal-verify LAB} c name pub priv prefix vlan fails=0 dir port
   c=$(contract); bm_list "$lab"
-  dir=$OK_LAB_HOME/workload-$lab/baremetal-ready; mkdir -p "$dir"; chmod 700 "$dir"
+  dir=$OKLAB_WORKSPACE/workload-$lab/baremetal-ready; mkdir -p "$dir"; chmod 700 "$dir"
   while read -r name pub priv prefix vlan; do
     echo "== $name"; rm -f "$dir/$name.txt"
     need_pinned "$priv"
@@ -910,7 +925,7 @@ cmd_baremetal_verify() {
 }
 
 # In-place bundle: the locks named in tools.env INPLACE_GUARD_LOCK and INPLACE_EXTENSION_LOCK (approved source pair) and
-# their bundle for LAB, built on this Mac by lib/inplace_bundle.py under $OK_LAB_HOME/mgmt/artifacts/inplace-<commit>-LAB;
+# their bundle for LAB, built on this Mac by lib/inplace_bundle.py under $OKLAB_WORKSPACE/mgmt/artifacts/inplace-<commit>-LAB;
 # sets INPLACE_GUARD_PATH, INPLACE_EXTENSION_PATH, INPLACE_BUNDLE_DIR and INPLACE_REGISTRY
 inplace_locks() {
   local lab=$1 guard extension rev extrev
@@ -922,7 +937,7 @@ inplace_locks() {
   extrev=${BASH_REMATCH[1]}
   [ "$rev" = "$extrev" ] || rev="$rev-$extrev"
   INPLACE_GUARD_PATH=$ROOT/scripts/mgmt/$guard INPLACE_EXTENSION_PATH=$ROOT/scripts/mgmt/$extension
-  INPLACE_BUNDLE_DIR=$OK_LAB_HOME/mgmt/artifacts/inplace-$rev-$lab INPLACE_REGISTRY=$OK_LAB_HOME/mgmt/artifacts/inplace-$rev-$lab.registry.json
+  INPLACE_BUNDLE_DIR=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-$rev-$lab INPLACE_REGISTRY=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-$rev-$lab.registry.json
   [ "$(shasum -a 256 "$INPLACE_GUARD_PATH" | cut -d' ' -f1)" = "$(tools_value INPLACE_GUARD_LOCK_SHA256)" ] || stop "$guard does not match INPLACE_GUARD_LOCK_SHA256 of tools.env"
   [ "$(shasum -a 256 "$INPLACE_EXTENSION_PATH" | cut -d' ' -f1)" = "$(tools_value INPLACE_EXTENSION_LOCK_SHA256)" ] ||
     stop "$extension does not match INPLACE_EXTENSION_LOCK_SHA256 of tools.env"
@@ -934,7 +949,7 @@ inplace_bundle_ready() {
 inplace_status() { gw_ssh "if [ -f /root/ok-lab/inplace-up.sh ]; then bash /root/ok-lab/inplace-up.sh status /root/ok-lab/tools.env $1; else echo 'inplace-up.sh was never pushed: nothing installed by remote.sh inplace'; fi"; }
 
 cmd_inplace() {
-  local lab=${1:-} action=${2:-} kc=$OK_LAB_HOME/mgmt/kubeconfig uid phrase before guard_uids=""
+  local lab=${1:-} action=${2:-} kc=$OKLAB_WORKSPACE/mgmt/kubeconfig uid phrase before guard_uids=""
   local host receipt_host guard_runner="" payload_sha="" verify=verify locked_tools=$ROOT/scripts/mgmt/tools.env
   local prepare=0 bundle_sha=${OKC_DAY0_GUARD_BUNDLE_SHA256:-} approval_sha=none
   case "$action" in
@@ -965,7 +980,7 @@ cmd_inplace() {
         uid=$("${OK_LAB_KUBECTL:-kubectl}" --kubeconfig "$kc" --context "$KCTX" -n "$lab" get clusters.cluster.x-k8s.io "$lab" -o jsonpath='{.metadata.uid}') || stop "cannot read Cluster $lab/$lab"
       fi
       [[ "$uid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || stop "Cluster $lab/$lab has no UID"
-      install -d -m 700 "$OK_LAB_HOME/mgmt" "$OK_LAB_HOME/mgmt/artifacts"
+      install -d -m 700 "$OKLAB_WORKSPACE/mgmt" "$OKLAB_WORKSPACE/mgmt/artifacts"
       printf '{"registrations": [{"namespace": "%s", "clusterName": "%s", "clusterUID": "%s"}]}\n' "$lab" "$lab" "$uid" > "$INPLACE_REGISTRY"
       chmod 600 "$INPLACE_REGISTRY"
       echo "== registry of Cluster $lab/$lab (live UID $uid): $INPLACE_REGISTRY"
@@ -1002,7 +1017,7 @@ cmd_inplace() {
     INPLACE_REGISTRY=$INPLACE_BUNDLE_DIR.registry.json
     if [ ! -e "$INPLACE_BUNDLE_DIR" ] && [ ! -L "$INPLACE_BUNDLE_DIR" ]; then
       [ -z "$bundle_sha" ] || stop "the approved bootstrap Guard bundle is missing"
-      install -d -m 700 "$OK_LAB_HOME/mgmt" "$OK_LAB_HOME/mgmt/artifacts"
+      install -d -m 700 "$OKLAB_WORKSPACE/mgmt" "$OKLAB_WORKSPACE/mgmt/artifacts"
       printf '{"registrations": []}\n' > "$INPLACE_REGISTRY"
       python3 -I "$ROOT/lib/inplace_bundle.py" build-bootstrap-guard "$INPLACE_GUARD_PATH" "$INPLACE_EXTENSION_PATH" "$lab" "$INPLACE_REGISTRY" "$INPLACE_BUNDLE_DIR"
     fi
