@@ -656,7 +656,7 @@ def require_kube_proxy(template):
         raise ValueError("pinned Cilium requires kubeadm to install kube-proxy")
 
 
-def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision"):
+def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision", *, generation=None):
     import hashlib
     import uuid
     import yaml
@@ -696,7 +696,7 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
     expected = {"enable-ipv4": "true", "enable-ipv6": "false", "ipam": "kubernetes", "kube-proxy-replacement": "false"}
     if any(settings.get(key) != value for key, value in expected.items()):
         raise ValueError("pinned Cilium must use IPv4 Kubernetes IPAM with kube-proxy")
-    run_id = uuid.uuid4().hex
+    run_id = uuid.uuid4().hex if generation is None else generation
     selector = {**crs["spec"]["clusterSelector"]["matchLabels"], TOPOLOGY_RUN: run_id}
     crs["spec"]["clusterSelector"] = {"matchLabels": selector}
     cluster["metadata"]["labels"] = selector
@@ -729,6 +729,13 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
                                         for name, host in sorted(eligible.items())))
 
 
+def cmd_topology_resume_inputs(inventory, cluster, directory, state_file):
+    state = load(state_file)
+    if state["phase"] != "applied" or not re.fullmatch(r"[a-f0-9]{32}", state["runId"]):
+        raise ValueError("a resume requires a confirmed original provisioning generation")
+    cmd_topology_inputs(inventory, cluster, directory, generation=state["runId"])
+
+
 def endpoint_url(plan):
     endpoint = plan["scope"]["apiEndpoint"]
     host = endpoint["host"]
@@ -745,7 +752,7 @@ def topology_config(config_file, api, ca_sha):
         raise ValueError("management context server or embedded CA differs from its independent pin")
 
 
-def cmd_topology_target(plan_file, config_file, api, ca_sha):
+def cmd_topology_target(plan_file, config_file, api, ca_sha, *, resume=False):
     import socket
 
     topology_config(config_file, api, ca_sha)
@@ -757,6 +764,8 @@ def cmd_topology_target(plan_file, config_file, api, ca_sha):
         if (len(control_planes) != 1 or plan["scope"]["controlPlaneReplicas"] != 1
                 or ep != {"host": control_planes[0]["address"], "port": 6443}):
             raise ValueError("the workload endpoint must be the selected singleton control-plane address on TCP 6443")
+        if resume:
+            return  # The existing Cluster may be serving. Resume still verifies its TLS and readiness.
         try:
             with socket.create_connection((ep["host"], ep["port"]), timeout=5):
                 raise ValueError("the reserved direct endpoint is already serving")
@@ -1532,7 +1541,12 @@ def cmd_topology_provision_resume(old_plan, new_plan, hostmap, objects, uid):
     if old != new:
         raise ValueError("supplied inventory, Cluster intent or profile differs from the recorded provisioning run")
     items = load(objects)["items"]
-    topology_objects(old, items, uid)
+    cluster, _ = topology_objects(old, items, uid)
+    if old.get("providerPlacement") and (
+            md(cluster).get("namespace") != old["scope"]["namespace"]
+            or cluster["spec"].get("controlPlaneEndpoint") != old["scope"]["apiEndpoint"]
+            or cluster["spec"].get("clusterNetwork") != old["scope"]["clusterNetwork"]):
+        raise ValueError("live endpoint or cluster network differs from the original provisioning intent")
     hosts = [o for o in items if o["kind"] == "ByoHost"]
     attached = {md(o)["name"] for o in hosts if (o.get("spec") or {}).get("byoMachineRef")}
     found = topology_hosts(old, hosts, False, claimed=attached)
@@ -1576,6 +1590,17 @@ def artifact_record(obj, *, allow_deleting=False):
 
 def cmd_artifact_records(objects):
     print(json.dumps([artifact_record(o) for o in load(objects)["items"]], sort_keys=True))
+
+
+def cmd_topology_resume_records(state_file, objects_file, artifacts_file):
+    state = load(state_file)
+    actual = [artifact_record(obj) for obj in load(artifacts_file)["items"]]
+    key = lambda record: (record["kind"], record["name"])
+    if not actual or sorted(actual, key=key) != sorted(state["artifacts"], key=key):
+        raise ValueError("provisioning artifact UID or payload changed")
+    machines = {md(obj)["uid"] for obj in load(objects_file)["items"] if obj["kind"] == "Machine"}
+    if set(state["seenMachines"]) - machines:
+        raise ValueError("a previously observed Machine UID is missing")
 
 
 def cmd_handoff_seal(directory, objects, topology, namespace_file):
@@ -1727,11 +1752,14 @@ def main(a):
              "handoff-inventory": (cmd_handoff_inventory, 2), "handoff-approvals": (cmd_handoff_approvals, 3), "reset-unused": (cmd_reset_unused, 2),
              "snapshot-control-plane": (cmd_snapshot_control_plane, 3), "snapshot-owner": (cmd_snapshot_owner, 5),
              "topology-inputs": (cmd_topology_inputs, 3),
+             "topology-resume-inputs": (cmd_topology_resume_inputs, 4),
              "topology-scale-inputs": (lambda *args: cmd_topology_inputs(*args, "scale"), 3),
              "topology-scale": (cmd_topology_scale, 2), "topology-scale-finish": (cmd_topology_scale_finish, 2),
              "topology-scale-admission": (cmd_topology_scale_admission, 3),
              "topology-scale-resume": (cmd_topology_scale_resume, 4),
              "topology-provision-resume": (cmd_topology_provision_resume, 5), "topology-target": (cmd_topology_target, 4),
+             "topology-resume-records": (cmd_topology_resume_records, 3),
+             "topology-resume-target": (lambda *args: cmd_topology_target(*args, resume=True), 4),
              "host-names": (cmd_host_names, 2), "day0-audit-hosts": (cmd_day0_audit_hosts, 1), "day0-lifecycle-objects": (cmd_day0_lifecycle_objects, 3), "handoff-objects": (cmd_handoff_objects, 3),
              "day0-demo-slot": (cmd_day0_demo_slot, 2), "day0-scope": (cmd_day0_scope, 5), "day0-reset-scope": (cmd_day0_reset_scope, 7),
              "topology-management": (cmd_topology_management, 3), "topology-hosts": (cmd_topology_hosts, 3), "topology-placement-patch": (cmd_topology_placement_patch, 4),

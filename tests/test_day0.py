@@ -2494,6 +2494,105 @@ day0_scope -
                     with self.assertRaises(d.Stop):
                         execute()
 
+    def test_provision_resumes_only_the_original_active_lifecycle_slot(self):
+        for fault in (None, "slot-uid", "intent", "reservation", "namespace", "unconfirmed-create"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory(dir=self.path) as directory:
+                flow = object.__new__(d.Deployment)
+                flow.lab = LAB
+                flow.directory = flow.work = Path(directory)
+                flow.known = flow.directory / "known_hosts"
+                flow.known.write_text("trusted fixture")
+                intent = flow.directory / "cluster.yaml"
+                intent.write_text("kind: Cluster\n")
+                scope = {"managementUID": "management", "namespaceUID": "namespace"}
+                reservations = {"asset": "assetUID", "listener": "listenerUID"}
+                host_uids = {HOST: "hostUID"}
+                flow.checked_scope = Mock(return_value=scope)
+                flow.verify_placement_provider = Mock()
+                flow.reservation_plan = Mock(return_value=("plan", reservations.copy()))
+                flow.enrolled_host_uids = Mock(return_value=host_uids)
+                flow.grant = Mock()
+                flow.reservation_slot = Mock()
+                with patch.dict(os.environ, {"OKC_CLUSTER": str(intent)}):
+                    active = {"managementUID": "management", "phase": "active", "epoch": "3", "runID": "a" * 32,
+                              "operation": "provision", "planSHA256": flow.demo_plan_digest("provision", scope, ("plan", reservations))}
+                    slot = {"metadata": {"namespace": "okx-lifecycle-system", "name": "lifecycle-operation",
+                                         "uid": "slotUID", "resourceVersion": "8"}, "data": active}
+                    receipt = flow.directory / "demo-provision.json"
+                    d.save_record(receipt, {"phase": "active", "uid": "slotUID", "data": active})
+                    d.save_record(flow.directory / "demo-enroll.json", {"phase": "done", "evidence": {"reservations": reservations}})
+                    state = flow.work / "host-reuse" / "topology-state.json"
+                    state.parent.mkdir(mode=0o700)
+                    checkpoint = {"phase": "applied", "clusterUID": "clusterUID", "namespaceUID": "namespace",
+                                  "placementHostUIDs": host_uids}
+                    if fault == "slot-uid":
+                        slot["metadata"]["uid"] = "replacement"
+                    if fault == "intent":
+                        intent.write_text("kind: Cluster\nmetadata: {name: changed}\n")
+                    if fault == "reservation":
+                        flow.reservation_plan.return_value[1]["asset"] = "replacement"
+                    if fault == "namespace":
+                        checkpoint["namespaceUID"] = "replacement"
+                    if fault == "unconfirmed-create":
+                        checkpoint["phase"] = "started"
+                    d.save_record(state, checkpoint)
+                    flow.get = Mock(side_effect=lambda resource, *_: slot if resource == "configmap/lifecycle-operation"
+                                    else {"metadata": {"uid": "clusterUID"}})
+                    if fault:
+                        with self.assertRaises(d.Stop), flow.demo_operation("provision"):
+                            self.fail("inconsistent recovery was accepted")
+                        flow.reservation_slot.assert_not_called()
+                        flow.grant.assert_not_called()
+                        self.assertEqual(d.read_record(receipt)["phase"], "active")
+                    else:
+                        with flow.demo_operation("provision"):
+                            self.assertEqual(flow.demo, {"uid": "slotUID", "data": active})
+                            flow.reservation_slot.assert_not_called()
+                            d.save_record(state, {**checkpoint, "phase": "done"})
+                        flow.reservation_slot.assert_called_once_with(
+                            "okx-lifecycle-system", "configmap/lifecycle-operation", slot,
+                            {"managementUID": "management", "epoch": "3", "phase": "idle"})
+                        self.assertEqual(d.read_record(receipt)["phase"], "done")
+
+    def test_provision_resume_rechecks_completed_placement_before_allowing_grants(self):
+        flow = object.__new__(d.Deployment)
+        flow.lab, flow.directory, flow.work, flow.known = LAB, self.path, self.path, "fixture-trust"
+        flow.hosts = {HOST: {"roles": ["control-plane"]}}
+        flow.demo = {"uid": "slot", "data": {"planSHA256": "original"}}
+        generation = "a" * 32
+        scope = {"namespaceUID": "namespace", "hostUIDs": {HOST: "host-uid"}}
+        plan = {"scope": {"namespace": LAB}}
+        checkpoint = {"clusterUID": "cluster", "runId": generation}
+        reservations = {"asset": "asset-uid", "endpoint": "endpoint-uid"}
+        flow.demo_provision_handoff = Mock(return_value=(scope, plan, checkpoint, ("digest", reservations)))
+        flow.checked_scope = Mock(return_value=scope)
+        flow.demo_plan_digest = Mock(return_value="original")
+        flow.enrolled_host_uids = Mock(return_value=scope["hostUIDs"])
+        flow.reservation_authority = Mock(return_value=({}, "digest"))
+        flow.check_demo_slot = Mock()
+        flow.get = Mock(side_effect=lambda ref, *_: {"ref": ref})
+        flow.demo_admin_request = Mock()
+        request = {"namespace": LAB, "namespaceUID": "namespace", "clusterUID": "cluster", "hostUID": "host-uid",
+                   "host": HOST, "hostRV": "9", "role": "control-plane", "generation": generation,
+                   "asset": "asset", "reservationUIDs": reservations}
+        path = self.path / f"demo-placement-{HOST}.json"
+        good = {"phase": "done", "scope": request, "slot": flow.demo}
+        with patch.object(d, "reservation_keys", return_value=({HOST: "asset"}, "endpoint")), \
+                patch.object(d, "provider_placement_patch", return_value=[]) as placement:
+            d.save_record(path, good)
+            flow.check_provision_resume("plan", "state")
+            placement.assert_called_once()
+            for record in ({**good, "phase": "submitting"}, {**good, "scope": {**request, "hostUID": "replacement"}},
+                           {**good, "scope": {**request, "reservationUIDs": {"asset": "replacement"}}}):
+                d.save_record(path, record)
+                with self.assertRaisesRegex(d.Stop, "completed host placement"):
+                    flow.check_provision_resume("plan", "state")
+            d.save_record(path, good)
+            placement.return_value = [{"op": "add"}]
+            with self.assertRaisesRegex(d.Stop, "completed host placement"):
+                flow.check_provision_resume("plan", "state")
+        flow.demo_admin_request.assert_not_called()
+
     def test_shared_enrollment_has_reservation_and_host_effect_gates_before_mutation(self):
         flow = object.__new__(d.Deployment)
         flow.lab, flow.directory = LAB, self.path
@@ -4610,6 +4709,7 @@ class WorkspaceKinds(unittest.TestCase):
                      "OKC_CLUSTER": str(state / "provision-x" / "OKC_CLUSTER"),
                      "OKC_KNOWN_HOSTS": str(state / "alias-folder" / "marker")}
         for operation, args in (("demo-authorize-host", ["plan.json", "state.json", "host-a"]),
+                                ("check-provision-resume", ["plan.json", "state.json"]),
                                 ("check-retirement-scope", [config["lab"], "all"]),
                                 ("check-reset-guard-scope", [config["lab"], "uid"]),
                                 ("check-bootstrap-guard-scope", [config["lab"]])):

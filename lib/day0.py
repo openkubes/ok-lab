@@ -499,7 +499,7 @@ WORKSPACE_FILES = {"OKC_DAY0_CONFIG": ("day0.yaml",), "OKC_INVENTORY": ("invento
                    "inventory.json"), "OKC_CLUSTER": ("cluster.yaml",), "OKC_KNOWN_HOSTS": ("known_hosts",)}
 # Day-0's own re-entries from its engines (OK-241 WP-5-R2). They get no selection: they read the workspace files
 # again, and those must still match the hashes and digests that Day-0 authorized before it started the engine.
-INTERNAL_OPERATIONS = ("demo-authorize-host", "check-retirement-scope", "check-reset-guard-scope",
+INTERNAL_OPERATIONS = ("demo-authorize-host", "check-provision-resume", "check-retirement-scope", "check-reset-guard-scope",
                        "check-bootstrap-guard-scope")
 
 
@@ -1826,7 +1826,7 @@ class Deployment:
         else:
             print(f"NOTHING TO RECOVER: {lab} has no interrupted reset, upgrade closure or scale-out")
 
-    def demo_authorize_host(self, plan_path, checkpoint_path, host_name):
+    def demo_provision_handoff(self, plan_path, checkpoint_path):
         scope, _ = day0_contract(os.environ["OKC_DAY0_SCOPE"])
         journal = read_record(self.directory / "demo-provision.json")
         authority = scope["demoAuthority"]
@@ -1839,12 +1839,17 @@ class Deployment:
             raise Stop("host placement handoff has no original active provisioning authority")
         self.demo = authority
         self.check_demo_slot()
-        _, reservation_uids = self.reservation_plan(self.lab, require_bound=True)
+        reservation = self.reservation_plan(self.lab, require_bound=True)
         plan = decode_record(Path(plan_path).read_text(), "native provisioning plan")
         checkpoint = read_record(Path(checkpoint_path))
         if (not checkpoint or checkpoint["phase"] != "applied" or not plan.get("providerPlacement")
                 or checkpoint["placementHostUIDs"] != scope["hostUIDs"]):
             raise Stop("host placement handoff differs from the original native checkpoint")
+        return scope, plan, checkpoint, reservation
+
+    def demo_authorize_host(self, plan_path, checkpoint_path, host_name):
+        scope, plan, checkpoint, (_, reservation_uids) = self.demo_provision_handoff(plan_path, checkpoint_path)
+        authority = scope["demoAuthority"]
         namespace = self.get(f"namespace/{self.lab}")
         cluster = self.get(f"clusters.cluster.x-k8s.io/{self.lab}", "-n", self.lab)
         host = self.get(f"{BYOHOST}/{host_name}", "-n", self.lab)
@@ -1870,6 +1875,36 @@ class Deployment:
             raise Stop("gateway administrator placement readback differs from the original intent")
         self.check_demo_slot()
         save_record(path, {"phase": "done", "scope": request, "slot": authority}, durable=True)
+
+    def check_provision_resume(self, plan_path, checkpoint_path):
+        scope, plan, checkpoint, reservation = self.demo_provision_handoff(plan_path, checkpoint_path)
+        _, reservation_uids = reservation
+        current = self.checked_scope()
+        if (scope["namespaceUID"] != current["namespaceUID"]
+                or self.demo["data"]["planSHA256"] != self.demo_plan_digest("provision", current, reservation)
+                or self.enrolled_host_uids(self.known) != scope["hostUIDs"]):
+            raise Stop("the original provisioning intent, reservations or enrolled host identities changed")
+        catalog, _ = self.reservation_authority()
+        assets, endpoint = reservation_keys({"hosts": self.hosts, "scope": plan["scope"]}, catalog,
+                                           lambda addr: enroll.pinned_fingerprint(addr, self.known))
+        if set(reservation_uids) != {*assets.values(), endpoint}:
+            raise Stop("the original host and listener reservation set changed")
+        namespace = self.get(f"namespace/{self.lab}")
+        cluster = self.get(f"clusters.cluster.x-k8s.io/{self.lab}", "-n", self.lab)
+        for name, uid in scope["hostUIDs"].items():
+            host = self.get(f"{BYOHOST}/{name}", "-n", self.lab)
+            receipt = read_record(self.directory / f"demo-placement-{name}.json") or {}
+            request = receipt.get("scope") or {}
+            [role] = self.hosts[name]["roles"]
+            if (receipt.get("phase") != "done" or receipt.get("slot") != self.demo
+                    or not re.fullmatch(r"[0-9]+", request.get("hostRV", ""))
+                    or request != {"namespace": self.lab, "namespaceUID": scope["namespaceUID"],
+                                   "clusterUID": checkpoint["clusterUID"], "hostUID": uid, "host": name,
+                                   "hostRV": request["hostRV"], "role": role, "generation": checkpoint["runId"],
+                                   "asset": assets[name], "reservationUIDs": reservation_uids}
+                    or provider_placement_patch(plan, checkpoint, namespace, cluster, host) != []):
+                raise Stop(f"{name} lacks the original completed host placement authorization")
+        self.check_demo_slot()
 
     def bootstrap(self):
         if self.management_only:
@@ -3063,9 +3098,14 @@ class Deployment:
                 raise Stop("coordination object failed exact commissioning readback")
         print("COMMISSIONED: reservation authority and lifecycle slot")
 
+    def demo_plan_digest(self, operation, scope, reservation):
+        return plan_digest({"operation": operation, "scope": scope,
+                            "intent": doc(Path(os.environ["OKC_CLUSTER"]), "Cluster"),
+                            "reservation": reservation, "trust": digest(Path(self.known).read_bytes())})
+
     @contextmanager
     def demo_operation(self, operation):
-        """One successful operation per slot claim. Any abnormal exit retains authority."""
+        """An interrupted provision can continue only under its original active claim."""
         scope = self.checked_scope()
         if scope.get("apiAuditSHA256") and operation in ("enroll", "provision"):
             self.verify_management_audit()
@@ -3075,38 +3115,54 @@ class Deployment:
         before = self.get(ref, "-n", namespace)
         meta, data = before["metadata"], before["data"]
         epoch = data.get("epoch", "")
+        idle = {"managementUID": scope["managementUID"], "epoch": epoch, "phase": "idle"}
         if ((meta.get("namespace"), meta.get("name")) != (namespace, "lifecycle-operation")
                 or not meta.get("uid") or meta.get("deletionTimestamp") or before.get("immutable")
-                or not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch)
-                or data != {"managementUID": scope["managementUID"], "epoch": epoch, "phase": "idle"}):
+                or not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch)):
             raise Stop("the lifecycle slot is unavailable; preserve the operation for reconciliation")
         path = self.directory / f"demo-{operation}.json"
-        if read_record(path) is not None:
+        previous = read_record(path)
+        resume = operation == "provision" and previous is not None
+        if not resume and data != idle:
+            raise Stop("the lifecycle slot is unavailable; preserve the operation for reconciliation")
+        if not resume and previous is not None:
             raise Stop("this operation was already attempted; preserve the operation for reconciliation")
         if operation == "enroll":
             if (self.get(f"{BYOHOST},{BKC},clusters.cluster.x-k8s.io", "-n", self.lab)["items"]
                     or any(read_record(self.directory / f"host-{name}.json") for name in self.hosts)):
                 raise Stop("enrollment needs a fresh scoped cohort")
         if operation in ("provision", "protect"):
-            previous = "enroll" if operation == "provision" else "provision"
-            receipt = read_record(self.directory / f"demo-{previous}.json")
+            prior_operation = "enroll" if operation == "provision" else "provision"
+            receipt = read_record(self.directory / f"demo-{prior_operation}.json")
             if not receipt or receipt["phase"] != "done" or receipt["evidence"]["reservations"] != reservation[1]:
-                raise Stop(f"{operation} requires the original completed {previous} operation")
-        if operation == "provision" and any((self.work / "host-reuse" / state).exists()
-                                           for state in ("topology-state.json", "reset-state.json")):
-            raise Stop("provisioning requires a fresh native lifecycle")
-        active = {**data, "phase": "active", "epoch": str(int(epoch) + 1), "runID": uuid.uuid4().hex,
-                  "operation": operation, "planSHA256": plan_digest({
-                      "operation": operation, "scope": scope, "intent": doc(Path(os.environ["OKC_CLUSTER"]), "Cluster"),
-                      "reservation": reservation, "trust": digest(Path(self.known).read_bytes()),
-                  })}
-        if len(active["epoch"]) > 16:
-            raise Stop("the lifecycle epoch cannot advance")
-        original = {"uid": meta["uid"], "data": active}
-        save_record(path, {"phase": "acquiring", **original}, durable=True)
-        live = self.reservation_slot(namespace, ref, before, active)
+                raise Stop(f"{operation} requires the original completed {prior_operation} operation")
+        plan_sha = self.demo_plan_digest(operation, scope, reservation)
+        if resume:
+            checkpoint = read_record(self.work / "host-reuse/topology-state.json") or {}
+            original = {"uid": meta["uid"], "data": data}
+            if (previous != {"phase": "active", **original}
+                    or not re.fullmatch(r"[a-f0-9]{32}", data.get("runID", "")) or epoch == "0"
+                    or data != {**idle, "phase": "active", "operation": operation,
+                                "runID": data["runID"], "planSHA256": plan_sha}
+                    or checkpoint.get("phase") != "applied" or not checkpoint.get("clusterUID")
+                    or checkpoint.get("namespaceUID") != scope["namespaceUID"]
+                    or not checkpoint.get("placementHostUIDs")
+                    or os.path.lexists(self.work / "host-reuse/reset-state.json")):
+                raise Stop("provision cannot resume outside its original active slot and placement checkpoint")
+            active, live = data, before
+        else:
+            if operation == "provision" and any(os.path.lexists(self.work / "host-reuse" / state)
+                                               for state in ("topology-state.json", "reset-state.json")):
+                raise Stop("provisioning requires a fresh native lifecycle")
+            active = {**idle, "phase": "active", "epoch": str(int(epoch) + 1), "runID": uuid.uuid4().hex,
+                      "operation": operation, "planSHA256": plan_sha}
+            if len(active["epoch"]) > 16:
+                raise Stop("the lifecycle epoch cannot advance")
+            original = {"uid": meta["uid"], "data": active}
+            save_record(path, {"phase": "acquiring", **original}, durable=True)
+            live = self.reservation_slot(namespace, ref, before, active)
+            save_record(path, {"phase": "active", **original}, durable=True)
         self.demo = original
-        save_record(path, {"phase": "active", **original}, durable=True)
         yield
         self.check_demo_slot()
         if self.checked_scope(allow_protected=operation == "protect") != scope:
@@ -3134,7 +3190,7 @@ class Deployment:
                     raise Stop("protection did not verify at completion")
         self.check_demo_slot()
         save_record(path, {"phase": "verified", **original, "evidence": evidence}, durable=True)
-        self.reservation_slot(namespace, ref, live, {**data, "epoch": active["epoch"]})
+        self.reservation_slot(namespace, ref, live, {**idle, "epoch": active["epoch"]})
         save_record(path, {"phase": "done", **original, "evidence": evidence}, durable=True)
         self.demo = None
         print(f"{operation.upper()} COMPLETE: {self.lab}")
@@ -4588,6 +4644,9 @@ def main():
             raise Stop("Guard installation target differs from the verified management configuration")
         if operation == "demo-authorize-host":
             deployment.demo_authorize_host(*sys.argv[2:])
+            return 0
+        if operation == "check-provision-resume":
+            deployment.check_provision_resume(*sys.argv[2:])
             return 0
         if operation == "check-retirement-scope":
             lab, selection = sys.argv[2:]

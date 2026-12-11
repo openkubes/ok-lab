@@ -284,7 +284,9 @@ on_exit() {
 # its own process group, terminates only its own child, and can kill its own group.
 start_watch() {
 	WATCH_CONTROL=$(mktemp -d "$HRDIR/.watch.XXXXXX")
-	python_source "$ROOT/scripts/host-reuse/watch_grants.py" "$WATCH_CONTROL" "$$" "$GRANTS" watch "${GRANT_ARGS[@]}" 		--interval 15 --max-duration $((3 * STAGE_WAIT + 600)) > "$LOGD/grants-watch.log" 2>&1 &
+	# A background shell function inserts a parent between this shell and the supervisor.
+	"$PYTHON_CMD" -I "${SOURCE_ONLY[@]}" "$ROOT/scripts/host-reuse/watch_grants.py" "$WATCH_CONTROL" "$$" \
+		"$GRANTS" watch "${GRANT_ARGS[@]}" --interval 15 --max-duration $((3 * STAGE_WAIT + 600)) > "$LOGD/grants-watch.log" 2>&1 &
 	WATCH_PID=$!
 	local host
 	host=$(hostname) && [ -n "$host" ] || stop "cannot identify this workstation for the grants watch"
@@ -1630,11 +1632,12 @@ provision_hosts() { # read-only enrollment verification before any provisioning 
 
 topology_preflight() {
 	day0_scope
-	local byoh_lock byoh_ns byoh_image
+	local byoh_lock byoh_ns byoh_image target_check='topology-target'
+	[ -z "${1:-}" ] || target_check='topology-resume-target'
 	k config view --raw --minify -o json 2> "$TMPD/kerr" |
 		python3 -c 'import json,sys; print(json.dumps({"clusters": json.load(sys.stdin)["clusters"]}))' > "$TMPD/mgmt-config" ||
 		stop "cannot read explicit management context"
-	judge topology-target "$TMPD/plan.json" "$TMPD/mgmt-config" "$OKC_MGMT_API" "$OKC_MGMT_CA_SHA256" ||
+	judge "$target_check" "$TMPD/plan.json" "$TMPD/mgmt-config" "$OKC_MGMT_API" "$OKC_MGMT_CA_SHA256" ||
 		stop "management identity or external endpoint prerequisite failed"
 	rm -f "$TMPD/mgmt-config"
 	[ "$(k get --raw=/readyz)" = ok ] || stop "management API not ready"
@@ -1838,15 +1841,27 @@ provision_finish() {
 	echo "PROVISION PASS (lab readiness): $LAB/$CLUSTER_NAME UID $CL_UID. Protection and networking qualification remain separate."
 }
 
+provision_resume_evidence() {
+	local dir=$1 file
+	(cd "$dir" && shasum -a 256 -c SHA256SUMS) || stop "the recorded provisioning evidence is incomplete"
+	if demo_authority; then
+		for file in plan intent profile cni; do
+			cmp -s "$dir/$file.json" "$TMPD/$file.json" || stop "the authorized $file differs from the original"
+		done
+		[ "$(shasum -a 256 "$dir/intent.json" | cut -d' ' -f1)" = "$(pget intentSHA256)" ] ||
+			stop "the intent digest differs from the provisioning checkpoint"
+	fi
+}
+
 provision_resume() {
 	local dir stage state
 	stage=$(pget phase)
 	case "$stage" in applied | done) ;; *) stop "the recorded preparation has no confirmed Cluster UID; review $PSTATE before retrying" ;; esac
 	CL_UID=$(pget clusterUID)
 	dir=$(pget log)
-	[ -n "$CL_UID" ] && [[ "$dir" == "$HRDIR/"* ]] &&
-		(cd "$dir" && shasum -a 256 -c SHA256SUMS) ||
-		stop "the recorded provisioning evidence is incomplete"
+	[ -n "$CL_UID" ] && [ "${dir%/*}" = "$HRDIR" ] && [ -d "$dir" ] && [ ! -L "$dir" ] ||
+		stop "the recorded provisioning evidence directory is unavailable"
+	provision_resume_evidence "$dir"
 	topology_objects
 	judge topology-provision-resume "$dir/plan.json" "$TMPD/plan.json" "$dir/hostmap.json" "$TMPD/objects.json" "$CL_UID" ||
 		stop "the live resources or requested inputs differ from the recorded provisioning run"
@@ -1866,16 +1881,30 @@ provision_resume() {
 		confirm "RESUME PROVISION $LAB/$CLUSTER_NAME $CL_UID $(pget intentSHA256)"
 	fi
 	day0_scope
+	provision_resume_evidence "$dir"
 	cp "$dir/"{plan,intent,profile,cni,hostmap}.json "$TMPD/"
 	cp "$dir/"{plan,intent,profile,cni,hostmap}.json "$LOGD/"
 	(cd "$LOGD" && shasum -a 256 plan.json intent.json profile.json cni.json hostmap.json > SHA256SUMS)
 	state=$(pget secretAccess)
-	if [ "$state" = unclear ]; then close_reprovision_grants || stop "could not fence the previous grant writer"; fi
+	if [ "$state" = unclear ] && ! demo_authority; then
+		close_reprovision_grants || stop "could not fence the previous grant writer"
+	fi
 	secrets_denied || stop "temporary Secret access is not closed"
 	ns_read; [ "$NS_PROTECTED" = no ] || stop "namespace protection changed during approval"
 	topology_objects
 	judge topology-provision-resume "$dir/plan.json" "$TMPD/plan.json" "$dir/hostmap.json" "$TMPD/objects.json" "$CL_UID" ||
 		stop "the live resources changed during approval"
+	if demo_authority; then
+		kjson "$TMPD/artifacts.json" -n "$LAB" get -f "$TMPD/profile.json" -f "$TMPD/cni.json"
+		judge topology-resume-records "$PSTATE" "$TMPD/objects.json" "$TMPD/artifacts.json" ||
+			stop "provisioning artifact or observed Machine identity changed"
+		python_source "$ROOT/lib/day0.py" check-provision-resume "$TMPD/plan.json" "$PSTATE" ||
+			stop "the original provisioning authority or host placement changed"
+		judge topology-observe "$TMPD/plan.json" "$TMPD/objects.json" "$CL_UID" "$PSTATE" ||
+			stop "observed Machine inventory or Cluster identity changed"
+		close_reprovision_grants || stop "could not verify a fresh revocation fence for the earlier run"
+		day0_scope
+	fi
 	judge state set "$PSTATE" "log=$LOGD"
 	REPRO_ARMED=1
 	start_watch
@@ -1888,18 +1917,23 @@ handoff_namespace() {
 }
 
 cmd_provision() {
-	local h rv class run_id approved labels_text entry reset_phase native old placement_uids patch previous=""
+	local h rv class run_id approved labels_text entry reset_phase native old placement_uids patch previous="" resume=""
 	local -a host_labels
 	lock; start_log
 	if [ -n "$RAW" ]; then raw_topology_begin "$(pget clusterUID)"; fi
 	require_no_old_watch
-	topology_preflight
-	day0_scope
 	if jq -e 'has("placement")' "$TMPD/plan.json" >/dev/null; then
 		demo_authority && jq -e '.providerPlacement == true' "$TMPD/plan.json" >/dev/null ||
 			stop "explicit placement requires the coordinated UID-bound provisioning and reset rollout"
-		[ ! -e "$RSTATE" ] && [ ! -e "$PSTATE" ] || stop "provisioning requires fresh lifecycle state"
+		[ ! -e "$RSTATE" ] && [ ! -L "$RSTATE" ] || stop "provisioning cannot resume a reset checkpoint"
+		if [ -e "$PSTATE" ] || [ -L "$PSTATE" ]; then
+			judge topology-resume-inputs "$OKC_INVENTORY" "$OKC_CLUSTER" "$TMPD" "$PSTATE" >/dev/null ||
+				stop "provisioning requires a confirmed original placement checkpoint"
+			resume=yes
+		fi
 	fi
+	topology_preflight "$resume"
+	day0_scope
 	reset_phase=$(rget phase) || stop "the reset checkpoint is unreadable"
 	case "$reset_phase" in
 	""|recovered|done) ;;

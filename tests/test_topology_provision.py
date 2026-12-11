@@ -827,6 +827,136 @@ cmp "$HRDIR/topology-state.json" "$INPUTS/completed-state.json"
         with self.assertRaisesRegex(ValueError, "UID changed"):
             judge["cmd_topology_provision_resume"](old, fresh, recorded, self.save("objects", {"items": items}), "cluster-uid")
 
+    def test_native_resume_reuses_the_generation_in_the_renderer(self):
+        inventory = copy.deepcopy(self.inventory)
+        for host in inventory.values():
+            host["selected"] = True
+        inventory_path = self.save("native-inventory", inventory)
+        cluster = self.save("native-intent", self.cluster)
+        rendered = self.temp / "rerendered"
+        rendered.mkdir()
+        with patch.dict(os.environ, {"OKC_DAY0_SCOPE": "fixture-contract"}), \
+                patch.dict(judge["cmd_topology_inputs"].__globals__, {"day0_contract": lambda _: ({"demoAuthority": True}, None)}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            judge["cmd_topology_inputs"](inventory_path, cluster, self.temp)
+            original = json.loads((self.temp / "plan.json").read_text())
+            state = self.save("checkpoint", {"phase": "applied", "runId": original["runId"]})
+            judge["cmd_topology_resume_inputs"](inventory_path, cluster, rendered, state)
+            with self.assertRaisesRegex(ValueError, "confirmed original"):
+                judge["cmd_topology_resume_inputs"](inventory_path, cluster, rendered,
+                                                    self.save("ambiguous", {"phase": "started", "runId": original["runId"]}))
+        self.assertTrue(original["providerPlacement"])
+        for name in ("plan", "intent", "profile", "cni"):
+            self.assertEqual((self.temp / f"{name}.json").read_bytes(), (rendered / f"{name}.json").read_bytes())
+
+    def test_native_resume_refuses_changed_artifacts_or_missing_observed_machine(self):
+        cni = obj("ConfigMap", "cilium", "a" * 36, api_version="v1", data={"content": "original"})
+        machine = obj("Machine", "cp", "old-machine")
+        state = self.save("checkpoint", {"artifacts": [judge["artifact_record"](cni)], "seenMachines": ["old-machine"]})
+        live = self.save("live", {"items": [machine]})
+        artifacts = self.save("artifacts", {"items": [cni]})
+        check = judge["cmd_topology_resume_records"]
+        check(state, live, artifacts)
+        cni["metadata"]["uid"] = "b" * 36
+        with self.assertRaisesRegex(ValueError, "artifact UID or payload changed"):
+            check(state, live, self.save("replaced", {"items": [cni]}))
+        with self.assertRaisesRegex(ValueError, "Machine UID is missing"):
+            check(state, self.save("missing", {"items": []}), artifacts)
+
+    def test_supervisor_launch_keeps_the_engine_parent_and_starts_its_child(self):
+        shell = (ROOT / "scripts/host-reuse/host-reuse.sh").read_text()
+        functions = (workspace_seed.source_only_block(shell)
+                     + shell[shell.index("start_watch() {"):shell.index("stop_watch() {")])
+        child = self.temp / "child.py"
+        child.write_text("import sys\nfrom pathlib import Path\nPath(sys.argv[2]).write_text('started')\n")
+        harness = r"""
+set -euo pipefail
+stop() { echo "$*" >&2; exit 1; }
+judge() { :; }
+GRANT_ARGS=("$HRDIR/sentinel")
+STAGE_WAIT=1
+start_watch
+echo "$WATCH_PID" > "$HRDIR/pid"
+wait "$WATCH_PID"
+"""
+        env = {**os.environ, "ROOT": str(ROOT), "HRDIR": str(self.temp), "LOGD": str(self.temp),
+               "PYTHON_CMD": sys.executable, "GRANTS": str(child), "PSTATE": str(self.temp / "state")}
+        process = subprocess.Popen(["bash", "-c", functions + harness], env=env, start_new_session=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            stdout, stderr = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            for control in self.temp.glob(".watch.*"):
+                (control / "stop").touch()
+                (control / "force").touch()
+            process.kill()
+            process.communicate(timeout=3)
+            self.fail("the bounded supervisor fixture did not exit")
+        self.assertEqual(process.returncode, 0, stdout + stderr)
+        self.assertEqual((self.temp / "sentinel").read_text(), "started")
+        probe = subprocess.run(["pgrep", "-g", (self.temp / "pid").read_text().strip()],
+                               capture_output=True, timeout=3)
+        self.assertEqual(probe.returncode, 1, "a fixture grant process is still running")
+
+    def test_native_resume_reaches_grants_only_after_all_rechecks_and_a_fresh_fence(self):
+        shell = (ROOT / "scripts/host-reuse/host-reuse.sh").read_text()
+        functions = shell[shell.index("provision_resume_evidence() {"):shell.index("handoff_namespace() {")]
+        harness = r"""
+set -euo pipefail
+stop() { echo "$*" >&2; exit 1; }
+demo_authority() { return 0; }
+day0_scope() { :; }; topology_objects() { :; }; kjson() { :; }
+pget() {
+    case "$1" in phase) echo applied ;; clusterUID) echo fixture-uid ;; log) echo "$OLD" ;;
+        intentSHA256) shasum -a 256 "$OLD/intent.json" | cut -d' ' -f1 ;; esac
+}
+judge() {
+    case "$1" in
+        topology-resume-records) echo records; [ "$FAULT" != records ] ;;
+        topology-observe) echo machines ;;
+        topology-provision-resume | state) : ;;
+        *) return 1 ;;
+    esac
+}
+python_source() {
+    case "$1" in
+        */day0_confirm.py) echo confirm ;;
+        */day0.py) echo authority; [ "$FAULT" != authority ] ;;
+        *) return 1 ;;
+    esac
+}
+secrets_denied() { echo denied; [ "$FAULT" != denied ]; }
+ns_read() { NS_PROTECTED=no; }
+close_reprovision_grants() { echo fence; [ "$FAULT" != fence ]; }
+start_watch() { echo watch; }; provision_finish() { echo finish; }
+provision_resume
+"""
+        old, scratch, log = (self.temp / path for path in ("old", "scratch", "log"))
+        for directory in (old, scratch, log):
+            directory.mkdir()
+        names = [f"{name}.json" for name in ("plan", "intent", "profile", "cni", "hostmap")]
+        sums = []
+        for name in names:
+            content = (name + "\n").encode()
+            (old / name).write_bytes(content)
+            (scratch / name).write_bytes(content)
+            sums.append(f"{hashlib.sha256(content).hexdigest()}  {name}\n")
+        (old / "SHA256SUMS").write_text("".join(sums))
+        env = {**os.environ, "ROOT": str(ROOT), "HRDIR": str(self.temp), "OLD": str(old), "TMPD": str(scratch),
+               "LOGD": str(log), "PSTATE": str(self.temp / "state"), "DAY0_SCOPE": "fixture", "LAB": NS, "CLUSTER_NAME": NAME}
+        for fault in ("none", "denied", "records", "authority", "fence"):
+            with self.subTest(fault=fault):
+                result = subprocess.run(["bash", "-c", functions + harness], env={**env, "FAULT": fault},
+                                        capture_output=True, text=True, timeout=10)
+                steps = [line for line in result.stdout.splitlines() if not line.endswith(": OK")]
+                if fault == "none":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(steps, ["confirm", "denied", "records", "authority", "machines", "fence", "watch", "finish"])
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(fault, steps)
+                    self.assertNotIn("watch", steps)
+
     def test_native_reset_quarantines_effective_labels_and_binds_recovery_to_uid(self):
         items, _, _ = self.snapshot()
         objects = self.save("objects", {"items": items})

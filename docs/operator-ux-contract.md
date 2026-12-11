@@ -45,6 +45,7 @@ lifecycle cleanup separate.
 | Command | Effect |
 | --- | --- |
 | `make bootstrap`, `make reserve`, `make enroll`, `make provision`, `make register-guard`, `make protect` | The Day-0 sequence, in this order. Workload bootstrap prepares the namespace and scoped grants on the existing management cluster. Provision joins the control-plane API servers to the audit collector. |
+| `make provision` after an interruption | Resumes the original applied Cluster when its lifecycle slot, placement receipts, reservations, and evidence still agree. Review and confirm the resume plan. |
 | `make lifecycle-status` | Read-only: lifecycle state and audit coverage. |
 | `make scale-out` | One worker. Add the host to `inventory.yaml` (with `asset_id` and `ssh_fingerprint`) and raise the worker replicas in `cluster.yaml` by one. The first run prints the plan for the Management Administrator; after `make authorize` the next run reserves and scales, and a rerun reports `SCALE-OUT VERIFIED`. In this release a workload is scaled out once: afterwards its lifecycle commands stop (GA blocker S-1). |
 | `make upgrade` | Workload Upgrade to `upgrade.kubernetesVersion`. Not available yet (GA blocker B-1): it stops before any change. |

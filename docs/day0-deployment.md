@@ -616,8 +616,14 @@ external writers atomic. The host-side expiry check is immediately before the
 mutation. It cannot make the clock test and the OS or systemd operation one
 atomic action. The protected host directories and exclusive root access are
 part of the cleanup trust boundary.
-The existing provisioning checkpoint still governs a partial Cluster create.
-Protection activation and full network qualification remain separate.
+If provisioning stops after the Cluster UID and all host placements were
+confirmed, keep the workspace and evidence in place and run `make provision`
+again. Review the resume prompt and type `Okay` to continue the original
+operation. The run verifies the original lifecycle slot, Cluster and host UIDs,
+reservations and artifacts, and confirms a fresh Secret revocation fence before
+starting temporary grants. It keeps the existing Cluster and reservations.
+An unconfirmed Cluster creation, incomplete host placement or changed authority
+stops for reconciliation. Protection and network qualification follow provisioning.
 
 The previous explicit-parameter `make provision` path remains available
 without `DAY0_CONFIG`. It also supports previously enrolled fleets. The
