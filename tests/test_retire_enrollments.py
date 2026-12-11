@@ -81,6 +81,7 @@ else: sys.exit(1)
         self.script.write_text((ROOT / self.script.name).read_text().replace(
             "ssh_command=/usr/bin/ssh", 'ssh_command="$TRANSITION/mock-ssh"'))
         shutil.copyfile(ROOT / "retire-enrollment-host.sh", self.script.with_name("retire-enrollment-host.sh"))
+        shutil.copytree(ROOT.parents[1] / "lib", self.root / "lib", ignore=shutil.ignore_patterns("__pycache__"))
 
     def write(self, filename, data, mode=0o600):
         path = self.root / filename
@@ -99,7 +100,7 @@ else: sys.exit(1)
     def run_fleet(self, selection="", approve=True, before_reply=None, **overrides):
         master, slave = pty.openpty()
         cmd = ["bash", str(self.script), selection]
-        env = dict(os.environ, TRANSITION=str(self.root),
+        env = dict(os.environ, OKLAB_WORKSPACE=str(self.root), TRANSITION=str(self.root),
                    TRANSITION_EXPECTED_MANIFEST=self.sha("SHA256SUMS"), **overrides)
         proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=env)
         os.close(slave)

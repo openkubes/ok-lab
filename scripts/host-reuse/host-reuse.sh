@@ -298,8 +298,8 @@ on_exit() {
 # its own process group, terminates only its own child, and can kill its own group.
 start_watch() {
 	WATCH_CONTROL=$(mktemp -d "$HRDIR/.watch.XXXXXX")
-	# A background shell function inserts a parent between this shell and the supervisor.
-	"$PYTHON_CMD" -I "${SOURCE_ONLY[@]}" "$ROOT/scripts/host-reuse/watch_grants.py" "$WATCH_CONTROL" "$$" \
+	# Bypass the python3 shell function so the supervisor is a direct child.
+	command "$PYTHON_CMD" -I "${SOURCE_ONLY[@]}" "$ROOT/scripts/host-reuse/watch_grants.py" "$WATCH_CONTROL" "$$" \
 		"$GRANTS" watch "${GRANT_ARGS[@]}" --interval 15 --max-duration $((3 * STAGE_WAIT + 600)) > "$LOGD/grants-watch.log" 2>&1 &
 	WATCH_PID=$!
 	local host

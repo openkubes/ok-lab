@@ -986,7 +986,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
 
     def test_only_source_operations_use_the_development_source_cache(self):
         selected = Mock(lab="example-ha", directory=self.workspace, management_only=True,
-                        artifacts={"url": d.BYOH_SOURCE_URL, "commit": SOURCE_COMMIT})
+                        artifacts={"url": d.BYOH_SOURCE_URL, "commit": SOURCE_COMMIT}, runtime=None)
         for args, uses in ((["bootstrap"], True), (["enroll"], True), (["register-guard", ""], True),
                            (["install-reset-guard", ""], True), (["upgrade", "", "run"], True),
                            (["protect", ""], True), (["native-reset", ""], True), (["hard-reset", ""], True),
@@ -1759,9 +1759,7 @@ class Day0(unittest.TestCase):
         target.mkdir(parents=True)
         for name in ("remote.sh", "kind-up.sh", "tools.env"):
             shutil.copy2(d.MGMT / name, target / name)
-        (root / "lib").mkdir()
-        for name in ("workspace_tools.py", "byoh_enroll.py"):
-            shutil.copy2(ROOT / "lib" / name, root / "lib" / name)
+        shutil.copytree(ROOT / "lib", root / "lib", ignore=shutil.ignore_patterns("__pycache__"))
         gateway = self.path / "gateway"
         gateway.mkdir()
         (gateway / "bootstrap.state").write_text("CLUSTER=ok-lab-mgmt\nSTEP=byoh\n")
@@ -3926,8 +3924,8 @@ class WorkspaceInit(unittest.TestCase):
                 initialize = wt.initialize
                 with redirect_stdout(stdout), redirect_stderr(stderr), \
                         patch.object(wt, "workspace", return_value=home), \
-                        patch.object(wt, "initialize", lambda home, interruptions: initialize(
-                            home, self.fetch, finish=finish, interruptions=wt.Interruptions())):
+                        patch.object(wt, "initialize", lambda home, interruptions, **options: initialize(
+                            home, self.fetch, finish=finish, interruptions=wt.Interruptions(), **options)):
                     status = wt.run(["init"])   # the command line, as make init runs it
                 self.assertNotIn("prepared", stdout.getvalue())
                 self.assertEqual(stdout.getvalue(), "")
@@ -3955,8 +3953,8 @@ class WorkspaceInit(unittest.TestCase):
         self.scaffold_writes = True
         with redirect_stdout(stdout), redirect_stderr(stderr), patch.object(os, "rmdir", failing), \
                 patch.object(wt, "workspace", return_value=home), \
-                patch.object(wt, "initialize", lambda home, interruptions: initialize(
-                    home, self.fetch, finish=finish, interruptions=wt.Interruptions())):
+                patch.object(wt, "initialize", lambda home, interruptions, **options: initialize(
+                    home, self.fetch, finish=finish, interruptions=wt.Interruptions(), **options)):
             status = wt.run(["init"])
         self.scaffold_writes = False
         return status, stdout.getvalue(), stderr.getvalue()
@@ -4161,7 +4159,7 @@ class ArtifactSource(unittest.TestCase):
                                    capture_output=True, text=True).stdout
 
     def flow(self, commit):
-        return SimpleNamespace(home=self.home, artifacts={"url": d.BYOH_SOURCE_URL, "commit": commit})
+        return SimpleNamespace(home=self.home, artifacts={"url": d.BYOH_SOURCE_URL, "commit": commit}, runtime=None)
 
     def tree(self, commit):
         return self.git("rev-parse", commit + "^{tree}").strip()
@@ -4229,7 +4227,7 @@ class ArtifactSource(unittest.TestCase):
 
     def test_unmanaged_selection_is_reported_and_left_to_the_operator(self):
         with redirect_stdout(StringIO()) as shown:
-            d.Deployment.artifact_source(SimpleNamespace(artifacts=None))
+            d.Deployment.artifact_source(SimpleNamespace(artifacts=None, runtime=None))
         self.assertIn("ARTIFACTS UNMANAGED", shown.getvalue())
         self.assertNotIn("OK_LAB_BYOH_REPO", os.environ)
 

@@ -61,8 +61,7 @@ grep -q "remote.sh host-tools lab1 h1 install" "$T/make.hosts-install-hard-clean
 # ---- remote.sh host-tools from a scratch repository ---------------------------------------------------------------------
 B=$T/bin; mkdir -p "$B"; G=$T/repo; mkdir -p "$G/scripts"
 cp -R "$R/scripts/mgmt" "$R/scripts/host-reuse" "$G/scripts/"
-mkdir -p "$G/lib"
-cp "$R/lib/workspace_tools.py" "$R/lib/byoh_enroll.py" "$G/lib/"
+cp -R "$R/lib" "$G/"
 git -C "$G" init -q && git -C "$G" add -A && git -C "$G" -c user.name=t -c user.email=t@example.invalid commit -q -m scratch
 cat > "$B/lab" <<EOF
 #!/usr/bin/env bash
