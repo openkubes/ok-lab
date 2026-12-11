@@ -203,7 +203,12 @@ check_management_file() {
 }
 
 snapshot_mgmt_file() {
-  git -C "$ROOT" show "$SOURCE_REV:$1" > "$TMPD/$2"
+  if [ -f "$ROOT/.oklab-commit" ] || [ -n "${OK_INSTALLER_RELEASE:-}" ]; then
+    python_source "$ROOT/lib/release_runtime.py" sources "$1" > /dev/null || stop "management source failed release verification"
+    cp "$ROOT/$1" "$TMPD/$2"
+  else
+    git -C "$ROOT" show "$SOURCE_REV:$1" > "$TMPD/$2"
+  fi
   check_management_file "$1" "$TMPD/$2" "${3:-}"
 }
 
@@ -267,6 +272,14 @@ cmd_wg_config() {
 # source_integrity FILE...: refuse uncommitted, untracked, ignored or symlinked sources; sets SOURCE_REV and SOURCE_BLOBS
 source_integrity() {
   local f blob head dirty
+  if [ -f "$ROOT/.oklab-commit" ] || [ -n "${OK_INSTALLER_RELEASE:-}" ]; then
+    python_source "$ROOT/lib/release_runtime.py" sources "$@" > "$TMPD/source-release" ||
+      stop "source integrity: the installed release could not be authenticated"
+    SOURCE_REV=$(sed -n '1p' "$TMPD/source-release")
+    SOURCE_BLOBS=$(sed -n '2,$p' "$TMPD/source-release" | tr '\n' ' ')
+    echo "== source: $SOURCE_REV (authenticated release:$SOURCE_BLOBS)"
+    return
+  fi
   git -C "$ROOT" rev-parse --is-inside-work-tree > /dev/null 2>&1 || stop "source integrity: $ROOT is not a git work tree"
   SOURCE_REV=$(git -C "$ROOT" rev-parse --verify -q HEAD) || stop "source integrity: no commit checked out"
   SOURCE_BLOBS=""
@@ -291,6 +304,14 @@ source_integrity() {
     echo "WARNING: bin/lab override OK_LAB_BIN=$LAB_BIN (not covered by the source check)" >&2
   fi
   echo "== source: $SOURCE_REV (committed, clean:$SOURCE_BLOBS)"
+}
+
+release_bundle_path() {
+  if [ -f "$ROOT/.oklab-commit" ] || [ -n "${OK_INSTALLER_RELEASE:-}" ]; then
+    python_source "$ROOT/lib/release_runtime.py" bundle "$1"
+  else
+    printf '%s\n' "$OKLAB_WORKSPACE/mgmt/artifacts/$1"
+  fi
 }
 # evidence KIND LINE...: local record of what is about to be pushed, written before the first copy to the gateway
 evidence() {
@@ -358,7 +379,8 @@ tools_value() { sed -n "s/^$1=//p" "${2:-$ROOT/scripts/mgmt/tools.env}" | tail -
 capi_bundle_ready() {
   local lock; lock=$(tools_value CAPI_LOCK)
   [[ "$lock" =~ ^capi-v[0-9]+\.[0-9]+\.[0-9]+\.lock$ ]] || stop "tools.env CAPI_LOCK must name scripts/mgmt/capi-vX.Y.Z.lock"
-  CAPI_LOCK_PATH=$ROOT/scripts/mgmt/$lock CAPI_BUNDLE_DIR=$OKLAB_WORKSPACE/mgmt/artifacts/${lock%.lock}
+  CAPI_LOCK_PATH=$ROOT/scripts/mgmt/$lock
+  CAPI_BUNDLE_DIR=$(release_bundle_path "${lock%.lock}") || stop "CAPI package release verification failed"
   [ "$(shasum -a 256 "$CAPI_LOCK_PATH" | cut -d' ' -f1)" = "$(tools_value CAPI_LOCK_SHA256)" ] || stop "$lock does not match CAPI_LOCK_SHA256 of tools.env"
   python3 -I "$ROOT/lib/capi_bundle.py" verify "$CAPI_LOCK_PATH" "$CAPI_BUNDLE_DIR" ||
     stop "CAPI bundle not ready: build it with 'python3 lib/capi_bundle.py build $CAPI_LOCK_PATH $CAPI_BUNDLE_DIR' (nothing was pushed)"
@@ -369,7 +391,8 @@ capi_bundle_ready() {
 byoh_bundle_ready() {
   local lock; lock=$(tools_value BYOH_LOCK)
   [[ "$lock" =~ ^byoh-[0-9a-f]{7,40}\.lock$ ]] || stop "tools.env BYOH_LOCK must name scripts/mgmt/byoh-<commit>.lock"
-  BYOH_LOCK_PATH=$ROOT/scripts/mgmt/$lock BYOH_BUNDLE_DIR=$OKLAB_WORKSPACE/mgmt/artifacts/${lock%.lock}
+  BYOH_LOCK_PATH=$ROOT/scripts/mgmt/$lock
+  BYOH_BUNDLE_DIR=$(release_bundle_path "${lock%.lock}") || stop "BYOH package release verification failed"
   [ "$(shasum -a 256 "$BYOH_LOCK_PATH" | cut -d' ' -f1)" = "$(tools_value BYOH_LOCK_SHA256)" ] || stop "$lock does not match BYOH_LOCK_SHA256 of tools.env"
   python3 -I "$ROOT/lib/byoh_bundle.py" verify "$BYOH_LOCK_PATH" "$BYOH_BUNDLE_DIR" ||
     stop "BYOH bundle not ready: build it with 'python3 lib/byoh_bundle.py build $BYOH_LOCK_PATH $BYOH_BUNDLE_DIR' (nothing was pushed)"
@@ -620,7 +643,8 @@ cmd_byoh_grants() {
 byoh_agent_ready() {
   local lock; lock=$(tools_value BYOH_AGENT_LOCK)
   [[ "$lock" =~ ^byoh-agent-[0-9a-f]{7,40}\.lock$ ]] || stop "tools.env BYOH_AGENT_LOCK must name scripts/mgmt/byoh-agent-<commit>.lock"
-  AGENT_LOCK_PATH=$ROOT/scripts/mgmt/$lock AGENT_BUNDLE_DIR=$OKLAB_WORKSPACE/mgmt/artifacts/${lock%.lock}
+  AGENT_LOCK_PATH=$ROOT/scripts/mgmt/$lock
+  AGENT_BUNDLE_DIR=$(release_bundle_path "${lock%.lock}") || stop "Host Agent package release verification failed"
   [ "$(shasum -a 256 "$AGENT_LOCK_PATH" | cut -d' ' -f1)" = "$(tools_value BYOH_AGENT_LOCK_SHA256)" ] ||
     stop "$lock does not match BYOH_AGENT_LOCK_SHA256 of tools.env"
   python3 -I "$ROOT/lib/byoh_agent.py" verify "$AGENT_LOCK_PATH" "$AGENT_BUNDLE_DIR" ||

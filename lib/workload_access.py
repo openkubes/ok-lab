@@ -89,21 +89,32 @@ def publish(source, destination):
 
 
 def read_probe_files(deployment, scratch):
-    pins = parse_lock(deployment.lockfile("INPLACE_GUARD_LOCK"), "guard")["meta"]
+    lock = deployment.lockfile("INPLACE_GUARD_LOCK")
+    pins = parse_lock(lock, "guard")["meta"]
     commit = pins["source_commit"]
-    source_dir = deployment.home / "mgmt/sources"
-    owner_only_dir(source_dir)
-    cache = source_dir / "ok-baremetal-byoh.git"
-    owner_only_dir(cache)
-    if deployment.artifacts is None or deployment.artifacts["commit"] != commit:
-        raise Stop("the workload's development source differs from the reviewed network probe pin")
-    git = ("/usr/bin/git", "--no-replace-objects", "-C", str(cache))
-    if capture((*git, "rev-parse", f"{commit}^{{tree}}"), env=SYSTEM_ENV).strip() != pins["source_tree"]:
-        raise Stop("network probes differ from the locked BYOH source tree")
+    runtime = getattr(deployment, "runtime", None)
+    if runtime is not None:
+        packaged = runtime.bundle(lock.stem) / "guard/hack/inplace"
+    else:
+        source_dir = deployment.home / "mgmt/sources"
+        owner_only_dir(source_dir)
+        cache = source_dir / "ok-baremetal-byoh.git"
+        owner_only_dir(cache)
+        if deployment.artifacts is None or deployment.artifacts["commit"] != commit:
+            raise Stop("the workload's development source differs from the reviewed network probe pin")
+        git = ("/usr/bin/git", "--no-replace-objects", "-C", str(cache))
+        if capture((*git, "rev-parse", f"{commit}^{{tree}}"), env=SYSTEM_ENV).strip() != pins["source_tree"]:
+            raise Stop("network probes differ from the locked BYOH source tree")
     for name, expected in PROBE_FILES.items():
-        source = f"{commit}:hack/inplace/{name}"
-        data = subprocess.run((*git, "show", source), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              check=True, timeout=30, env=SYSTEM_ENV).stdout
+        if runtime is not None:
+            source = packaged / name
+            if source.resolve(strict=True) != source or not source.is_file():
+                raise Stop(f"missing regular packaged networking input: {name}")
+            data = source.read_bytes()
+        else:
+            source = f"{commit}:hack/inplace/{name}"
+            data = subprocess.run((*git, "show", source), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  check=True, timeout=30, env=SYSTEM_ENV).stdout
         if hashlib.sha256(data).hexdigest() != expected:
             raise Stop(f"pinned BYOH network input changed: {name}")
         path = scratch / name

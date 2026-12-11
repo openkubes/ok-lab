@@ -25,23 +25,31 @@ stop() { echo "STOP: $*" >&2; exit 1; }
 [[ "$LAB" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || stop "LAB is not a lab name"
 [ ! -e "$OUT" ] || stop "$OUT exists"
 REPO=${OK_LAB_BYOH_REPO:-}
-[ -n "$REPO" ] || stop "set OK_LAB_BYOH_REPO to a checkout of https://github.com/openkubes/ok-baremetal-byoh"
-K=${OK_LAB_KUSTOMIZE:-$REPO/bin/kustomize-v5.7.0}
+RELEASE=0
+if [ -f "$ROOT/.oklab-commit" ] || [ -n "${OK_INSTALLER_RELEASE:-}" ]; then
+	RELEASE=1
+	K=$(python_source "$ROOT/lib/release_runtime.py" kustomize) || stop "Guard release verification failed"
+else
+	[ -n "$REPO" ] || stop "set OK_LAB_BYOH_REPO to a checkout of https://github.com/openkubes/ok-baremetal-byoh"
+	K=${OK_LAB_KUSTOMIZE:-$REPO/bin/kustomize-v5.7.0}
+fi
 [ -x "$K" ] || stop "no kustomize at $K"
 lock() { awk -v a="$2" -v b="$3" -v n="$4" '$1 == a && (b == "" || $2 == b) { print $n }' "$1"; }
 COMMIT=$(lock "$GLOCK" meta source_commit 3); TREE=$(lock "$GLOCK" meta source_tree 3)
 [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || stop "the guard lock names no source commit"
 EXT_COMMIT=$(lock "$ELOCK" meta source_commit 3)
 [[ "$EXT_COMMIT" =~ ^[0-9a-f]{40}$ ]] || stop "the extension lock names no source commit"
-if [ "$(git -C "$REPO" rev-parse "$EXT_COMMIT^{tree}")" != "$(lock "$ELOCK" meta source_tree 3)" ] ||
-   ! git -C "$REPO" merge-base --is-ancestor "$EXT_COMMIT" origin/main; then
-	stop "the BYOH repository does not hold the reviewed extension tree on origin/main"
+if [ "$RELEASE" = 0 ]; then
+	if [ "$(git -C "$REPO" rev-parse "$EXT_COMMIT^{tree}")" != "$(lock "$ELOCK" meta source_tree 3)" ] ||
+	   ! git -C "$REPO" merge-base --is-ancestor "$EXT_COMMIT" origin/main; then
+		stop "the BYOH repository does not hold the reviewed extension tree on origin/main"
+	fi
+	[ "$(git -C "$REPO" rev-parse "$COMMIT^{tree}")" = "$TREE" ] || stop "the BYOH repository does not hold $COMMIT with the locked tree"
+	git -C "$REPO" merge-base --is-ancestor "$COMMIT" origin/main || stop "$COMMIT is not on origin/main of the BYOH repository"
 fi
 GREF=$(lock "$GLOCK" image "" 2); GDIG=$(lock "$GLOCK" image "" 4)
 EREF=$(lock "$ELOCK" image "" 2); EDIG=$(lock "$ELOCK" image "" 4)
 [[ "$GDIG" =~ ^sha256:[0-9a-f]{64}$ ]] && [[ "$EDIG" =~ ^sha256:[0-9a-f]{64}$ ]] || stop "a lock has no linux/amd64 image digest"
-[ "$(git -C "$REPO" rev-parse "$COMMIT^{tree}")" = "$TREE" ] || stop "the BYOH repository does not hold $COMMIT with the locked tree"
-git -C "$REPO" merge-base --is-ancestor "$COMMIT" origin/main || stop "$COMMIT is not on origin/main of the BYOH repository"
 python3 -c 'import json, sys
 d = json.load(open(sys.argv[1]))
 assert set(d) == {"registrations"} and isinstance(d["registrations"], list), "the registry must be {\"registrations\": [...]}"' "$REG" ||
@@ -52,8 +60,12 @@ mkdir -p "$OUT/src"
 	echo "UTC $(date -u +%FT%TZ) commit $COMMIT tree $TREE kustomize $("$K" version) sha256 $(shasum -a 256 "$K" | cut -d' ' -f1)"
 	echo "guard ${GREF%%:*}@$GDIG extension ${EREF%%:*}@$EDIG registry sha256 $(shasum -a 256 "$REG" | cut -d' ' -f1): $(cat "$REG")"
 } | tee "$OUT/render.log"
-git -C "$REPO" archive "$COMMIT" | tar -x -C "$OUT/src"
-python_source "$ROOT/lib/inplace_bundle.py" render-registry "$GLOCK" "$ELOCK" "$LAB" "$REG" "$OUT/src" "$K" "${@:6}" > "$OUT/all.yaml"
+if [ "$RELEASE" = 1 ]; then
+	python_source "$ROOT/lib/inplace_bundle.py" render-verified-registry "$GLOCK" "$ELOCK" "$LAB" "$REG" "${@:6}" > "$OUT/all.yaml"
+else
+	git -C "$REPO" archive "$COMMIT" | tar -x -C "$OUT/src"
+	python_source "$ROOT/lib/inplace_bundle.py" render-registry "$GLOCK" "$ELOCK" "$LAB" "$REG" "$OUT/src" "$K" "${@:6}" > "$OUT/all.yaml"
+fi
 python3 - "$OUT/all.yaml" "$OUT/guard-registry.yaml" "${GREF%%:*}@$GDIG" <<'PY' | tee -a "$OUT/render.log"
 import re, sys
 docs = [d for d in re.split(r"(?m)^---\s*$", open(sys.argv[1]).read()) if d.strip()]

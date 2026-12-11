@@ -393,7 +393,13 @@ start_log() {
 	LOGD=$(mktemp -d "$HRDIR/$(date -u +%Y%m%dT%H%M%SZ)-$CMD.XXXXXX")
 	exec > >(tee -a "$LOGD/log") 2>&1
 	echo "UTC=$(date -u +%FT%TZ) LAB=$LAB COMMAND=$CMD ${ARG:+HOST=$ARG}"
-	echo "SOURCE_REV=$(git -C "$ROOT" rev-parse HEAD 2> /dev/null) DIRTY_FILES=$(git -C "$ROOT" status --porcelain 2> /dev/null | grep -c . || true)"
+	if [ -f "$ROOT/.oklab-commit" ] || [ -n "${OK_INSTALLER_RELEASE:-}" ]; then
+		local source
+		source=$(python_source "$ROOT/lib/release_runtime.py" sources lib/day0.py) || stop "host reuse release authentication failed"
+		echo "SOURCE_REV=$(printf '%s\n' "$source" | sed -n '1p') RELEASE_AUTHENTICATED=1"
+	else
+		echo "SOURCE_REV=$(git -C "$ROOT" rev-parse HEAD 2> /dev/null) DIRTY_FILES=$(git -C "$ROOT" status --porcelain 2> /dev/null | grep -c . || true)"
+	fi
 	(cd "$ROOT" && shasum -a 256 scripts/host-reuse/*.sh scripts/host-reuse/*.py scripts/mgmt/tools.env lib/day0.py lib/byoh_grants.py lib/provision_inputs.py lib/byoh_enroll.py | sed 's/^/SHA256 /')
 	echo "LOG=$LOGD/log"
 }
@@ -1615,7 +1621,12 @@ provision_hosts() { # read-only enrollment verification before any provisioning 
 	[ -z "${DAY0_SCOPE:-}" ] || trust=(--day0-ssh)
 	lock=$(tools_value BYOH_AGENT_LOCK)
 	[[ "$lock" =~ ^byoh-agent-[a-f0-9]+\.lock$ ]] || stop "agent lock is invalid"
-	bundle=${OKC_AGENT_DIR:-$OKLAB_WORKSPACE/mgmt/artifacts/${lock%.lock}}
+	if [ -f "$ROOT/.oklab-commit" ] || [ -n "${OK_INSTALLER_RELEASE:-}" ]; then
+		[ -z "${OKC_AGENT_DIR:-}" ] || stop "release mode refuses an agent bundle override"
+		bundle=$(python_source "$ROOT/lib/release_runtime.py" bundle "${lock%.lock}") || stop "agent release authentication failed"
+	else
+		bundle=${OKC_AGENT_DIR:-$OKLAB_WORKSPACE/mgmt/artifacts/${lock%.lock}}
+	fi
 	lock=$ROOT/scripts/mgmt/$lock
 	digest=$(shasum -a 256 "$lock" | cut -d' ' -f1)
 	[ "$digest" = "$(tools_value BYOH_AGENT_LOCK_SHA256)" ] || stop "agent lock does not match tools.env"

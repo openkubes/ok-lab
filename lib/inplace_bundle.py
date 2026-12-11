@@ -31,6 +31,7 @@ failurePolicy Fail, only known objects) and its sha256 is recorded in the bundle
 steps of the rollout plan (Phase B5/B6); an object that belongs to no step stops the build.
 Tests: OK_LAB_BUNDLE_TEST_ENDPOINT (registry), OK_LAB_DOCKER (docker binary), OK_LAB_KUSTOMIZE.
 """
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -593,6 +594,13 @@ def freeze(guard, extension, out):
             inputs.append(("extension", extension_src))
         for name, source in inputs:
             shutil.copytree(Path(source) / "config/inplace", package / name / "config/inplace", symlinks=True)
+        tooling = package / "guard/hack/inplace"
+        (tooling / "netcheck").mkdir(parents=True)
+        for name in ("netcheck.sh", "netcheck/workload.yaml"):
+            source = Path(src) / "hack/inplace" / name
+            if not stat.S_ISREG(source.lstat().st_mode):
+                raise Stop(f"locked networking input is not a regular file: {name}")
+            shutil.copyfile(source, tooling / name)
         (package / "reproduction.txt").write_text("\n".join(results) + "\n")
         record = {**frozen_pins(guard, extension, locks), "files": frozen_files(package)}
         (package / "frozen-inplace.json").write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
@@ -610,10 +618,8 @@ def render_checked_sources(src, extension_src, lab, registry, locks, kustomize, 
     return files
 
 
-def render_frozen(guard, extension, directory, lab, registry, kustomize, package_target=None, *, bootstrap=False):
-    """Render from an installer-authenticated package without running a build or modifying its inputs."""
-    locks = verify_frozen(guard, extension, directory)
-    check_registry(registry, lab, bootstrap=bootstrap)
+@contextmanager
+def copied_frozen_sources(directory, locks):
     with tempfile.TemporaryDirectory(prefix="inplace-render-") as work:
         package = Path(directory)
         src = Path(work) / "guard"
@@ -622,7 +628,35 @@ def render_frozen(guard, extension, directory, lab, registry, kustomize, package
             shutil.copytree(package / target.name, target, copy_function=shutil.copyfile)
             for parent, _, _ in os.walk(target):
                 os.chmod(parent, 0o700)
+        yield src, extension_src
+
+
+def render_frozen(guard, extension, directory, lab, registry, kustomize, package_target=None, *, bootstrap=False):
+    """Render from an installer-authenticated package without running a build or modifying its inputs."""
+    locks = verify_frozen(guard, extension, directory)
+    check_registry(registry, lab, bootstrap=bootstrap)
+    with copied_frozen_sources(directory, locks) as (src, extension_src):
         return render_checked_sources(src, extension_src, lab, registry, locks, kustomize, package_target, bootstrap)
+
+
+def registry_from_release(guard, extension, lab, registry, live=None):
+    from release_runtime import verified_runtime
+    from workspace_tools import verify_tools
+
+    runtime = verified_runtime()
+    if runtime is None:
+        raise Stop("registry rendering requires an authenticated release")
+    package = runtime.bundle(Path(guard).stem)
+    locks = verify_frozen(guard, extension, package)
+    kustomize = verify_tools(Path(os.environ["OKLAB_WORKSPACE"]))["kustomize"]
+    body = read(registry)
+    registry_entries(body)
+    with copied_frozen_sources(package, locks) as (src, extension_src):
+        manifest = render(src, lab, body, locks, kustomize)
+        if mixed_sources(locks):
+            compare_guard_delta(render(extension_src, lab, body, locks, kustomize), manifest, *locks)
+        split(manifest)
+        return preserve_scale_actors(manifest, live, locks[0]) if live else manifest
 
 
 def build(guard_path, extension_path, lab, registry_path, out, package_target=None, *, bootstrap=False):
@@ -633,16 +667,29 @@ def build(guard_path, extension_path, lab, registry_path, out, package_target=No
         raise Stop(f"{out} exists: build into a new directory")
     registry = read(registry_path)
     uid = check_registry(registry, lab, bootstrap=bootstrap)
-    repo = source_checkout()
-    kustomize = os.environ.get("OK_LAB_KUSTOMIZE", os.path.join(repo, "bin/kustomize-v5.7.0"))
+    from release_runtime import verified_runtime
+    runtime = verified_runtime()
+    if runtime is None:
+        repo = source_checkout()
+        kustomize = os.environ.get("OK_LAB_KUSTOMIZE", os.path.join(repo, "bin/kustomize-v5.7.0"))
+    else:
+        from workspace_tools import verify_tools
+        kustomize = verify_tools(Path(os.environ["OKLAB_WORKSPACE"]))["kustomize"]
     parent = os.path.dirname(os.path.abspath(out))
     os.makedirs(parent, mode=0o700, exist_ok=True)
     tmp = tempfile.mkdtemp(prefix=".inplace-bundle.", dir=parent)   # under $HOME: Docker (Colima) can mount it
     work = tempfile.mkdtemp(prefix=".inplace-work.", dir=parent)
     try:
         meta, results = locks[0]["meta"], []
-        src, extension_src = reproduce_sources(locks, repo, work, results)
-        files = render_checked_sources(src, extension_src, lab, registry, locks, kustomize, package_target, bootstrap)
+        if runtime is None:
+            src, extension_src = reproduce_sources(locks, repo, work, results)
+            files = render_checked_sources(src, extension_src, lab, registry, locks, kustomize, package_target, bootstrap)
+        else:
+            package = runtime.bundle(Path(guard_path).stem)
+            src = package / "guard"
+            files = render_frozen(guard_path, extension_path, package, lab, registry, kustomize,
+                                  package_target, bootstrap=bootstrap)
+            results.extend((f"INSTALLER_RELEASE={runtime.digest}", f"INSTALLER_TREE={runtime.tree}"))
         overlay = os.path.relpath(overlay_path(src, lab), src)
         results.append(f"MANIFEST {overlay} (commit's kustomize config scoped to {lab}; images by digest; {WEBHOOKS} webhooks Fail; "
                        f"registry of Cluster {lab} uid={uid})")
@@ -758,6 +805,8 @@ def main(argv):
             if live:
                 manifest = preserve_scale_actors(manifest, live[0], locks[0])
             sys.stdout.write(manifest)
+        elif len(argv) in (5, 6) and argv[0] == "render-verified-registry":
+            sys.stdout.write(registry_from_release(*argv[1:]))
         elif len(argv) == 4 and argv[0] == "check-registration":
             _, path, lab, uid = argv
             selected = selected_registration(registry_entries(read(path)), lab, uid)

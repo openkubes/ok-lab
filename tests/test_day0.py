@@ -34,6 +34,7 @@ import day0 as d
 import workspace_tools as wt
 sys.path.insert(0, str(ROOT / "tests"))
 import workspace_seed
+from test_release_runtime import ReleaseRuntime
 
 ORIGINAL_RUN = d.run
 ORIGINAL_SSH = d.enroll.ssh

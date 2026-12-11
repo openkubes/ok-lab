@@ -44,6 +44,7 @@ from inplace_bundle import SCALE_ACTORS, SYSTEM_NS, Stop as BundleStop, register
 from management_teardown import sync_directory
 import workspace_tools
 import workload_access
+from release_runtime import verified_runtime
 from workspace_tools import owner_controlled, owner_only_dir, private_dir, reject_infrastructure_path, trusted_ancestors
 from provision_inputs import (address, cluster_scope, dns_label, host_inventory, object_at,
                               PROFILE, UniqueKeyLoader, placement_hosts, protected_scale_plan, provision_plan, read_documents, reservation_keys, single_object)
@@ -151,6 +152,7 @@ def prepared_inventory(pins, lab):
 
 
 def init_workspace():
+    runtime = verified_runtime(ROOT)
     invoked_from = Path.cwd()
     home = workspace_tools.workspace()
     configured_home = os.environ.get("OKLAB_WORKSPACE")
@@ -172,6 +174,8 @@ def init_workspace():
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise Stop(f"cannot initialize over {path.name}")
     configured = doc(config, "deployment") if config.exists() else None
+    if configured is not None and (runtime is not None or "release" in (configured.get("artifacts") or {})):
+        artifact_selection(configured, runtime)
     makefile = home / "Makefile"
     if (makefile.exists() or makefile.is_symlink()) and (
             not makefile.is_symlink() or makefile.resolve() != ROOT / "Makefile"):
@@ -190,12 +194,21 @@ def init_workspace():
         if mode or requested_management:
             raise Stop("this workspace configures standalone management; omit MANAGEMENT and MANAGEMENT_MODE")
         if configured is None:
-            templates["day0.yaml"] = (examples / "day0-management.yaml").read_text()
+            template = (examples / "day0-management.yaml").read_text()
+            if runtime is not None:
+                configured_release = yaml.safe_load(template)
+                configured_release["artifacts"] = {
+                    "release": {"lock": "ok-runtime.json", "sha256": runtime.manifest_sha256}
+                }
+                template = yaml.safe_dump(configured_release, sort_keys=False)
+            templates["day0.yaml"] = template
         message = ("Management workspace prepared. Set management.sshHost and management.api in day0.yaml, "
                    "pin the host key, then run make bootstrap.")
     elif kind == "workload":
         source = requested_management or configured["management"]["workspace"]
         pins, audit, artifacts = management_pins(source)
+        if runtime is not None:
+            artifact_selection({"kind": "workload", "artifacts": artifacts}, runtime)
         inventory = None
         if not any(path.exists() for path in inventories):
             lab = dns_label(configured["lab"], "lab") if configured else home.name
@@ -587,9 +600,8 @@ def direct_management(management):
     return host, api
 
 
-def artifact_selection(config):
-    """The artifact source of a workspace: None for configurations without workspace kinds (OK_LAB_BYOH_REPO),
-    otherwise the development source; release locks wait for the BYOH release packaging."""
+def artifact_selection(config, runtime=None):
+    """Bind the workspace to its development source or authenticated runtime manifest."""
     artifacts = config.get("artifacts")
     if artifacts is None:
         if config.get("kind") in ("management", "workload"):
@@ -599,9 +611,15 @@ def artifact_selection(config):
     if len(artifacts) != 1:
         raise Stop("artifacts selects exactly one of release or developmentSource")
     if "release" in artifacts:
-        object_at(artifacts["release"], "artifacts.release", "lock", "sha256")
-        raise Stop("artifacts.release requires the BYOH release packaging (ok-baremetal-byoh PR #48), "
-                   "which is not available yet; select artifacts.developmentSource")
+        requested = object_at(artifacts["release"], "artifacts.release", "lock", "sha256")
+        if runtime is None:
+            raise Stop("artifacts.release requires the BYOH release packaging (ok-baremetal-byoh PR #48), "
+                       "start from a verified installer release or select artifacts.developmentSource")
+        if requested != {"lock": "ok-runtime.json", "sha256": runtime.manifest_sha256}:
+            raise Stop("artifacts.release differs from the authenticated runtime manifest")
+        return requested
+    if runtime is not None:
+        raise Stop("an authenticated release requires artifacts.release in this workspace")
     source = object_at(artifacts["developmentSource"], "artifacts.developmentSource", "url", "commit")
     if (set(source) != {"url", "commit"} or source["url"] != BYOH_SOURCE_URL
             or not re.fullmatch(r"[0-9a-f]{40}", str(source["commit"]))):
@@ -754,6 +772,7 @@ class Deployment:
     direct_management = None
     management_only = False
     management_uid = None
+    runtime = None
 
     def __init__(self):
         config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment",
@@ -761,7 +780,10 @@ class Deployment:
         if config.get("kind") not in ("management", "workload") and set(WORKSPACE_KEYS) & config.keys():
             raise Stop("reservation, administrator, retirement, reset, upgrade and networkCheck settings belong to workspaces "
                        "created by make init")
-        self.artifacts = artifact_selection(config)
+        self.runtime = verified_runtime(ROOT)
+        self.artifacts = artifact_selection(config, self.runtime)
+        if self.runtime is not None and config.get("kind") not in ("management", "workload"):
+            raise Stop("release execution requires a standalone management or workload workspace")
         self.network = config.get("networkCheck", {})
         self.kind = config.get("kind")
         self.api_audit_sha256 = api_audit.policy_digest(config)
@@ -1081,6 +1103,10 @@ class Deployment:
         tools = (MGMT / "tools.env").read_bytes()
         payload = lock.read_bytes()
         for path, content in ((MGMT / "tools.env", tools), (lock, payload)):
+            if self.runtime is not None:
+                if self.runtime.source(path.relative_to(ROOT)) != content:
+                    raise Stop("retirement artifact pins differ from the authenticated release")
+                continue
             verified = subprocess.run(
                 ["git", "-C", ROOT, "show", f"HEAD:{path.relative_to(ROOT)}"],
                 capture_output=True, check=False,
@@ -1098,6 +1124,9 @@ class Deployment:
     def artifact_source(self):
         """Development only: the bundle builders read the locked BYOH commits from a private source cache whose
         origin/main is the reviewed commit, after checking that the commit is on the fetched main."""
+        if self.runtime is not None:
+            print(f"ARTIFACTS RELEASE {self.runtime.digest} tree={self.runtime.tree}", flush=True)
+            return
         if self.artifacts is None:
             print("ARTIFACTS UNMANAGED: OK_LAB_BYOH_REPO, as configured by the operator", flush=True)
             return
@@ -1123,6 +1152,10 @@ class Deployment:
 
     def bundle(self, helper, key, directory=None):
         lock = self.lockfile(key)
+        if self.runtime is not None:
+            if directory is not None:
+                raise Stop("release execution uses the authenticated bundle, without a workspace override")
+            directory = self.runtime.bundle(lock.stem)
         destination = Path(directory).resolve(strict=True) if directory else self.home / "mgmt/artifacts" / lock.stem
         if directory is None:
             private_dir(destination.parent)
@@ -1586,12 +1619,14 @@ class Deployment:
             return {key: digest(path.read_bytes()) for key, path in security_inputs.items()}
 
         original_inputs = input_digests()
-        revision = run("git", "-C", ROOT, "rev-parse", "--verify", "HEAD", capture=True).strip()
+        revision = (self.runtime.commit if self.runtime is not None
+                    else run("git", "-C", ROOT, "rev-parse", "--verify", "HEAD", capture=True).strip())
         sources = {}
         for relative in ("Makefile", "lib/day0.py", "lib/day0_confirm.py", "scripts/mgmt/tools.env",
                          "scripts/mgmt/kind-up.sh", "lib/management_teardown.py"):
             current = ROOT / relative
-            data = run("git", "-C", ROOT, "show", f"{revision}:{relative}", capture=True)
+            data = (self.runtime.source(relative).decode() if self.runtime is not None
+                    else run("git", "-C", ROOT, "show", f"{revision}:{relative}", capture=True))
             if not current.is_file() or current.is_symlink() or current.read_bytes() != data.encode():
                 raise Stop(f"management teardown source differs from the reviewed checkout: {relative}")
             sources[relative] = data
@@ -4753,9 +4788,12 @@ def main():
                 if operation in SOURCE_OPERATIONS and not observer:
                     deployment.artifact_source()
                 elif operation == "lifecycle-status":
-                    print("ARTIFACTS " + (f"DEVELOPMENT {BYOH_SOURCE_URL}@{deployment.artifacts['commit']}"
-                                          " (source cache; not GA evidence)" if deployment.artifacts
-                                          else "UNMANAGED: OK_LAB_BYOH_REPO"), flush=True)
+                    if deployment.runtime is not None:
+                        deployment.artifact_source()
+                    else:
+                        print("ARTIFACTS " + (f"DEVELOPMENT {BYOH_SOURCE_URL}@{deployment.artifacts['commit']}"
+                                              " (source cache; not GA evidence)" if deployment.artifacts
+                                              else "UNMANAGED: OK_LAB_BYOH_REPO"), flush=True)
                 if operation in RESET_OPERATIONS:
                     lab, *host = sys.argv[2:]
                     deployment.reset(operation, resolved_lab(lab, deployment.lab), *host)
