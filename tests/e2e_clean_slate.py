@@ -140,7 +140,7 @@ def authority_of(workspace, runtime):
     if runtime is None:
         return None
     code, flags = runtime["code"], ["-I", *SOURCE_ONLY]
-    environment = {"PATH": "/usr/bin:/bin", "OK_LAB_HOME": str(workspace)}
+    environment = {"PATH": "/usr/bin:/bin", "OKLAB_WORKSPACE": str(workspace)}
     interpreter = runtime["base"]
     try:
         if os.path.lexists(workspace / ".venv"):

@@ -2,17 +2,33 @@
 
 OpenKubes OK Lab uses Cluster API (CAPI) and Bring Your Own Host (BYOH) to operate Kubernetes clusters on existing Linux hosts. The lifecycle covers enrollment, provisioning, scaling, protection, reset, host reuse, and in-place upgrades. The artifact tooling builds, verifies, distributes, and preloads bundles for connected and air-gapped workflows.
 
-## Operate
+## Install Kubernetes on existing BYOH hosts
 
-Operation uses Make and YAML only, with two roles: the Management Administrator in the management workspace and
-the Workload Operator in each workload workspace. The one-page [operator contract](docs/operator-ux-contract.md)
-lists every command, the YAML, the prerequisites, recovery and the error catalogue; the
-[security rationale](docs/day0-security.md) explains why.
+OKLab operates Kubernetes on existing Linux hosts. Use a management host and
+workload hosts reachable over ordinary routed SSH and HTTPS. The hosts can be
+bare metal, VMs, or instances from any cloud. OKLab uses the inventory and
+pinned management identity as its inputs. It does not need a Scaleway account,
+OpenTofu, GitLab state, a Scaleway gateway, or the provisioner's files.
 
-```sh
-make init WORKSPACE=/absolute/mgmt                                  # then, in it: make bootstrap
-make init WORKSPACE=/absolute/cluster-a MANAGEMENT=/absolute/mgmt    # then, in it: make reserve ... make protect
-```
+With Git, Make, Bash, OpenSSH and CPython 3.12, 3.13 or 3.14 available, follow
+the [operator contract](docs/operator-ux-contract.md) and
+[dedicated-host walkthrough](docs/day0-deployment.md#fresh-management-on-a-dedicated-host).
+The Management Administrator and Workload Operator keep separate private workspaces.
+
+1. From the reviewed checkout run `make init WORKSPACE=/absolute/mgmt`.
+   Set the management SSH host, independently verified fingerprint, HTTPS API
+   endpoint and reviewed artifact source in its `day0.yaml`.
+2. In that workspace run `make bootstrap`. After `BOOTSTRAP PASS`, prepare the
+   reservation authority, verify its digest independently and run `make commission`.
+3. From the checkout run
+   `make init WORKSPACE=/absolute/cluster-a MANAGEMENT=/absolute/mgmt`.
+   Fill in the workload YAML with its host inventory, cluster intent and
+   reservation digest. From management run `make authorize WORKLOAD=/absolute/cluster-a`
+   and record the resulting digest in the workload YAML.
+4. In the workload workspace run `make reserve`, `make enroll`, `make provision`,
+   `make register-guard`, `make protect` and `make lifecycle-status`.
+   Review the plan before each confirmation. Verify workload access with the
+   kubeconfig produced by provisioning.
 
 ## Start with an offline plan
 
@@ -28,7 +44,7 @@ kubectl and kustomize into the workspace `bin/` (see [Day-0 deployment](docs/day
 
 The example uses a synthetic inventory. The plan checks the requested topology and prints the intended objects without contacting a cluster or enrolling hosts. Replace the sample values in the private workspace before operating a deployment. The workspace links to this checkout, so keep the checkout available.
 
-[Day-0 deployment](docs/day0-deployment.md) covers existing management clusters and the prepared-gateway path. It explains how to set up a trusted inventory, pin the management API CA and SSH host keys, and prepare operator access to compatible Ubuntu amd64 hosts and a workload API endpoint. Host provisioning and management infrastructure can come from your own environment.
+[Day-0 deployment](docs/day0-deployment.md) explains how to prepare a trusted inventory, pin management identity and SSH host keys, and prepare compatible Ubuntu amd64 hosts and the workload API endpoint.
 
 ## Lifecycle and artifact workflows
 
@@ -45,30 +61,19 @@ export OK_LAB_BYOH_REPO="$HOME/ok-baremetal-byoh"
 
 Keep the locked commits available on the checkout's `origin/main`. The builders verify the commit, tree, and relevant artifact digests. For Kustomize-dependent commands, run `make -C "$OK_LAB_BYOH_REPO" kustomize` in the companion checkout or set `OK_LAB_KUSTOMIZE` to a verified executable of the pinned version. Follow the workflow guide for Docker, cosign, and other tool requirements. You can also stage previously verified component bundles from your own environment. The source distribution supplies the build and verification code and pins. Prebuilt release bundles have a separate distribution scope.
 
-## Scaleway adapter and recovery
+## Optional infrastructure provisioning
 
-The optional Scaleway OpenTofu adapter provisions a management gateway and VM or Elastic Metal workload hosts. Each stack uses its own [local state](docs/state-backends.md). Both stacks share a deployment lock. The CLI currently requires local state. The provider-neutral lifecycle above also works with existing hosts and needs no cloud account.
+[ok-scaleway-lab](https://gitlab.com/kubernauts/ok-scaleway-lab) is a separate
+Scaleway OpenTofu provisioner for operators who need it. Follow that repository
+for infrastructure installation, credentials, INFRA HOME, state, evidence and
+teardown. Hand over verified host identities, addresses and fingerprints in
+the OKLab inventory and supply explicit SSH and HTTPS endpoints. Infrastructure
+state, credentials and gateway plans stay with the infrastructure operator.
 
-Use OpenTofu 1.13.9, Python, OpenSSH, and WireGuard tools. Choose your own project, regions and zones, addresses, and SSH keys. Protect inputs and evidence in a private operator directory. The adapter verifies its chosen state backend, holds the relevant change lock, and applies only a saved, explicitly approved plan.
-
-```sh
-export OK_LAB_HOME="$HOME/ok-lab-scaleway"
-umask 077
-mkdir -p "$OK_LAB_HOME/mgmt" "$OK_LAB_HOME/workload-example-lab"
-cp stacks/mgmt/mgmt.tfvars.example "$OK_LAB_HOME/mgmt/mgmt.tfvars"
-cp stacks/workload/workload.tfvars.example "$OK_LAB_HOME/workload-example-lab/workload.tfvars"
-```
-
-Supply Scaleway credentials using `OK_LAB_SCW_ACCESS_KEY_MGMT` and `OK_LAB_SCW_SECRET_KEY_MGMT` or the supported Keychain entry for the secret. For a separate workload Scaleway credential, set the corresponding `_WORKLOAD` variables. Keep credentials outside the checkout.
-
-Fill in the copied inputs. Run `bin/lab mgmt init` and `bin/lab mgmt plan`. Review the plan before applying it with `bin/lab mgmt apply --plan <evidence-dir> --approve <manifest-sha256>` and the typed confirmation. Pin the gateway SSH fingerprint from an independent source and verify gateway readiness. Then use `bin/lab workload example-lab init`, `sync`, and `plan` for the workload stack. Its inputs come from the management contract, so repeat `sync` after approved management changes. See `bin/lab --help` and [Day-0 deployment](docs/day0-deployment.md) for the subsequent provider and enrollment workflow.
-
-The optional `clusters/ha1` example starts with one control plane and no workers. Follow the [HA scale plan](docs/examples/ha-scale-plan.yaml) to move directly from one to three control planes. Verify all three etcd members are healthy before adding workers. Use the provider-neutral Day-0 profile when deploying from your own inventory.
-
-After an interrupted apply, retain the evidence and inspect state before preparing a fresh plan. Restore missing local state from a verified backup before continuing. Use `force-unlock` only after confirming the state lock is stale. Review lifecycle cleanup and workload destruction before planning management destruction.
-
-The adapter incorporates work from OpenKubes OK-RKE2. See [Third-party notices](THIRD_PARTY_NOTICES.md) for the upstream revision, attribution, and Cilium render provenance. OKLab's own contributions are released under [Apache-2.0](LICENSE).
+The old infrastructure examples retained here are historical. See
+[historical backend documentation](docs/state-backends.md) and the
+[third-party notices](THIRD_PARTY_NOTICES.md).
 
 ## Qualification
 
-Run `bash tests/run.sh` for development checks. It reports optional checks skipped when the environment lacks their dependencies, including the public BYOH checkout set by `OK_LAB_BYOH_REPO`. Use `bash tests/run.sh --release` for the [release gate](docs/day0-release-qualification.md), which requires every check to run.
+Run `bash tests/run.sh` for contributor qualification, which includes historical OpenTofu fixtures. It reports optional checks skipped when the environment lacks their dependencies, including the public BYOH checkout set by `OK_LAB_BYOH_REPO`. Use `bash tests/run.sh --release` for the [release gate](docs/day0-release-qualification.md), which requires every check to run.

@@ -13,6 +13,18 @@ make init WORKSPACE=/absolute/mgmt                                 # once, from 
 make init WORKSPACE=/absolute/cluster-a MANAGEMENT=/absolute/mgmt   # once per workload, after make bootstrap
 ```
 
+Run commands from the initialized workspace. Make selects that directory
+for its helpers. An infrastructure home, its descendants and symlink aliases
+into it are refused before workspace setup or use.
+
+OKLab accepts existing Linux hosts from any provider. Hand over only the
+provider-neutral host inventory, independently verified SSH identities and
+explicit API endpoints. The management workspace uses the dedicated SSH host
+and HTTPS API in `day0.yaml`. The workload uses its pinned management receipt.
+The infrastructure provisioner owns its credentials, configuration, state,
+evidence and teardown. OKLab keeps its workspace, receipts, kubeconfigs and
+lifecycle cleanup separate.
+
 ## Commands
 
 **Management workspace (Management Administrator)**

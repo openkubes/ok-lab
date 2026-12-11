@@ -5,7 +5,7 @@ existing workflows from their persisted checkpoints. Keep the exact typed
 authorizations, including the pinned per-host upgrade helper's terminal approval.
 Each approval is for the scope shown in its prompt. The commands need no AI agent.
 
-Use one designated operator workspace and its private `OK_LAB_HOME` for the
+Use one designated operator workspace and its private `OKLAB_WORKSPACE` for the
 entire lifecycle generation, including recovery. The local interlocks protect
 that workspace. During a run, keep other operator sessions, GitOps writers
 and lifecycle automation away from the namespace and its guard, grants and
@@ -107,7 +107,7 @@ make hard-reset "LAB=$LAB" "PYTHON=$PYTHON"
 make handoff-check "LAB=$LAB"
 ```
 
-Keep the approved inputs under `${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}/workload-$LAB`.
+Keep the approved inputs under `${OKLAB_WORKSPACE:?select the private OKLab workspace}/workload-$LAB`.
 The check prefers `inventory.yaml`, then `inventory.yml`, then
 `inventory.json`. It reads `cluster.yaml` for the intended Cluster and
 requires its name and namespace to match `LAB`. Keep actual inputs private
@@ -130,7 +130,7 @@ For separately authorized fresh provisioning with the same private YAML inputs,
 resolve the pins once and pass them to the existing explicit provisioning target.
 
 ```sh
-lab_home=${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}
+lab_home=${OKLAB_WORKSPACE:?select the private OKLab workspace}
 inputs=$lab_home/workload-$LAB
 python=$inputs/.venv/bin/python
 kubeconfig=$lab_home/mgmt/kubeconfig
@@ -176,7 +176,7 @@ Use `make retire-enrollments HOST="$HOST"` for an explicitly selected host from 
 ## Evidence and audit
 
 Lifecycle logs are owner-only under
-`${OK_LAB_HOME:-$HOME/.ok-scaleway-lab}/workload-$LAB`. They include the Git
+`${OKLAB_WORKSPACE:?select the private OKLab workspace}/workload-$LAB`. They include the Git
 revision, dirty-file count, executed script hashes, timestamped verification
 output and elapsed times. Native provision and scale include hashed input
 and outcome snapshots. Upgrade also seals its run evidence and logs technical

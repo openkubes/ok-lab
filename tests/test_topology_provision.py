@@ -468,7 +468,7 @@ stop() { echo "$*" >&2; exit 1; }
         known = self.temp / "known"
         known.write_text("test-only\n")
         absent = self.temp / "kubectl-called"
-        env = {**os.environ, "OK_LAB_HOME": str(self.temp), "OK_LAB_KUBECTL": str(fake),
+        env = {**os.environ, "OKLAB_WORKSPACE": str(self.temp), "OK_LAB_KUBECTL": str(fake),
                "SENTINEL": str(absent)}
         result = subprocess.run(["make", "provision", f"PYTHON={sys.executable}",
                                  f"INVENTORY={self.save('inventory', self.inventory)}",
@@ -1335,7 +1335,7 @@ k() {
         variables = {"INVENTORY", "CLUSTER", "PYTHON", "MGMT_KUBECONFIG", "MGMT_CONTEXT",
                      "MGMT_API", "MGMT_CA_SHA256", "KNOWN_HOSTS", "AGENT_DIR"}
         env = {name: value for name, value in os.environ.items() if name not in variables}
-        env.update(OK_LAB_HOME=str(self.temp), OK_LAB_KUBECTL=str(kubectl), OK_LAB_REMOTE=str(remote),
+        env.update(OKLAB_WORKSPACE=str(self.temp), OK_LAB_KUBECTL=str(kubectl), OK_LAB_REMOTE=str(remote),
                    REMOTE_CALLS=str(remote_calls), KUBE_CALLS=str(kube_calls), TEST_PYTHON=sys.executable,
                    PYTHON_CALLS=str(interpreter_called))
 

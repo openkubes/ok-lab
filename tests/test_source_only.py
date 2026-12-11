@@ -141,7 +141,7 @@ class SourceOnly(unittest.TestCase):
                     result = subprocess.run(
                         ["bash", str(ROOT / "scripts/mgmt/remote.sh"), "byoh-install-verify", "fixture",
                          "fixture-host"],
-                        env={"PATH": f"{shims}:/usr/bin:/bin", "HOME": str(sandbox), "OK_LAB_HOME": str(home),
+                        env={"PATH": f"{shims}:/usr/bin:/bin", "HOME": str(sandbox), "OKLAB_WORKSPACE": str(home),
                              "OK_LAB_BIN": str(shims / "lab"), **offered}, capture_output=True, text=True, timeout=60)
                     self.assertIn("STOP: fixture-host is not a VM of lab fixture", result.stderr)
                     starts = record.read_text().splitlines()

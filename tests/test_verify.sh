@@ -59,7 +59,7 @@ EOF
 chmod +x "$B"/*
 echo "server: https://172.16.0.10:$KP" > "$T/home/mgmt/kubeconfig"
 echo "server: https://172.16.0.10:$WP" > "$T/workload.kubeconfig"
-export PATH="$B:$PATH" OK_LAB_HOME=$T/home OK_LAB_BIN=$B/lab OK_LAB_TEST_PRIVATE_PROBE=127.0.0.1:$PP
+export PATH="$B:$PATH" OKLAB_WORKSPACE=$T/home OK_LAB_BIN=$B/lab OK_LAB_TEST_PRIVATE_PROBE=127.0.0.1:$PP
 listen() {   # accepts and closes every connection, so repeated probes never fill the backlog
   python3 -c 'import socket, sys
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(5); s.settimeout(600)

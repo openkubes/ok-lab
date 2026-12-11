@@ -243,7 +243,7 @@ def apply_guard(state, resource, args):
     target = deployment if resource["kind"] == "Deployment" else registry
     if any(meta[k] != target["metadata"][k] for k in ("uid", "resourceVersion")):
         fail("Error from server (Conflict): guard precondition failed")
-    checkpoint_path = Path(os.environ["OK_LAB_HOME"], f"workload-{LAB}", "host-reuse", "reset-state.json")
+    checkpoint_path = Path(os.environ["OKLAB_WORKSPACE"], f"workload-{LAB}", "host-reuse", "reset-state.json")
     if "--force-conflicts" in args:
         mode = "adopt"
     else:
@@ -577,7 +577,7 @@ def kubectl(argv):
                 fail("Error from server: label precondition failed")
             late = Path(D, "late-label.json")
             if path == "/metadata/labels" and s["knobs"].get("delayed_label") == name and not late.exists():
-                checkpoint = Path(os.environ["OK_LAB_HOME"], f"workload-{LAB}", "host-reuse", "reset-state.json")
+                checkpoint = Path(os.environ["OKLAB_WORKSPACE"], f"workload-{LAB}", "host-reuse", "reset-state.json")
                 intent = json.loads(checkpoint.read_text()).get("resetLabelIntent")
                 if intent != {"resource": resource, "name": name, "namespace": meta.get("namespace", ""), "patch": ops}:
                     fail("label patch reached the client without its exact persisted intent")

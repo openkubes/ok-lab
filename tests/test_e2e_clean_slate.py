@@ -83,7 +83,7 @@ class Harness(unittest.TestCase):
             return original(workspaces)
 
         environment = {"PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.path),
-                       "OKX_APPROVAL_MODE": "automatic", "OK_LAB_HOME": "/elsewhere"}
+                       "OKX_APPROVAL_MODE": "automatic", "OKLAB_WORKSPACE": "/elsewhere"}
         with patch.dict(os.environ, environment, clear=True), patch.object(e2e, "state", side_effect=state), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
             code = e2e.run(plan, self.path / "evidence", expected_tree=tree)

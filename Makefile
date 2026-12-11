@@ -100,14 +100,15 @@ upgrade-close-recover: export OKX_CLOSE_RUN_ID = $(RUN_ID)
 # (lib/workspace_tools.py check-venv); without .venv, Day-0 runs in the base interpreter and refuses workspace kinds.
 define day0_run
 	@set -eu; workspace=$$(pwd -P); \
-	if [ -n "$${OK_LAB_HOME:-}" ] && [ "$$(cd "$$OK_LAB_HOME" && pwd -P)" != "$$workspace" ]; then \
+	if [ -n "$${OKLAB_WORKSPACE:-}" ] && [ "$$(cd "$$OKLAB_WORKSPACE" && pwd -P)" != "$$workspace" ]; then \
 		echo 'STOP: the environment selects another deployment directory than the current one' >&2; exit 1; \
 	fi; \
+	export OKLAB_WORKSPACE="$$workspace"; \
+	base="$${OKC_PYTHON:-python3}"; \
+	"$$base" -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) check-workspace >/dev/null || exit 1; \
 	if [ ! -f "$$workspace/day0.yaml" ]; then \
 		echo 'STOP: the current deployment directory requires day0.yaml' >&2; exit 1; \
 	fi; \
-	export OK_LAB_HOME="$$workspace"; \
-	base="$${OKC_PYTHON:-python3}"; \
 	if [ -e "$$workspace/.venv" ] || [ -L "$$workspace/.venv" ]; then \
 		OKC_PYTHON=$$("$$base" -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) check-venv); \
 	else \
@@ -160,7 +161,7 @@ UPENV := K8S_VERSION='$(K8S_VERSION)' HOST='$(HOST)' CILIUM_PRERELEASE='$(CILIUM
 help:
 	@echo 'make init WORKSPACE=/absolute/mgmt                           standalone management workspace'
 	@echo 'make init WORKSPACE=/absolute/workload MANAGEMENT=/absolute/mgmt  workload workspace pinned to that management'
-	@echo 'make init WORKSPACE=/absolute/path MANAGEMENT_MODE=fresh|existing  legacy combined deployment'
+	@echo 'make init WORKSPACE=/absolute/path MANAGEMENT_MODE=existing        offline combined planning example'
 	@echo "make status                    read-only: cluster objects, ByoHosts, guard, host tools of LAB=$(LAB)"
 	@echo "make hosts-install-hard-clean  install or update okx-host-hard-clean (entry point, scripts, host configuration,"
 	@echo "                               sha256 checked on the host) on all registered hosts, or HOST=<name>; idempotent,"
@@ -259,9 +260,9 @@ demo-commission reservation-plan reserve register-guard:
 install-reset-guard: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 install-reset-guard:
 	@$(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/day0.py $@ "$${OKX_EXPLICIT_LAB:?set LAB explicitly}"
-# Only an explicit DAY0_CONFIG or exported OK_LAB_HOME selects Day-0; no default home does.
+# Only an explicit DAY0_CONFIG or exported OKLAB_WORKSPACE selects Day-0; no default home does.
 provision:
-	@if [ -n "$$OKC_DAY0_CONFIG" ] || { [ -n "$${OK_LAB_HOME:-}" ] && { [ -e "$$OK_LAB_HOME/day0.yaml" ] || [ -L "$$OK_LAB_HOME/day0.yaml" ]; }; }; then $(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/day0.py provision; else $(HR) provision; fi
+	@if [ -n "$$OKC_DAY0_CONFIG" ] || { [ -n "$${OKLAB_WORKSPACE:-}" ] && { [ -e "$$OKLAB_WORKSPACE/day0.yaml" ] || [ -L "$$OKLAB_WORKSPACE/day0.yaml" ]; }; }; then $(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/day0.py provision; else $(HR) provision; fi
 scale: export OKX_RESERVATION_AUTHORITY = $(RESERVATION_AUTHORITY)
 scale: export OKX_RESERVATION_AUTHORITY_SHA256 = $(RESERVATION_AUTHORITY_SHA256)
 scale: export OKX_SCALE_ADDITION = $(SCALE_ADDITION)
@@ -269,7 +270,7 @@ scale: export OKX_SCALE_ADDITION_SHA256 = $(SCALE_ADDITION_SHA256)
 scale: export OKX_SCALE_CLUSTER = $(SCALE_CLUSTER)
 scale: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 scale:
-	@if [ -n "$$OKC_DAY0_CONFIG" ] || { [ -n "$${OK_LAB_HOME:-}" ] && { [ -e "$$OK_LAB_HOME/day0.yaml" ] || [ -L "$$OK_LAB_HOME/day0.yaml" ]; }; }; then $(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/day0.py scale "$$OKX_EXPLICIT_LAB"; else $(HR) scale; fi
+	@if [ -n "$$OKC_DAY0_CONFIG" ] || { [ -n "$${OKLAB_WORKSPACE:-}" ] && { [ -e "$$OKLAB_WORKSPACE/day0.yaml" ] || [ -L "$$OKLAB_WORKSPACE/day0.yaml" ]; }; }; then $(PYTHON) -I $(OKC_PYTHON_FLAGS) lib/day0.py scale "$$OKX_EXPLICIT_LAB"; else $(HR) scale; fi
 handoff-check: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
 handoff-check:
 	@$(HR) handoff-check "$$OKX_EXPLICIT_LAB"

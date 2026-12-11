@@ -164,7 +164,7 @@ later. Configurations without a workspace kind keep using `OK_LAB_BYOH_REPO`
 and report `ARTIFACTS UNMANAGED`; `OK_LAB_BYOH_REPO` together with `artifacts`
 stops. Set `OK_LAB_DOCKER_CONTEXT` when the existing
 default is unsuitable. Previously verified bundles can be staged in
-`$OK_LAB_HOME/mgmt/artifacts/`; a present but invalid bundle blocks rather
+`$OKLAB_WORKSPACE/mgmt/artifacts/`; a present but invalid bundle blocks rather
 than being replaced. No OpenTofu initialization is required.
 
 Set up the private workspace and pin the gateway in fresh mode and each host
@@ -237,7 +237,7 @@ versions, per-host selections and recovery run IDs where required.
 
 `PYTHON`, `INVENTORY` and `CLUSTER` are optional overrides. An explicit
 `LAB` must match `day0.yaml`. When running from the deployment directory,
-`OK_LAB_HOME` must refer to that same directory and an alternate
+`OKLAB_WORKSPACE` must refer to that same directory and an alternate
 `DAY0_CONFIG` must describe the same deployment. Management, enrollment
 and lifecycle identity checks still run. The original repository-root
 invocation remains available for explicit workspaces and legacy workflows.
@@ -278,7 +278,12 @@ follows separately.
 ### Fresh management on a dedicated host
 
 For a standalone installation, create a management workspace from the
-reviewed checkout. It contains only management settings:
+reviewed checkout. The host can come from any infrastructure provider. Set up
+ordinary routed SSH and HTTPS reachability and verify host identities
+independently. Keep both workspaces outside any infrastructure home. The host
+handoff uses the inventory and explicit SSH and API endpoints.
+
+The management workspace contains only management settings:
 
 ```sh
 make init WORKSPACE=/absolute/private/mgmt
@@ -359,7 +364,9 @@ endpoint using a non-loopback, locally assigned IPv4 address and explicit port.
 The targets may use different addresses. The operator needs SSH and API
 reachability, and enrolled hosts need API reachability. Normal routed access
 is sufficient. The dedicated host path uses no gateway contract or services.
-Use `mode: fresh` with `gatewayContract` to select the original gateway installation.
+The original combined gateway procedure is historical. New management workspaces
+use the dedicated host and API above. Reopening an existing combined deployment
+requires its explicit contract and its separate OKLab workspace.
 
 Prepare a dedicated Ubuntu 24.04 LTS AMD64 host with root SSH access, Bash,
 Python 3, curl, iproute2, tar and util-linux `flock`. Docker is not required
@@ -426,15 +433,15 @@ For initial SSH pinning, or when using the repository-root invocation,
 select the workspace explicitly:
 
 ```sh
-export OK_LAB_HOME=/absolute/private/operator
-export DAY0_CONFIG="$OK_LAB_HOME/day0.yaml"
+export OKLAB_WORKSPACE=/absolute/private/operator
+export DAY0_CONFIG="$OKLAB_WORKSPACE/day0.yaml"
 export PYTHON=/absolute/path/to/python-with-pyyaml
-install -d -m 700 "$OK_LAB_HOME"
+install -d -m 700 "$OKLAB_WORKSPACE"
 scripts/mgmt/remote.sh trust-host "$ADDRESS" "$CONSOLE_FINGERPRINT"
 
-make bootstrap INVENTORY="$OK_LAB_HOME/inventory.yaml"
-make enroll INVENTORY="$OK_LAB_HOME/inventory.yaml"
-make provision INVENTORY="$OK_LAB_HOME/inventory.yaml" CLUSTER="$OK_LAB_HOME/cluster.yaml"
+make bootstrap INVENTORY="$OKLAB_WORKSPACE/inventory.yaml"
+make enroll INVENTORY="$OKLAB_WORKSPACE/inventory.yaml"
+make provision INVENTORY="$OKLAB_WORKSPACE/inventory.yaml" CLUSTER="$OKLAB_WORKSPACE/cluster.yaml"
 ```
 
 On an uninterrupted fresh run, each target displays its plan and requests the
@@ -486,7 +493,7 @@ readiness, host claims and add-on progress. `PROVISION PASS` is the lab
 installation gate.
 
 Keep the same inventory, private workspace and live identities on retry. The
-Day-0 records under `$OK_LAB_HOME/workload-<lab>/day0/` bind management and
+Day-0 records under `$OKLAB_WORKSPACE/workload-<lab>/day0/` bind management and
 namespace UIDs, fleet, SSH identity, bootstrap request, CSR and ByoHost UIDs.
 They contain no tokens or private keys. A lost response resumes against the
 same recorded request or certificate. An expired bootstrap request, unexpected
@@ -757,7 +764,7 @@ accepts only the management it bootstrapped.
 
 Use the original private workspace, management and enrollment receipts, and SSH
 trust ledger for the same lab. The reset targets read `day0.yaml` and prefer
-`inventory.yaml`, then `inventory.yml` or `inventory.json` in `OK_LAB_HOME`.
+`inventory.yaml`, then `inventory.yml` or `inventory.json` in `OKLAB_WORKSPACE`.
 Use `DAY0_CONFIG` and `INVENTORY` for explicit paths. They check the recorded
 management, namespace, and ByoHost identities with the same strict SSH policy
 as Day-0 provisioning. No infrastructure provisioning state is required.

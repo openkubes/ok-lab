@@ -253,7 +253,7 @@ A released reset continues to block upgrade until a subsequent reprovision compl
 
 ## Evidence
 
-`$OK_LAB_HOME/workload-<lab>/upgrade/<UTC>-<command>/log` per command, and `.../upgrade/run-<id>/` per run: UID
+`$OKLAB_WORKSPACE/workload-<lab>/upgrade/<UTC>-<command>/log` per command, and `.../upgrade/run-<id>/` per run: UID
 baseline and final comparison, preflight, guard proof, every connectivity result, snapshot output, grants with their
 request and approval records, patches, per-host review and verification, closure results, `SHA256SUMS` at the end.
 Evidence is written completely before the checkpoint that relies on it. If sealing fails after cleanup,

@@ -51,18 +51,18 @@ facts() {   # the text a correct installation prints (the same lines as remote.s
 }
 OLDREG='{"registrations": [{"namespace": "ha1", "clusterName": "ha1", "clusterUID": "c1c1c1c1-0000-4000-8000-000000000001"}]}'
 scenario() {   # a fresh lab: healthy protected 3+2 cluster, tools installed, private verified snapshot
-  export FAKE_DIR=$T/s$RANDOM$RANDOM OK_LAB_HOME
-  OK_LAB_HOME=$FAKE_DIR/home
-  mkdir -p "$OK_LAB_HOME/mgmt" "$OK_LAB_HOME/workload-ha1/etcd-snapshots"; chmod 700 "$OK_LAB_HOME/workload-ha1/etcd-snapshots"
+  export FAKE_DIR=$T/s$RANDOM$RANDOM OKLAB_WORKSPACE
+  OKLAB_WORKSPACE=$FAKE_DIR/home
+  mkdir -p "$OKLAB_WORKSPACE/mgmt" "$OKLAB_WORKSPACE/workload-ha1/etcd-snapshots"; chmod 700 "$OKLAB_WORKSPACE/workload-ha1/etcd-snapshots"
   python3 "$FAKE" init; python3 "$FAKE" set guard.cm "\"$OLDCM\""
-  : > "$OK_LAB_HOME/mgmt/kubeconfig"; : > "$OK_LAB_HOME/known_hosts"
+  : > "$OKLAB_WORKSPACE/mgmt/kubeconfig"; : > "$OKLAB_WORKSPACE/known_hosts"
   local x h ip mid
   for x in $HOSTS; do
     h=${x%%:*}; ip=$(echo "$x" | cut -d: -f2); mid=${x##*:}
-    echo "$ip $(cut -d' ' -f1,2 "$T/nodekey.pub")" >> "$OK_LAB_HOME/known_hosts"; facts "$h" "$mid" > "$FAKE_DIR/facts.$h"
+    echo "$ip $(cut -d' ' -f1,2 "$T/nodekey.pub")" >> "$OKLAB_WORKSPACE/known_hosts"; facts "$h" "$mid" > "$FAKE_DIR/facts.$h"
   done
-  printf 'server: https://172.16.0.10:6443\n' > "$OK_LAB_HOME/workload-ha1/kubeconfig"; chmod 600 "$OK_LAB_HOME/workload-ha1/kubeconfig"
-  SNAP=$OK_LAB_HOME/workload-ha1/etcd-snapshots/etcd-20200101T000000Z.db
+  printf 'server: https://172.16.0.10:6443\n' > "$OKLAB_WORKSPACE/workload-ha1/kubeconfig"; chmod 600 "$OKLAB_WORKSPACE/workload-ha1/kubeconfig"
+  SNAP=$OKLAB_WORKSPACE/workload-ha1/etcd-snapshots/etcd-20200101T000000Z.db
   printf 'etcd data kube-system aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee more\n' > "$SNAP"; chmod 600 "$SNAP"
   (cd "$(dirname "$SNAP")" && shasum -a 256 "$(basename "$SNAP")" > "$SNAP.sha256")
 }
@@ -72,14 +72,14 @@ calls() { grep -c -E "$1" "$FAKE_DIR/calls.log" 2> /dev/null || true; }
 changed() { calls '^KUBECTL (.* )?(label|annotate|patch|apply|create|scale|delete) '; }   # every write, dry runs included
 writes() { grep -E '^KUBECTL (.* )?(label|annotate|patch|apply|create|scale|delete) ' "$FAKE_DIR/calls.log" 2> /dev/null | grep -v -c -E -- '--dry-run=(server|client)|^KUBECTL create --raw /apis/authorization\.k8s\.io/v1/subjectaccessreviews -f -$' || true; }
 secret_denials_reported() { grep -Fxq 'PASS effective Secret get/list/watch denied in ha1' "$T/o"; }
-rphase() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json" phase; }
-pphase() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OK_LAB_HOME/workload-ha1/host-reuse/reprovision-state.json" phase; }
+rphase() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json" phase; }
+pphase() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reprovision-state.json" phase; }
 do_reset() { printf 'RESET ha1\nDELETE CLUSTER ha1\n' | hr reset; }
 
 day0_workspace() {
-  chmod 700 "$OK_LAB_HOME" "$OK_LAB_HOME/workload-ha1"
-  mkdir -m 700 "$OK_LAB_HOME/workload-ha1/day0"
-  python3 "$R/tests/workspace_seed.py" tools "$OK_LAB_HOME" "$B/kubectl" "$KZ"   # the stand-ins $RP pins
+  chmod 700 "$OKLAB_WORKSPACE" "$OKLAB_WORKSPACE/workload-ha1"
+  mkdir -m 700 "$OKLAB_WORKSPACE/workload-ha1/day0"
+  python3 "$R/tests/workspace_seed.py" tools "$OKLAB_WORKSPACE" "$B/kubectl" "$KZ"   # the stand-ins $RP pins
   local fp
   fp=$(ssh-keygen -lf "$T/nodekey.pub" | awk '{print $2}')
   python3 - "$R" "$fp" <<'PYDAY0'
@@ -92,7 +92,7 @@ model = runpy.run_path(str(root / "tests/fake_host_reuse.py"))
 sys.path.insert(0, str(root / "lib"))
 from provision_inputs import host_inventory
 
-home = Path(os.environ["OK_LAB_HOME"])
+home = Path(os.environ["OKLAB_WORKSPACE"])
 inventory = {name: {"private_ip": address, "role": role, "machine_id": identity}
              for name, (address, role, identity) in model["INV"].items()}
 (home / "inventory.yaml").write_text(yaml.safe_dump(inventory))
@@ -124,7 +124,7 @@ from pathlib import Path
 import yaml
 
 root = Path(sys.argv[1])
-home = Path(os.environ["OK_LAB_HOME"])
+home = Path(os.environ["OKLAB_WORKSPACE"])
 model = runpy.run_path(str(root / "tests/fake_host_reuse.py"))
 judge = runpy.run_path(str(root / "scripts/host-reuse/host_reuse_judge.py"))
 intent = yaml.safe_load((root / "docs/examples/day0-cluster.yaml").read_text())
@@ -176,12 +176,12 @@ PYNATIVE
 
 day0_make() {
   FAKE_DAY0_RESET=1 OK_LAB_BIN="$T/no-infrastructure-resolver" \
-    make -C "$RP" LAB=ha1 DAY0_CONFIG="$OK_LAB_HOME/day0.yaml" PYTHON="$(command -v python3)" "$@" > "$T/o" 2>&1
+    make -C "$RP" LAB=ha1 DAY0_CONFIG="$OKLAB_WORKSPACE/day0.yaml" PYTHON="$(command -v python3)" "$@" > "$T/o" 2>&1
 }
 
 day0_linked_reset() {
-  env -u OK_LAB_HOME FAKE_DAY0_RESET=1 OK_LAB_BIN="$T/no-infrastructure-resolver" \
-    make -C "$OK_LAB_HOME" reset > "$T/o" 2>&1
+  env -u OKLAB_WORKSPACE FAKE_DAY0_RESET=1 OK_LAB_BIN="$T/no-infrastructure-resolver" \
+    make -C "$OKLAB_WORKSPACE" reset > "$T/o" 2>&1
 }
 
 if [ -z "$BYOH" ] || [ ! -x "${OK_LAB_KUSTOMIZE:-$BYOH/bin/kustomize-v5.7.0}" ] || ! git -C "$BYOH" cat-file -e "$(awk '$1 == "meta" && $2 == "source_commit" {print $3}' "$R/scripts/mgmt/$(tv INPLACE_GUARD_LOCK)")" 2> /dev/null; then
@@ -202,7 +202,7 @@ OLDCM=$(sed -n 's/^  name: \(okx-no-replacement-registry-.*\)$/\1/p' "$T/oldrend
 # The real Make and Day-0 entry points use only the workspace inputs. Kubernetes,
 # SSH and cleanup are modeled. No resolver executable, state, or snapshot exists.
 scenario; day0_workspace; native_checkpoint; rm "$SNAP" "$SNAP.sha256"
-topology_checkpoint=$OK_LAB_HOME/workload-ha1/host-reuse/topology-state.json
+topology_checkpoint=$OKLAB_WORKSPACE/workload-ha1/host-reuse/topology-state.json
 topology_hash=$(shasum -a 256 "$topology_checkpoint")
 printf 'Okay\nOkay\n' | day0_make native-reset; rc=$?
 [ "$rc" = 0 ] && [ "$(rphase)" = released ] && [ "$(calls 'delete --raw')" = 1 ] && [ "$(calls '^DOCKER ')" = 0 ] &&
@@ -214,12 +214,12 @@ printf 'Okay\n' | day0_make hard-reset; rc=$?
 [ "$rc" = 0 ] && grep -q 'NATIVE RESET ALREADY RELEASED' "$T/o" && [ "$(calls 'delete --raw')" = 1 ] &&
   grep -q 'VERIFY PASS:' "$T/o" && ok "Day-0 hard-reset resumes without repeating native deletion" || { ko "Day-0 hard-reset"; cat "$T/o"; }
 before=$(writes)
-day0_make verify-clean "INVENTORY=$OK_LAB_HOME/inventory.json" HOST=ha1-w-1; rc=$?
+day0_make verify-clean "INVENTORY=$OKLAB_WORKSPACE/inventory.json" HOST=ha1-w-1; rc=$?
 [ "$rc" = 0 ] && [ "$(writes)" = "$before" ] && grep -q 'VERIFY PASS: ha1-w-1' "$T/o" &&
   ok "Day-0 verify-clean accepts an explicit JSON inventory and remains read-only" || { ko "Day-0 verify-clean"; cat "$T/o"; }
 
 scenario; day0_workspace; native_checkpoint; rm "$SNAP" "$SNAP.sha256"
-ln -s "$RP/Makefile" "$OK_LAB_HOME/Makefile"
+ln -s "$RP/Makefile" "$OKLAB_WORKSPACE/Makefile"
 day0_linked_reset <<< no; rc=$?
 [ "$rc" != 0 ] && [ "$(writes)" = 0 ] && grep -q 'DATA LOSS:' "$T/o" &&
   grep -q 'RESET FAIL: ha1 (native-reset,' "$T/o" && ! grep -q '^RESET PASS:' "$T/o" &&
@@ -271,7 +271,7 @@ spare=$(st hosts.ha1-w-2)
 printf 'Okay\nOkay\nOkay\n' | day0_make hard-reset; rc=$?
 [ "$rc" = 0 ] && [ "$(rphase)" = released ] && [ "$(st hosts.ha1-w-2)" = "$spare" ] &&
   [ "$(calls '^SSH .*root@172\.16\.0\.22')" = 0 ] &&
-  jq -e '.hosts | length == 4 and (has("ha1-w-2") | not)' "$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json" >/dev/null &&
+  jq -e '.hosts | length == 4 and (has("ha1-w-2") | not)' "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json" >/dev/null &&
   ok "Day-0 hard-reset uses the original placement and leaves the unselected host untouched" ||
   { ko "Day-0 hard-reset scoped placement"; cat "$T/o"; }
 
@@ -299,7 +299,7 @@ python3 "$FAKE" set knobs.unsafe_second_kubeconfig true
 printf 'Okay\nOkay\n' | day0_make native-reset VERIFY_RESET_BACKUP=1; rc=$?
 [ "$rc" = 0 ] && [ "$(calls 'get secret ha1-kubeconfig')" = 1 ] &&
   [ "$(calls '^WKUBECTL .*component=etcd')" = 1 ] && [ "$(calls '^DOCKER .*snapshot restore')" = 1 ] &&
-  jq -e '.recoveryBackup.snapshotSha | length == 64' "$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json" >/dev/null &&
+  jq -e '.recoveryBackup.snapshotSha | length == 64' "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json" >/dev/null &&
   ok "Day-0 optional reset backup reuses the strictly validated kubeconfig without a second Secret fetch" ||
   { ko "Day-0 backup kubeconfig reuse"; cat "$T/o"; }
 
@@ -336,7 +336,7 @@ for target in ha1-cp-1 ha1; do
     scenario; day0_workspace; native_checkpoint
     python3 "$FAKE" set knobs.label_drift '{"name":"ha1","field":"resourceVersion"}'
     day0_make native-reset <<< 'Okay'
-    reset_checkpoint=$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json
+    reset_checkpoint=$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json
     original_scope=$(jq -S 'del(.resetLabelIntent)' "$reset_checkpoint")
     if [ "$target" = ha1 ]; then python3 "$FAKE" set ns_label false; fi
     python3 "$FAKE" set knobs.label_drift "{\"name\":\"$target\",\"field\":\"$field\"}"
@@ -358,7 +358,7 @@ day0_make reset-recover <<< 'Okay'; rc=$?
 scenario; day0_workspace; native_checkpoint
 python3 "$FAKE" set knobs.delayed_label '"ha1-cp-1"'
 day0_make native-reset <<< 'Okay'; rc=$?
-reset_checkpoint=$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json
+reset_checkpoint=$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json
 saved_intent=$(jq -c .resetLabelIntent "$reset_checkpoint")
 [ "$rc" != 0 ] && [ "$(rphase)" = opened ] &&
   jq -e '.resetLabelIntent | .resource == "byohosts.infrastructure.cluster.x-k8s.io" and
@@ -385,7 +385,7 @@ day0_make reset-recover <<< 'Okay'; rc=$?
 scenario; day0_workspace; native_checkpoint
 python3 "$FAKE" set knobs.delayed_label '"ha1"'
 day0_make native-reset <<< 'Okay'; rc=$?
-reset_checkpoint=$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json
+reset_checkpoint=$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json
 [ "$rc" != 0 ] && jq -e '.resetLabelIntent | .resource == "namespace" and .name == "ha1" and .namespace == ""' "$reset_checkpoint" >/dev/null &&
   python3 "$FAKE" complete-late-label > "$T/late" 2>&1 && [ "$(st ns_label)" = false ] &&
   ok "Day-0 late namespace label write can take effect after the original client exits" ||
@@ -442,7 +442,7 @@ printf 'Okay\nOkay\n' | day0_make native-reset; rc=$?
 scenario; day0_workspace; native_checkpoint
 python3 "$FAKE" set knobs.delayed_guard '"empty"'
 day0_make native-reset <<< 'Okay'; rc=$?
-reset_checkpoint=$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json
+reset_checkpoint=$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json
 [ "$rc" != 0 ] && [ "$(rphase)" = opened ] && [ "$(st guard.registry)" = "$OLDREG" ] &&
   [ "$(calls 'delete --raw')" = 0 ] &&
   jq -e --slurpfile late "$FAKE_DIR/late-guard.json" '.resetLabelIntent.apply == $late[0]' "$reset_checkpoint" >/dev/null &&
@@ -479,7 +479,7 @@ if [ "$rc" != 0 ] && python3 "$FAKE" complete-late-guard > "$T/late" 2>&1; then
   mv "$FAKE_DIR/late-guard.json" "$FAKE_DIR/withdrawn-guard.json"
   python3 "$FAKE" set knobs.delayed_guard '"restore"'
   day0_make reset-recover <<< 'Okay'; rc=$?
-  reset_checkpoint=$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json
+  reset_checkpoint=$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json
   [ "$rc" != 0 ] && [ "$(rphase)" = opened ] && [ "$(st guard.registry)" = '{"registrations": []}' ] &&
     jq -e --slurpfile late "$FAKE_DIR/late-guard.json" '.resetLabelIntent.apply == $late[0]' "$reset_checkpoint" >/dev/null &&
     ! grep -q '^RECOVERED:' "$T/o" &&
@@ -561,7 +561,7 @@ fi
 for drift in registry cm_uid; do
   scenario; printf 'RESET ha1\nno\n' | hr reset
   # Reproduce the old erroneous positive fixture as a negative case.
-  checkpoint=$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json
+  checkpoint=$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json
   python3 "$R/scripts/host-reuse/host_reuse_judge.py" state set "$checkpoint" phase=opened
   python3 "$FAKE" set ns_label false
   python3 "$FAKE" set hosts.ha1-w-1.role '"quarantined-worker"'
@@ -582,11 +582,11 @@ gate() { scenario; eval "$1"; do_reset; rc=$?; [ $rc != 0 ] && grep -q "$2" "$T/
 gate 'rm "$SNAP"' "no etcd snapshot of the last 24 h" && gate 'chmod 644 "$SNAP"' "readable by others" && gate 'echo x >> "$SNAP"' "does not match its sha256 record" &&
   ok "backup gate: a missing, world-readable or altered snapshot stops the reset before any change" || { ko "backup gate file"; cat "$T/o"; }
 gate 'printf "another cluster\n" > "$SNAP"; (cd "$(dirname "$SNAP")" && shasum -a 256 "$(basename "$SNAP")" > "$SNAP.sha256")' "is not a snapshot of the cluster of Cluster" &&
-  gate ': > "$FAKE_DIR/dockerfail"' "does not restore" && gate 'chmod 644 "$OK_LAB_HOME/workload-ha1/kubeconfig"' "is not private (mode 600)" &&
+  gate ': > "$FAKE_DIR/dockerfail"' "does not restore" && gate 'chmod 644 "$OKLAB_WORKSPACE/workload-ha1/kubeconfig"' "is not private (mode 600)" &&
   ok "backup gate: a snapshot of another cluster, one that does not restore, or a readable kubeconfig stops the reset" || { ko "backup gate content"; cat "$T/o"; }
 
 # ---- H1 cleanup: only on a successful, matching read, immediately before each host; no overlap ---------------------------
-recl() { export FAKE_DIR=$T/cl$RANDOM$RANDOM; cp -R "$RESET_HOME" "$FAKE_DIR"; export OK_LAB_HOME=$FAKE_DIR/home; rm -rf "$OK_LAB_HOME/workload-ha1/host-reuse/lock"; : > "$FAKE_DIR/calls.log"; rm -f "$FAKE_DIR/fail"; }
+recl() { export FAKE_DIR=$T/cl$RANDOM$RANDOM; cp -R "$RESET_HOME" "$FAKE_DIR"; export OKLAB_WORKSPACE=$FAKE_DIR/home; rm -rf "$OKLAB_WORKSPACE/workload-ha1/host-reuse/lock"; : > "$FAKE_DIR/calls.log"; rm -f "$FAKE_DIR/fail"; }
 cl() { echo "CLEANUP ha1 ${1:-ALL}" | hr cleanup ${1:+"$1"}; }
 recl; echo 'KUBECTL .*get byohosts\.\S+ ha1-w-2 -o json' > "$FAKE_DIR/fail"; cl; rc=$?
 [ $rc != 0 ] && grep -q "cannot read from the management cluster" "$T/o" && [ "$(calls 'SSH .*hard-clean clean')" = 0 ] &&
@@ -600,7 +600,7 @@ recl; python3 "$FAKE" set hosts.ha1-w-1.uid '"another-uid"'; cl ha1-w-1; c=$?; g
 recl; python3 "$FAKE" set hosts.ha1-w-1.lastReset '{"byoMachineUID": "older", "time": "2026-11-01T00:00:00Z"}'; cl ha1-w-1; d=$?; grep -q "has not reported the reset of the recorded ByoMachine" "$T/o"; d2=$?
 [ "$a$b$c$d" != 0000 ] && [ $a != 0 ] && [ $b != 0 ] && [ $c != 0 ] && [ $d != 0 ] && [ "$a2$b2$c2$d2" = 0000 ] && [ "$(calls 'SSH .*hard-clean clean')" = 0 ] &&
   ok "cleanup: an attached host, a host out of quarantine, another ByoHost UID or an old reset report is never cleaned" || { ko "cleanup release gate"; cat "$T/o"; }
-recl; rm "$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json"; cl; rc=$?
+recl; rm "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json"; cl; rc=$?
 [ $rc != 0 ] && grep -q "no recorded reset" "$T/o" && ok "cleanup: without a recorded, completed reset nothing is cleaned" || { ko "cleanup no state"; cat "$T/o"; }
 recl; cl; rc=$?
 [ $rc = 0 ] && grep -q "CLEANUP DONE" "$T/o" && [ "$(calls 'SSH .*hard-clean clean')" = 5 ] && [ "$(calls 'SSH .*hard-clean verify')" = 5 ] &&
@@ -615,8 +615,8 @@ recl; echo active > "$FAKE_DIR/unit.ha1-w-1"; cl; rc=$?
 recl; : > "$FAKE_DIR/cleanfail.ha1-w-1"; cl; rc=$?
 [ $rc != 0 ] && grep -q "the series stops here" "$T/o" && [ "$(calls 'SSH .*hard-clean clean')" = 1 ] && [ "$(calls 'SSH ha1-w-2 .*okx-host-hard-clean (clean|verify)')" = 0 ] &&
   ok "cleanup: a failing host (firewall step restored its rules) stops the series; the next host is not touched" || { ko "cleanup failure"; cat "$T/o"; }
-recl; echo $$ > "$OK_LAB_HOME/workload-ha1/host-reuse/lock"; cl; rc=$?
-[ $rc != 0 ] && grep -q "another host-reuse run of lab ha1 is active" "$T/o" && [ "$(calls 'SSH')" = 0 ] && [ "$(cat "$OK_LAB_HOME/workload-ha1/host-reuse/lock")" = $$ ] &&
+recl; echo $$ > "$OKLAB_WORKSPACE/workload-ha1/host-reuse/lock"; cl; rc=$?
+[ $rc != 0 ] && grep -q "another host-reuse run of lab ha1 is active" "$T/o" && [ "$(calls 'SSH')" = 0 ] && [ "$(cat "$OKLAB_WORKSPACE/workload-ha1/host-reuse/lock")" = $$ ] &&
   ok "cleanup: a second run while one is active is refused (lock), and does not remove the other run's lock" || { ko "cleanup lock"; cat "$T/o"; }
 
 scenario
@@ -654,7 +654,7 @@ diff <(sed -n '/^facts_cmd()/p' "$HRS" | sed 's/\${HT\[/${X[/g') <(sed -n '/^  e
 
 # ---- H5 reprovision: stated topology, resume without re-apply, a real success gate; H4 Secret access ---------------------
 rep_ready() {   # the lab after reset + cleanup
-  recl; cl > /dev/null 2>&1; rm -rf "$OK_LAB_HOME/workload-ha1/host-reuse/lock"; : > "$FAKE_DIR/calls.log"
+  recl; cl > /dev/null 2>&1; rm -rf "$OKLAB_WORKSPACE/workload-ha1/host-reuse/lock"; : > "$FAKE_DIR/calls.log"
 }
 rp() { echo "REPROVISION ha1" | hr reprovision; }
 rep_ready; rp; rc=$?
@@ -665,8 +665,8 @@ rep_ready; rp; rc=$?
 [ "$(cat "$FAKE_DIR/grants.json")" = "{}" ] && [ "$(calls 'GRANTS revoke-secrets')" = 1 ] && secret_denials_reported && ! pgrep -f "fake_host_reuse.py grants watch" > /dev/null &&
   ok "reprovision: the temporary Secret access is revoked at the end, the denial is proven per host and Secret, the watcher is gone" || { ko "reprovision secret access"; cat "$T/o"; }
 REP_HOME=$FAKE_DIR
-[ "$(modes() { python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$1"; }; modes "$OK_LAB_HOME/workload-ha1/kubeconfig")" = 600 ] &&
-  [ -z "$(find "$OK_LAB_HOME/workload-ha1" -maxdepth 1 -name 'kubeconfig*' ! -perm 600)" ] && ok "reprovision: the new and the retained workload kubeconfig are private (600)" || ko "kubeconfig modes"
+[ "$(modes() { python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$1"; }; modes "$OKLAB_WORKSPACE/workload-ha1/kubeconfig")" = 600 ] &&
+  [ -z "$(find "$OKLAB_WORKSPACE/workload-ha1" -maxdepth 1 -name 'kubeconfig*' ! -perm 600)" ] && ok "reprovision: the new and the retained workload kubeconfig are private (600)" || ko "kubeconfig modes"
 rep_ready; python3 "$FAKE" set knobs.revoke_noop true; rp; rc=$?
 [ $rc != 0 ] && grep -q "the Role still carries a Secret rule" "$T/o" && grep -q "UNCLEAR, nothing is reported as revoked" "$T/o" && ! secret_denials_reported && ! grep -q "REPROVISION DONE" "$T/o" &&
   ok "reprovision: a Secret rule that survives the revocation is found on the Role itself: unclear, no PASS, the run fails" || { ko "stale secret access"; cat "$T/o"; }
@@ -695,7 +695,7 @@ rep_ready; echo "REPROVISION ha1" | bash "$G/scripts/host-reuse/host-reuse.sh" h
 [ $rc != 0 ] && grep -q "tools.env states 1+2 for lab ha1" "$T/o" && [ "$(writes)" = 0 ] && ok "reprovision: the topology is stated in tools.env; an inventory that differs is refused" || { ko "topology"; cat "$T/o"; }
 
 # ---- H2 protect: one field manager, old UID -> empty -> new UID; the proof is the guard's own denial -----------------------
-export FAKE_DIR=$T/pr$RANDOM; cp -R "$REP_HOME" "$FAKE_DIR"; export OK_LAB_HOME=$FAKE_DIR/home; : > "$FAKE_DIR/calls.log"
+export FAKE_DIR=$T/pr$RANDOM; cp -R "$REP_HOME" "$FAKE_DIR"; export OKLAB_WORKSPACE=$FAKE_DIR/home; : > "$FAKE_DIR/calls.log"
 hr protect < /dev/null; rc=$?
 [ $rc = 0 ] && grep -q "PASS the guard registry holds ha1 with the new Cluster UID c2c2c2c2-0000-4000-8000-000000000002 and not the UID of the reset Cluster" "$T/o" &&
   grep -q "PASS a Machine delete is denied by the guard's webhook" "$T/o" && [ "$(st guard.managers)" = '["ok-lab-inplace"]' ] && [ "$(calls 'force-conflicts')" = 0 ] &&
@@ -715,7 +715,7 @@ protected() {   # the lab is exactly as before a reset began
   [ "$(st ns_label)" = true ] && [ "$(st guard.registry)" = "$OLDREG" ] && [ "$(st guard.managers)" = '["ok-lab-inplace"]' ] && [ "$(st cluster.uid)" = c1c1c1c1-0000-4000-8000-000000000001 ] &&
     [ "$(st hosts.ha1-cp-1.role)$(st hosts.ha1-cp-2.role)$(st hosts.ha1-cp-3.role)$(st hosts.ha1-w-1.role)$(st hosts.ha1-w-2.role)" = control-planecontrol-planecontrol-planeworkerworker ]
 }
-LOCK() { echo "$OK_LAB_HOME/workload-ha1/host-reuse/lock"; }
+LOCK() { echo "$OKLAB_WORKSPACE/workload-ha1/host-reuse/lock"; }
 
 # ---- H1: the lock is atomic and is never taken over ------------------------------------------------------------------------
 recl; echo 999999 > "$(LOCK)"; cl; a=$?; grep -q "the lock of a run that is gone is left" "$T/o"; a2=$?; a3=1; [ "$(cat "$(LOCK)")" = 999999 ] && a3=0
@@ -744,7 +744,7 @@ for n in 0 1 2 3 4 5 6 7; do   # the review's case: one failing namespace read s
   scenario; echo "nth:$n:KUBECTL get namespace ha1 -o json" > "$FAKE_DIR/fail"; printf 'RESET ha1\nno\n' | hr reset
   [ "$(calls 'delete --raw')" = 0 ] || bad=$((bad + 1))
   if grep -q RECOVERED "$T/o"; then protected || { bad=$((bad + 1)); echo "n=$n: RECOVERED but not protected"; }; fi
-  [ "$(python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json" wasProtected)" != no ] || { bad=$((bad + 1)); echo "n=$n: recorded as unprotected"; }
+  [ "$(python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json" wasProtected)" != no ] || { bad=$((bad + 1)); echo "n=$n: recorded as unprotected"; }
   if ! protected; then rm -f "$FAKE_DIR/fail"; echo "RESET-RECOVER ha1" | hr reset-recover; protected || { bad=$((bad + 1)); echo "n=$n: not recoverable"; cat "$T/o"; }; fi
 done
 [ $bad = 0 ] && ok "reset: a failing namespace read (any of the first 8) never records 'unprotected', never yields RECOVERED on an open lab, and reset-recover restores it" || ko "namespace read failure ($bad)"
@@ -766,7 +766,7 @@ scenario; python3 "$FAKE" set knobs.delete_error_after_effect true; do_reset; rc
 scenario; python3 "$FAKE" set knobs.delete_error_no_effect true; do_reset; rc=$?
 [ $rc != 0 ] && grep -q "the delete did not take effect" "$T/o" && protected && [ "$(rphase)" = recovered ] &&
   ok "reset: a delete that failed without effect leaves the Cluster and puts the protection back" || { ko "delete unknown, no effect"; cat "$T/o"; }
-scenario; printf 'RESET ha1\nno\n' | hr reset; python3 "$R/scripts/host-reuse/host_reuse_judge.py" state set "$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json" phase=deleting; : > "$FAKE_DIR/calls.log"
+scenario; printf 'RESET ha1\nno\n' | hr reset; python3 "$R/scripts/host-reuse/host_reuse_judge.py" state set "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json" phase=deleting; : > "$FAKE_DIR/calls.log"
 hr reset < /dev/null; rc=$?
 [ $rc != 0 ] && grep -q "the delete did not take effect" "$T/o" && [ "$(calls 'delete --raw')" = 0 ] && protected && [ "$(rphase)" = recovered ] &&
   ok "reset: a run killed after recording 'deleting' but before the delete is reconciled from the live state on the next run (no blind watch, no delete)" || { ko "delete never sent"; cat "$T/o"; }
@@ -796,7 +796,7 @@ rep_ready; export FAKE_GRANT_APPLY_DELAY=4; echo 'once:KUBECTL .*scale kubeadmco
 rep_ready; export FAKE_GRANT_APPLY_DELAY=30 OKX_WATCH_JOIN=2; rp; rc=$?; unset FAKE_GRANT_APPLY_DELAY OKX_WATCH_JOIN
 [ $rc != 0 ] && grep -q "the Secret access of the hosts is UNCLEAR and is not reported as revoked" "$T/o" && grep -q "explicit recovery: 1) make sure no process of group" "$T/o" && ! grep -q "REPROVISION DONE" "$T/o" &&
   ! secret_denials_reported && [ "$(calls 'GRANTS revoke-secrets')" = 0 ] && ! writers &&
-  [ "$(python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OK_LAB_HOME/workload-ha1/host-reuse/reprovision-state.json" secretAccess)" = unclear ] &&
+  [ "$(python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reprovision-state.json" secretAccess)" = unclear ] &&
   ok "revocation race, writers still running at the bound: STOP, nothing is reported as revoked or verified, the writers are ended, explicit recovery is demanded and recorded" || { ko "unclear grant writers"; cat "$T/o"; pkill -9 -f "fake-delayed-kubectl-apply"; }
 echo '{"ha1-w-1": ["ha1-ca"]}' > "$FAKE_DIR/grants.json"; : > "$FAKE_DIR/calls.log"; rp; rc=$?
 [ $rc != 0 ] && grep -q "the Secret access left unclear by the earlier run is not revoked" "$T/o" && [ "$(writes)" = 0 ] && ok "unclear state: the next run changes nothing until the explicit recovery was done (a host can still read a Secret)" || { ko "unclear gate"; cat "$T/o"; }
@@ -804,7 +804,7 @@ echo '{}' > "$FAKE_DIR/grants.json"
 python3 "$FAKE" set knobs.revoke_no_epoch true; : > "$FAKE_DIR/calls.log"; rp; rc=$?
 [ $rc != 0 ] && grep -q "could not establish and verify a fresh revocation fence" "$T/o" && [ "$(writes)" = 0 ] &&
   [ "$(calls 'GRANTS revoke-secrets')" = 1 ] && [ "$(calls 'GRANTS watch')" = 0 ] &&
-  [ "$(python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OK_LAB_HOME/workload-ha1/host-reuse/reprovision-state.json" secretAccess)" = unclear ] &&
+  [ "$(python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reprovision-state.json" secretAccess)" = unclear ] &&
   ok "unclear state: current Secret denial does not permit resume without a fresh verified epoch" || { ko "unclear state without fence"; cat "$T/o"; }
 python3 "$FAKE" set knobs.revoke_no_epoch false
 python3 "$FAKE" grants revoke-secrets > /dev/null; : > "$FAKE_DIR/calls.log"; rp; rc=$?
@@ -839,7 +839,7 @@ rep_ready; python3 "$FAKE" set knobs.etcd_unhealthy true
 printf 'REPROVISION ha1\n' > "$T/confirm"
 FAKE_WATCH_IGNORE_TERM=1 OKX_STAGE_WAIT=30 bash "$HRS" ha1 reprovision < "$T/confirm" > "$T/killed-run" 2>&1 &
 owner=$!
-psfile=$OK_LAB_HOME/workload-ha1/host-reuse/reprovision-state.json
+psfile=$OKLAB_WORKSPACE/workload-ha1/host-reuse/reprovision-state.json
 state_value() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$psfile" "$1"; }
 for _ in {1..100}; do
   [ "$(pphase)" = applied ] && [ "$(st kcp.replicas)" = 3 ] && [ -s "$FAKE_DIR/grants.json" ] && [ "$(cat "$FAKE_DIR/grants.json")" != "{}" ] && break
@@ -850,7 +850,7 @@ if [[ "$group" =~ ^[1-9][0-9]+$ ]] && [ "$(state_value watchPid)" = "$group" ] &
    [[ "$watch_id" == .watch.* ]] && [ "$(state_value secretAccess)" = unclear ] && [ -s "$FAKE_DIR/grants.json" ] &&
    [ "$(cat "$FAKE_DIR/grants.json")" != "{}" ] && [ "$(st kcp.replicas)" = 3 ] && [ "$(pphase)" = applied ] && kill -KILL "$owner"; then
   wait "$owner" 2> /dev/null || true
-  rm -f "$OK_LAB_HOME/workload-ha1/host-reuse/lock"   # test operator has verified that its known owner was killed
+  rm -f "$OKLAB_WORKSPACE/workload-ha1/host-reuse/lock"   # test operator has verified that its known owner was killed
   : > "$FAKE_DIR/calls.log"
   rp; a=$?
   rp; b=$?
@@ -860,7 +860,7 @@ if [[ "$group" =~ ^[1-9][0-9]+$ ]] && [ "$(state_value watchPid)" = "$group" ] &
     ok "SIGKILL during provisioning: repeated resumes refuse the registered orphan without signaling it or granting" || { ko "orphaned watcher"; cat "$T/o"; }
 
   # Stop the test-owned group through its unique control directory, not a possibly reused process ID.
-  touch "$OK_LAB_HOME/workload-ha1/host-reuse/$watch_id/force"
+  touch "$OKLAB_WORKSPACE/workload-ha1/host-reuse/$watch_id/force"
   for _ in {1..50}; do pgrep -g "$group" > /dev/null || break; sleep 0.1; done
   python3 "$FAKE" set knobs.etcd_unhealthy false
   python3 "$FAKE" grants revoke-secrets > /dev/null
@@ -879,7 +879,7 @@ fi
 
 # A populated PGID is not proof that its current occupants are our writer.
 rep_ready; echo 'once:KUBECTL .*scale kubeadmcontrolplanes' > "$FAKE_DIR/fail"; rp
-psfile=$OK_LAB_HOME/workload-ha1/host-reuse/reprovision-state.json
+psfile=$OKLAB_WORKSPACE/workload-ha1/host-reuse/reprovision-state.json
 python3 -c 'import os,time; os.setsid(); time.sleep(15)' &
 other=$!
 for _ in {1..30}; do pgrep -g "$other" > /dev/null && break; sleep 0.1; done
@@ -897,7 +897,7 @@ kill "$other" 2> /dev/null; wait "$other" 2> /dev/null || true
 rep_ready; export FAKE_GRANT_LATE=1; rp; rc=$?; unset FAKE_GRANT_LATE
 [ $rc = 0 ] && grep -q "PASS every host Role carries the epoch .* of this revocation and no Secret rule" "$T/o" && grep -q "REPROVISION DONE" "$T/o" && [ -s "$FAKE_DIR/late.json" ] &&
   [ "$(python3 "$FAKE" complete-late)" = "rejected: the Roles changed since the write was read (409)" ] && [ "$(cat "$FAKE_DIR/grants.json")" = "{}" ] &&
-  [ "$("$B/kubectl" --kubeconfig "$OK_LAB_HOME/mgmt/kubeconfig" --context c auth can-i get secret/ha1-ca -n ha1 --as byoh:host:ha1:ha1-w-1 --as-group byoh:hosts --as-group system:authenticated)" = no ] &&
+  [ "$("$B/kubectl" --kubeconfig "$OKLAB_WORKSPACE/mgmt/kubeconfig" --context c auth can-i get secret/ha1-ca -n ha1 --as byoh:host:ha1:ha1-w-1 --as-group byoh:hosts --as-group system:authenticated)" = no ] &&
   ok "server-side race: a grant accepted before the revocation and completed after its verification is rejected; the same access check still says no" || { ko "late grant completion"; cat "$T/o"; }
 [ "$(python3 "$FAKE" complete-late unfenced)" = landed ] && [ "$(cat "$FAKE_DIR/grants.json")" != "{}" ] && ok "control: without the fence the same late write lands (the model reproduces the reviewed race)" || ko "control of the late grant"
 rep_ready; python3 "$FAKE" set knobs.revoke_no_epoch true; rp; rc=$?
@@ -905,7 +905,7 @@ rep_ready; python3 "$FAKE" set knobs.revoke_no_epoch true; rp; rc=$?
   ok "a revocation that does not fence earlier writes (no epoch) is an unclear state: STOP, no PASS" || { ko "revocation without epoch"; cat "$T/o"; }
 rep_ready; python3 "$FAKE" set knobs.revoke_partial true; rp; rc=$?
 [ $rc != 0 ] && grep -q "ha1-cp-1: the Role does not carry the epoch of this revocation" "$T/o" && ! secret_denials_reported && ! grep -q "REPROVISION DONE" "$T/o" &&
-  [ "$(python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OK_LAB_HOME/workload-ha1/host-reuse/reprovision-state.json" secretAccess)" = unclear ] &&
+  [ "$(python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reprovision-state.json" secretAccess)" = unclear ] &&
   ok "a Role without the new epoch stops the run and leaves a recorded unclear state for resume" || { ko "partial fence"; cat "$T/o"; }
 
 # ---- H5: a partially applied blueprint is continued; a Cluster belongs to a run by its id -------------------------------------
@@ -919,25 +919,25 @@ for f in cilium-configmap.yaml cni-crs.yaml cluster.yaml control-plane.yaml work
 done
 [ $bad = 0 ] && ok "reprovision: an apply that fails at any of the five blueprint files is continued by the next run (review case: cluster.yaml applied, control-plane.yaml failed), without re-applying recorded files" || ko "partial blueprint ($bad)"
 rep_ready; echo 'once:KUBECTL apply -f .*/control-plane.yaml' > "$FAKE_DIR/fail"; rp
-python3 "$R/scripts/host-reuse/host_reuse_judge.py" state set "$OK_LAB_HOME/workload-ha1/host-reuse/reprovision-state.json" 'applied:=["cilium-configmap.yaml", "cni-crs.yaml"]'; U=$(st cluster.uid); rp; rc=$?
+python3 "$R/scripts/host-reuse/host_reuse_judge.py" state set "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reprovision-state.json" 'applied:=["cilium-configmap.yaml", "cni-crs.yaml"]'; U=$(st cluster.uid); rp; rc=$?
 [ $rc = 0 ] && grep -q "REPROVISION DONE" "$T/o" && [ "$(st cluster.uid)" = "$U" ] && [ "$(st kcp.replicas)" = 3 ] &&
   ok "reprovision: a run that died after cluster.yaml was applied but before it was recorded continues with the same Cluster (it carries the run id)" || { ko "unrecorded apply"; cat "$T/o"; }
 rep_ready; echo 'once:KUBECTL apply -f .*/workers.yaml' > "$FAKE_DIR/fail"; rp; python3 "$FAKE" set kcp '{"replicas": 3, "ready": 1}'; : > "$FAKE_DIR/calls.log"; rp; rc=$?
 [ $rc != 0 ] && grep -q "already scaled, but the blueprint is not recorded as applied" "$T/o" && [ "$(calls 'KUBECTL apply -f')" = 0 ] && [ "$(st kcp.replicas)" = 3 ] &&
   ok "reprovision: an unrecorded blueprint file is never applied over a control plane that was already scaled" || { ko "apply over scaled"; cat "$T/o"; }
-rep_ready; mkdir -p "$OK_LAB_HOME/workload-ha1/host-reuse"
-python3 "$R/scripts/host-reuse/host_reuse_judge.py" state set "$OK_LAB_HOME/workload-ha1/host-reuse/reprovision-state.json" phase=started runId=run-of-the-record started=2026-01-01T00:00:00Z clusterUID=
+rep_ready; mkdir -p "$OKLAB_WORKSPACE/workload-ha1/host-reuse"
+python3 "$R/scripts/host-reuse/host_reuse_judge.py" state set "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reprovision-state.json" phase=started runId=run-of-the-record started=2026-01-01T00:00:00Z clusterUID=
 python3 "$FAKE" set cluster '{"uid": "99999999-0000-4000-8000-000000000009", "created": "2099-01-01T00:00:00Z"}'; rp; a=$?; grep -q "does not carry the id of the recorded run ('none', recorded 'run-of-the-record')" "$T/o"; a2=$?; w1=$(writes)
 python3 "$FAKE" set cluster '{"uid": "99999999-0000-4000-8000-000000000009", "created": "2099-01-01T00:00:00Z", "run": "another-run"}'; rp; b=$?
 [ $a != 0 ] && [ $a2 = 0 ] && [ $b != 0 ] && [ "$w1$(writes)" = 00 ] && ok "reprovision: a newer Cluster without, or with another, run id is not adopted (no adoption by creation time)" || { ko "run association"; cat "$T/o"; }
 
 # ---- M2: the backup is tied to the selected Cluster object and to the restored data ----------------------------------------------
 scenario; : > "$FAKE_DIR/restore_foreign"; do_reset; b=$?; grep -q "the data restored from" "$T/o"; b2=$?; wb=$(writes)
-scenario; printf 'server: https://203.0.113.9:6443\n' > "$OK_LAB_HOME/workload-ha1/kubeconfig"; chmod 600 "$OK_LAB_HOME/workload-ha1/kubeconfig"
+scenario; printf 'server: https://203.0.113.9:6443\n' > "$OKLAB_WORKSPACE/workload-ha1/kubeconfig"; chmod 600 "$OKLAB_WORKSPACE/workload-ha1/kubeconfig"
 echo no | hr reset
 [ $b != 0 ] && [ "$b2$wb" = 00 ] && grep -q "of the cluster behind Cluster c1c1c1c1-0000-4000-8000-000000000001" "$T/o" &&
   grep -q 'Type exactly "RESET ha1"' "$T/o" && [ "$(writes)" = 0 ] &&
-  [ ! -e "$(find "$OK_LAB_HOME/workload-ha1/host-reuse" -maxdepth 1 -name '.restore.*' | head -1)" ] &&
+  [ ! -e "$(find "$OKLAB_WORKSPACE/workload-ha1/host-reuse" -maxdepth 1 -name '.restore.*' | head -1)" ] &&
   ok "backup gate: the CAPI Cluster -> KubeadmControlPlane -> Secret chain reaches confirmation; local kubeconfig ignored and restored identity checked" ||
   { ko "live CAPI ownership chain must reach confirmation"; cat "$T/o"; }
 
@@ -1221,8 +1221,8 @@ else
   EC=okx-test-etcd-$$
   snapshot_uid=aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee
   realsnap() {
-    scenario; rm -rf "${RH:?}/home"; cp -R "$OK_LAB_HOME" "$RH/home"; export OK_LAB_HOME=$RH/home
-    local d=$OK_LAB_HOME/workload-ha1/etcd-snapshots rc=0
+    scenario; rm -rf "${RH:?}/home"; cp -R "$OKLAB_WORKSPACE" "$RH/home"; export OKLAB_WORKSPACE=$RH/home
+    local d=$OKLAB_WORKSPACE/workload-ha1/etcd-snapshots rc=0
     rm -f "$d"/etcd-* && chmod 700 "$d" || return 1
     SNAP=$d/etcd-real.db
     "${DK[@]}" run -d --name "$EC" --user "$(id -u):$(id -g)" -v "$d:/out" --entrypoint etcd "$EIMG" --data-dir /tmp/d > /dev/null 2>&1 && sleep 3 &&
@@ -1253,7 +1253,7 @@ PYCODE
   }
   realgate() { (unset OK_LAB_DOCKER; echo no | bash "$HRS" ha1 reset > "$T/o" 2>&1); }
   restore_clean() {
-    [ -z "$(find "$OK_LAB_HOME/workload-ha1/host-reuse" -maxdepth 1 -name '.restore.*' -print)" ]
+    [ -z "$(find "$OKLAB_WORKSPACE/workload-ha1/host-reuse" -maxdepth 1 -name '.restore.*' -print)" ]
   }
   if realsnap; then
     realgate

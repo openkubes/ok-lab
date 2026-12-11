@@ -44,7 +44,7 @@ bash "$H/render-guard-registry.sh" > "$T/o" 2>&1; rc=$?
 [ $rc = 2 ] && grep -q "usage: render-guard-registry.sh" "$T/o" && ok "render-guard-registry: usage" || { ko "render usage"; cat "$T/o"; }
 
 # ---- host-reuse.sh: refusals before anything is read or changed ----------------------------------------------------------
-export OK_LAB_HOME=$T/home; mkdir -p "$OK_LAB_HOME"
+export OKLAB_WORKSPACE=$T/home; mkdir -p "$OKLAB_WORKSPACE"
 bash "$H/host-reuse.sh" ha1 destroy > "$T/o" 2>&1; rc=$?
 [ $rc = 2 ] && grep -q "host-reuse.sh LAB reset" "$T/o" && ok "host-reuse: an unknown command prints the usage" || { ko "host-reuse usage"; cat "$T/o"; }
 bash "$H/host-reuse.sh" ha1 reset extra > "$T/o" 2>&1; rc=$?
@@ -61,6 +61,8 @@ grep -q "remote.sh host-tools lab1 h1 install" "$T/make.hosts-install-hard-clean
 # ---- remote.sh host-tools from a scratch repository ---------------------------------------------------------------------
 B=$T/bin; mkdir -p "$B"; G=$T/repo; mkdir -p "$G/scripts"
 cp -R "$R/scripts/mgmt" "$R/scripts/host-reuse" "$G/scripts/"
+mkdir -p "$G/lib"
+cp "$R/lib/workspace_tools.py" "$R/lib/byoh_enroll.py" "$G/lib/"
 git -C "$G" init -q && git -C "$G" add -A && git -C "$G" -c user.name=t -c user.email=t@example.invalid commit -q -m scratch
 cat > "$B/lab" <<EOF
 #!/usr/bin/env bash
@@ -84,7 +86,7 @@ grep -q "usage: host-tools LAB HOST|all install|verify" "$T/o" && ! grep -q SSH 
 grep -q "is not a VM of the lab inventory" "$T/o" && ! grep -q SSH "$FAKE_LOG" && ok "host-tools: a host without a VM inventory entry and instance id is refused" || { ko "host-tools inventory"; cat "$T/o"; }
 : > "$FAKE_LOG"; remote host-tools ha1 ha1-w-1 verify > "$T/o" 2>&1
 grep -q "host key of 172.16.0.21 is not pinned" "$T/o" && ! grep -q SSH "$FAKE_LOG" && ok "host-tools: an unpinned host is refused before any SSH" || { ko "host-tools pin"; cat "$T/o"; }
-echo "172.16.0.21 $(cut -d' ' -f1,2 "$T/nodekey.pub")" > "$OK_LAB_HOME/known_hosts"
+echo "172.16.0.21 $(cut -d' ' -f1,2 "$T/nodekey.pub")" > "$OKLAB_WORKSPACE/known_hosts"
 : > "$FAKE_LOG"; echo "no" | remote host-tools ha1 ha1-w-1 install > "$T/o" 2>&1
 grep -q "not confirmed; nothing was changed" "$T/o" && ! grep -q SSH "$FAKE_LOG" && ok "host-tools install: without the typed phrase nothing is sent to the host" || { ko "host-tools confirm"; cat "$T/o"; }
 echo "# changed after the commit" >> "$G/scripts/host-reuse/okx-host-hard-clean.sh"

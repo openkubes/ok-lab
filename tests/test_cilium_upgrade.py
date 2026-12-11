@@ -18,7 +18,7 @@ R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(R, "lib"))
 import cilium_ownership as co  # noqa: E402
 
-ART = os.path.expanduser(os.environ.get("OK_LAB_ARTIFACTS", "~/.ok-scaleway-lab/mgmt/artifacts"))
+ART = os.path.expanduser(os.environ.get("OK_LAB_ARTIFACTS", ""))
 D = os.path.join(R, "clusters", "ha1", "cni")
 V = "1.21.0-pre.4"
 PASS = FAIL = 0
@@ -106,7 +106,7 @@ check({d["kind"] for d in pdocs if d["kind"] in ("DaemonSet", "Deployment")} and
       "the pre-pull render holds only the cilium-pre-flight workloads (no agent, no operator)")
 
 chart = os.path.join(ART, f"cilium-{V}.tgz")
-if shutil.which("helm") and os.path.exists(chart):
+if ART and shutil.which("helm") and os.path.exists(chart):
     check(sha(chart) == c_sha, "the cached chart has the locked sha256")
     for key, want, what in (("helm_render", render, "cilium.yaml"), ("helm_render_preflight", preflight, "preflight.yaml")):
         r = subprocess.run(meta[key].replace("<chart>", chart).split(), capture_output=True, text=True, cwd=R)

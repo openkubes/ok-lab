@@ -4,7 +4,7 @@ raw_input() {
 	local operation=$1 intent=$2 version=$3
 	local auth=${OKX_RAW_AUTH:-} mode=${OKX_RAW_CACHE_MODE:-} cache=${OKX_RAW_CACHE_EVIDENCE:-}
 	[ -n "$auth" ] && [ -n "$OKC_INVENTORY" ] && [ -n "$mode" ] && [ -n "$cache" ] || stop "set RUN_AUTH, INVENTORY, CACHE_MODE and CACHE_EVIDENCE"
-	local args=("$operation" "$LAB" "$OK_LAB_HOME" "$OKC_INVENTORY" "$intent" "$version" "$mode" "$cache")
+	local args=("$operation" "$LAB" "$OKLAB_WORKSPACE" "$OKC_INVENTORY" "$intent" "$version" "$mode" "$cache")
 	raw_py input "$auth" "${args[@]}" || stop "invalid disposable benchmark authorization"
 	cp "$auth" "$TMPD/raw-auth.json"
 	RAW_AUTH_COPY=$(cd "$TMPD" && pwd -P)/raw-auth.json
@@ -117,12 +117,12 @@ raw_owned_grant() {
 
 authorized_input() {
 	local auth=${OKX_RAW_AUTH:?set RUN_AUTH}
-	raw_py automatic-input "$auth" "$LAB" "$OK_LAB_HOME" "$TARGET" || stop "invalid automatic upgrade authorization"
+	raw_py automatic-input "$auth" "$LAB" "$OKLAB_WORKSPACE" "$TARGET" || stop "invalid automatic upgrade authorization"
 	RAW_AUTH_COPY=$(cd "$TMPD" && pwd -P)/upgrade-auth.json
 	cp "$auth" "$RAW_AUTH_COPY"
 	chmod 600 "$RAW_AUTH_COPY"
 	cmp -s "$auth" "$RAW_AUTH_COPY" || stop "authorization changed during read"
-	raw_py automatic-input "$RAW_AUTH_COPY" "$LAB" "$OK_LAB_HOME" "$TARGET" || stop "invalid automatic upgrade authorization"
+	raw_py automatic-input "$RAW_AUTH_COPY" "$LAB" "$OKLAB_WORKSPACE" "$TARGET" || stop "invalid automatic upgrade authorization"
 	shasum -a 256 "$ROOT/scripts/benchmark/"{raw.sh,raw.py}
 }
 

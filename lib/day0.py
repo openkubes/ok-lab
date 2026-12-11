@@ -41,7 +41,7 @@ from host_reuse_judge import (TOPOLOGY_GROUP_LABEL, cmd_topology_kubeconfig, cmd
                               provider_placement_patch, scoped_byohosts, topology_management)
 from inplace_bundle import SCALE_ACTORS, SYSTEM_NS, Stop as BundleStop, register_in_registry, registry_entries
 import workspace_tools
-from workspace_tools import owner_controlled, owner_only_dir, private_dir, trusted_ancestors
+from workspace_tools import owner_controlled, owner_only_dir, private_dir, reject_infrastructure_path, trusted_ancestors
 from provision_inputs import (address, cluster_scope, dns_label, host_inventory, object_at,
                               PROFILE, UniqueKeyLoader, placement_hosts, protected_scale_plan, provision_plan, read_documents, reservation_keys, single_object)
 
@@ -124,16 +124,10 @@ def publish_file(path, content):
 
 def init_workspace():
     invoked_from = Path.cwd()
-    target = (os.environ.get("OKC_INIT_WORKSPACE") or os.environ.get("OK_LAB_HOME")
-              or (str(invoked_from) if invoked_from != ROOT else ""))
-    if not target or not Path(target).is_absolute():
-        raise Stop("set WORKSPACE to an absolute private deployment directory")
-    home = Path(target)
-    configured_home = os.environ.get("OK_LAB_HOME")
+    home = workspace_tools.workspace()
+    configured_home = os.environ.get("OKLAB_WORKSPACE")
     if configured_home and Path(configured_home).resolve() != home.resolve():
         raise Stop("WORKSPACE conflicts with the workspace selected in the environment")
-    if home.resolve().is_relative_to(ROOT):
-        raise Stop("the deployment workspace must be outside the checkout")
     if invoked_from != ROOT and home.resolve() != invoked_from:
         raise Stop("WORKSPACE conflicts with the current deployment directory")
     mode = os.environ.get("OKC_INIT_MODE")
@@ -157,6 +151,8 @@ def init_workspace():
     examples = ROOT / "docs/examples"
     templates = {}
     if configured is None:
+        if mode == "fresh":
+            raise Stop("omit MANAGEMENT_MODE to initialize standalone fresh management")
         kind = "workload" if requested_management else "legacy" if mode else "management"
     elif management_only(configured):
         kind = "management"
@@ -199,25 +195,19 @@ def init_workspace():
             mode = existing_mode
         mode = mode or "fresh"
         legacy = {"day0.yaml": f"day0-{mode}.yaml", "cluster.yaml": "day0-cluster.yaml"}
+        if mode == "fresh" and not direct_management(configured["management"]):
+            reference = configured["management"].get("gatewayContract")
+            if not isinstance(reference, str) or not reference:
+                raise Stop("existing day0.yaml has no gateway contract reference")
+            selected = reject_infrastructure_path(home / reference)
+            if selected.resolve() == (home / "gateway-contract.json").resolve():
+                legacy["gateway-contract.json"] = "day0-gateway-contract.json"
+            elif not selected.is_file():
+                raise Stop("supply the gateway contract referenced by day0.yaml")
         if not any(path.exists() for path in inventories):
             legacy["inventory.yaml"] = "day0-inventory.yaml"
-        if mode == "fresh" and not (configured is not None and direct_management(configured["management"])):
-            gateway = home / "gateway-contract.json"
-            if configured is not None:
-                reference = configured["management"].get("gatewayContract")
-                if not isinstance(reference, str) or not reference:
-                    raise Stop("existing day0.yaml has no gateway contract reference")
-                selected = home / reference
-                if selected.resolve() != gateway.resolve() and not selected.is_file():
-                    raise Stop("supply the custom gateway contract referenced by day0.yaml")
-            if configured is None or selected.resolve() == gateway.resolve():
-                legacy["gateway-contract.json"] = "day0-gateway-contract.json"
         for name, source in legacy.items():
-            content = (examples / source).read_text()
-            if name == "day0.yaml" and mode == "fresh":
-                content = content.replace("/absolute/private/operator/gateway-contract.json",
-                                          json.dumps(str(home / "gateway-contract.json")))
-            templates[name] = content
+            templates[name] = (examples / source).read_text()
         message = "Workspace prepared. Replace example values and establish SSH trust before bootstrap."
     for name, content in templates.items():
         path = home / name
@@ -613,6 +603,7 @@ def management_pins(workspace):
     home = Path(workspace)
     if not home.is_absolute():
         raise Stop("MANAGEMENT must be an absolute management workspace path")
+    reject_infrastructure_path(home)
     if not home.is_dir() or Path(os.path.realpath(home)) != home:
         raise Stop("MANAGEMENT must be the canonical path of an existing directory, without symlinks")
     owner_only_dir(home)
@@ -650,7 +641,7 @@ def management_pins(workspace):
 
 
 def bootstrap_inputs(guard_bundle_sha=None):
-    paths = [Path(os.environ["OKC_DAY0_CONFIG"]).resolve(strict=True)]
+    paths = [reject_infrastructure_path(Path(os.environ["OKC_DAY0_CONFIG"]).absolute()).resolve(strict=True)]
     config = doc(paths[0], "deployment")
     standalone = management_only(config)
     if standalone:
@@ -660,7 +651,7 @@ def bootstrap_inputs(guard_bundle_sha=None):
     target = direct_management(config["management"])
     if not target:
         paths.append(Path(os.environ["OK_LAB_MGMT_CONTRACT"]).resolve(strict=True))
-    known = Path(os.environ["OK_LAB_HOME"]) / "known_hosts"
+    known = Path(os.environ["OKLAB_WORKSPACE"]) / "known_hosts"
     paths += [known, MGMT / "tools.env",
               MGMT / "inplace-up.sh", MGMT / "remote.sh", ROOT / "lib/inplace_bundle.py"]
     if target or api_audit.policy_digest(config):
@@ -748,9 +739,7 @@ class Deployment:
         self.mode = self.management.get("mode")
         if self.mode not in ("existing", "fresh"):
             raise Stop("management.mode must be existing or fresh")
-        self.home = Path(os.environ["OK_LAB_HOME"])
-        if not self.home.is_absolute():
-            raise Stop("the deployment workspace must be an absolute private path")
+        self.home = reject_infrastructure_path(os.environ["OKLAB_WORKSPACE"])
         private_dir(self.home)
         if self.management_only:
             if "sshHost" not in self.management:
@@ -807,7 +796,7 @@ class Deployment:
         # Do not inherit a resolver for a different workspace.
         os.environ.pop("OK_LAB_MGMT_CONTRACT", None)
         if "gatewayContract" in self.management:
-            contract = Path(self.management["gatewayContract"]).resolve(strict=True)
+            contract = reject_infrastructure_path(self.management["gatewayContract"]).resolve(strict=True)
             data = json.loads(contract.read_text())
             address(data["gateway_public_ip" if os.environ.get("OK_LAB_GW_VIA") == "public" else
                          "wireguard_gateway_ip"], "gateway SSH address")
@@ -847,7 +836,7 @@ class Deployment:
                 raise Stop(f"the host key of {host} is not pinned: set {source}")
             if not pin:
                 return
-            run(MGMT / "remote.sh", "trust-host", host, fingerprint, env={**os.environ, "OK_LAB_HOME": str(self.home)})
+            run(MGMT / "remote.sh", "trust-host", host, fingerprint, env={**os.environ, "OKLAB_WORKSPACE": str(self.home)})
         pinned = enroll.pinned_fingerprint(host, str(known))   # exactly one ED25519 key, or a stop
         if fingerprint is not None and pinned != fingerprint:
             raise Stop(f"the pinned host key of {host} differs from {source}; nothing was changed")
@@ -1266,6 +1255,7 @@ class Deployment:
         path = Path(workload or "")
         if not workload or not path.is_absolute() or not path.is_dir() or Path(os.path.realpath(path)) != path:
             raise Stop("WORKLOAD must name the canonical absolute path of a workload workspace")
+        reject_infrastructure_path(path)
         owner_only_dir(path)
         config_path, cluster_path = path / "day0.yaml", path / "cluster.yaml"
         inventories = [path / f"inventory.{ext}" for ext in ("yaml", "yml", "json")]
@@ -4182,6 +4172,9 @@ def main():
         if sys.argv[1:] == ["init"]:
             init_workspace()
             return 0
+        if not os.environ.get("OKLAB_WORKSPACE"):
+            raise Stop("run Day-0 targets from a deployment workspace")
+        home = reject_infrastructure_path(os.environ["OKLAB_WORKSPACE"])
         if len(sys.argv) in (2, 3) and sys.argv[1] == "check-bootstrap-inputs":
             expected_audit = sys.argv[2] if len(sys.argv) == 3 else None
             guard = expected_audit in ("--bootstrap-guard", "--reset-guard")
@@ -4205,9 +4198,6 @@ def main():
         if len(sys.argv) == 7 and sys.argv[1] == "check-host-tools-authorization":
             check_host_tools_authorization(*sys.argv[2:])
             return 0
-        if not os.environ.get("OK_LAB_HOME"):
-            raise Stop("run Day-0 targets from a deployment workspace")
-        home = Path(os.environ["OK_LAB_HOME"])
         # Always the kubectl and kustomize that make init installed from their tools.env pins (OK-241 WP-4, T-08):
         # never one from PATH or from the environment.
         tools = workspace_tools.verify_tools(home)
@@ -4241,6 +4231,7 @@ def main():
         if not os.environ.get("OKC_DAY0_CONFIG"):
             raise Stop("the deployment directory has no day0.yaml")
         selected_config = Path(os.environ["OKC_DAY0_CONFIG"])
+        reject_infrastructure_path(selected_config.absolute())
         trusted_ancestors(selected_config)
         if not owner_controlled(selected_config, stat.S_ISREG, mask=0o022):   # the leaf, without following it
             raise Stop("day0.yaml must be a regular file, not a symlink, that only its owner can change")
@@ -4255,6 +4246,7 @@ def main():
             contained(home, home / "known_hosts", "known_hosts")
         standalone = management_only(configured)
         if configured.get("kind") in ("management", "workload"):
+            os.environ.pop("OK_LAB_BIN", None)
             workspace_inputs(configured, home, sys.argv[3] if operation == "upgrade" and len(sys.argv) > 3 else None)
             if operation == "scale-out" and configured["kind"] == "workload":
                 scale_out_inputs(home, configured)

@@ -118,6 +118,7 @@ PYFIXTURE
     cp "$R/lib/provision_inputs.py" "$d/lib/"
     cp "$source/Makefile" "$R/.gitignore" "$d/"
   fi
+  cp "$source/lib/workspace_tools.py" "$source/lib/byoh_enroll.py" "$d/lib/"
   pins "$d"
   printf '#!/usr/bin/env bash\nexec python3 "%s" remote "$@"\n' "$FAKE" > "$d/scripts/mgmt/remote.sh"
   printf '#!/usr/bin/env bash\nexec python3 "%s" lab "$@"\n' "$FAKE" > "$d/bin/lab"
@@ -129,16 +130,16 @@ ROOT=$T/root; mkroot "$ROOT"; TC=$(git -C "$TB" rev-parse HEAD)
 export OK_LAB_BYOH_REPO=$TB OKX_UPGRADE_POLL=1 OKX_UPGRADE_HOST_WAIT=3 OKX_UPGRADE_SETTLE=4
 ssh-keygen -q -t ed25519 -N '' -C gw -f "$T/gwkey"
 scenario() {   # the lab right after a reprovisioning: v1.36.6, maxSurge 1, Cilium 1.20.5, no drainer, leftovers of the earlier cluster
-  export FAKE_DIR=$T/s$RANDOM$RANDOM OK_LAB_HOME
-  OK_LAB_HOME=$FAKE_DIR/home; mkdir -p "$OK_LAB_HOME/mgmt"; python3 "$FAKE" init
-  : > "$OK_LAB_HOME/mgmt/kubeconfig"; echo "10.99.0.1 $(cut -d' ' -f1,2 "$T/gwkey.pub")" > "$OK_LAB_HOME/known_hosts"
-  UD=$OK_LAB_HOME/workload-ha1/upgrade
+  export FAKE_DIR=$T/s$RANDOM$RANDOM OKLAB_WORKSPACE
+  OKLAB_WORKSPACE=$FAKE_DIR/home; mkdir -p "$OKLAB_WORKSPACE/mgmt"; python3 "$FAKE" init
+  : > "$OKLAB_WORKSPACE/mgmt/kubeconfig"; echo "10.99.0.1 $(cut -d' ' -f1,2 "$T/gwkey.pub")" > "$OKLAB_WORKSPACE/known_hosts"
+  UD=$OKLAB_WORKSPACE/workload-ha1/upgrade
 }
 setk() { python3 "$FAKE" set "$1" "$2"; }
 st() { python3 "$FAKE" get "$1"; }
 sv() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state get "$UD/state.json" "$1"; }
 ss() { python3 "$R/scripts/host-reuse/host_reuse_judge.py" state set "$UD/state.json" "$@"; }
-up() { local c=$1; shift; env "$@" bash "${UPROOT:-$ROOT}/scripts/upgrade/upgrade.sh" ha1 "$c" > "$T/o" 2>&1; }
+up() { local c=$1; shift; env "OK_LAB_BIN=${UPROOT:-$ROOT}/bin/lab" "$@" bash "${UPROOT:-$ROOT}/scripts/upgrade/upgrade.sh" ha1 "$c" > "$T/o" 2>&1; }
 calls() { local n; n=$(grep -c -E "$1" "$FAKE_DIR/calls.log" 2> /dev/null); echo "${n:-0}"; }
 writes() { grep -E '^KUBECTL\[[a-z-]*\] (.* )?(create|patch|apply|delete|annotate|label|scale) ' "$FAKE_DIR/calls.log" 2> /dev/null | grep -v -e '--dry-run=server' -e 'create token' -e '/apis/authorization.k8s.io/v1/subjectaccessreviews' | grep -c . || true; }
 mut() { calls '^(TOOL (drainer-credential.sh (apply|revoke)|etcd-snapshot.sh save|host-step.sh approve)|REMOTE inplace ha1 kcp-surge-0)'; }
@@ -185,7 +186,7 @@ h1_resolver_checks() {
   expected=$(shasum -a 256 "$B/kubectl" | cut -d' ' -f1)
   resolver_sha=$(shasum -a 256 "$ROOT/bin/lab" | cut -d' ' -f1)
   ready
-  up check K8S_VERSION=$V $C OK_LAB_BIN= "OK_LAB_UPGRADE_TOOLING=$T/evil" \
+  up check K8S_VERSION=$V $C "OK_LAB_UPGRADE_TOOLING=$T/evil" \
     "OK_LAB_KUBECTL=$T/evil" "OK_LAB_REMOTE=$T/evil"; rc=$?
   [ "$rc" = 0 ] && [ "$(writes)" = 0 ] &&
     [ "$(calls '^LAB mgmt output -json management_contract$'):$(calls '^LAB workload ha1 output -json nodes$')" = 1:1 ] &&
@@ -252,8 +253,8 @@ h1_day0_direct() (
   "${GIT[@]}" -C "$r" commit -qam 'record scoped grants fixture' || return
   mkdir -m 700 "$contract" || return
   unset OK_LAB_MGMT_CONTRACT OK_LAB_GW_VIA
-  export OKC_DAY0_SCOPE="$contract/scope.json" OKC_MGMT_KUBECONFIG="$OK_LAB_HOME/mgmt/kubeconfig"
-  export OKC_MGMT_CONTEXT=kind-ok-lab-mgmt OKC_KNOWN_HOSTS="$OK_LAB_HOME/known_hosts"
+  export OKC_DAY0_SCOPE="$contract/scope.json" OKC_MGMT_KUBECONFIG="$OKLAB_WORKSPACE/mgmt/kubeconfig"
+  export OKC_MGMT_CONTEXT=kind-ok-lab-mgmt OKC_KNOWN_HOSTS="$OKLAB_WORKSPACE/known_hosts"
   export OKC_MGMT_API=https://172.16.0.10:6444 OKX_DIRECT_COMMAND=$command OKC_MGMT_CA_SHA256
   OKC_MGMT_CA_SHA256=$(printf CA-DATA | shasum -a 256 | cut -d' ' -f1)
   (
@@ -290,8 +291,8 @@ h1_day0_status() (
   printf 'print("VERIFY PASS: scoped fixture grants")\n' > "$r/lib/byoh_grants.py"
   "${GIT[@]}" -C "$r" commit -qam 'record scoped grants fixture' || return
   mkdir -m 700 "$contract" || return
-  export OKC_DAY0_SCOPE="$contract/scope.json" OKC_MGMT_KUBECONFIG="$OK_LAB_HOME/mgmt/kubeconfig"
-  export OKC_MGMT_CONTEXT=kind-ok-lab-mgmt OKC_KNOWN_HOSTS="$OK_LAB_HOME/known_hosts"
+  export OKC_DAY0_SCOPE="$contract/scope.json" OKC_MGMT_KUBECONFIG="$OKLAB_WORKSPACE/mgmt/kubeconfig"
+  export OKC_MGMT_CONTEXT=kind-ok-lab-mgmt OKC_KNOWN_HOSTS="$OKLAB_WORKSPACE/known_hosts"
   export OKC_MGMT_API=https://172.16.0.10:6444 OK_LAB_MGMT_CONTRACT="$contract/gateway.json" OK_LAB_GW_VIA=wg
   export OKC_MGMT_CA_SHA256
   OKC_MGMT_CA_SHA256=$(printf CA-DATA | shasum -a 256 | cut -d' ' -f1)
@@ -367,7 +368,7 @@ OKX_NETCHECK_CONCURRENCY=4 started; rc=$?
   ok "WP1: parallelism reaches both existing matrices of a pinned upgrade" || ko "WP1 pass-through"
 order=$(grep -n -E 'TOOL preflight.sh|TOOL negative-tests.sh|TOOL netcheck.sh policy|DOCKER .*etcdutl snapshot restore|KUBECTL\[okx-upgrade-approver\] create -f|KUBECTL\[okx-upgrade-initiator\] -n ha1 patch configmap [^ ]* --type merge --patch-file|KUBECTL\[admin\] -n ha1 patch kubeadmcontrolplanes[^ ]* [^ ]* --type merge --patch-file' "$FAKE_DIR/calls.log" | cut -d: -f1 | tail -7 | xargs)
 [ $rc = 0 ] && [ "$(sv stage)" = kcp-patched ] && [ "$(st kcp.version):$(st md.version)" = "$V:v1.36.6" ] && [ "$order" = "$(echo $order | tr ' ' '\n' | sort -n | xargs)" ] && [ "$(calls 'KUBECTL\[admin\] .*(create -f|patch configmap)')" = 0 ] &&
-  ! grep -rqs -e 'tok-okx' -e 'ADMIN-KEY' "$OK_LAB_HOME" && ok "start: every gate, then approver creates, initiator claims, then the version patch; no token or administrator credential stays on disk" || ko "start ($order)"
+  ! grep -rqs -e 'tok-okx' -e 'ADMIN-KEY' "$OKLAB_WORKSPACE" && ok "start: every gate, then approver creates, initiator claims, then the version patch; no token or administrator credential stays on disk" || ko "start ($order)"
 verified; a=$?; echo "UPGRADE-CLOSE ha1" | up close; b=$?
 [ "$a$b" = 03 ] && [ "$(sv stage)" = closure-pending ] && [ -z "$(st drainer)$(st sa)$(st netns)" ] && ok "full run: five hosts, verify, close (cleanup done; closure pending while grants are usable)" || ko "full run"
 
@@ -576,7 +577,7 @@ echo "UPGRADE-CLOSE ha1" | up close; rc=$?
   [ "$(sv stage):$(writes)" = "kcp-granted:$w" ] &&
   ok "WP0 closure refuses an ambiguous promotion even when all versions still match" || ko "ambiguous promotion closure"
 topology
-hrd=$OK_LAB_HOME/workload-ha1/host-reuse
+hrd=$OKLAB_WORKSPACE/workload-ha1/host-reuse
 mkdir -p "$hrd"
 old=99999999-0000-4000-8000-000000000009
 printf '{"phase":"released","handoff":"retired","clusterUID":"%s"}' "$old" > "$hrd/reset-state.json"
@@ -718,7 +719,7 @@ for knob in sar_forbidden sar_incomplete full_secret_response; do
     ok "upgrade refuses the version write on $knob" || { ko "upgrade fail closed on $knob"; tail -25 "$T/o"; }
 done
 verified; setk knobs.secret_broad '["original-absent"]'
-python3 -I "$R/scripts/host-reuse/host_reuse_judge.py" state set "$OK_LAB_HOME/workload-ha1/upgrade/state.json" 'preview=original-absent'
+python3 -I "$R/scripts/host-reuse/host_reuse_judge.py" state set "$OKLAB_WORKSPACE/workload-ha1/upgrade/state.json" 'preview=original-absent'
 echo "UPGRADE-CLOSE ha1" | up close; rc=$?
 [ "$rc" = 1 ] && [ "$(sv stage)" != closed ] && grep -q 'original-absent may list secrets' "$T/o" &&
   ok "upgrade closure audits the original identity even when absent from the live fleet" ||
@@ -792,10 +793,10 @@ started; setk knobs.no_static_pods '["ha1-cp-1"]'; host ha1-cp-1; b=$?; grep -q 
 [ "$a:$b:$b2" = "1:1:0" ] && [ -z "$(sv verified)" ] && ok "M3: the status of an earlier cluster and an empty static-pod list are never a pass, even where the tooling's own verify passes" || ko "M3 status and static pods"
 started; chmod 500 "$(sv runDir)"; host ha1-cp-1; rc=$?; chmod 700 "$(sv runDir)"
 [ $rc = 1 ] && [ -z "$(sv verified)$(sv approved)" ] && grep -q 'could not be stored' "$T/o" && ok "M3: evidence is stored before the checkpoint that relies on it; without it nothing advances" || ko "M3 evidence first"
-started; mkdir -p "$OK_LAB_HOME/workload-ha1/host-reuse"; python3 "$R/scripts/host-reuse/host_reuse_judge.py" state set "$OK_LAB_HOME/workload-ha1/host-reuse/reset-state.json" phase=opened; host ha1-cp-1; a=$?
+started; mkdir -p "$OKLAB_WORKSPACE/workload-ha1/host-reuse"; python3 "$R/scripts/host-reuse/host_reuse_judge.py" state set "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json" phase=opened; host ha1-cp-1; a=$?
 grep -q 'an in-place upgrade run of lab \$LAB is open' "$R/scripts/host-reuse/host-reuse.sh"; b=$?
 [ "$a:$b" = "1:0" ] && grep -q 'host-reuse run of lab ha1 is not finished' "$T/o" && ok "M4: upgrade and host reuse exclude each other (locks and unfinished runs, in both directions)" || ko "M4 interlock"
-ready; hrd=$OK_LAB_HOME/workload-ha1/host-reuse; mkdir -p "$hrd"
+ready; hrd=$OKLAB_WORKSPACE/workload-ha1/host-reuse; mkdir -p "$hrd"
 python3 "$R/scripts/host-reuse/host_reuse_judge.py" state set "$hrd/reset-state.json" phase=released released=2026-11-25T00:00:01Z
 python3 "$R/scripts/host-reuse/host_reuse_judge.py" state set "$hrd/reprovision-state.json" phase=done started=2026-11-24T00:00:00Z done=2026-11-24T00:30:00Z
 up start K8S_VERSION=$V "$C"; a=$?
