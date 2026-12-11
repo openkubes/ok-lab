@@ -644,7 +644,12 @@ reset_guard_apply() {
 		return
 	fi
 	if coordinated_destroy; then
-		jq '.immutable = true' "$dir/configmap.json" > "$dir/immutable.json" ||
+		# Bootstrap can own the rendered empty name as a mutable ConfigMap.
+		# Stage the same payload at a distinct name that is stable on retry.
+		if jq -e '.registrations == []' "$registry" >/dev/null; then
+			name="okx-no-replacement-registry-immutable${name#okx-no-replacement-registry-}"
+		fi
+		jq --arg name "$name" '.metadata.name = $name | .immutable = true' "$dir/configmap.json" > "$dir/immutable.json" ||
 			reset_label_stop "cannot prepare the immutable Guard registry"
 		mv "$dir/immutable.json" "$dir/configmap.json"
 		demo_slot

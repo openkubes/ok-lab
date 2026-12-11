@@ -11,7 +11,7 @@
 set -uo pipefail
 case "${1:-}" in
   '') [ "$#" = 0 ] || exit 2 ;;
-  --reset-guard | --coordinated-destroy) [ "$#" = 1 ] || exit 2 ;;
+  --reset-guard | --coordinated-destroy | --coordinated-empty-registry) [ "$#" = 1 ] || exit 2 ;;
   *) exit 2 ;;
 esac
 R=$(cd "$(dirname "$0")/.." && pwd)
@@ -199,8 +199,15 @@ bash "$R/scripts/host-reuse/render-guard-registry.sh" "$R/scripts/mgmt/$(tv INPL
 OLDCM=$(sed -n 's/^  name: \(okx-no-replacement-registry-.*\)$/\1/p' "$T/oldrender/guard-registry.yaml" | head -1)
 [ -n "$OLDCM" ] || { ko "the guard objects could not be rendered"; echo "RESULT: $PASS passed, $FAIL failed"; exit 1; }
 
-if [ "${1:-}" = --coordinated-destroy ]; then
+if [[ "${1:-}" = --coordinated-destroy || "${1:-}" = --coordinated-empty-registry ]]; then
   scenario; day0_workspace; native_checkpoint subset
+  bootstrap_render=""
+  if [ "$1" = --coordinated-empty-registry ]; then
+    printf '{"registrations": []}\n' > "$T/empty.json"
+    bash "$R/scripts/host-reuse/render-guard-registry.sh" "$R/scripts/mgmt/$(tv INPLACE_GUARD_LOCK)" \
+      "$R/scripts/mgmt/$(tv INPLACE_EXTENSION_LOCK)" ha1 "$T/empty.json" "$T/bootstrap" > /dev/null || exit 1
+    bootstrap_render="$T/bootstrap/guard-registry.yaml"
+  fi
   cat > "$B/destroy-python" <<EOF
 #!/bin/bash
 case " \$* " in
@@ -215,9 +222,10 @@ EOF
   export OKC_MGMT_KUBECONFIG="$OKLAB_WORKSPACE/mgmt/kubeconfig" OKC_KNOWN_HOSTS="$OKLAB_WORKSPACE/known_hosts"
   mkdir -m 700 "$T/contract"
   export OKC_DAY0_SCOPE="$T/contract/day0-scope.json"
-  python3 - "$R" <<'PYDESTROY' || exit 1
+  python3 - "$R" "$bootstrap_render" <<'PYDESTROY' || exit 1
 import hashlib, json, os, runpy, sys
 from pathlib import Path
+import yaml
 
 root = Path(sys.argv[1])
 model = runpy.run_path(str(root / "tests/fake_host_reuse.py"))
@@ -226,13 +234,22 @@ home = Path(os.environ["OKLAB_WORKSPACE"]) / "workload-ha1"
 topology = json.loads((home / "host-reuse/topology-state.json").read_text())
 scope = json.loads((home / "day0/management.json").read_text())["scope"]
 state = model["load"]()
-state["knobs"]["sibling_cluster"] = True
 state["knobs"]["destroy_lost_switch"] = True
-peer = {"namespace": "sibling", "clusterName": "ha1", "clusterUID": "b0000000-0000-4000-8000-000000000001"}
-registry = json.loads(state["guard"]["registry"])
-registry["registrations"].append(peer)
-state["guard"]["registry"] = json.dumps(registry)
-state["destroy_peer"] = peer
+state["destroy_peer"] = None
+if sys.argv[2]:
+    [bootstrap] = [o for o in yaml.safe_load_all(Path(sys.argv[2]).read_text()) if o["kind"] == "ConfigMap"]
+    bootstrap["metadata"].update(uid="bootstrap-original", resourceVersion="1",
+                                 managedFields=[{"manager": "ok-lab-inplace", "operation": "Apply"}])
+    assert not bootstrap.get("immutable")
+    state["guard"]["maps"] = {bootstrap["metadata"]["name"]: bootstrap}
+    state["knobs"]["destroy_create_blocked"] = True
+else:
+    state["knobs"]["sibling_cluster"] = True
+    peer = {"namespace": "sibling", "clusterName": "ha1", "clusterUID": "b0000000-0000-4000-8000-000000000001"}
+    registry = json.loads(state["guard"]["registry"])
+    registry["registrations"].append(peer)
+    state["guard"]["registry"] = json.dumps(registry)
+    state["destroy_peer"] = peer
 state["destroy_selectors"] = {}
 for name, host in state["hosts"].items():
     if name not in topology["placementHostUIDs"]:
@@ -269,6 +286,20 @@ PYDESTROY
   sha_scope() { OKC_DAY0_SCOPE_SHA256=$(shasum -a 256 "$OKC_DAY0_SCOPE" | cut -d' ' -f1); }
   sha_scope
   before=$(st hosts)
+  if [ -n "$bootstrap_render" ]; then
+    bootstrap=$(st guard.maps | jq -er 'keys | .[0]') || exit 1
+    original_bootstrap=$(st "guard.maps.$bootstrap")
+    original_slot=$(st destroy_slot)
+    hr hard-reset <<< Okay
+    recovery_rc=$?
+    [ "$recovery_rc" != 0 ] && [ "$(rphase)" = opened ] && [ "$(st guard.cm)" = "$OLDCM" ] &&
+      [ "$(st ns_label)" = true ] && [ "$(calls 'delete --raw')" = 0 ] &&
+      jq -e '.resetLabelIntent == null and .deleteSent == ""' "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json" >/dev/null &&
+      grep -q 'fixture rejected the immutable stage before creation' "$T/o" &&
+      ok "last-workload stage failure keeps the original registry, protection and pre-delete checkpoint" ||
+      { ko "last-workload stage failure"; cat "$T/o"; }
+    python3 "$FAKE" set knobs.destroy_create_blocked false
+  fi
   hr hard-reset <<< Okay
   [ "$?" != 0 ] && [ "$(rphase)" = opened ] && [ "$(calls 'delete --raw')" = 0 ] &&
     grep -q 'the Guard switch landed but its reply was lost' "$T/o" &&
@@ -292,10 +323,20 @@ PYDESTROY
   python3 "$FAKE" set knobs.delete_error_after_effect true
   printf 'Okay\nOkay\nOkay\n' | hr hard-reset
   [ "$?" = 0 ] && [ "$(rphase)" = released ] && [ "$(st cluster)" = null ] &&
-    [ "$(st guard.registry | jq -Sc '.registrations')" = "$(st destroy_peer | jq -Sc '[.]')" ] &&
+    [ "$(st guard.registry | jq -Sc '.registrations')" = "$(st destroy_peer | jq -Sc '[. | select(. != null)]')" ] &&
     grep -q 'the delete took effect' "$T/o" && grep -q 'RESET PASS: ha1' "$T/o" &&
     ok "coordinated reset observes an already-landed delete, then cleans and verifies only the original cohort" ||
     { ko "coordinated native reset after delete"; cat "$T/o"; }
+  if [ -n "$bootstrap_render" ]; then
+    mounted=$(st guard.cm)
+    [ "$mounted" != "$bootstrap" ] &&
+      [ "$(st "guard.maps.$bootstrap")" = "$original_bootstrap" ] && [ "$(st destroy_slot)" = "$original_slot" ] &&
+      [ "$(st guard.registry | jq -Sc '.registrations')" = '[]' ] &&
+      st "guard.maps.$mounted" | jq -e '.immutable == true' >/dev/null &&
+      [ "$(calls 'create .*guard-empty/configmap.json')" = 2 ] &&
+      ok "last-workload retries reuse an immutable empty registry and preserve the mutable bootstrap object and claim" ||
+      { ko "last-workload immutable staging"; cat "$T/o"; }
+  fi
   echo "RESULT: $PASS passed, $FAIL failed"
   [ "$FAIL" = 0 ]
   exit

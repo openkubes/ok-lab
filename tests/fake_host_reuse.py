@@ -243,6 +243,8 @@ def apply_guard(state, resource, args):
     if resource["kind"] == "ConfigMap" and args[0] == "create":
         if guard_map(state, meta["name"]):
             fail("Error from server (AlreadyExists): registry already exists")
+        if state["knobs"].get("destroy_create_blocked"):
+            fail("fixture rejected the immutable stage before creation")
         meta.update(uid=meta["name"] + "-uid", resourceVersion="1",
                     managedFields=[{"manager": "ok-lab-inplace", "operation": "Update"}])
         guard.setdefault("maps", {})[meta["name"]] = resource
@@ -884,8 +886,9 @@ def main():
         state = load()
         run_id, action = argv
         entries = json.loads(state["guard"]["registry"])["registrations"]
+        peer = state["destroy_peer"]
         if (state["destroy_slot"]["data"]["runID"] != run_id
-                or [entry for entry in entries if entry["namespace"] != LAB] != [state["destroy_peer"]]
+                or [entry for entry in entries if entry["namespace"] != LAB] != ([peer] if peer else [])
                 or action == "withdrawn" and any(entry["namespace"] == LAB for entry in entries)):
             fail("fixture Guard no longer verifies the original sibling registration")
         return
