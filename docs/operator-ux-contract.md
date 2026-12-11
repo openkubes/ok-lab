@@ -32,6 +32,8 @@ lifecycle cleanup separate.
 | Command | Effect |
 | --- | --- |
 | `make bootstrap` | Installs and verifies the management cluster, then joins it to the audit collector. |
+| `make hosts-plan` | Reads `hosts.yaml`, verifies the declared hosts over independently pinned SSH, and reports pending reboots before commissioning. |
+| `make hosts-prepare` | Confirms the selected reboots, verifies each host after restart, and generates the inventory and authority drafts for review. |
 | `make commission` | Once per management: the reservation authority and the lifecycle slot. They are never recreated. |
 | `make authorize WORKLOAD=/absolute/workload` | Seals the administrator binding of one workload and prints its digest. Run it again to authorize a scale-out plan and, after the scale-out, its new baseline. |
 | `make status` | Read-only: management identity and audit coverage. |
@@ -41,7 +43,7 @@ lifecycle cleanup separate.
 
 | Command | Effect |
 | --- | --- |
-| `make reserve`, `make enroll`, `make provision`, `make register-guard`, `make protect` | The Day-0 sequence, in this order. `make provision` ends by joining the control-plane API servers to the audit collector. |
+| `make bootstrap`, `make reserve`, `make enroll`, `make provision`, `make register-guard`, `make protect` | The Day-0 sequence, in this order. Workload bootstrap prepares the namespace and scoped grants on the existing management cluster. Provision joins the control-plane API servers to the audit collector. |
 | `make lifecycle-status` | Read-only: lifecycle state and audit coverage. |
 | `make scale-out` | One worker. Add the host to `inventory.yaml` (with `asset_id` and `ssh_fingerprint`) and raise the worker replicas in `cluster.yaml` by one. The first run prints the plan for the Management Administrator; after `make authorize` the next run reserves and scales, and a rerun reports `SCALE-OUT VERIFIED`. In this release a workload is scaled out once: afterwards its lifecycle commands stop (GA blocker S-1). |
 | `make upgrade` | Workload Upgrade to `upgrade.kubernetesVersion`. Not available yet (GA blocker B-1): it stops before any change. |
@@ -90,6 +92,9 @@ environment.
 - Root SSH to the management host, the workload hosts and the collector host. Fingerprints and digests come from an
   independent source (console, administrator) and are written into YAML; Make never trusts a key on first use.
 - The reservation authority file, prepared and verified by the Management Administrator.
+
+See [host preparation](day0-deployment.md#prepare-existing-byoh-hosts) for the
+provider-neutral `hosts.yaml` and the generated inventory handoff.
 
 ## Recovery
 

@@ -4130,6 +4130,31 @@ class WorkspaceKinds(unittest.TestCase):
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn(reason, refused.stderr)
 
+    def test_workload_init_imports_prepared_inventory_and_keeps_existing_yaml(self):
+        self.management()
+        directory = self.mgmt / "mgmt/host-preparation"
+        inventory = directory / self.workload.name / "inventory.yaml"
+        inventory.parent.mkdir(mode=0o700, parents=True)
+        directory.chmod(0o700)
+        content = "prepared-host: {role: worker, private_ip: 192.0.2.31}\n"
+        d.publish_file(inventory, content)
+        d.save_record(directory / "prepared.json", {"managementUID": self.UID,
+                      "inventories": {self.workload.name: d.digest(content.encode())}})
+        result = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(d.doc(self.workload / "day0.yaml", "deployment")["lab"], self.workload.name)
+        target = self.workload / "inventory.yaml"
+        self.assertEqual(target.read_text(), content)
+        target.write_text(content + "# operator edit\n")
+        result = self.init(self.workload, f"MANAGEMENT={self.mgmt}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.read_text(), content + "# operator edit\n")
+        for operation in ("hosts-plan", "hosts-prepare"):
+            refused = ORIGINAL_SUBPROCESS(["make", operation, f"PYTHON={PY}"], cwd=self.workload,
+                                          env=self.env, text=True, capture_output=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("host preparation runs in a management workspace", refused.stderr)
+
     def test_workload_init_hands_over_exact_receipt_pins(self):
         self.management()
         result = self.init(self.workload, f"MANAGEMENT={self.mgmt}")

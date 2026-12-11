@@ -34,6 +34,7 @@ import byoh_agent
 import byoh_enroll as enroll
 import byoh_grants as grants
 import day0_authn
+import host_preparation
 from day0_confirm import okay
 from host_reuse_judge import (TOPOLOGY_GROUP_LABEL, cmd_topology_kubeconfig, cmd_topology_observe, cmd_topology_ready,
                               cmd_topology_scale, cmd_topology_scale_admission, cmd_topology_scale_finish,
@@ -58,8 +59,9 @@ BYOH_SOURCE_URL = "https://github.com/openkubes/ok-baremetal-byoh"
 SOURCE_OPERATIONS = ("bootstrap", "enroll", "register-guard", "install-reset-guard", "upgrade", "protect",
                      "native-reset", "hard-reset", "reset-recover", "recover")
 # Operations of a management workspace (OK-241 WP-6): bootstrap and its Guard check, the administrator targets.
+HOST_PREPARATION_OPERATIONS = ("hosts-plan", "hosts-prepare")
 MANAGEMENT_OPERATIONS = ("bootstrap", "check-bootstrap-guard-scope", "commission", "authorize", "recover",
-                         "lifecycle-status")
+                         "lifecycle-status", *HOST_PREPARATION_OPERATIONS)
 
 
 def digest(data):
@@ -122,6 +124,29 @@ def publish_file(path, content):
         os.link(output.name, path)
 
 
+def prepared_inventory(pins, lab):
+    directory = Path(pins["workspace"]) / "mgmt" / "host-preparation"
+    if not os.path.lexists(directory):
+        return None
+    owner_only_dir(directory)
+    receipt = read_record(directory / "prepared.json")
+    if receipt is None:
+        return None
+    if receipt["managementUID"] != pins["managementUID"]:
+        raise Stop("prepared inventories belong to a different management identity")
+    expected = receipt["inventories"].get(lab)
+    if expected is None:
+        return None
+    path = directory / lab / "inventory.yaml"
+    owner_only_dir(path.parent)
+    if not owner_controlled(path, stat.S_ISREG):
+        raise Stop(f"prepared inventory for {lab} is missing or unsafe")
+    data = path.read_bytes()
+    if digest(data) != expected:
+        raise Stop(f"prepared inventory for {lab} differs from its verified receipt")
+    return data.decode("utf-8")
+
+
 def init_workspace():
     invoked_from = Path.cwd()
     home = workspace_tools.workspace()
@@ -168,6 +193,10 @@ def init_workspace():
     elif kind == "workload":
         source = requested_management or configured["management"]["workspace"]
         pins, audit, artifacts = management_pins(source)
+        inventory = None
+        if not any(path.exists() for path in inventories):
+            lab = dns_label(configured["lab"], "lab") if configured else home.name
+            inventory = prepared_inventory(pins, lab)
         if configured is not None:
             if requested_management and Path(requested_management) != Path(pins["workspace"]):
                 raise Stop("MANAGEMENT differs from the management workspace in day0.yaml")
@@ -178,12 +207,16 @@ def init_workspace():
         else:
             settings = yaml.safe_dump({"apiAudit": audit, "management": pins, "artifacts": artifacts},
                                       sort_keys=False)
-            templates["day0.yaml"] = (examples / "day0-workload.yaml").read_text() + settings
+            template = (examples / "day0-workload.yaml").read_text()
+            if inventory is not None:
+                template = template.replace("lab: example-ha\n", f"lab: {lab}\n", 1)
+            templates["day0.yaml"] = template + settings
         if not any(path.exists() for path in inventories):
-            templates["inventory.yaml"] = (examples / "day0-inventory.yaml").read_text()
+            templates["inventory.yaml"] = inventory if inventory is not None else (examples / "day0-inventory.yaml").read_text()
         templates["cluster.yaml"] = (examples / "day0-cluster.yaml").read_text()
-        message = (f"Workload workspace prepared with the pins of management {pins['managementUID']}. "
-                   "Replace the example lab, hostPool, inventory and cluster values.")
+        message = f"Workload workspace prepared with the pins of management {pins['managementUID']}. "
+        message += ("Review the imported inventory and set hostPool and cluster values." if inventory is not None
+                    else "Replace the example lab, hostPool, inventory and cluster values.")
     else:
         if requested_management:
             raise Stop("the existing day0.yaml does not use a management workspace")
@@ -817,15 +850,16 @@ class Deployment:
         if self.kind in ("management", "workload") and Path(sys.prefix).resolve() != (self.home / ".venv").resolve():
             raise Stop("this workspace runs only in the .venv that make init prepared: run make init")
 
-    def trust_host(self, host, fingerprint, source, *, pin=True):
+    def trust_host(self, host, fingerprint, source, *, pin=True, trust_workspace=None):
         """Pin host's key from the fingerprint the operator read independently (console) and recorded in YAML,
         with the existing trust-host check. An existing pin must equal it; nothing is trusted on first use.
         pin=False only checks: an existing pin must equal the fingerprint, and nothing is written."""
         if fingerprint is not None and not (isinstance(fingerprint, str)
                                             and re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", fingerprint)):
             raise Stop(f"{source} must be the SHA256 host key fingerprint read from the host's console")
-        known = Path(self.known)
-        if known != self.home / "known_hosts":
+        workspace = self.home if trust_workspace is None else trust_workspace
+        known = Path(self.known) if trust_workspace is None else workspace / "known_hosts"
+        if known != workspace / "known_hosts":
             raise Stop("host keys are pinned only in the workspace known_hosts file")
         if (known.exists() or known.is_symlink()) and not owner_controlled(known, stat.S_ISREG, mask=0o022):
             raise Stop(f"{known} must be a regular file that only its owner can change")
@@ -836,7 +870,9 @@ class Deployment:
                 raise Stop(f"the host key of {host} is not pinned: set {source}")
             if not pin:
                 return
-            run(MGMT / "remote.sh", "trust-host", host, fingerprint, env={**os.environ, "OKLAB_WORKSPACE": str(self.home)})
+            run(MGMT / "remote.sh", "trust-host", host, fingerprint,
+                env={**os.environ, "OKLAB_WORKSPACE": str(workspace)},
+                **({"timeout": 30} if trust_workspace is not None else {}))
         pinned = enroll.pinned_fingerprint(host, str(known))   # exactly one ED25519 key, or a stop
         if fingerprint is not None and pinned != fingerprint:
             raise Stop(f"the pinned host key of {host} differs from {source}; nothing was changed")
@@ -852,6 +888,147 @@ class Deployment:
     def eligible(self, inventory):
         hosts = host_inventory(doc(inventory, "inventory"), self.pool)
         return {name: host for name, host in hosts.items() if host["eligible"]}
+
+    def prepare_hosts(self, *, execute):
+        """Prepare unused hosts before commissioning without touching management or workload objects."""
+        pins, _, _ = management_pins(self.home)
+        self.api, self.ca, self.management_uid = (pins[key] for key in ("api", "caSHA256", "managementUID"))
+        source = self.home / "hosts.yaml"
+        source_sha = digest(source.read_bytes()) if owner_controlled(source, stat.S_ISREG, mask=0o022) else None
+        plan = host_preparation.read_plan(source)
+        directory = self.directory / "host-preparation"
+        if os.path.lexists(directory):
+            owner_only_dir(directory)
+
+        def verify_management():
+            if management_pins(self.home)[0] != pins or self.identity() != self.management_uid:
+                raise Stop("management identity changed during host preparation")
+            if self.get("namespace/okx-lifecycle-system", missing=True) is not None:
+                raise Stop("host preparation belongs before management commissioning")
+            if self.get(f"{BYOHOST},{BKC},clusters.cluster.x-k8s.io", "-A")["items"]:
+                raise Stop("management already has enrollment or workload objects")
+
+        def check_source():
+            if (not owner_controlled(source, stat.S_ISREG, mask=0o022) or digest(source.read_bytes()) != source_sha):
+                raise Stop("hosts.yaml changed during preparation; review the new plan")
+
+        verify_management()
+        management_machine = self.admin_ssh(self.direct_management[0], self.known, "cat /etc/machine-id", timeout=25).strip()
+        if not host_preparation.MACHINE_ID.fullmatch(management_machine) or management_machine == "0" * 32:
+            raise Stop("cannot verify the management host's machine ID")
+        hosts = plan["hosts"]
+        with tempfile.TemporaryDirectory(prefix="oklab-host-trust-") as scratch:
+            trust = reject_infrastructure_path(Path(scratch).resolve())
+            owner_only_dir(trust)
+            known = trust / "known_hosts"
+
+            def connect(name, script):
+                return self.admin_ssh(hosts[name]["private_ip"], str(known), script, timeout=25)
+
+            def probe(name):
+                spec = hosts[name]
+                facts = host_preparation.probe(name, spec, known, lambda script: connect(name, script))
+                if facts["machine_id"] == management_machine:
+                    raise Stop(f"{name} resolves to the management host")
+                return facts
+
+            def read_hosts():
+                return {name: probe(name) for name in sorted(hosts)}
+
+            for name in sorted(hosts):
+                spec = hosts[name]
+                self.trust_host(spec["private_ip"], spec["ssh_fingerprint"], f"hosts.yaml {name}", trust_workspace=trust)
+            facts = read_hosts()
+            authority, inventories = host_preparation.outputs(plan, facts)
+            authority_text = json.dumps(authority, indent=2, sort_keys=True) + "\n"
+            inventory_text = {lab: yaml.safe_dump(inventory, sort_keys=True) for lab, inventory in inventories.items()}
+            files = {directory / lab / "inventory.yaml": data for lab, data in inventory_text.items()}
+            files[self.home / "authority.json"] = authority_text
+            prepared = {"managementUID": self.management_uid, "authoritySHA256": digest(authority_text.encode()),
+                        "inventories": {lab: digest(data.encode()) for lab, data in inventory_text.items()}}
+            for path, data in files.items():
+                if os.path.lexists(path.parent):
+                    owner_only_dir(path.parent)
+                if os.path.lexists(path) and (not owner_controlled(path, stat.S_ISREG) or path.read_bytes() != data.encode()):
+                    raise Stop(f"host preparation would replace {path}; preserve the existing file")
+            receipt = directory / "prepared.json"
+            original = read_record(receipt)
+            if original is not None and original != prepared:
+                raise Stop("host preparation differs from the original verified outputs; preserve the receipt")
+
+            pending, blocked = {}, []
+            for name, host in facts.items():
+                needed = host["reboot_required"] == "yes"
+                allowed = hosts[name].get("reboot", False)
+                journal = directory / f"reboot-{name}.json"
+                prior = read_record(journal)
+                if prior and (prior["machine_id"] != host["machine_id"]
+                              or prior["ssh_fingerprint"] != hosts[name]["ssh_fingerprint"]):
+                    raise Stop(f"{name} differs from its original reboot receipt")
+                outstanding = bool(prior and (prior["boot_id"] == host["boot_id"] or needed))
+                status = ("prior reboot unresolved" if outstanding else "reboot selected" if needed and allowed
+                          else "reboot needs selection" if needed else "ready")
+                print(f"{name} {hosts[name]['private_ip']} machine-id={host['machine_id']} "
+                      f"SSH={host['fingerprint']} boot-id={host['boot_id']} {status}", flush=True)
+                if outstanding or needed and not allowed:
+                    blocked.append(f"{name}: {status}")
+                elif needed:
+                    pending[name] = journal
+            print(f"Draft authority SHA256 {prepared['authoritySHA256']}; inventories: {', '.join(sorted(inventories))}")
+            if blocked:
+                raise Stop("; ".join(blocked) + "; no new reboot was requested")
+            check_source()
+            if not execute:
+                return
+            if original == prepared and not pending and all(path.is_file() for path in files):
+                print("HOSTS PREPARED: verified outputs already exist")
+                return
+            confirm(f"Prepare the listed hosts before commissioning. Reboot: {', '.join(pending) or 'none'}. "
+                    "Write the draft inventory files and reservation authority.")
+            check_source()
+            verify_management()
+            private_dir(directory)
+            for name, journal in pending.items():
+                check_source()
+                verify_management()
+                if probe(name) != facts[name] or os.path.lexists(journal):
+                    raise Stop(f"{name} changed after approval; review the new plan")
+                save_record(journal, {**facts[name], "ssh_fingerprint": hosts[name]["ssh_fingerprint"]}, durable=True)
+                try:
+                    connect(name, host_preparation.reboot_command(name, facts[name]))
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    print(f"{name}: reboot reply lost or refused; checking the original host", flush=True)
+                facts[name] = self.wait_for_prepared_host(name, facts[name], probe)
+            check_source()
+            verify_management()
+            if read_hosts() != facts:
+                raise Stop("host identity or readiness changed before publishing the verified outputs")
+            for path, data in files.items():
+                private_dir(path.parent)
+                if not os.path.lexists(path):
+                    publish_file(path, data)
+                if not owner_controlled(path, stat.S_ISREG) or path.read_bytes() != data.encode():
+                    raise Stop(f"prepared output changed before publication: {path}")
+            save_record(receipt, prepared, durable=True)
+            print(f"HOSTS PREPARED: review authority.json and set reservation.sha256 to {prepared['authoritySHA256']} "
+                  "after independent verification, then run make commission")
+
+    @staticmethod
+    def wait_for_prepared_host(name, original, probe):
+        deadline = monotonic() + 180
+        with report_progress(f"verify {name} after reboot"):
+            while monotonic() < deadline:
+                try:
+                    facts = probe(name)
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    sleep(3)
+                    continue
+                if facts["machine_id"] != original["machine_id"]:
+                    raise Stop(f"{name} machine ID changed after reboot")
+                if facts["boot_id"] != original["boot_id"] and facts["reboot_required"] == "no":
+                    return facts
+                sleep(3)
+        raise Stop(f"{name} reboot could not be verified; preserve its receipt. No second reboot was requested")
 
     def get(self, resource, *args, missing=False):
         options = ("--ignore-not-found",) if missing else ()
@@ -4252,6 +4429,15 @@ def main():
                 scale_out_inputs(home, configured)
         elif operation in ("commission", "authorize", "scale-out", "destroy", "recover"):
             raise Stop("this target belongs to workspaces created by make init")
+        if operation in HOST_PREPARATION_OPERATIONS:
+            if not standalone or configured.get("kind") != "management":
+                raise Stop("host preparation runs in a management workspace created by make init")
+            management_pins(home)
+            known = home / "known_hosts"
+            if (not owner_controlled(known, stat.S_ISREG, mask=0o022)
+                    or enroll.pinned_fingerprint(configured["management"]["sshHost"], str(known))
+                    != configured["management"]["sshFingerprint"]):
+                raise Stop("host preparation requires the existing pinned management SSH identity")
         if standalone:
             if operation not in MANAGEMENT_OPERATIONS:
                 raise Stop("use a workload workspace for this target")
@@ -4312,7 +4498,7 @@ def main():
                     or uids != os.environ["OKC_DAY0_BOOTSTRAP_GUARD_UIDS"]):
                 raise Stop("bootstrap guard authorization changed")
             return 0
-        observer = operation == "upgrade" and sys.argv[3:] in (["monitor"], ["status"])
+        observer = operation == "hosts-plan" or (operation == "upgrade" and sys.argv[3:] in (["monitor"], ["status"]))
         lockfile = nullcontext() if observer else (deployment.directory / "operator.lock").open("a")
         with lockfile as lock:
             if lock is not None:
@@ -4342,6 +4528,8 @@ def main():
                     if lab and lab != deployment.lab:
                         raise Stop("retirement lab differs from Day-0 configuration")
                     deployment.retire_enrollments(selection)
+                elif operation in HOST_PREPARATION_OPERATIONS:
+                    deployment.prepare_hosts(execute=operation == "hosts-prepare")
                 elif operation == "commission":
                     deployment.demo_commission(None)
                 elif operation == "authorize":
@@ -4399,10 +4587,13 @@ def main():
             finally:
                 print(f"TIMING day0={operation} elapsedSeconds={monotonic() - started:.2f}", file=sys.stderr)
         return 0
-    except (Stop, BundleStop, ValueError, TypeError, KeyError, OSError, EOFError, subprocess.CalledProcessError) as error:
+    except (Stop, BundleStop, ValueError, TypeError, KeyError, OSError, EOFError, subprocess.CalledProcessError,
+            subprocess.TimeoutExpired) as error:
         # Keep command arguments and captured output out of failure reports.
         if isinstance(error, subprocess.CalledProcessError):
             error = f"{Path(error.cmd[0]).name} failed (exit {error.returncode})"
+        elif isinstance(error, subprocess.TimeoutExpired):
+            error = f"{Path(error.cmd[0]).name} timed out"
         print(f"STOP: Day-0 {error}", file=sys.stderr)
         return 1
 

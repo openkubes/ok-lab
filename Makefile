@@ -40,12 +40,14 @@ ifneq ($(makefile_dir),$(working_dir))
 help:
 	@echo 'Management workspace (Management Administrator):'
 	@echo '  make bootstrap                          install and verify the management cluster, then join the audit collector'
+	@echo '  make hosts-plan                         verify hosts.yaml identities and report maintenance before commissioning'
+	@echo '  make hosts-prepare                      confirm selected reboots and generate inventory and authority drafts'
 	@echo '  make commission                         once: the reservation authority and the lifecycle slot'
 	@echo '  make authorize WORKLOAD=/abs/workload   seal the administrator binding of one workload; prints its digest'
 	@echo '  make status                             read-only: management identity and audit coverage'
 	@echo '  make recover                            continue the recorded interrupted bootstrap step'
 	@echo 'Workload workspace (Workload Operator):'
-	@echo '  make reserve enroll provision register-guard protect    the Day-0 sequence, in this order'
+	@echo '  make bootstrap reserve enroll provision register-guard protect    the Day-0 sequence, in this order'
 	@echo '  make lifecycle-status                   read-only: lifecycle state and audit coverage'
 	@echo '  make scale-out | upgrade | reset | destroy | recover'
 	@echo '  make scale-in                           not available in this release'
@@ -63,7 +65,7 @@ help-recovery:
 scale-in:
 	@echo 'STOP: scale-in is not available in this release (OK-241: post-GA)' >&2; exit 1
 
-day0_targets := commission authorize scale-out destroy recover bootstrap enroll provision-plan protected-scale-plan demo-commission reservation-plan reserve provision scale register-guard protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
+day0_targets := hosts-plan hosts-prepare commission authorize scale-out destroy recover bootstrap enroll provision-plan protected-scale-plan demo-commission reservation-plan reserve provision scale register-guard protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
 day0_upgrades := upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover
 .PHONY: $(day0_targets) $(day0_upgrades)
 # Operator-facing settings that a management or workload workspace refuses (OK-241 WP-5): Day-0 learns which of them

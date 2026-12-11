@@ -275,6 +275,66 @@ slot of the management cluster; there is no separate switch. Protected
 scale-out and the benchmark options are not workspace inputs; `make scale-out`
 follows separately.
 
+### Prepare existing BYOH hosts
+
+After management `BOOTSTRAP PASS` and before `make commission`, write `hosts.yaml`
+in the management workspace. Supply each address and an ED25519 SHA-256
+fingerprint verified independently, for example from the host console or an
+approved host record. OKLab authenticates SSH with that fingerprint and gathers
+the hostname, machine ID, fingerprint and boot state. If you already have a
+trusted machine ID, add `machine_id` as a quoted 32-digit hexadecimal string to
+require a match. Keep each `asset_id` stable. It defaults to the declared hostname.
+
+```yaml
+hosts:
+  edge-a:
+    private_ip: 192.0.2.21
+    ssh_fingerprint: "SHA256:<verified fingerprint>"
+    reboot: true
+  edge-b:
+    private_ip: 192.0.2.22
+    ssh_fingerprint: "SHA256:<verified fingerprint>"
+workloads:
+  example-workload:
+    edge-a: control-plane
+    edge-b: worker
+listeners:
+  example-api:
+    - {host: 192.0.2.21, port: 6443}
+```
+
+Declare every host and listener planned for the authority. Hosts without a workload
+assignment are included in the authority and excluded from workload inventories.
+Workload keys name the later workspace directories. Role assignments describe
+inventory membership. The supported topology and replica checks still run from
+each workload's `cluster.yaml`.
+
+```sh
+make hosts-plan
+make hosts-prepare
+```
+
+`make hosts-plan` verifies the declared targets without issuing service or host
+changes. `make hosts-prepare` requires `Okay` for the printed list. It only reboots
+unused hosts with both a pending reboot marker (`/run/reboot-required`) and
+`reboot: true`. It confirms each new boot ID and the original identity before
+advancing. It refuses to prepare the management host, and it stops if it finds
+existing enrollment, workload or local Kubernetes state. Host preparation does
+not upgrade packages. If a reboot cannot be verified, keep the receipt and run
+`make hosts-plan` again after the host is reachable. A request with an unresolved
+outcome is never automatically repeated.
+
+Review the generated owner-only `authority.json` and the inventories under
+`mgmt/host-preparation/<workload>/`. They are created only after the hosts pass
+the checks, and existing conflicting files stop preparation. Independently
+verify the authority against the trusted records and set its digest in
+management `day0.yaml`. Run `make commission` separately to seal it. A new
+`make init WORKSPACE=… MANAGEMENT=…` whose workspace directory matches a
+declared workload imports its verified `inventory.yaml`. It preserves any
+inventory already present. After setting the workload intent, authorize it
+from management and record the authorization digest in the workload YAML.
+Then run `make bootstrap` in that workload workspace before `make reserve`.
+
 ### Fresh management on a dedicated host
 
 For a standalone installation, create a management workspace from the

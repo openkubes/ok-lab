@@ -18,14 +18,18 @@ The Management Administrator and Workload Operator keep separate private workspa
 1. From the reviewed checkout run `make init WORKSPACE=/absolute/mgmt`.
    Set the management SSH host, independently verified fingerprint, HTTPS API
    endpoint and reviewed artifact source in its `day0.yaml`.
-2. In that workspace run `make bootstrap`. After `BOOTSTRAP PASS`, prepare the
-   reservation authority, verify its digest independently and run `make commission`.
+2. In that workspace run `make bootstrap`. After `BOOTSTRAP PASS`, put the
+   independently trusted host fingerprints, workload assignments and planned API
+   listeners in `hosts.yaml`. Run `make hosts-plan` and `make hosts-prepare`.
+   Review the generated authority and its digest, set `reservation` in `day0.yaml`,
+   then run `make commission`. See [host preparation](docs/day0-deployment.md#prepare-existing-byoh-hosts).
 3. From the checkout run
    `make init WORKSPACE=/absolute/cluster-a MANAGEMENT=/absolute/mgmt`.
-   Fill in the workload YAML with its host inventory, cluster intent and
-   reservation digest. From management run `make authorize WORKLOAD=/absolute/cluster-a`
-   and record the resulting digest in the workload YAML.
-4. In the workload workspace run `make reserve`, `make enroll`, `make provision`,
+   Name the directory after the workload in `hosts.yaml` to import its inventory.
+   Set the cluster intent, host pool and reservation digest. From management run
+   `make authorize WORKLOAD=/absolute/cluster-a` and record the resulting digest
+   in the workload YAML.
+4. In the workload workspace run `make bootstrap`, `make reserve`, `make enroll`, `make provision`,
    `make register-guard`, `make protect` and `make lifecycle-status`.
    Review the plan before each confirmation. Verify workload access with the
    kubeconfig produced by provisioning.
