@@ -4543,7 +4543,7 @@ class Deployment:
         if getattr(self, "demo", None):
             self.check_demo_slot()
             data["demoAuthority"] = self.demo
-            if self.demo["data"]["operation"] == "destroy":
+            if self.demo["data"].get("operation") == "destroy":
                 plan = self.destroy_authority(self.demo["data"]["runID"])
                 if (operation not in ("hard-reset", "reset-recover") or data["namespaceUID"] != plan["namespaceUID"]
                         or cluster_uid != plan["clusterUID"] or host_uids != plan["hosts"]):
