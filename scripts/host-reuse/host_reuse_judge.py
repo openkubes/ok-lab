@@ -1592,11 +1592,29 @@ def cmd_artifact_records(objects):
     print(json.dumps([artifact_record(o) for o in load(objects)["items"]], sort_keys=True))
 
 
+def reconciled_configmap_owner(recorded, actual, resource_sets):
+    # CAPI adds the ResourceSet reference to its resource after the Cluster is admitted.
+    if (recorded["kind"] != "ConfigMap" or recorded["ownerReferences"] != []
+            or {**actual, "ownerReferences": []} != recorded):
+        return False
+    member = {"kind": "ConfigMap", "name": recorded["name"]}
+    owners = [{key: owner[key] for key in ("apiVersion", "kind", "name", "uid")}
+              for owner, resources in resource_sets
+              if owner["namespace"] == recorded["namespace"] and member in resources]
+    return len(owners) == 1 and actual["ownerReferences"] == owners
+
+
 def cmd_topology_resume_records(state_file, objects_file, artifacts_file):
     state = load(state_file)
-    actual = [artifact_record(obj) for obj in load(artifacts_file)["items"]]
+    artifacts = [(obj, artifact_record(obj)) for obj in load(artifacts_file)["items"]]
+    actual = [record for _, record in artifacts]
     key = lambda record: (record["kind"], record["name"])
-    if not actual or sorted(actual, key=key) != sorted(state["artifacts"], key=key):
+    recorded = state["artifacts"]
+    resource_sets = [(record, obj["spec"].get("resources") or []) for obj, record in artifacts
+                     if record["kind"] == "ClusterResourceSet" and record in recorded]
+    if not actual or len(actual) != len(recorded) or any(
+            current != expected and not reconciled_configmap_owner(expected, current, resource_sets)
+            for expected, current in zip(sorted(recorded, key=key), sorted(actual, key=key))):
         raise ValueError("provisioning artifact UID or payload changed")
     machines = {md(obj)["uid"] for obj in load(objects_file)["items"] if obj["kind"] == "Machine"}
     if set(state["seenMachines"]) - machines:

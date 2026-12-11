@@ -863,6 +863,73 @@ cmp "$HRDIR/topology-state.json" "$INPUTS/completed-state.json"
         with self.assertRaisesRegex(ValueError, "Machine UID is missing"):
             check(state, self.save("missing", {"items": []}), artifacts)
 
+    def resume_cni_artifacts(self):
+        name = "okc-cilium-fixture"
+        config_map = obj("ConfigMap", name, "a" * 36, api_version="v1", data={"content": "original"})
+        resource_set = obj("ClusterResourceSet", name, "b" * 36, api_version="addons.cluster.x-k8s.io/v1beta2",
+                           spec={"resources": [{"kind": "ConfigMap", "name": name}]})
+        reference = {"kind": "ClusterResourceSet", "apiVersion": resource_set["apiVersion"],
+                     "name": name, "uid": resource_set["metadata"]["uid"]}
+        return config_map, resource_set, reference
+
+    def test_native_resume_accepts_the_original_resource_set_adding_its_owner_reference(self):
+        config_map, resource_set, reference = self.resume_cni_artifacts()
+        state = self.save("checkpoint", {"artifacts": [judge["artifact_record"](o) for o in (config_map, resource_set)],
+                                         "seenMachines": []})
+        snapshot = state.read_bytes()
+        config_map["metadata"]["ownerReferences"] = [reference]
+        judge["cmd_topology_resume_records"](state, self.save("objects", {"items": []}),
+                                              self.save("artifacts", {"items": [resource_set, config_map]}))
+        self.assertEqual(state.read_bytes(), snapshot)
+
+    def test_native_resume_refuses_any_other_ownership_or_artifact_change(self):
+        check = judge["cmd_topology_resume_records"]
+        live = self.save("objects", {"items": []})
+        for fault in ("foreign-owner", "extra-owner", "removed-owner", "replaced-owner", "owner-flags", "owner-version",
+                      "replaced-resource-set", "unrecorded-resource-set", "different-namespace", "not-a-member",
+                      "changed-membership", "ambiguous-membership", "payload", "configmap-uid", "label", "other-kind"):
+            with self.subTest(fault=fault):
+                config_map, resource_set, reference = self.resume_cni_artifacts()
+                objects = [config_map, resource_set]
+                if fault == "different-namespace":
+                    resource_set["metadata"]["namespace"] = "foreign"
+                if fault == "not-a-member":
+                    resource_set["spec"]["resources"][0]["name"] = "other"
+                if fault == "ambiguous-membership":
+                    other = copy.deepcopy(resource_set)
+                    other["metadata"].update(name="another-set", uid="c" * 36)
+                    objects.append(other)
+                if fault == "other-kind":
+                    config_map["kind"] = "ByoMachineTemplate"
+                    config_map["spec"] = config_map.pop("data")
+                if fault in ("removed-owner", "replaced-owner"):
+                    config_map["metadata"]["ownerReferences"] = [{**reference, "uid": "c" * 36}]
+                original = [judge["artifact_record"](o) for o in objects]
+                if fault == "unrecorded-resource-set":
+                    original.pop()
+                config_map["metadata"]["ownerReferences"] = [] if fault == "removed-owner" else [reference]
+                if fault == "foreign-owner":
+                    reference["uid"] = "c" * 36
+                if fault == "extra-owner":
+                    config_map["metadata"]["ownerReferences"].append({**reference, "uid": "c" * 36})
+                if fault == "owner-flags":
+                    reference["controller"] = True
+                if fault == "owner-version":
+                    reference["apiVersion"] = "addons.cluster.x-k8s.io/v1beta1"
+                if fault == "replaced-resource-set":
+                    resource_set["metadata"]["uid"] = reference["uid"] = "c" * 36
+                if fault == "changed-membership":
+                    resource_set["spec"]["resources"].append({"kind": "ConfigMap", "name": "other"})
+                if fault == "payload":
+                    config_map["data"]["content"] = "changed"
+                if fault == "configmap-uid":
+                    config_map["metadata"]["uid"] = "c" * 36
+                if fault == "label":
+                    config_map["metadata"]["labels"] = {"fixture": "changed"}
+                state = self.save("checkpoint", {"artifacts": original, "seenMachines": []})
+                with self.assertRaisesRegex(ValueError, "artifact UID or payload changed"):
+                    check(state, live, self.save("artifacts", {"items": objects}))
+
     def test_supervisor_launch_keeps_the_engine_parent_and_starts_its_child(self):
         shell = (ROOT / "scripts/host-reuse/host-reuse.sh").read_text()
         functions = (workspace_seed.source_only_block(shell)
