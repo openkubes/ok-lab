@@ -30,6 +30,7 @@ import sys
 import tarfile
 import tempfile
 import urllib.request
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))   # python -I omits the script directory
@@ -330,7 +331,7 @@ def verify_venv(home, venv=None):
     return interpreter
 
 
-def stage_venv(home, staging, base=sys.executable):
+def stage_venv(home, staging, base=sys.executable, *, wheels=None):
     """None if the current .venv verifies; otherwise a complete hash-locked replacement built in staging."""
     venv = home / ".venv"
     if venv.is_dir() and not venv.is_symlink():
@@ -346,10 +347,17 @@ def stage_venv(home, staging, base=sys.executable):
             raise Stop(f"{venv} was not created by make init: move it aside, then rerun make init")
         # an earlier init linked the invoking environment: replaced only once its successor is complete
     built = staging / "venv"
-    subprocess.run([base, "-I", *SOURCE_ONLY, "-m", "venv", str(built)], check=True, env=source_only_environment())
+    env = source_only_environment()
+    offline = []
+    if wheels is not None:
+        # Ignore settings from the caller and every pip configuration file.
+        env = {key: value for key, value in env.items() if not key.startswith("PIP_")}
+        env["PIP_CONFIG_FILE"] = os.devnull
+        offline = ["--no-index", "--no-cache-dir", "--find-links", str(wheels)]
+    subprocess.run([base, "-I", *SOURCE_ONLY, "-m", "venv", str(built)], check=True, env=env)
     subprocess.run([str(built / "bin/python"), "-I", *SOURCE_ONLY, "-m", "pip", "install", "--quiet",
                     "--disable-pip-version-check", "--no-input", "--require-hashes", "--only-binary", ":all:",
-                    "--no-deps", "-r", str(REQUIREMENTS)], check=True, env=source_only_environment())
+                    "--no-deps", *offline, "-r", str(REQUIREMENTS)], check=True, env=env)
     (built / MARKER).write_text(requirements_digest() + "\n")
     (built / MARKER).chmod(0o644)
     built.chmod(0o700)
@@ -359,6 +367,17 @@ def stage_venv(home, staging, base=sys.executable):
 def download(url):
     with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as response:
         return response.read()
+
+
+def packaged_tool_fetch(tools):
+    """Same pinned archive bytes as download(), using the release's documented filename."""
+    def fetch(url):
+        archive = tools / Path(urlsplit(url).path).name
+        if not owner_controlled(archive, stat.S_ISREG, mask=0o022):
+            raise Stop(f"packaged tool archive is missing or unsafe: {archive.name}")
+        return archive.read_bytes()
+
+    return fetch
 
 
 def tool_pins(tools=None):
@@ -539,14 +558,24 @@ def roll_back(home, staging, journal, before, missing):
     return []
 
 
-def initialize(home, fetch=download, base=sys.executable, finish=scaffold, interruptions=None):
+def initialize(home, fetch=download, base=sys.executable, finish=scaffold, interruptions=None, *, artifacts=None):
     """make init as one transaction. Everything is downloaded, verified and built in a private staging directory
     first; the new .venv is verified there before it is published. After publication the Day-0 scaffolding runs
     with it and both are verified again. If any step fails or a controlled interruption arrives, every published
     entry is put back (a legacy .venv link, earlier tools and their record included), every entry that init created
     is removed, and so are the workspace directory and the parents it had to create; the workspace is exactly as
-    before. Only then is the Day-0 message shown."""
+    before. Only then is the Day-0 message shown. A release caller supplies its already authenticated artifact
+    directory explicitly; selecting an artifact path here does not authenticate a release."""
     check_python()
+    venv_options = {}
+    if artifacts is not None:
+        tools, wheels = artifacts / "tools", artifacts / "python/wheels"
+        for directory in (tools, wheels):
+            trusted_ancestors(directory)
+            if not owner_controlled(directory, stat.S_ISDIR, mask=0o022):
+                raise Stop(f"packaged artifact directory is missing or unsafe: {directory}")
+        fetch = packaged_tool_fetch(tools)
+        venv_options["wheels"] = wheels
     missing = absent_directories(home)
     staging, journal, before = None, [], None
     with interruptions or Interruptions() as interruptions:
@@ -558,7 +587,7 @@ def initialize(home, fetch=download, base=sys.executable, finish=scaffold, inter
             check_makefile(home)   # nothing is written into a workspace of another checkout
             staging = Path(tempfile.mkdtemp(prefix=".init.", dir=home))
             interruptions.checkpoint()
-            built = stage_venv(home, staging, base)
+            built = stage_venv(home, staging, base, **venv_options)
             interruptions.checkpoint()
             if built is not None:
                 verify_venv(home, built)   # before publication
