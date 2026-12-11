@@ -272,6 +272,73 @@ def main():
             guard_step = os.path.join(bundle, "manifest/40-guard.yaml")
             (ok if fragment and os.path.isfile(guard_step) and all(doc in rd(guard_step) for doc in fragment.split("---\n"))
              else ko)(f"{name} guard registry uses the same ConfigMap and Deployment as the bundle", rendered.stderr)
+        # A release packs inputs once; the operator reuses the same checked renderer without git or Docker.
+        original_freeze = os.path.join(t, "frozen")
+        before_docker = rd(os.path.join(t, "docker.log")).count("go mod download && go mod verify")
+        result = run("freeze", g, e, original_freeze)
+        verified = run("verify-frozen", g, e, original_freeze) if result.returncode == 0 else result
+        receipt = os.path.join(original_freeze, "frozen-inplace.json")
+        (ok if result.returncode == verified.returncode == 0 and UID not in rd(receipt)
+             and rd(os.path.join(t, "docker.log")).count("go mod download && go mod verify") == before_docker + 2 else ko)(
+            "freeze reproduces both locked binaries and packages render inputs without a lab or registry", result.stderr)
+        if result.returncode == 0:
+            frozen_render = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import inplace_bundle as bundle
+files = bundle.render_frozen(*sys.argv[2:6], sys.argv[6].encode(), sys.argv[7], "v1.36.7")
+for step, data in files.items():
+    assert data == bundle.read(sys.argv[8] + "/" + step), step
+"""
+            for name, reg, expected in (("ha1", registry(), out), (lab, scoped_registry, other_out)):
+                render = subprocess.run([sys.executable, "-I", "-B", "-X", "pycache_prefix=/dev/null", "-c",
+                                         frozen_render, os.path.join(R, "lib"), g, e, original_freeze, name,
+                                         reg, KUSTOMIZE, expected], capture_output=True, text=True, env={"PATH": ""})
+                (ok if render.returncode == 0 else ko)(
+                    f"frozen inputs render the exact existing rollout steps for {name} without Git or Docker", render.stderr)
+            extra = os.path.join(original_freeze, "unexpected")
+            wr(extra, "test\n")
+            rejected = run("verify-frozen", g, e, original_freeze)
+            (ok if rejected.returncode == 1 and "contents differ" in rejected.stderr else ko)(
+                "freeze verification refuses an unexpected file", rejected.stderr)
+            os.unlink(extra)
+            os.symlink(g, extra)
+            rejected = run("verify-frozen", g, e, original_freeze)
+            (ok if rejected.returncode == 1 and "unsafe entry" in rejected.stderr else ko)(
+                "freeze verification refuses a symlink", rejected.stderr)
+        refused = os.path.join(t, "freeze-rebuild-failure")
+        result = run("freeze", g, e, refused, env={"FAKE_REBUILD_FAIL": "1"})
+        (ok if result.returncode == 1 and not os.path.exists(refused) and "rebuild step" in result.stderr else ko)(
+            "freeze publishes no package after a failed reproduction", result.stderr)
+
+        mixed_repo = os.path.join(t, "mixed-source")
+        previous, previous_tree = make_repo(mixed_repo)
+        wr(os.path.join(mixed_repo, "release-note.txt"), "A second reviewed Guard source\n")
+        git(mixed_repo, "add", "release-note.txt")
+        git(mixed_repo, "commit", "-qm", "Second source")
+        newer = git(mixed_repo, "rev-parse", "HEAD")
+        newer_tree = git(mixed_repo, "rev-parse", "HEAD^{tree}")
+        git(mixed_repo, "update-ref", "refs/remotes/origin/main", newer)
+        images = dict(files)
+        mixed_guard = os.path.join(t, "mixed-guard.lock")
+        mixed_extension = os.path.join(t, "mixed-extension.lock")
+        gi = image_fixture(images, "guard", newer, binaries["guard"])
+        ei = image_fixture(images, "extension", previous, binaries["extension"])
+        extension_text = lock_text("extension", previous, previous_tree, ei, binaries["extension"])
+        guard_text = lock_text("guard", newer, newer_tree, gi, binaries["guard"])
+        wr(mixed_extension, extension_text)
+        wr(mixed_guard, guard_text + "meta compatible_extension_sha256 " + hashlib.sha256(extension_text.encode()).hexdigest() + "\n")
+        mixed = os.path.join(t, "frozen-mixed")
+        Server.files = images
+        try:
+            result = run("freeze", mixed_guard, mixed_extension, mixed, env={"OK_LAB_BYOH_REPO": mixed_repo})
+            verified = run("verify-frozen", mixed_guard, mixed_extension, mixed) if result.returncode == 0 else result
+            (ok if result.returncode == verified.returncode == 0 and
+                 os.path.isfile(os.path.join(mixed, "extension/config/inplace/overlays/ha1/kustomization.yaml")) else ko)(
+                "freeze keeps the independently locked retained Extension source", result.stderr + verified.stderr)
+        finally:
+            Server.files = files
+
         empty = os.path.join(t, "empty-registry.json")
         wr(empty, '{"registrations": []}\n')
         r = subprocess.run(["bash", GUARD_RENDER, ag, ae, lab, empty, os.path.join(t, "empty-render")],

@@ -8,6 +8,10 @@ gateway only re-checks hashes and the running images).
                                     reviewed registry; write OUT (must not exist), split into the rollout steps
   inplace_bundle.py verify GUARD_LOCK EXTENSION_LOCK DIR
                                     offline: DIR is a bundle of exactly these locks, built as REPRODUCED
+  inplace_bundle.py freeze GUARD_LOCK EXTENSION_LOCK OUT
+                                    release producer: reproduce both binaries and freeze their rendering inputs
+  inplace_bundle.py verify-frozen GUARD_LOCK EXTENSION_LOCK DIR
+                                    offline package check; release authentication is the installer's responsibility
   inplace_bundle.py inspect COMPONENT COMMIT
                                     lock authoring: print the image and binary records of guard|extension at COMMIT
 
@@ -30,8 +34,10 @@ Tests: OK_LAB_BUNDLE_TEST_ENDPOINT (registry), OK_LAB_DOCKER (docker binary), OK
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -512,6 +518,113 @@ def sums(files):
     return "".join(f"{sha(files[f])[7:]}  {f}\n" for f in sorted(files)).encode()
 
 
+def reproduce_sources(locks, repo, work, results):
+    meta = locks[0]["meta"]
+    src = os.path.join(work, "src")
+    export_source(repo, meta, src)
+    results.append(f"SOURCE {meta['source_commit']} tree={meta['source_tree']} (git archive; on origin/main)")
+    extension_src = src
+    if mixed_sources(locks):
+        extension_src = os.path.join(work, "extension-src")
+        ext_meta = locks[1]["meta"]
+        export_source(repo, ext_meta, extension_src)
+        results.append(f"EXTENSION SOURCE {ext_meta['source_commit']} tree={ext_meta['source_tree']} (git archive; on origin/main)")
+    reproduce(locks[0], src, work, results)
+    reproduce(locks[1], extension_src, work, results)
+    return src, extension_src
+
+
+def frozen_pins(guard, extension, locks):
+    return {
+        "format": "oklab-inplace-inputs/v1",
+        "locks": {"guard": sha(read(guard)), "extension": sha(read(extension))},
+        "sources": {name: {key: lock["meta"][key] for key in ("source_commit", "source_tree")}
+                    for name, lock in zip(COMPONENTS, locks)},
+        "images": {name: pinned(lock) for name, lock in zip(COMPONENTS, locks)},
+        "buildProvenance": "REPRODUCED",
+    }
+
+
+def frozen_files(root):
+    files = {}
+    if not stat.S_ISDIR(root.lstat().st_mode):
+        raise Stop("frozen in-place inputs must be a real directory")
+    for parent, directories, filenames in os.walk(root):
+        for name in sorted(directories + filenames):
+            path = Path(parent) / name
+            mode = path.lstat().st_mode
+            if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                raise Stop(f"unsafe entry in frozen in-place inputs: {path.relative_to(root)}")
+            if stat.S_ISREG(mode) and path != root / "frozen-inplace.json":
+                files[path.relative_to(root).as_posix()] = sha(path.read_bytes())
+    return files
+
+
+def verify_frozen(guard, extension, directory):
+    locks = parse_locks(guard, extension)
+    root = Path(directory)
+    files = frozen_files(root)
+    required = {"guard/config/inplace/overlays/ha1/kustomization.yaml", "reproduction.txt"}
+    if mixed_sources(locks):
+        required.add("extension/config/inplace/overlays/ha1/kustomization.yaml")
+    if not required <= files.keys():
+        raise Stop("frozen in-place inputs are incomplete")
+    manifest = json.loads((root / "frozen-inplace.json").read_bytes())
+    if manifest != {**frozen_pins(guard, extension, locks), "files": files}:
+        raise Stop("frozen in-place input pins or contents differ from the package record")
+    return locks
+
+
+def freeze(guard, extension, out):
+    """Run the same producer checks, with no lab name or live registry inputs."""
+    locks = parse_locks(guard, extension)
+    output = Path(out).absolute()
+    if os.path.lexists(output):
+        raise Stop(f"{output} exists: freeze into a new directory")
+    repo = source_checkout()
+    with tempfile.TemporaryDirectory(prefix=".inplace-freeze.", dir=output.parent) as stage:
+        package = Path(stage) / "package"
+        work = Path(stage) / "work"
+        work.mkdir()
+        results = []
+        src, extension_src = reproduce_sources(locks, repo, work, results)
+        inputs = [("guard", src)]
+        if extension_src != src:
+            inputs.append(("extension", extension_src))
+        for name, source in inputs:
+            shutil.copytree(Path(source) / "config/inplace", package / name / "config/inplace", symlinks=True)
+        (package / "reproduction.txt").write_text("\n".join(results) + "\n")
+        record = {**frozen_pins(guard, extension, locks), "files": frozen_files(package)}
+        (package / "frozen-inplace.json").write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
+        verify_frozen(guard, extension, package)
+        os.rename(package, output)
+
+
+def render_checked_sources(src, extension_src, lab, registry, locks, kustomize, package_target, bootstrap):
+    manifest = render(src, lab, registry, locks, kustomize, package_target)
+    if mixed_sources(locks):
+        retained = render(extension_src, lab, registry, locks, kustomize, package_target)
+        compare_guard_delta(retained, manifest, *locks)
+    files = split(manifest)
+    check_manifests(files, locks, lab, registry, bootstrap=bootstrap)
+    return files
+
+
+def render_frozen(guard, extension, directory, lab, registry, kustomize, package_target=None, *, bootstrap=False):
+    """Render from an installer-authenticated package without running a build or modifying its inputs."""
+    locks = verify_frozen(guard, extension, directory)
+    check_registry(registry, lab, bootstrap=bootstrap)
+    with tempfile.TemporaryDirectory(prefix="inplace-render-") as work:
+        package = Path(directory)
+        src = Path(work) / "guard"
+        extension_src = Path(work) / "extension" if mixed_sources(locks) else src
+        for target in {src, extension_src}:
+            shutil.copytree(package / target.name, target, copy_function=shutil.copyfile)
+            for parent, _, _ in os.walk(target):
+                os.chmod(parent, 0o700)
+        return render_checked_sources(src, extension_src, lab, registry, locks, kustomize, package_target, bootstrap)
+
+
 def build(guard_path, extension_path, lab, registry_path, out, package_target=None, *, bootstrap=False):
     locks = parse_locks(guard_path, extension_path)
     if not NAME.match(lab):
@@ -528,23 +641,8 @@ def build(guard_path, extension_path, lab, registry_path, out, package_target=No
     work = tempfile.mkdtemp(prefix=".inplace-work.", dir=parent)
     try:
         meta, results = locks[0]["meta"], []
-        src = os.path.join(work, "src")
-        export_source(repo, meta, src)
-        results.append(f"SOURCE {meta['source_commit']} tree={meta['source_tree']} (git archive; on origin/main)")
-        extension_src = src
-        if mixed_sources(locks):
-            extension_src = os.path.join(work, "extension-src")
-            ext_meta = locks[1]["meta"]
-            export_source(repo, ext_meta, extension_src)
-            results.append(f"EXTENSION SOURCE {ext_meta['source_commit']} tree={ext_meta['source_tree']} (git archive; on origin/main)")
-        reproduce(locks[0], src, work, results)
-        reproduce(locks[1], extension_src, work, results)
-        manifest = render(src, lab, registry, locks, kustomize, package_target)
-        if mixed_sources(locks):
-            retained = render(extension_src, lab, registry, locks, kustomize, package_target)
-            compare_guard_delta(retained, manifest, *locks)
-        files = split(manifest)
-        check_manifests(files, locks, lab, registry, bootstrap=bootstrap)
+        src, extension_src = reproduce_sources(locks, repo, work, results)
+        files = render_checked_sources(src, extension_src, lab, registry, locks, kustomize, package_target, bootstrap)
         overlay = os.path.relpath(overlay_path(src, lab), src)
         results.append(f"MANIFEST {overlay} (commit's kustomize config scoped to {lab}; images by digest; {WEBHOOKS} webhooks Fail; "
                        f"registry of Cluster {lab} uid={uid})")
@@ -644,6 +742,11 @@ def main(argv):
             verify(*argv[1:])
         elif len(argv) in (4, 5) and argv[0] == "verify-bootstrap-guard":
             verify(*argv[1:], bootstrap=True)
+        elif len(argv) == 4 and argv[0] == "freeze":
+            freeze(*argv[1:])
+        elif len(argv) == 4 and argv[0] == "verify-frozen":
+            verify_frozen(*argv[1:])
+            print(f"frozen in-place inputs {argv[3]} match both locks and the package record")
         elif len(argv) == 3 and argv[0] == "inspect":
             inspect(*argv[1:])
         elif len(argv) in (6, 7) and argv[0] == "render-guard-delta":
@@ -668,7 +771,7 @@ def main(argv):
         else:
             print("\n".join(__doc__.strip().splitlines()[3:11]), file=sys.stderr)
             return 2
-    except Stop as e:
+    except (Stop, OSError, ValueError, subprocess.CalledProcessError) as e:
         print(f"STOP: {e}", file=sys.stderr)
         return 1
     return 0

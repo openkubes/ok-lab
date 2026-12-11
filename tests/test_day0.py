@@ -3244,6 +3244,55 @@ class WorkspaceInit(unittest.TestCase):
                                    "-r", str(wt.REQUIREMENTS)])
         self.assertEqual((self.home / ".venv" / wt.MARKER).read_text().strip(), wt.requirements_digest())
 
+    def package_tools(self):
+        artifacts = self.path / "release" / "artifacts"
+        (artifacts / "tools").mkdir(parents=True)
+        (artifacts / "python/wheels").mkdir(parents=True)
+        for name, data in self.archives.items():
+            (artifacts / "tools" / f"{name}.tar.gz").write_bytes(data)
+        return artifacts
+
+    def test_packaged_tools_only_use_local_archives_and_wheels(self):
+        artifacts = self.package_tools()
+        with patch.dict(os.environ, {"PIP_INDEX_URL": "https://unexpected.invalid/simple",
+                                     "PIP_TARGET": "/unexpected", "PIP_NO_INDEX": "0"}):
+            wt.initialize(self.home, self.fetch, artifacts=artifacts)
+        self.assertEqual(self.fetched, [])
+        self.assertEqual((self.home / "bin/kubectl").read_bytes(), b"kubectl v1.36.4\n")
+        self.assertEqual((self.home / "bin/kustomize").read_bytes(), b"kustomize v5.7.0\n")
+        _, pip = self.calls
+        self.assertIn("--no-index", pip)
+        self.assertIn("--no-cache-dir", pip)
+        self.assertIn("--require-hashes", pip)
+        self.assertEqual(pip[pip.index("--find-links") + 1], str(artifacts / "python/wheels"))
+        [_, install, *_] = wt.subprocess.run.call_args_list
+        env = install.kwargs["env"]
+        self.assertEqual({key: value for key, value in env.items() if key.startswith("PIP_")},
+                         {"PIP_CONFIG_FILE": os.devnull})
+
+    def test_unavailable_or_tampered_archives_do_not_fall_back(self):
+        artifacts = self.package_tools()
+        invoking = self.legacy()
+        before = self.snapshot()
+        tool = artifacts / "tools/kubectl.tar.gz"
+        tool.unlink()
+        with self.assertRaisesRegex(wt.Stop, "packaged tool archive is missing or unsafe"):
+            wt.initialize(self.home, self.fetch, artifacts=artifacts)
+        self.assertEqual(self.snapshot(), before)
+        tool.write_bytes(b"tampered")
+        with self.assertRaisesRegex(wt.Stop, "differs from its pinned sha512"):
+            wt.initialize(self.home, self.fetch, artifacts=artifacts)
+        self.assertEqual(self.snapshot(), before)
+        tool.unlink()
+        replacement = self.path / "outside-tool.tar.gz"
+        replacement.write_bytes(self.archives["kubectl"])
+        tool.symlink_to(replacement)
+        with self.assertRaisesRegex(wt.Stop, "packaged tool archive is missing or unsafe"):
+            wt.initialize(self.home, self.fetch, artifacts=artifacts)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(os.readlink(self.home / ".venv"), str(invoking))
+        self.assertEqual(self.fetched, [])
+
     def test_unsupported_python_stops_before_any_write_and_keeps_a_legacy_link(self):
         invoking = self.legacy()
         before = self.snapshot()
