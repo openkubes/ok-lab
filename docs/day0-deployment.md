@@ -686,11 +686,23 @@ targets and credentials.
 | workload | `make scale-out` | One worker on the protected path (see below); once per workload in this release (GA blocker S-1). |
 | workload | `make upgrade` | The approved in-place run to `upgrade.kubernetesVersion`: prerequisites, run, closure. |
 | workload | `make destroy` | Native reset (withdraws the Guard registration and protection), hard clean and verification, retirement of the enrollments, release of the recorded reservations. The management cluster, the namespace and its receipts and the infrastructure stay. |
-| both | `make recover` | Continue only the recorded interrupted step: reset recovery or resume, upgrade closure, the standalone Guard step of bootstrap. |
+| both | `make recover` | Reconcile the recorded destroy, reset, upgrade closure or standalone bootstrap Guard step. |
 | workload | `make scale-in` | Not available in this release (post-GA); it changes nothing. |
 
-Every changing step shows its plan and asks for `Okay`; declining changes no host, no management object and no
-workload record. Before `Okay` Make may only pin a host key whose fingerprint is in YAML, when the plan needs that host.
+Every changing step shows its plan and asks for `Okay`. Before the initial approval Make may pin a host key whose
+fingerprint is in YAML when the plan needs that host.
+
+**Coordinated workload destroy.** Run `make destroy` from the target workload workspace using the same management
+authority used for Guard registration. For a commissioned workload, the existing authorization checkpoint resumes
+under one management-wide lifecycle claim. The claim covers Guard withdrawal, native reset and hard clean, enrollment
+retirement, and reservation release. Verify the target and its backup disposition at the attended prompts. The shared
+Guard loads a target-only registry change, and every sibling must retain its namespace and Cluster identities, claims,
+reservations, API readiness, and Guard denial before the claim can close.
+
+An interrupted run keeps its claim and checkpoints. Before the Cluster delete, `make recover` restores the target
+Guard registration, protection and host eligibility after fencing any unconfirmed write. Use `make destroy` to continue
+the same claim. After the delete was submitted, recovery verifies its result against the recorded UID and version and
+continues the recorded steps. Keep the original workspace and checkpoints if verification stops.
 
 **Scale-out.** `cluster.yaml` and `inventory.yaml` stay the only description of the topology and the hosts. Add
 one worker to `inventory.yaml` with its `machine_id`, `ssh_fingerprint` and the physical `asset_id`, and raise the

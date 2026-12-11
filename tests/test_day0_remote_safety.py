@@ -22,7 +22,8 @@ class CredentialRemoval(unittest.TestCase):
         self.root = Path(directory)
         self.file = self.root / "credential"
         self.pending = self.root / credential.PENDING / self.file.name
-        self.owner = (os.getuid(), os.getgid())
+        # New files can inherit the scratch directory's group on macOS.
+        self.owner = (os.getuid(), self.root.stat().st_gid)
 
     def write(self, path, data=b"synthetic enrollment contents"):
         path.write_bytes(data)

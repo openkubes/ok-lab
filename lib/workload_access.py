@@ -40,8 +40,8 @@ def capture(args, *, body=None, timeout=45, env=None):
                           timeout=timeout, env=env).stdout
 
 
-def verified_credential(deployment, target, uid):
-    lab = deployment.lab
+def verified_credential(deployment, target, uid, *, lab=None):
+    lab = deployment.lab if lab is None else lab
     namespace = ("-n", lab)
     cluster = deployment.get(f"clusters.cluster.x-k8s.io/{lab}", *namespace)
     meta, spec = cluster["metadata"], cluster["spec"]

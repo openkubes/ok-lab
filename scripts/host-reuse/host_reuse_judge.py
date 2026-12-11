@@ -15,6 +15,7 @@ that kubectl returned successfully: a failed read never reaches this file, and n
   stage OBJECTS LAB KCP MD                     kcpReplicas kcpReady etcdHealthy mdReplicas mdReady machineUIDs
   gate OBJECTS NODES KUBE_SYSTEM HOSTS STATE LAB VERSION CONTAINERD ENDPOINT    the success gate of a reprovisioning
 """
+from copy import deepcopy
 import hashlib
 import ipaddress
 import json
@@ -84,7 +85,10 @@ class Checks:
 
 
 def selects(template, host):
-    selector = template["spec"]["template"]["spec"].get("selector")
+    spec = template["spec"]
+    if template["kind"] == "ByoMachineTemplate":
+        spec = spec["template"]["spec"]
+    selector = spec.get("selector")
     if selector is None:
         return True
     if not isinstance(selector, dict) or set(selector) - {"matchLabels", "matchExpressions"}:
@@ -154,6 +158,11 @@ def cmd_state(args):
             os.fsync(fh.fileno())
             fh.close()
             os.replace(tmp, path)
+            fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -205,8 +214,14 @@ def cmd_check(mode, objects, hosts_file, lab, scope=None):
         c.chk(not odd, f"every ByoHost has its role label or its quarantine label (unexpected: {odd or 'none'})")
     if mode == "reset-final":
         c.chk(all(labels(h).get(ROLE, "").startswith("quarantined-") for h in hosts), "all ByoHosts quarantined")
-        c.chk(all("inPlaceUpgrade" not in h["spec"] for h in hosts), "no ByoHost carries spec.inPlaceUpgrade")
-        hit = sorted({md(h)["name"] for t in v.kind("ByoMachineTemplate") for h in hosts if selects(t, h)})
+        # The pinned native controller clears a completed request atomically
+        # with requesting reset. The precheck above still rejects unfinished ones.
+        if not (scope and scope.get("destroyGuard")):
+            c.chk(all("inPlaceUpgrade" not in h["spec"] for h in hosts), "no ByoHost carries spec.inPlaceUpgrade")
+        selectors = v.kind("ByoMachineTemplate")
+        if scope and scope.get("destroyGuard"):
+            selectors += bms
+        hit = sorted({md(h)["name"] for t in selectors for h in hosts if selects(t, h)})
         c.chk(not hit, f"no ByoMachineTemplate selects a ByoHost (selected: {hit or 'none'})")
         c.chk(ns is not None and PROTECT not in labels(ns), f"namespace {lab} is open (no in-place-only label): the deletes are admitted")
     if mode == "reprovision":
@@ -414,6 +429,43 @@ def cmd_reset_guard_request(state_file, obj_file, manifest_file):
     print(json.dumps(manifest, separators=(",", ":")))
 
 
+def guard_pointer_path(spec):
+    volumes = spec["template"]["spec"]["volumes"]
+    [index] = [i for i, volume in enumerate(volumes) if volume["name"] == "registry"]
+    return index, f"/spec/template/spec/volumes/{index}/configMap/name"
+
+
+def guard_pointer_patch(spec, plan, target):
+    _, path = guard_pointer_path(spec)
+    return ([{"op": "test", "path": f"/metadata/{key}", "value": plan["deployment"][key]}
+             for key in ("uid", "resourceVersion")]
+            + [{"op": "test", "path": path, "value": plan["registry"]["name"]},
+               {"op": "replace", "path": path, "value": target}])
+
+
+def guard_spec_digest(deployment):
+    spec = deepcopy(deployment["spec"])
+    index, _ = guard_pointer_path(spec)
+    del spec["template"]["spec"]["volumes"][index]["configMap"]["name"]
+    return hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def cmd_reset_guard_pointer(state_file, obj_file, target):
+    state, obj = load(state_file), load(obj_file)
+    meta = md(obj)
+    seal = state["resetGuard"]
+    if (state["phase"] != "opened" or obj["kind"] != "Deployment" or meta.get("deletionTimestamp")
+            or (meta["namespace"], meta["name"], meta["uid"]) !=
+            ("okx-inplace-system", "no-replacement-guard", seal["deploymentUID"])
+            or guard_spec_digest(obj) != seal["specSHA256"]
+            or not re.fullmatch(r"okx-no-replacement-registry-[a-z0-9]+", target)):
+        raise ValueError("Guard pointer write differs from the sealed destroy scope")
+    index, _ = guard_pointer_path(obj["spec"])
+    source = obj["spec"]["template"]["spec"]["volumes"][index]["configMap"]["name"]
+    plan = {"deployment": meta, "registry": {"name": source}}
+    print(json.dumps(guard_pointer_patch(obj["spec"], plan, target), separators=(",", ":")))
+
+
 def cmd_reset_label_fence(state_file, lab, object_file):
     state, obj = load(state_file), load(object_file)
     intent = state["resetLabelIntent"]
@@ -421,7 +473,21 @@ def cmd_reset_label_fence(state_file, lab, object_file):
     meta = md(obj)
     if state["phase"] != "opened" or (meta.get("name"), meta.get("namespace", "")) != (name, namespace) or meta.get("deletionTimestamp"):
         raise ValueError("unresolved write is outside the opened reset scope")
-    if resource in ("deployment", "configmap") and namespace == "okx-inplace-system":
+    if resource == "deployment" and "patch" in intent and namespace == "okx-inplace-system":
+        expected_uid = state["resetGuard"]["deploymentUID"]
+        uid_test, version_test, pointer_test, pointer_write = intent["patch"]
+        version = version_test["value"]
+        _, path = guard_pointer_path(obj["spec"])
+        if (obj["kind"] != "Deployment" or name != "no-replacement-guard"
+                or guard_spec_digest(obj) != state["resetGuard"]["specSHA256"]
+                or uid_test != {"op": "test", "path": "/metadata/uid", "value": expected_uid}
+                or version_test != {"op": "test", "path": "/metadata/resourceVersion", "value": version}
+                or pointer_test != {"op": "test", "path": path, "value": pointer_test["value"]}
+                or pointer_write != {"op": "replace", "path": path, "value": pointer_write["value"]}
+                or not all(re.fullmatch(r"okx-no-replacement-registry-[a-z0-9]+", op["value"])
+                           for op in (pointer_test, pointer_write))):
+            raise ValueError("unresolved Guard pointer write differs from the sealed identity")
+    elif resource in ("deployment", "configmap") and namespace == "okx-inplace-system":
         seal = state["resetGuard"]
         kind, target, expected_uid = (("Deployment", "no-replacement-guard", seal["deploymentUID"])
                                       if resource == "deployment" else ("ConfigMap", seal["registryName"], seal["registryUID"]))
@@ -467,6 +533,23 @@ def cmd_reset_label_fence(state_file, lab, object_file):
         value = version if annotations.get(key) != version else version + "-fenced"
         fence = {"op": "add", "path": "/metadata/annotations/" + key.replace("/", "~1"), "value": value}
     print(json.dumps([uid_test, version_test, fence], separators=(",", ":")))
+
+
+def cmd_reset_delete_fence(objects, state_file, lab):
+    state = load(state_file)
+    [cluster] = View(objects, lab).kind("Cluster")
+    meta = md(cluster)
+    uid, version = state["clusterUID"], state["deleteResourceVersion"]
+    if (state["phase"] not in ("deleting", "delete-unknown") or meta["name"] != lab
+            or meta["uid"] != uid or meta.get("deletionTimestamp")
+            or not re.fullmatch(r"[0-9]+", version) or not re.fullmatch(r"[0-9]+", meta["resourceVersion"])):
+        raise ValueError("unresolved Cluster delete is outside its original scope")
+    if meta["resourceVersion"] == version:
+        annotations = meta.get("annotations", {})
+        print(json.dumps([{"op": "test", "path": "/metadata/uid", "value": uid},
+                          {"op": "test", "path": "/metadata/resourceVersion", "value": version},
+                          {"op": "add", "path": "/metadata/annotations", "value": {
+                              **annotations, "ok-lab.kubernauts.io/reset-delete-fence": version}}]))
 
 
 def cmd_reset_scope(objects, hosts_file, state_file, lab, phase):
@@ -816,11 +899,14 @@ def cmd_day0_demo_slot(contract_file, slot_file):
     contract, _ = day0_contract(contract_file)
     authority, slot = contract["demoAuthority"], load(slot_file)
     meta = md(slot)
+    operation = contract["operation"]
+    if contract.get("destroyGuard") and operation in ("hard-reset", "reset-recover"):
+        operation = "destroy"
     if (meta["uid"] != authority["uid"] or meta.get("deletionTimestamp")
             or meta["name"] != "lifecycle-operation" or meta["namespace"] != "okx-lifecycle-system"
             or slot.get("immutable") or slot["data"] != authority["data"]
             or slot["data"]["managementUID"] != contract["managementUID"]
-            or slot["data"]["operation"] != contract["operation"] or slot["data"]["phase"] != "active"):
+            or slot["data"]["operation"] != operation or slot["data"]["phase"] != "active"):
         raise ValueError("original shared lifecycle authority is unavailable")
 
 
@@ -1640,10 +1726,10 @@ def cmd_handoff_seal(directory, objects, topology, namespace_file):
     state, objects = load(topology), load(objects)["items"]
     ns = md(load(namespace_file))
     plan = load(Path(directory) / "plan.json")
-    [cluster] = [o for o in objects if o["kind"] == "Cluster"]
+    scope = plan["scope"]
+    [cluster] = [o for o in objects if o["kind"] == "Cluster" and md(o).get("namespace") == scope["namespace"]]
     meta = md(cluster)
     class_ref = cluster["spec"]["topology"]["classRef"]
-    scope = plan["scope"]
     if (state["phase"] != "done" or state["clusterUID"] != meta["uid"]
             or state["runId"] != plan["runId"] or labels(cluster).get(TOPOLOGY_RUN) != plan["runId"]
             or class_ref["name"] != scope["class"] or class_ref.get("namespace", scope["namespace"]) != scope["namespace"]
@@ -1779,7 +1865,8 @@ def main(a):
              "reset-placement": (cmd_reset_placement, 4), "reset-scope": (cmd_reset_scope, 5),
              "reset-namespace-uid": (cmd_reset_namespace_uid, 2), "reset-namespace": (cmd_reset_namespace, 4),
              "reset-label-fence": (cmd_reset_label_fence, 3),
-             "reset-guard-request": (cmd_reset_guard_request, 3),
+             "reset-guard-request": (cmd_reset_guard_request, 3), "reset-guard-pointer": (cmd_reset_guard_pointer, 3),
+             "reset-delete-fence": (cmd_reset_delete_fence, 3),
              "reset-kubeconfig": (cmd_reset_kubeconfig, 4),
              "artifact-records": (cmd_artifact_records, 1), "handoff-seal": (cmd_handoff_seal, 4), "handoff-check": (cmd_handoff_check, 5),
              "handoff-inventory": (cmd_handoff_inventory, 2), "handoff-approvals": (cmd_handoff_approvals, 3), "reset-unused": (cmd_reset_unused, 2),

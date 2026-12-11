@@ -232,13 +232,27 @@ reset_check() {
 }
 
 shared_workload_gate() {
-	# This uses the complete snapshot. The Day-0 checker evaluates the target;
-	# shared reset stays blocked until management-wide fencing is qualified.
+	if [ "$1" = reset ] && coordinated_destroy; then
+		demo_slot
+		destroy_guard_check "${2:-check}"
+		return
+	fi
+	# Use the complete snapshot. The Day-0 checker only evaluates the target.
 	jq -e --arg lab "$LAB" '
 		all(.items[]; .kind != "Cluster" or .metadata.namespace == $lab)
 	' "$TMPD/objects.json" >/dev/null || stop "shared-management $1 requires verified lifecycle coordination"
 }
 
+coordinated_destroy() {
+	[ -n "$DAY0_RESET_SCOPE" ] && jq -e 'has("destroyGuard")' "$DAY0_RESET_SCOPE" >/dev/null
+}
+
+destroy_guard_check() {
+	local runid
+	runid=$(jq -er '.demoAuthority.data.runID' "$DAY0_RESET_SCOPE") || stop "destroy has no original run ID"
+	python_source "$ROOT/lib/day0.py" check-destroy-guard "$runid" "$1" ||
+		stop "cannot verify the original destroy scope and sibling protection"
+}
 
 on_exit() {
 	local rc=$?
@@ -284,8 +298,8 @@ on_exit() {
 # its own process group, terminates only its own child, and can kill its own group.
 start_watch() {
 	WATCH_CONTROL=$(mktemp -d "$HRDIR/.watch.XXXXXX")
-	# A background shell function inserts a parent between this shell and the supervisor.
-	"$PYTHON_CMD" -I "${SOURCE_ONLY[@]}" "$ROOT/scripts/host-reuse/watch_grants.py" "$WATCH_CONTROL" "$$" \
+	# Bypass the python3 shell function so the supervisor is a direct child.
+	command "$PYTHON_CMD" -I "${SOURCE_ONLY[@]}" "$ROOT/scripts/host-reuse/watch_grants.py" "$WATCH_CONTROL" "$$" \
 		"$GRANTS" watch "${GRANT_ARGS[@]}" --interval 15 --max-duration $((3 * STAGE_WAIT + 600)) > "$LOGD/grants-watch.log" 2>&1 &
 	WATCH_PID=$!
 	local host
@@ -529,6 +543,10 @@ guard_render() {   # REGISTRY_FILE OUT_DIR
 		stop "the guard objects could not be rendered"
 }
 guard_rollout() {   # bounded: the new pod Ready and the only one
+	if coordinated_destroy; then
+		destroy_guard_check rollout
+		return
+	fi
 	run k -n "$GUARD_NS" rollout status deployment/no-replacement-guard "--timeout=${GUARD_WAIT}s" || stop "the guard did not become Ready within $GUARD_WAIT s (the previous pod keeps serving)"
 	local end=$(($(date +%s) + GUARD_WAIT)) n
 	while :; do
@@ -546,6 +564,11 @@ print("one" if len(p) == 1 and all(c.get("ready") for c in (p[0].get("status") o
 # --force-conflicts. Only that known manager is adopted; any other owner stops the run.
 guard_adopt() {
 	guard_read
+	if coordinated_destroy; then
+		[ "$(judge managers "$TMPD/guard-deploy.json" "$TMPD/guard-cm.json")" = ok ] ||
+			stop "shared destroy requires the original Guard field manager"
+		return
+	fi
 	case "$(judge managers "$TMPD/guard-deploy.json" "$TMPD/guard-cm.json")" in
 	ok) return 0 ;;
 	adopt)
@@ -585,6 +608,7 @@ reset_guard_identity() {
 	fi
 	jq -e --argjson seal "$seal" --arg registry "$(rget registry)" '
 		.metadata.uid == $seal.registryUID and (.metadata.deletionTimestamp | not) and
+		(($seal | has("specSHA256") | not) or .immutable == true) and
 		(.data["registry.json"] | fromjson) == ($registry | fromjson)
 	' "$original" >/dev/null || reset_label_stop "original registry identity or contents changed"
 }
@@ -606,6 +630,10 @@ reset_guard_write() {
 reset_guard_apply() {
 	local registry=$1 step=$2 dir=$LOGD/guard-$2 name current
 	reset_guard_identity
+	if coordinated_destroy && [ "$step" = recover ]; then
+		reset_guard_pointer "$(jq -er '.registryName' <<< "$(rget resetGuard)")"
+		return
+	fi
 	guard_render "$registry" "$dir"
 	# kubectl emits one JSON document per manifest. Slurp the rendered objects.
 	k create --dry-run=client -f "$dir/guard-registry.yaml" -o json |
@@ -620,6 +648,17 @@ reset_guard_apply() {
 		reset_guard_write configmap "$TMPD/guard-cm.json" "$dir/configmap.json" true
 		reset_guard_write deployment "$TMPD/guard-deploy.json" "$dir/deployment.json" true
 		return
+	fi
+	if coordinated_destroy; then
+		# Bootstrap can own the rendered empty name as a mutable ConfigMap.
+		# Stage the same payload at a distinct name that is stable on retry.
+		if jq -e '.registrations == []' "$registry" >/dev/null; then
+			name="okx-no-replacement-registry-immutable${name#okx-no-replacement-registry-}"
+		fi
+		jq --arg name "$name" '.metadata.name = $name | .immutable = true' "$dir/configmap.json" > "$dir/immutable.json" ||
+			reset_label_stop "cannot prepare the immutable Guard registry"
+		mv "$dir/immutable.json" "$dir/configmap.json"
+		demo_slot
 	fi
 	# Create-only staging cannot overwrite an active registry. A delayed create
 	# can leave an unused ConfigMap, but only a fenced Deployment write can mount it.
@@ -638,12 +677,25 @@ reset_guard_apply() {
 	' "$TMPD/guard-next.json" >/dev/null || reset_label_stop "rendered registry differs from its live ConfigMap"
 	[ "$(judge managers "$TMPD/guard-deploy.json" "$TMPD/guard-next.json")" = ok ] ||
 		reset_label_stop "destination registry has unexpected field owners"
-	reset_guard_write deployment "$TMPD/guard-deploy.json" "$dir/deployment.json" false
+	if coordinated_destroy; then
+		jq -e '.immutable == true' "$TMPD/guard-next.json" >/dev/null ||
+			reset_label_stop "staged Guard registry is mutable"
+		reset_guard_pointer "$name"
+	else
+		reset_guard_write deployment "$TMPD/guard-deploy.json" "$dir/deployment.json" false
+	fi
 	guard_read
 	reset_guard_identity
 	[ "$GUARD_CM" = "$name" ] && jq -e --slurpfile staged "$TMPD/guard-next.json" '
 		.metadata.uid == $staged[0].metadata.uid and .data == $staged[0].data
 	' "$TMPD/guard-cm.json" >/dev/null || reset_label_stop "the mounted registry differs from the staged object"
+}
+reset_guard_pointer() {
+	local patch
+	demo_slot
+	patch=$(judge reset-guard-pointer "$RSTATE" "$TMPD/guard-deploy.json" "$1") ||
+		reset_label_stop "cannot bind the Guard pointer switch to its sealed scope"
+	reset_label_write deployment no-replacement-guard "$GUARD_NS" "$patch"
 }
 guard_registration() {
 	python_source "$ROOT/lib/inplace_bundle.py" check-registration "$1" "$LAB" "$2"
@@ -732,14 +784,18 @@ backup_judge() { judge "$@"; }
 . "$ROOT/scripts/host-reuse/backup-gate.sh"
 reset_label_write() {
 	local resource=$1 name=$2 namespace=$3 patch=$4 intent
-	local -a scope=()
+	local -a scope=() manager=()
 	intent=$(jq -nc --arg resource "$resource" --arg name "$name" --arg namespace "$namespace" --argjson patch "$patch" \
 		'{resource:$resource,name:$name,namespace:$namespace,patch:$patch}') ||
 		reset_label_stop "cannot encode the label write intent"
 	reset_write_intent "$intent"
 	[ -z "$namespace" ] || scope=(-n "$namespace")
+	if coordinated_destroy; then
+		demo_slot
+		[ "$resource" != deployment ] || manager=(--field-manager="$FIELD_MANAGER")
+	fi
 	# The old system Bash treats an empty array as unset under nounset.
-	run k ${scope[@]+"${scope[@]}"} patch "$resource" "$name" --type=json -p "$patch" ||
+	run k ${scope[@]+"${scope[@]}"} patch "$resource" "$name" ${manager[@]+"${manager[@]}"} --type=json -p "$patch" ||
 		reset_label_stop "label patch failed with an unresolved write intent"
 	judge state set "$RSTATE" 'resetLabelIntent:=null' || reset_label_stop "cannot acknowledge the label write"
 }
@@ -768,6 +824,7 @@ reset_label_reconcile() {
 	if [ -n "$fence" ]; then
 		# Either this fence or the original request can win. Their responses
 		# may be lost, so only readback of an advanced version is proof.
+		if coordinated_destroy; then demo_slot; fi
 		run k ${scope[@]+"${scope[@]}"} patch "${target[@]}" --type=json -p "$fence" || echo "Reset write fence result uncertain; checking the stored version"
 		kjson "$TMPD/reset-label-target.json" ${scope[@]+"${scope[@]}"} get "${target[@]}"
 		fence=$(judge reset-label-fence "$RSTATE" "$LAB" "$TMPD/reset-label-target.json") &&
@@ -818,7 +875,7 @@ recover_protection() {   # before the delete only: registry, namespace label and
 	cluster_state "$cuid"
 	[ "$CL_STATE" = present ] || stop "the Cluster recorded at the reset is $CL_STATE: there is nothing to protect; run 'make reset LAB=$LAB' to resume the observation"
 	reset_scope opened
-	shared_workload_gate reset
+	if coordinated_destroy; then demo_slot; else shared_workload_gate reset; fi
 	prot=$(rget wasProtected)
 	[ "$prot" = yes ] || [ "$prot" = no ] || stop "the recorded reset does not say whether $LAB was protected: inspect $RSTATE"
 	namespace_uid=$(reset_namespace_uid) || stop "the recorded namespace identity cannot be verified"
@@ -863,6 +920,7 @@ recover_protection() {   # before the delete only: registry, namespace label and
 	else
 		echo "PASS $LAB remains unprotected and the original registry is restored"
 	fi
+	if coordinated_destroy; then destroy_guard_check check; fi
 	judge state set "$RSTATE" phase=recovered
 	ARMED=""
 	echo "RECOVERED: registry, namespace label and role labels are as before the reset began. Removed upgrade requests (finished ones) stay removed."
@@ -878,7 +936,25 @@ print(("deleting" if "deletionTimestamp" in mine[0]["metadata"] else "present") 
 }
 # After a delete whose result is not known (an error, a timeout, a killed run): the live state decides, by UID
 reconcile_delete() {
-	cluster_state "$(rget clusterUID)"
+	local uid version fence
+	uid=$(rget clusterUID)
+	cluster_state "$uid"
+	if [ "$CL_STATE" = present ] && coordinated_destroy; then
+		version=$(rget deleteResourceVersion)
+		[[ "$version" =~ ^[0-9]+$ ]] || stop "the original Cluster delete has no resourceVersion fence"
+		fence=$(judge reset-delete-fence "$TMPD/objects.json" "$RSTATE" "$LAB") ||
+			stop "cannot prove the original Cluster delete is fenced"
+		if [ -n "$fence" ]; then
+			demo_slot
+			run k -n "$LAB" patch clusters.cluster.x-k8s.io "$LAB" --type=json -p "$fence" ||
+				echo "Cluster delete fence response uncertain; checking the live UID and version"
+			cluster_state "$uid"
+			if [ "$CL_STATE" = present ]; then
+				fence=$(judge reset-delete-fence "$TMPD/objects.json" "$RSTATE" "$LAB") &&
+					[ -z "$fence" ] || stop "the original Cluster delete is unresolved"
+			fi
+		fi
+	fi
 	case "$CL_STATE" in
 	deleting | gone) judge state set "$RSTATE" phase=deleting; echo "the Cluster $(rget clusterUID) is $CL_STATE: the delete took effect" ;;
 	present) judge state set "$RSTATE" phase=opened; ARMED=1; stop "the delete did not take effect: the Cluster $(rget clusterUID) is unchanged" ;;
@@ -945,7 +1021,7 @@ finish_reset() {
 }
 cmd_reset() {
 	inventory; lock; start_log
-	local phase h cuid api placement handoff namespace_uid pending guard_seal SNAPSHOT="" recovery=null
+	local phase h cuid api placement handoff namespace_uid pending guard_seal SNAPSHOT="" recovery=null cluster_rv="" destroy_run=""
 	phase=$(rget phase)
 	pending=$(rget resetLabelIntent) || reset_label_stop "cannot read the label checkpoint"
 	[ "$phase" = opened ] || [ -z "$pending" ] || [ "$pending" = null ] ||
@@ -973,12 +1049,13 @@ print(c["metadata"]["uid"], c["apiVersion"])' "$TMPD/objects.json" "$LAB")"
 	if [ "$phase" = opened ]; then reset_guard_identity; fi
 	guard_reset_registry "$TMPD/registry.live" "$cuid"
 	case "$(judge managers "$TMPD/guard-deploy.json" "$TMPD/guard-cm.json")" in
-	ok | adopt) ;;
+	ok) ;;
+	adopt) ! coordinated_destroy || stop "shared destroy requires the original Guard field manager" ;;
 	*) stop "the owners of the guard objects are unknown or unreadable ($(judge managers "$TMPD/guard-deploy.json" "$TMPD/guard-cm.json")): not touched" ;;
 	esac
 	ns_read; WAS_PROTECTED=$NS_PROTECTED   # read successfully BEFORE anything is changed; never guessed later
 	if jq -e '.metadata.labels["byoh.infrastructure.cluster.x-k8s.io/placement-required"] == "true"' "$TMPD/ns.json" >/dev/null; then
-		stop "opted-in placement needs the coordinated reset and recovery path; never force finalizers"
+		coordinated_destroy || stop "opted-in placement needs the coordinated reset and recovery path; never force finalizers"
 	fi
 	if [ "$phase" = opened ]; then
 		namespace_uid=$(reset_namespace_uid) || stop "the recorded namespace identity cannot be verified"
@@ -1032,8 +1109,15 @@ sys.exit(not (re.fullmatch(r"[0-9a-f-]{36}", m.get("uid", "")) and not m.get("de
 		guard_seal=$(jq -nc --slurpfile dep "$TMPD/guard-deploy.json" --slurpfile cm "$TMPD/guard-cm.json" '
 			{deploymentUID:$dep[0].metadata.uid,registryUID:$cm[0].metadata.uid,registryName:$cm[0].metadata.name}') ||
 			reset_label_stop "cannot seal the original guard identities"
+		if coordinated_destroy; then
+			guard_seal=$(jq -cer --argjson observed "$guard_seal" '
+				.destroyGuard | select(del(.specSHA256) == $observed)' "$DAY0_RESET_SCOPE") ||
+				reset_label_stop "Guard objects differ from the original destroy scope"
+			destroy_run=$(jq -er '.demoAuthority.data.runID' "$DAY0_RESET_SCOPE")
+		fi
 		judge state set "$RSTATE" phase=opened "resetGuard:=$guard_seal" "placement:=$placement" "native:=$handoff" cleaned= handoff= retiredApprovals:=null archiveSHA256= archiveStage=  "clusterUID=$cuid" "namespaceUID=$namespace_uid" "hosts:=$(cat "$TMPD/hostmap.json")" "snapshot=$SNAPSHOT" "registry=$(cat "$TMPD/registry.live")" \
-			"wasProtected=$WAS_PROTECTED" "recoveryBackup:=$recovery" "opened=$(date -u +%FT%TZ)" deleteSent= released= 'resetLabelIntent:=null'
+			"wasProtected=$WAS_PROTECTED" "recoveryBackup:=$recovery" "opened=$(date -u +%FT%TZ)" \
+			"destroyRunID=$destroy_run" deleteSent= released= 'resetLabelIntent:=null'
 	fi
 	reset_label_reconcile
 	reset_scope opened
@@ -1058,11 +1142,13 @@ sys.exit(not (re.fullmatch(r"[0-9a-f-]{36}", m.get("uid", "")) and not m.get("de
 	echo "PASS a dry-run Machine delete is admitted"
 	say "4/8 finished upgrade requests removed (a controller before BYOH 0e77c56 does not reset a host that carries one)"
 	objects
-	for h in $(python3 -c 'import json, sys
+	if ! coordinated_destroy; then
+		for h in $(python3 -c 'import json, sys
 for i in json.load(open(sys.argv[1]))["items"]:
     if i["kind"] == "ByoHost" and i["metadata"].get("namespace") == sys.argv[2] and "inPlaceUpgrade" in i["spec"]: print(i["metadata"]["name"] + "/" + i["metadata"]["uid"])' "$TMPD/objects.json" "$LAB"); do
-		run k -n "$LAB" patch "byohosts.$INFRA" "${h%%/*}" --type=json -p "[{\"op\":\"test\",\"path\":\"/metadata/uid\",\"value\":\"${h##*/}\"},{\"op\":\"remove\",\"path\":\"/spec/inPlaceUpgrade\"}]" > /dev/null || stop "the upgrade request of ${h%%/*} could not be removed"
-	done
+			run k -n "$LAB" patch "byohosts.$INFRA" "${h%%/*}" --type=json -p "[{\"op\":\"test\",\"path\":\"/metadata/uid\",\"value\":\"${h##*/}\"},{\"op\":\"remove\",\"path\":\"/spec/inPlaceUpgrade\"}]" > /dev/null || stop "the upgrade request of ${h%%/*} could not be removed"
+		done
+	fi
 	say "5/8 final check"
 	sleep "${OKX_SETTLE:-30}"
 	objects
@@ -1078,18 +1164,26 @@ for i in json.load(open(sys.argv[1]))["items"]:
 	[ "$(judge reset-namespace-uid "$TMPD/objects.json" "$LAB")" = "$namespace_uid" ] ||
 		reset_label_stop "namespace $LAB changed before Cluster deletion"
 	reset_check reset-final || stop "quarantine changed during confirmation"
-	shared_workload_gate reset
+	shared_workload_gate reset withdrawn
 	reset_scope opened
 	guard_read
 	reset_guard_identity
 	guard_reset_transition verify "$TMPD/registry.withdrawn"
 	[ "$(rget resetLabelIntent)" = null ] || reset_label_stop "guard registry has an unresolved write"
 	say "6/8 cluster delete"
-	judge state set "$RSTATE" phase=deleting "deleteSent=$(date -u +%FT%TZ)"
+	if coordinated_destroy; then
+		cluster_rv=$(jq -er --arg uid "$cuid" '.items[] | select(.kind=="Cluster" and .metadata.uid==$uid)
+			| .metadata.resourceVersion | select(test("^[0-9]+$"))' "$TMPD/objects.json") ||
+			stop "cannot seal the Cluster delete resourceVersion"
+		demo_slot
+	fi
+	judge state set "$RSTATE" phase=deleting "deleteSent=$(date -u +%FT%TZ)" "deleteResourceVersion=$cluster_rv"
 	ARMED=""
 	# the delete carries the UID as a precondition: another Cluster of this name is never deleted
 	echo "+ $(date -u +%FT%TZ) DELETE /apis/$api/namespaces/$LAB/clusters/$LAB (precondition uid $cuid)"
-	printf '{"kind":"DeleteOptions","apiVersion":"v1","preconditions":{"uid":"%s"},"propagationPolicy":"Background"}' "$cuid" |
+	jq -nc --arg uid "$cuid" --arg rv "$cluster_rv" '
+		{kind:"DeleteOptions",apiVersion:"v1",preconditions:({uid:$uid} +
+		(if $rv == "" then {} else {resourceVersion:$rv} end)),propagationPolicy:"Background"}' |
 		k delete --raw "/apis/$api/namespaces/$LAB/clusters/$LAB" -f - > "$TMPD/delete.out" 2>&1 || {
 		# an error does not say whether the delete took effect: the phase is 'unknown' until a read of the live state decides
 		cat "$TMPD/delete.out"; judge state set "$RSTATE" phase=delete-unknown

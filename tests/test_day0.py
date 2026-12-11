@@ -987,7 +987,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
 
     def test_only_source_operations_use_the_development_source_cache(self):
         selected = Mock(lab="example-ha", directory=self.workspace, management_only=True,
-                        artifacts={"url": d.BYOH_SOURCE_URL, "commit": SOURCE_COMMIT})
+                        artifacts={"url": d.BYOH_SOURCE_URL, "commit": SOURCE_COMMIT}, runtime=None)
         for args, uses in ((["bootstrap"], True), (["enroll"], True), (["register-guard", ""], True),
                            (["install-reset-guard", ""], True), (["upgrade", "", "run"], True),
                            (["protect", ""], True), (["native-reset", ""], True), (["hard-reset", ""], True),
@@ -1760,9 +1760,7 @@ class Day0(unittest.TestCase):
         target.mkdir(parents=True)
         for name in ("remote.sh", "kind-up.sh", "tools.env"):
             shutil.copy2(d.MGMT / name, target / name)
-        (root / "lib").mkdir()
-        for name in ("workspace_tools.py", "byoh_enroll.py"):
-            shutil.copy2(ROOT / "lib" / name, root / "lib" / name)
+        shutil.copytree(ROOT / "lib", root / "lib", ignore=shutil.ignore_patterns("__pycache__"))
         gateway = self.path / "gateway"
         gateway.mkdir()
         (gateway / "bootstrap.state").write_text("CLUSTER=ok-lab-mgmt\nSTEP=byoh\n")
@@ -2144,7 +2142,7 @@ day0_scope -
     def test_retirement_audits_original_enrollment_and_live_identities(self):
         flow = object.__new__(d.Deployment)
         flow.lab, flow.pool = "lab", "pool"
-        flow.work, flow.known = self.path, str(self.path / "known")
+        flow.directory, flow.work, flow.known = self.path, self.path, str(self.path / "known")
         Path(flow.known).write_text("fixture ledger")
         cohort = {"selected": {"address": "192.0.2.1", "role": "worker", "machineID": "machine-id"}}
         flow.hosts = cohort
@@ -2632,7 +2630,7 @@ day0_scope -
         flow.lockfile = Mock(return_value=lock)
         labels = {"app": "guard"}
         repo = "example/guard@" + image
-        deployment = {"metadata": {"generation": 2},
+        deployment = {"metadata": {"uid": "deployment-uid", "generation": 2},
                       "spec": {"replicas": 1, "selector": {"matchLabels": labels}, "template": {"spec": {
                           "containers": [{"image": repo}], "volumes": [
                               {"name": "registry", "configMap": {"name": "registry"}}]}}},
@@ -2667,6 +2665,57 @@ day0_scope -
         owner["uid"] = "old-service"
         with self.assertRaisesRegex(d.Stop, "outside the verified Service"):
             flow.guard_ready(verify_serving=True)
+        owner["uid"] = "service-uid"
+        endpoint.update(targetRef={**endpoint["targetRef"], "uid": "pod-uid"},
+                        conditions={"ready": True, "serving": True, "terminating": False})
+
+        flow.destroy_authority = Mock()
+        plan = {"guardUID": "deployment-uid", "guardSpecSHA256": d.guard_spec_digest(deployment)}
+        old_pod = {"metadata": {"name": "old-guard", "uid": "old-uid", "deletionTimestamp": "now"},
+                   "status": {"containerStatuses": [{"ready": False, "imageID": repo}]}}
+        old_endpoint = {"targetRef": {"kind": "Pod", "namespace": system, "name": "old-guard", "uid": "old-uid"},
+                        "conditions": {"ready": False, "serving": True, "terminating": True}}
+        pods["items"].append(old_pod)
+        endpoints["items"][0]["endpoints"].append(old_endpoint)
+
+        def drain():
+            if old_pod in pods["items"]:
+                pods["items"].remove(old_pod)
+            else:
+                endpoints["items"][0]["endpoints"].remove(old_endpoint)
+
+        with patch.object(d, "sleep", side_effect=lambda _: drain()) as poll:
+            result = flow.wait_destroy_guard("run-id", plan)
+        self.assertEqual(poll.call_count, 2)
+        self.assertEqual(result, (deployment, objects["configmap/registry"]))
+        self.assertEqual(flow.destroy_authority.call_count, 4)
+
+        pods["items"].append(old_pod)
+        with patch.object(d, "monotonic", side_effect=(0, 3)), patch.object(d, "sleep") as poll:
+            with self.assertRaisesRegex(d.Stop, "did not stabilize within 3s"):
+                flow.wait_destroy_guard("run-id", plan, timeout=3)
+            poll.assert_not_called()
+        old_pod["status"]["containerStatuses"][0]["imageID"] = "sha256:" + "2" * 64
+        with patch.object(d, "sleep") as poll:
+            with self.assertRaisesRegex(d.Stop, "do not run the pinned image"):
+                flow.wait_destroy_guard("run-id", plan)
+            poll.assert_not_called()
+        old_pod["status"]["containerStatuses"][0]["imageID"] = repo
+
+        flow.destroy_authority.side_effect = [None, d.Stop("destroy authority changed")]
+        with patch.object(d, "sleep") as poll:
+            with self.assertRaisesRegex(d.Stop, "destroy authority changed"):
+                flow.wait_destroy_guard("run-id", plan)
+            poll.assert_called_once()
+        flow.destroy_authority.side_effect = None
+
+        # A new generation can appear while a terminating Pod is being drained.
+        original = copy.deepcopy(deployment)
+        flow.get.side_effect = lambda resource, *unused, **kwargs: copy.deepcopy(objects[resource])
+        with patch.object(d, "sleep", side_effect=lambda _: deployment["metadata"].update(generation=3)):
+            with self.assertRaisesRegex(d.Stop, "registry pointer changed during rollout"):
+                flow.wait_destroy_guard("run-id", plan)
+        deployment.update(original)
 
     def test_guard_registration_preflights_or_verifies_without_mutation(self):
         flow = object.__new__(d.Deployment)
@@ -3876,8 +3925,8 @@ class WorkspaceInit(unittest.TestCase):
                 initialize = wt.initialize
                 with redirect_stdout(stdout), redirect_stderr(stderr), \
                         patch.object(wt, "workspace", return_value=home), \
-                        patch.object(wt, "initialize", lambda home, interruptions: initialize(
-                            home, self.fetch, finish=finish, interruptions=wt.Interruptions())):
+                        patch.object(wt, "initialize", lambda home, interruptions, **options: initialize(
+                            home, self.fetch, finish=finish, interruptions=wt.Interruptions(), **options)):
                     status = wt.run(["init"])   # the command line, as make init runs it
                 self.assertNotIn("prepared", stdout.getvalue())
                 self.assertEqual(stdout.getvalue(), "")
@@ -3905,8 +3954,8 @@ class WorkspaceInit(unittest.TestCase):
         self.scaffold_writes = True
         with redirect_stdout(stdout), redirect_stderr(stderr), patch.object(os, "rmdir", failing), \
                 patch.object(wt, "workspace", return_value=home), \
-                patch.object(wt, "initialize", lambda home, interruptions: initialize(
-                    home, self.fetch, finish=finish, interruptions=wt.Interruptions())):
+                patch.object(wt, "initialize", lambda home, interruptions, **options: initialize(
+                    home, self.fetch, finish=finish, interruptions=wt.Interruptions(), **options)):
             status = wt.run(["init"])
         self.scaffold_writes = False
         return status, stdout.getvalue(), stderr.getvalue()
@@ -4111,7 +4160,7 @@ class ArtifactSource(unittest.TestCase):
                                    capture_output=True, text=True).stdout
 
     def flow(self, commit):
-        return SimpleNamespace(home=self.home, artifacts={"url": d.BYOH_SOURCE_URL, "commit": commit})
+        return SimpleNamespace(home=self.home, artifacts={"url": d.BYOH_SOURCE_URL, "commit": commit}, runtime=None)
 
     def tree(self, commit):
         return self.git("rev-parse", commit + "^{tree}").strip()
@@ -4179,7 +4228,7 @@ class ArtifactSource(unittest.TestCase):
 
     def test_unmanaged_selection_is_reported_and_left_to_the_operator(self):
         with redirect_stdout(StringIO()) as shown:
-            d.Deployment.artifact_source(SimpleNamespace(artifacts=None))
+            d.Deployment.artifact_source(SimpleNamespace(artifacts=None, runtime=None))
         self.assertIn("ARTIFACTS UNMANAGED", shown.getvalue())
         self.assertNotIn("OK_LAB_BYOH_REPO", os.environ)
 
@@ -5382,8 +5431,9 @@ class WorkspaceKinds(unittest.TestCase):
             slot["data"] = after
             return slot
 
-        fake = SimpleNamespace(directory=state, k=["kubectl"], management_uid=self.UID, get=get,
-                               reservation_slot=reservation_slot)
+        fake = object.__new__(d.Deployment)
+        fake.directory, fake.k, fake.management_uid = state, ["kubectl"], self.UID
+        fake.get, fake.reservation_slot = get, reservation_slot
         live["asset-a"]["metadata"]["uid"] = "foreign"
         with self.assertRaisesRegex(d.Stop, "differs from its recorded identity"):
             d.Deployment.release_reservations(fake, "cluster-a")
