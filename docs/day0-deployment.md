@@ -23,6 +23,40 @@ workload API TCP frontend for all three control planes are prerequisites.
 Use a single disjoint IPv4 pod CIDR and Service CIDR. Reserve hosts in the
 inventory to exclude them from enrollment and placement.
 
+### Verify workload access and networking
+
+From the workload workspace after successful provisioning and with the lifecycle
+slot idle, run `make kubeconfig`. OKLab checks the completed Cluster UID, the
+referenced control plane's ownership of the CAPI kubeconfig and CA Secrets,
+the declared API endpoint and TLS readiness. It exports
+`<cluster>.kubeconfig` with mode `0600` and prints the absolute path and a
+command with an explicit kubeconfig and context. An identical private file
+can be reused. If credentials have changed, move the old file to a private
+backup before retrying. Keep this credential file out of Git and evidence
+archives. The user's global kubeconfig and current context are untouched.
+
+After registering and protecting the workload, choose an approved TCP egress
+destination that should be reachable from every workload node. Add to the
+workload's `day0.yaml`:
+
+```yaml
+networkCheck: {egressHost: approved-egress.example.test}
+```
+
+Run `make network-check` and review the plan before entering `Okay`.
+It uses the reviewed BYOH source already cached in the workload workspace.
+It checks TLS API readiness, Cilium on each node, Pod-to-Pod and Pod-to-Service
+traffic, cluster DNS, and TCP egress to port 443 from each node. A one-node
+cluster records zero cross-node probes. The egress check measures TCP
+reachability. HTTPS application and NetworkPolicy qualification remain separate.
+
+The test uses the dedicated `okx-netcheck` namespace and refuses an existing
+one. It removes its own fixture using the namespace UID and verifies that the
+namespace is gone. If cleanup is unconfirmed after a failure or interruption,
+keep the receipt and reconcile the reported namespace with the recorded run
+and UID before retrying. The private, credential-free result is in
+`workload-<cluster>/network-check/`. This is development evidence.
+
 ### Select a workload placement
 
 The inventory defines the enrollment scope. Keep that scope when running

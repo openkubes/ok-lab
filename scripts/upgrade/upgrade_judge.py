@@ -472,7 +472,7 @@ def ready(pod):
             and any(c.get("type") == "Ready" and c.get("status") == "True" for c in (pod.get("status") or {}).get("conditions") or []))
 
 
-def cmd_netpods(pods, nodes):
+def cmd_netpods(pods, nodes, *, report=True):
     nodes = sorted(n for n in nodes.split(",") if n)
     if not nodes:
         raise Refused("no Node was read")
@@ -489,36 +489,39 @@ def cmd_netpods(pods, nodes):
     for key, found in groups.items():
         if sorted(found) != nodes:
             raise Refused(f"{key} pods on {sorted(found)}, expected exactly one on each of {nodes}")
-    print(" ".join(groups["denied"][n] for n in nodes))
+    if report:
+        print(" ".join(groups["denied"][n] for n in nodes))
 
 
-def cmd_netcheck(output, mode, nodes):
+def cmd_netcheck(output, mode, nodes, *, report=True):
     nodes = sorted(n for n in nodes.split(",") if n)
     if mode not in ("open", "policy") or not nodes:
         raise Refused("netcheck mode or Nodes missing")
     want = {(r, c, t) for r in NETNS_ROLES for c in nodes for t in [f"echo {e}" for e in nodes] + ["Service", "DNS"]}
     seen, result = set(), None
     line_re = re.compile(r"(PASS|FAIL)  (allowed|denied) (\S+) -> (echo \S+|Service|DNS)(?: \(\S+\))?(?: \(expected .*\))?")
-    for line in open(output):
-        line = line.rstrip("\n")
-        m = line_re.fullmatch(line)
-        if m:
-            key = (m.group(2), m.group(3), m.group(4))
-            if m.group(1) != "PASS":
+    with open(output) as matrix:
+        for line in matrix:
+            line = line.rstrip("\n")
+            m = line_re.fullmatch(line)
+            if m:
+                key = (m.group(2), m.group(3), m.group(4))
+                if m.group(1) != "PASS":
+                    raise Refused(f"netcheck {mode}: {line}")
+                if key in seen or key not in want:
+                    raise Refused(f"netcheck {mode}: unexpected or repeated probe {key}")
+                seen.add(key)
+            elif line.startswith("RESULT: "):
+                result = line[len("RESULT: "):]
+            elif line.startswith(("FAIL", "probe")):
                 raise Refused(f"netcheck {mode}: {line}")
-            if key in seen or key not in want:
-                raise Refused(f"netcheck {mode}: unexpected or repeated probe {key}")
-            seen.add(key)
-        elif line.startswith("RESULT: "):
-            result = line[len("RESULT: "):]
-        elif line.startswith(("FAIL", "probe")):
-            raise Refused(f"netcheck {mode}: {line}")
     if seen != want:
         missing = sorted(want - seen)
         raise Refused(f"netcheck {mode}: {len(seen)} of {len(want)} expected probes ran; missing e.g. {missing[:3]}")
     if result != f"{len(want)}/{len(want)} passed":
         raise Refused(f"netcheck {mode}: RESULT '{result}' is not {len(want)}/{len(want)} passed")
-    print(f"netcheck {mode}: {len(want)}/{len(want)} probes, every client class on every Node to every echo pod, the Service and DNS")
+    if report:
+        print(f"netcheck {mode}: {len(want)}/{len(want)} probes, every client class on every Node to every echo pod, the Service and DNS")
 
 
 def cmd_staticpods(pods, node, target):

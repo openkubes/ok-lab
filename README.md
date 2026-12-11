@@ -31,8 +31,9 @@ The Management Administrator and Workload Operator keep separate private workspa
    in the workload YAML.
 4. In the workload workspace run `make bootstrap`, `make reserve`, `make enroll`, `make provision`,
    `make register-guard`, `make protect` and `make lifecycle-status`.
-   Review the plan before each confirmation. Verify workload access with the
-   kubeconfig produced by provisioning.
+   Review the plan before each confirmation. Run `make kubeconfig` to export
+   verified workload access. Set `networkCheck.egressHost` in the workload YAML
+   and run `make network-check` for [functional networking checks](docs/day0-deployment.md#verify-workload-access-and-networking).
 
 ## Start with an offline plan
 

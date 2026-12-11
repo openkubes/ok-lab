@@ -6339,5 +6339,251 @@ class WorkspaceKinds(unittest.TestCase):
         self.assertIn("run Day-0 targets from a deployment workspace", result.stderr)
         self.assertFalse((legacy_home / "workload-example-ha").exists())
 
+
+class WorkloadAccess(unittest.TestCase):
+    LAB = "example"
+    UID = "member-cluster"
+    KCP = "example-kcp"
+    CP_UID = "aabb0000-11cc-22dd-33ee-0123456789ab"
+    TARGET = {"apiEndpoint": {"host": "workload.example.test", "port": 6443}}
+    KEY = base64.b64encode(b"credential-marker-ig16").decode()
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.scratch = Path(scratch.name).resolve()
+        self.access = d.workload_access
+        self.raw = json.dumps({
+            "clusters": [{"name": "example", "cluster": {
+                "server": "https://workload.example.test:6443", "certificate-authority-data": "Y2E="}}],
+            "users": [{"name": "example-admin", "user": {
+                "client-certificate-data": "Y2VydA==", "client-key-data": self.KEY}}],
+            "contexts": [{"name": "example-admin@example", "context": {"cluster": "example", "user": "example-admin"}}],
+            "current-context": "example-admin@example",
+        }).encode()
+        self.cluster = {"kind": "Cluster", "metadata": {"namespace": self.LAB, "name": self.LAB, "uid": self.UID},
+                        "spec": {"controlPlaneEndpoint": self.TARGET["apiEndpoint"],
+                                 "controlPlaneRef": {"apiGroup": "controlplane.cluster.x-k8s.io",
+                                                     "kind": "KubeadmControlPlane", "name": self.KCP}},
+                        "status": {"conditions": [{"type": "ControlPlaneInitialized", "status": "True"}]}}
+        self.cp = {"kind": "KubeadmControlPlane", "apiVersion": "controlplane.cluster.x-k8s.io/v1beta2",
+                   "metadata": {"name": self.KCP, "namespace": self.LAB, "uid": self.CP_UID, "ownerReferences": [
+                       {"apiVersion": "cluster.x-k8s.io/v1beta2", "kind": "Cluster", "name": self.LAB, "uid": self.UID}]}}
+        self.secrets = {
+            "kubeconfig": self.secret("kubeconfig", "value", base64.b64encode(self.raw).decode()),
+            "ca": self.secret("ca", "tls.crt", "Y2E="),
+        }
+        self.deployment = SimpleNamespace(lab=self.LAB, k=("/bin/false",), work=self.scratch,
+                                          get=lambda resource, *args: self.cluster if resource.startswith("clusters/") or
+                                          resource.startswith("clusters.") else self.cp)
+
+    def secret(self, suffix, key, value):
+        return {"type": "cluster.x-k8s.io/secret", "metadata": {
+            "name": f"{self.LAB}-{suffix}", "namespace": self.LAB, "resourceVersion": "12",
+            "labels": {"cluster.x-k8s.io/cluster-name": self.LAB}, "ownerReferences": [
+                {"apiVersion": self.cp["apiVersion"], "kind": "KubeadmControlPlane", "name": self.KCP,
+                 "uid": self.CP_UID, "controller": True}]}, "data": {key: value}}
+
+    def credential(self):
+        def read(args):
+            name = next(arg for arg in args if arg.startswith("secret/"))
+            return json.dumps(self.secrets[name.split("-")[-1]])
+
+        with patch.object(self.access, "capture", side_effect=read):
+            return self.access.verified_credential(self.deployment, self.TARGET, self.UID)
+
+    def test_exact_verified_credential_and_refusal_of_drift(self):
+        self.assertEqual(self.credential(), (self.raw, "example-admin@example"))
+        for obj, key, value, reason in (
+            (self.cluster["metadata"], "uid", "replaced", "Cluster identity"),
+            (self.cluster["spec"], "controlPlaneEndpoint", {"host": "other", "port": 6443}, "endpoint"),
+            (self.cp["metadata"]["ownerReferences"][0], "uid", "replaced", "selected Cluster"),
+            (self.secrets["kubeconfig"]["metadata"]["ownerReferences"][0], "uid", "replaced", "OwnerReference"),
+            (self.secrets["kubeconfig"], "type", "Opaque", "Secret type"),
+            (self.secrets["ca"]["metadata"]["ownerReferences"][0], "controller", False, "OwnerReference"),
+            (self.secrets["ca"]["data"], "tls.crt", "d3Jvbmc=", "CA differs"),
+            (self.secrets["kubeconfig"]["data"], "value",
+             base64.b64encode(self.raw.replace(b":6443", b":4443")).decode(), "TLS endpoint"),
+        ):
+            with self.subTest(key=key, reason=reason), patch.dict(obj, {key: value}):
+                with self.assertRaisesRegex((d.Stop, ValueError), reason) as failure:
+                    self.credential()
+                self.assertNotIn(self.KEY, str(failure.exception))
+
+    def test_export_is_private_repeatable_and_refuses_conflicts(self):
+        source, destination = self.scratch / "source", self.scratch / "cluster.kubeconfig"
+        source.write_bytes(self.raw)
+        source.chmod(0o600)
+        self.access.publish(source, destination)
+        self.access.publish(source, destination)
+        self.assertEqual(destination.read_bytes(), self.raw)
+        self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o600)
+        destination.unlink()
+        destination.write_text("existing")
+        destination.chmod(0o600)
+        with self.assertRaisesRegex(d.Stop, "differs"):
+            self.access.publish(source, destination)
+        self.assertEqual(destination.read_text(), "existing")
+        destination.unlink()
+        destination.symlink_to(source)
+        with self.assertRaisesRegex(d.Stop, "private regular file"):
+            self.access.publish(source, destination)
+        self.assertEqual(source.read_bytes(), self.raw)
+
+    def test_export_command_binds_path_context_and_tls_without_showing_credentials(self):
+        home = self.scratch / "operator workspace"
+        home.mkdir(mode=0o700)
+        work = home / "workload-example"
+        directory = work / "day0"
+        directory.mkdir(parents=True, mode=0o700)
+        (work / "host-reuse").mkdir(mode=0o700)
+        deployment = object.__new__(d.Deployment)
+        deployment.lab, deployment.pool, deployment.work = self.LAB, "example-pool", work
+        deployment.home, deployment.directory, deployment.k = home, directory, ("/pinned/kubectl",)
+        deployment.checked_scope = Mock(return_value={"namespaceUID": "original-ns", "managementUID": "management"})
+        slot = {"metadata": {"namespace": "okx-lifecycle-system", "name": "lifecycle-operation", "uid": "slot"},
+                "data": {"managementUID": "management", "epoch": "3", "phase": "idle"}}
+        deployment.get = Mock(return_value=slot)
+        d.save_record(work / "host-reuse/topology-state.json",
+                      {"phase": "done", "clusterUID": self.UID, "namespaceUID": "original-ns"})
+        d.save_record(directory / "demo-provision.json",
+                      {"phase": "done", "uid": "slot", "evidence": {"clusterUID": self.UID}})
+        target = {**self.TARGET, "name": self.LAB, "namespace": self.LAB, "hostPool": deployment.pool}
+        with (patch.dict(os.environ, {"OKC_CLUSTER": str(home / "cluster.yaml")}),
+              patch.object(d, "doc"), patch.object(d, "cluster_scope", return_value=target),
+              patch.object(self.access, "verified_credential", return_value=(self.raw, "example-admin@example")),
+              patch.object(self.access, "capture", return_value="not ready") as call):
+            with self.assertRaisesRegex(d.Stop, "TLS API is not ready"):
+                deployment.workload_access("kubeconfig", self.LAB)
+            final = home / "example.kubeconfig"
+            self.assertFalse(final.exists())
+            call.return_value = "ok"
+            with redirect_stdout(StringIO()) as output:
+                deployment.workload_access("kubeconfig", self.LAB)
+            heading, path, command = output.getvalue().splitlines()
+            self.assertIn(self.LAB, heading)
+            self.assertEqual(path, str(final))
+            self.assertEqual(shlex.split(command), ["/pinned/kubectl", "--kubeconfig", path, "--context",
+                                                    "example-admin@example", "get", "nodes"])
+            self.assertNotIn(self.KEY, output.getvalue())
+            self.assertEqual(final.read_bytes(), self.raw)
+            slot["data"]["phase"] = "active"
+            with self.assertRaisesRegex(d.Stop, "idle lifecycle"):
+                deployment.workload_access("kubeconfig", self.LAB)
+
+    def test_existing_namespace_and_declined_approval_never_create_fixture(self):
+        def probe_files(deployment, scratch):
+            (scratch / "netcheck").mkdir()
+            (scratch / "netcheck/workload.yaml").write_text("kind: Namespace\n")
+            return "pinned-byoh"
+
+        for existing in (True, False):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory(dir=self.scratch) as root:
+                approval = Mock(side_effect=d.Stop("authorization declined"))
+                with (patch.object(self.access, "read_probe_files", side_effect=probe_files),
+                      patch.object(self.access, "node_set", return_value={"node": "uid"}),
+                      patch.object(self.access, "check_cilium"),
+                      patch.object(self.access, "capture", return_value="{}" if existing else "") as call):
+                    with self.assertRaisesRegex(d.Stop, "already exists" if existing else "declined"):
+                        self.access.qualify(self.deployment, ("kubectl",), Path(root), "egress.example.test:443",
+                                            approval, lambda: self.UID, d.save_record)
+                self.assertEqual(approval.call_count, int(not existing))
+                self.assertEqual(call.call_count, 1)
+                self.assertEqual(call.call_args.args[0][1], "get")
+
+    def test_cleanup_refuses_replaced_namespace_and_fences_delete(self):
+        namespace = {"metadata": {"name": self.access.NAMESPACE, "uid": "original", "resourceVersion": "9",
+                                  "labels": {self.access.RUN_LABEL: "this-run"}}}
+        workload = Mock(return_value=json.dumps(namespace))
+        with self.assertRaisesRegex(d.Stop, "ownership is unconfirmed"):
+            self.access.clean_fixture(workload, "this-run", "other")
+        self.assertEqual(workload.call_count, 1)
+        workload.reset_mock()
+        workload.side_effect = [json.dumps(namespace), "{}", ""]
+        self.access.clean_fixture(workload, "this-run", "original")
+        deletion = workload.call_args_list[1]
+        self.assertEqual(deletion.args[:2], ("delete", "--raw"))
+        self.assertEqual(deletion.kwargs["body"]["preconditions"], {"uid": "original", "resourceVersion": "9"})
+        self.assertEqual(workload.call_count, 3)
+
+    def test_egress_requires_yaml_and_does_not_accept_urls_or_shell(self):
+        self.assertEqual(self.access.network_destination({"egressHost": "egress.example.test"}),
+                         "egress.example.test:443")
+        self.assertEqual(self.access.network_destination({"egressHost": "2001:db8::1"}), "[2001:db8::1]:443")
+        for value in (None, "https://egress.example.test", "egress.example.test; hi"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "egressHost"):
+                self.access.network_destination({"egressHost": value})
+
+    def test_qualification_requires_approval_and_records_variable_coverage(self):
+        def probe_files(deployment, scratch):
+            (scratch / "netcheck").mkdir()
+            (scratch / "netcheck/workload.yaml").write_text(yaml.safe_dump_all([
+                {"kind": "Namespace", "metadata": {"name": "okx-netcheck", "labels": {}}},
+                *({"kind": "DaemonSet", "metadata": {"name": name, "uid": name}}
+                  for name in self.access.DAEMONSETS),
+            ]))
+            return "pinned-byoh"
+
+        for count in (1, 2, 4):
+            with self.subTest(nodes=count), tempfile.TemporaryDirectory(dir=self.scratch) as root:
+                names = [f"node-{number}" for number in range(count)]
+                nodes = {name: f"node-uid-{name}" for name in names}
+                pods = {"items": []}
+                rows = []
+                for role, name in zip(("echo", "allowed", "denied"), self.access.DAEMONSETS):
+                    for node in names:
+                        labels = {"app": "echo"} if role == "echo" else {"app": "client", "role": role}
+                        pods["items"].append({
+                            "metadata": {"name": f"{name}-{node}", "labels": labels, "ownerReferences": [
+                                {"kind": "DaemonSet", "apiVersion": "apps/v1", "name": name, "uid": name,
+                                 "controller": True}]}, "spec": {"nodeName": node},
+                            "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
+                        })
+                        if role != "echo":
+                            rows += [f"PASS  {role} {node} -> {target}" for target in
+                                     [*(f"echo {other}" for other in names), "Service", "DNS"]]
+                events = []
+                state = {}
+
+                def read(args, *, body=None, **kwargs):
+                    if args[0] == "/bin/bash":
+                        return "\n".join([*rows, f"RESULT: {len(rows)}/{len(rows)} passed"])
+                    command = args[1:]
+                    events.append(command)
+                    if command[:2] == ("get", "namespace/okx-netcheck"):
+                        return json.dumps(state["namespace"]) if "namespace" in state else ""
+                    if command[0] == "create":
+                        self.assertIn("confirmed", events)
+                        if body["kind"] == "Namespace":
+                            body["metadata"].update(uid="fixture-uid", resourceVersion="51")
+                            state["namespace"] = body
+                        return json.dumps(body)
+                    if "pods" in command:
+                        return json.dumps(pods)
+                    if command[0] == "delete":
+                        del state["namespace"]
+                    return ""
+
+                def approve(plan):
+                    self.assertIn("egress.example.test:443", plan)
+                    events.append("confirmed")
+
+                with (patch.object(self.access, "read_probe_files", side_effect=probe_files),
+                      patch.object(self.access, "node_set", return_value=nodes),
+                      patch.object(self.access, "check_cilium"), patch.object(self.access, "capture", side_effect=read),
+                      redirect_stdout(StringIO()) as output):
+                    self.access.qualify(self.deployment, ("kubectl",), Path(root), "egress.example.test:443",
+                                        approve, lambda: self.UID, d.save_record)
+                self.assertFalse(state)
+                receipt = Path(output.getvalue().splitlines()[0].split(": ", 1)[1])
+                evidence = d.read_record(receipt)
+                self.assertNotIn(self.KEY, receipt.read_text())
+                self.assertEqual(evidence["matrixPassed"], 2 * count * (count + 2))
+                self.assertEqual(evidence["crossNodeProbes"], 2 * count * (count - 1))
+                self.assertCountEqual(evidence["egressNodes"], names)
+                self.assertEqual(evidence["cleanup"], "verified")
+                self.assertEqual(evidence["result"], "PASS")
+
+
 if __name__ == "__main__":
     unittest.main()

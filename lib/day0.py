@@ -26,7 +26,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 MGMT = ROOT / "scripts/mgmt"
-sys.path[:0] = [str(ROOT / "lib"), str(ROOT / "scripts/host-reuse")]
+sys.path[:0] = [str(ROOT / "lib"), str(ROOT / "scripts/host-reuse"), str(ROOT / "scripts/upgrade")]
 
 import api_audit
 import audit_collector
@@ -43,6 +43,7 @@ from host_reuse_judge import (TOPOLOGY_GROUP_LABEL, cmd_topology_kubeconfig, cmd
 from inplace_bundle import SCALE_ACTORS, SYSTEM_NS, Stop as BundleStop, register_in_registry, registry_entries
 from management_teardown import sync_directory
 import workspace_tools
+import workload_access
 from workspace_tools import owner_controlled, owner_only_dir, private_dir, reject_infrastructure_path, trusted_ancestors
 from provision_inputs import (address, cluster_scope, dns_label, host_inventory, object_at,
                               PROFILE, UniqueKeyLoader, placement_hosts, protected_scale_plan, provision_plan, read_documents, reservation_keys, single_object)
@@ -61,6 +62,7 @@ SOURCE_OPERATIONS = ("bootstrap", "enroll", "register-guard", "install-reset-gua
                      "native-reset", "hard-reset", "reset-recover", "recover")
 # Operations of a management workspace (OK-241 WP-6): bootstrap and its Guard check, the administrator targets.
 HOST_PREPARATION_OPERATIONS = ("hosts-plan", "hosts-prepare")
+WORKLOAD_ACCESS_OPERATIONS = ("kubeconfig", "network-check")
 MANAGEMENT_OPERATIONS = ("bootstrap", "check-bootstrap-guard-scope", "commission", "authorize", "recover", "destroy",
                          "lifecycle-status", *HOST_PREPARATION_OPERATIONS)
 
@@ -397,7 +399,7 @@ WORKSPACE_INPUTS = ("WP917_DEMO", "WP917_ADMIN_BINDING", "WP917_ADMIN_BINDING_SH
                     "OKX_CHECK_SCALE_CLOSURE", "OKX_RAW_AUTH", "OKX_VERIFICATION_PROFILE", "OKX_APPLICATION_URL",
                     "OKX_APPLICATION_BODY_SHA256", "OKC_AGENT_DIR", "OK_LAB_BYOH_REPO", "OK_LAB_MGMT_CONTRACT",
                     "OK_LAB_GW_VIA", "OKX_SCALE_TARGET_INVENTORY")
-WORKSPACE_KEYS = ("reservation", "administrator", "retirement", "reset", "upgrade")
+WORKSPACE_KEYS = ("reservation", "administrator", "retirement", "reset", "upgrade", "networkCheck")
 
 
 def flag(value, label):
@@ -757,9 +759,10 @@ class Deployment:
         config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment",
                            "kind", "lab", "hostPool", "management", "apiAudit", "artifacts", "audit", *WORKSPACE_KEYS)
         if config.get("kind") not in ("management", "workload") and set(WORKSPACE_KEYS) & config.keys():
-            raise Stop("reservation, administrator, retirement, reset and upgrade settings belong to workspaces "
+            raise Stop("reservation, administrator, retirement, reset, upgrade and networkCheck settings belong to workspaces "
                        "created by make init")
         self.artifacts = artifact_selection(config)
+        self.network = config.get("networkCheck", {})
         self.kind = config.get("kind")
         self.api_audit_sha256 = api_audit.policy_digest(config)
         self.management_only = management_only(config)
@@ -3984,6 +3987,73 @@ class Deployment:
             self.host_reuse(operation, scope, {"OKC_KNOWN_HOSTS": str(known)}, current, host,
                             upgrade=upgrade, placement=hosts if recorded is not None else None, cluster_uid=cluster_uid)
 
+    def workload_access(self, operation, lab):
+        if lab != self.lab:
+            raise Stop("workload access differs from the Day-0 workspace")
+        destination = workload_access.network_destination(self.network) if operation == "network-check" else None
+        topology_path = self.work / "host-reuse/topology-state.json"
+        completion_path = self.directory / "demo-provision.json"
+        state = read_record(topology_path) or {}
+        completion = read_record(completion_path) or {}
+        scope = self.checked_scope(allow_protected=True, allow_inventory_subset=True)
+        uid = state.get("clusterUID")
+        if (state.get("phase") != "done" or not uid
+                or state.get("namespaceUID", scope["namespaceUID"]) != scope["namespaceUID"]
+                or completion.get("phase") != "done" or completion.get("evidence", {}).get("clusterUID") != uid):
+            raise Stop("workload access requires the completed provisioning checkpoint of this namespace")
+
+        def intent():
+            return cluster_scope(doc(os.environ["OKC_CLUSTER"], "Cluster"), read_documents(PROFILE)[0])
+
+        target = intent()
+        if (target["name"], target["namespace"], target["hostPool"]) != (lab, lab, self.pool):
+            raise Stop("workload access differs from the configured Cluster intent")
+
+        def slot():
+            namespace = "okx-lifecycle-system"
+            live = self.get("configmap/lifecycle-operation", "-n", namespace)
+            meta, data = live["metadata"], live["data"]
+            epoch = data.get("epoch", "")
+            if ((meta.get("namespace"), meta.get("name")) != (namespace, "lifecycle-operation")
+                    or not completion.get("uid") or meta.get("uid") != completion["uid"]
+                    or meta.get("deletionTimestamp") or live.get("immutable")
+                    or not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch)
+                    or data != {"managementUID": scope["managementUID"], "epoch": epoch, "phase": "idle"}):
+                raise Stop("workload access requires the original, idle lifecycle authority")
+            return meta["uid"], epoch
+
+        initial_slot = slot()
+        raw, context = workload_access.verified_credential(self, target, uid)
+        with tempfile.TemporaryDirectory(prefix=".workload-access-", dir=self.home) as directory:
+            scratch = Path(directory)
+            path = scratch / "kubeconfig"
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as credential:
+                os.fchmod(credential.fileno(), 0o600)
+                credential.write(raw)
+                credential.flush()
+                os.fsync(credential.fileno())
+            kube = (self.k[0], "--kubeconfig", str(path), "--context", context, "--request-timeout=30s",
+                    "--cache-dir", str(scratch / "kubectl-cache"))
+
+            def current_scope():
+                if (read_record(topology_path) != state or read_record(completion_path) != completion
+                        or intent() != target or self.checked_scope(allow_protected=True, allow_inventory_subset=True) != scope
+                        or slot() != initial_slot
+                        or workload_access.verified_credential(self, target, uid) != (raw, context)):
+                    raise Stop("workload identity, credentials or lifecycle scope changed")
+                if workload_access.capture((*kube, "get", "--raw=/readyz")).strip() != "ok":
+                    raise Stop("workload TLS API is not ready")
+                return uid
+
+            current_scope()
+            if operation == "kubeconfig":
+                final = self.home / f"{lab}.kubeconfig"
+                workload_access.publish(path, final)
+                command = shlex.join((self.k[0], "--kubeconfig", str(final), "--context", context, "get", "nodes"))
+                print(f"WORKLOAD KUBECONFIG VERIFIED: {lab}\n{final}\n{command}")
+            else:
+                workload_access.qualify(self, kube, scratch, destination, confirm, current_scope, save_record)
+
     def retirement_plan(self, lab, selection):
         if lab != self.lab:
             raise Stop("retirement selection is outside the verified Day-0 inventory")
@@ -4593,7 +4663,7 @@ def main():
             workspace_inputs(configured, home, sys.argv[3] if operation == "upgrade" and len(sys.argv) > 3 else None)
             if operation == "scale-out" and configured["kind"] == "workload":
                 scale_out_inputs(home, configured)
-        elif operation in ("commission", "authorize", "scale-out", "destroy", "recover"):
+        elif operation in ("commission", "authorize", "scale-out", "destroy", "recover", *WORKLOAD_ACCESS_OPERATIONS):
             raise Stop("this target belongs to workspaces created by make init")
         if operation in HOST_PREPARATION_OPERATIONS:
             if not standalone or configured.get("kind") != "management":
@@ -4615,7 +4685,8 @@ def main():
             os.environ.pop("OKC_INVENTORY", None)
         elif not os.environ.get("OKC_INVENTORY"):
             raise Stop("the deployment directory has no inventory.yaml")
-        if operation in ("provision", "provision-plan", "reservation-plan", "reserve", "scale", "handoff-check") and not os.environ.get("OKC_CLUSTER"):
+        if (operation in ("provision", "provision-plan", "reservation-plan", "reserve", "scale", "handoff-check",
+                         *WORKLOAD_ACCESS_OPERATIONS) and not os.environ.get("OKC_CLUSTER")):
             raise Stop("the deployment directory has no cluster.yaml")
         if (Path.cwd() == home.resolve() and config.exists() and selected_config.resolve() != config.resolve()
                 and doc(selected_config, "deployment") != doc(config, "deployment")):
@@ -4744,6 +4815,8 @@ def main():
                         deployment.protected_scale_preflight(lab, reserve=True)
                     else:
                         deployment.reservation_plan(lab, acquire=operation == "reserve")
+                elif operation in WORKLOAD_ACCESS_OPERATIONS:
+                    deployment.workload_access(operation, resolved_lab(sys.argv[2], deployment.lab))
                 elif operation == "register-guard":
                     deployment.register_guard(resolved_lab(sys.argv[2], deployment.lab))
                 elif operation == "install-reset-guard":

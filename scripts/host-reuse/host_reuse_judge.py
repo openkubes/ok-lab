@@ -235,7 +235,11 @@ def snapshot_control_plane(objects, lab, uid):
     clusters = View(objects, lab).kind("Cluster")
     if len(clusters) != 1 or md(clusters[0]).get("uid") != uid or md(clusters[0]).get("name") != lab:
         raise ValueError("the selected Cluster is missing or ambiguous")
-    ref = clusters[0]["spec"].get("controlPlaneRef") or {}
+    return control_plane_ref(clusters[0], lab)
+
+
+def control_plane_ref(cluster, lab):
+    ref = cluster["spec"].get("controlPlaneRef") or {}
     if (ref.get("apiGroup") != CP_GROUP or ref.get("kind") != KCP_KIND
             or ref.get("namespace", lab) != lab or "apiVersion" in ref
             or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", ref.get("name", ""))):
@@ -257,8 +261,7 @@ def has_snapshot_owner(obj, group, kind, name, uid, controller=False):
             and (not controller or owner.get("controller") is True))
 
 
-def cmd_snapshot_owner(objects, kcp_json, metadata_json, lab, uid):
-    ref, kcp = snapshot_control_plane(objects, lab, uid), load(kcp_json)
+def verify_control_plane(ref, kcp, lab, uid):
     km = md(kcp)
     kcp_uid = km.get("uid", "")
     if (kcp.get("kind") != KCP_KIND or kcp.get("apiVersion") not in (f"{CP_GROUP}/v1beta1", f"{CP_GROUP}/v1beta2")
@@ -266,21 +269,32 @@ def cmd_snapshot_owner(objects, kcp_json, metadata_json, lab, uid):
             or not re.fullmatch(r"[0-9a-f-]{36}", kcp_uid) or ref.get("uid", kcp_uid) != kcp_uid
             or not has_snapshot_owner(kcp, CLUSTER_GROUP, "Cluster", lab, uid)):
         raise ValueError("KubeadmControlPlane does not match the selected Cluster and its reference")
+    return kcp_uid
+
+
+def cmd_snapshot_owner(objects, kcp_json, metadata_json, lab, uid):
+    ref = snapshot_control_plane(objects, lab, uid)
+    kcp_uid = verify_control_plane(ref, load(kcp_json), lab, uid)
     response = load(metadata_json)
     items = response.get("items")
     if (response.get("apiVersion") != "meta.k8s.io/v1" or response.get("kind") != "PartialObjectMetadataList"
             or not isinstance(items, list) or len(items) != 1 or md(response).get("continue")):
         raise ValueError("expected exactly one metadata result for the CAPI kubeconfig Secret type")
     secret = items[0]
+    if set(secret) - {"apiVersion", "kind", "metadata"}:
+        raise ValueError("invalid kubeconfig Secret metadata")
+    print(verify_control_plane_secret(secret, lab, "kubeconfig", ref["name"], kcp_uid))
+
+
+def verify_control_plane_secret(secret, lab, suffix, kcp_name, kcp_uid):
     sm = md(secret)
     rv = sm.get("resourceVersion", "")
-    if (set(secret) - {"apiVersion", "kind", "metadata"} or sm.get("name") != f"{lab}-kubeconfig"
-            or sm.get("namespace") != lab or sm.get("deletionTimestamp")
+    if (sm.get("name") != f"{lab}-{suffix}" or sm.get("namespace") != lab or sm.get("deletionTimestamp")
             or labels(secret).get("cluster.x-k8s.io/cluster-name") != lab
-            or not has_snapshot_owner(secret, CP_GROUP, KCP_KIND, ref["name"], kcp_uid, controller=True)
+            or not has_snapshot_owner(secret, CP_GROUP, KCP_KIND, kcp_name, kcp_uid, controller=True)
             or not re.fullmatch(r"[0-9]+", rv)):
-        raise ValueError("invalid kubeconfig Secret metadata or controller OwnerReference")
-    print(rv)
+        raise ValueError(f"invalid {suffix} Secret metadata or controller OwnerReference")
+    return rv
 
 
 def cmd_hosts(objects, hosts_file, lab):
@@ -1234,6 +1248,7 @@ def strict_workload_kubeconfig(raw, endpoint):
     except (yaml.YAMLError, KeyError, ValueError, TypeError, AttributeError):
         # YAML exceptions can contain a line of the credential. Report only the contract failure.
         raise ValueError("workload kubeconfig does not use the expected TLS endpoint and inline credentials") from None
+    return config
 
 
 def cmd_reset_kubeconfig(objects, lab, uid, config_file):
