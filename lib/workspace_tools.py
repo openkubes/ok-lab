@@ -258,7 +258,7 @@ def interpreter_links(version):
     return names
 
 
-def verify_venv(home, venv=None):
+def verify_venv(home, venv=None, *, expected_base=None):
     """Read-only, run by the trusted base interpreter before the workspace .venv executes anything: every entry of
     .venv is yours and not writable by others, its interpreter is trusted and every interpreter name links to it,
     it sees no system site-packages and runs no .pth or customization code, PyYAML matches its RECORD, and make init
@@ -279,6 +279,11 @@ def verify_venv(home, venv=None):
     check_python(version)
     interpreter = venv / "bin/python"
     real = trusted_interpreter(interpreter)
+    if expected_base is not None:
+        base = Path(expected_base).resolve(strict=True)
+        if (real != base or Path(config.get("home", "")).resolve() != base.parent
+                or Path(config.get("executable", "")).resolve() != base):
+            raise Stop("the workspace .venv must use the authenticated release interpreter: run make init")
     links = interpreter_links(version)
     for directory, directories, files in os.walk(venv):
         for name in directories + files:
@@ -338,7 +343,10 @@ def stage_venv(home, staging, base=sys.executable, *, wheels=None):
         if not owner_controlled(venv / MARKER, stat.S_ISREG, mask=0o022):
             raise Stop(f"{venv} was not created by make init: move it aside, then rerun make init")
         try:
-            verify_venv(home)
+            if wheels is None:
+                verify_venv(home)
+            else:
+                verify_venv(home, expected_base=base)
             return None
         except Stop:
             pass   # an environment that make init built from another lock or that changed since: rebuilt
@@ -568,6 +576,7 @@ def initialize(home, fetch=download, base=sys.executable, finish=scaffold, inter
     directory explicitly; selecting an artifact path here does not authenticate a release."""
     check_python()
     venv_options = {}
+    verify_options = {}
     if artifacts is not None:
         tools, wheels = artifacts / "tools", artifacts / "python/wheels"
         for directory in (tools, wheels):
@@ -576,6 +585,7 @@ def initialize(home, fetch=download, base=sys.executable, finish=scaffold, inter
                 raise Stop(f"packaged artifact directory is missing or unsafe: {directory}")
         fetch = packaged_tool_fetch(tools)
         venv_options["wheels"] = wheels
+        verify_options["expected_base"] = base
     missing = absent_directories(home)
     staging, journal, before = None, [], None
     with interruptions or Interruptions() as interruptions:
@@ -590,7 +600,7 @@ def initialize(home, fetch=download, base=sys.executable, finish=scaffold, inter
             built = stage_venv(home, staging, base, **venv_options)
             interruptions.checkpoint()
             if built is not None:
-                verify_venv(home, built)   # before publication
+                verify_venv(home, built, **verify_options)   # before publication
             tools, installed = stage_tools(home, staging, fetch)
             interruptions.checkpoint()
             if built is not None:
@@ -606,12 +616,12 @@ def initialize(home, fetch=download, base=sys.executable, finish=scaffold, inter
                 record.chmod(0o600)
                 publish(home / "bin/tools.json", record, staging, journal, interruptions)
             verify_tools(home)
-            interpreter = verify_venv(home)
+            interpreter = verify_venv(home, **verify_options)
             interruptions.checkpoint()
             message = finish(home, interpreter)
             interruptions.checkpoint()
             verify_tools(home)   # the scaffolding did not change what was verified
-            interpreter = verify_venv(home)
+            interpreter = verify_venv(home, **verify_options)
             interruptions.checkpoint()   # the commit point: after it make init has succeeded
         except BaseException as error:
             try:
@@ -651,16 +661,26 @@ def initialize(home, fetch=download, base=sys.executable, finish=scaffold, inter
 
 
 def main(argv):
+    from release_runtime import verified_runtime
+
+    runtime = verified_runtime()
     if argv == ["check-workspace"]:
         reject_infrastructure_path(os.environ.get("OKLAB_WORKSPACE", ""))
         return 0
     [operation] = argv
     home = workspace()
+    release_python = (runtime.directory / "bin/python3").resolve(strict=True) if runtime else None
     if operation == "init":
-        initialize(home, interruptions=Interruptions(restore=False))   # shows the Day-0 message on success
+        if release_python is not None and Path(sys.executable).resolve() != release_python:
+            raise Stop("make init needs the authenticated release interpreter")
+        # venv records the invoking executable's directory as its home. Use the actual Python
+        # installation directory, so the packaged bin/python3 launcher symlink cannot misdirect it.
+        initialize(home, base=str(release_python) if release_python else sys.executable,
+                   interruptions=Interruptions(restore=False),
+                   artifacts=runtime.artifacts if runtime else None)   # shows the Day-0 message on success
     elif operation == "check-venv":
         owner_only_dir(home)
-        print(verify_venv(home))
+        print(verify_venv(home, expected_base=release_python))
     else:
         raise Stop("expected init or check-venv")
     return 0

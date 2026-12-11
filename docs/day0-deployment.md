@@ -23,6 +23,18 @@ workload API TCP frontend for all three control planes are prerequisites.
 Use a single disjoint IPv4 pod CIDR and Service CIDR. Reserve hosts in the
 inventory to exclude them from enrollment and placement.
 
+### Run a signed installer release
+
+Use the separately installed OK CLI to launch the runtime by its signed
+digest. Obtain the verified cache directory with
+`ok installer verify sha256:<digest> --json`. For initialization, run
+`ok installer run sha256:<digest> make -C <verified-directory>/oklab init WORKSPACE=/absolute/workspace`.
+For later targets, run the packaged Make against the workspace with
+`ok installer run sha256:<digest> make -C /absolute/workspace TARGET`.
+Management and workload workspaces bind to the verified runtime manifest.
+The launcher and OKLab authenticate the release with the OK CLI's current
+trust root before accepting its tools, bundles or reviewed sources.
+
 ### Verify workload access and networking
 
 From the workload workspace after successful provisioning and with the lifecycle

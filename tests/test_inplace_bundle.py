@@ -70,7 +70,8 @@ def make_repo(root):
     """the real config/inplace of the reviewed revision, committed on origin/main; then uncommitted work"""
     os.makedirs(root)
     git(root, "init", "-q")
-    tar = subprocess.run(["git", "-C", BYOH_REPO, "archive", "--format=tar", BYOH_COMMIT, "config/inplace"], capture_output=True, check=True).stdout
+    tar = subprocess.run(["git", "-C", BYOH_REPO, "archive", "--format=tar", BYOH_COMMIT, "config/inplace",
+                          "hack/inplace/netcheck.sh", "hack/inplace/netcheck/workload.yaml"], capture_output=True, check=True).stdout
     subprocess.run(["tar", "-x", "-C", root], input=tar, check=True)
     for p, text in (("go.mod", "module x\n"), ("go.sum", ""), ("cmd/no-replacement-guard/main.go", "package main\n"),
                     ("cmd/inplace-extension/main.go", "package main\n")):
