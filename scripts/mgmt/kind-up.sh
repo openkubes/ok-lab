@@ -777,15 +777,19 @@ EOF
 
 # A single SSH process owns staging and installation. Descendants inherit fd 9;
 # disconnecting the caller cannot remove the lock while a local writer is alive.
+direct_host_lock() {
+  command -v flock >/dev/null || stop "install flock on the management host"
+  exec 9< "$(dirname "$WORK")"
+  flock -xn 9 || stop "another direct management operation owns this host"
+}
+
 direct_transaction() (
   local expected=$1 operation=$2 api=$3 name=$4
   shift 4
   [[ "$expected" =~ ^[a-f0-9]{64}$ && "$name" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] ||
     stop "invalid direct management transaction"
-  command -v flock >/dev/null || stop "install flock on the management host before bootstrap"
   # The root-owned parent is stable across staging, workspace names and API ports.
-  exec 9< "$(dirname "$WORK")"
-  flock -xn 9 || stop "another direct management operation owns this host"
+  direct_host_lock
 
   local audit="" scope="" locked_direct_plan="" standalone="" live
   case "$operation" in
@@ -859,6 +863,30 @@ direct_transaction() (
   rm -rf -- "$stage"
 )
 
+direct_destroy() (
+  local action=$1 name=$2 api=$3 kubesum=$4 helper=$5 nodes node="" identity=""
+  [[ "$action" = plan || "$action" = apply ]] || stop "invalid management teardown action"
+  [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,40}$ && "$kubesum" =~ ^[a-f0-9]{64}$ ]] ||
+    stop "invalid management teardown pins"
+  umask 077
+  direct_host_lock
+  direct_host_ready "$api"
+  nodes=$(docker ps -a --no-trunc --filter "label=io.x-k8s.kind.cluster=$name" --format '{{.ID}} {{.Names}}') ||
+    stop "cannot enumerate the management Kind containers"
+  if [ -n "$nodes" ]; then
+    node=${nodes%% *}
+    [[ "$node" =~ ^[a-f0-9]{64}$ && "$nodes" = "$node $name-control-plane" ]] ||
+      stop "management teardown requires exactly the owned Kind control-plane container"
+    [ "$(state_get CLUSTER)" = "$name" ] && [ "$(state_get STEP)" = byoh ] &&
+      [ "$(sha256sum "$BIN_DIR/kubectl" | cut -d' ' -f1)" = "$kubesum" ] &&
+      [ "$(docker port "$node" 6443/tcp)" = "${api#https://}" ] || stop "management runtime differs from its pins"
+    identity=$(day0_identity "$api" "$name" management-only) || exit 1
+    [ "$identity" = "$(state_get DAY0_IDENTITY)" ] && [ -n "$(state_get DAY0_GUARD_NAMESPACE_UID)" ] ||
+      stop "management identity differs from its original standalone bootstrap checkpoint"
+  fi
+  python3 -I -B -X pycache_prefix=/dev/null -c "$helper" "$action" "$WORK" "$BIN_DIR/kubectl" "$name" "$api" "$node" "$identity"
+)
+
 status() {
   echo "bootstrap.state: $(tr '\n' ' ' < "$STATE" 2>/dev/null || echo 'none')"
   echo "kind clusters: $(kind get clusters 2>/dev/null | tr '\n' ' ')"
@@ -866,6 +894,7 @@ status() {
 
 reset() {
   local name
+  [ -z "$(state_get DAY0_DIRECT_PLAN)" ] || stop "use make destroy in the standalone management workspace"
   [ "${1:-}" = --confirm ] && [ -n "${2:-}" ] || stop "usage: reset --confirm CLUSTER_NAME"
   name=$(state_get CLUSTER)
   [ -n "$name" ] || stop "no bootstrap.state: nothing this script created"
@@ -889,6 +918,7 @@ case "${1:-}" in
       stop "invalid Day-0 discovery arguments"
     day0_discover "$@" ;;
   direct-transaction) shift; [ "$#" -ge 4 ] || stop "incomplete direct management transaction"; direct_transaction "$@" ;;
+  direct-destroy) shift; [ "$#" = 5 ] || stop "incomplete management teardown request"; direct_destroy "$@" ;;
   status) status ;;
   reset) shift; reset "$@" ;;
   *) sed -n '2,26p' "$0"; exit 2 ;;

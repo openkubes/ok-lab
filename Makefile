@@ -46,6 +46,7 @@ help:
 	@echo '  make authorize WORKLOAD=/abs/workload   seal the administrator binding of one workload; prints its digest'
 	@echo '  make status                             read-only: management identity and audit coverage'
 	@echo '  make recover                            continue the recorded interrupted bootstrap step'
+	@echo '  make destroy                            verify management is empty, confirm teardown and archive its state'
 	@echo 'Workload workspace (Workload Operator):'
 	@echo '  make bootstrap reserve enroll provision register-guard protect    the Day-0 sequence, in this order'
 	@echo '  make lifecycle-status                   read-only: lifecycle state and audit coverage'

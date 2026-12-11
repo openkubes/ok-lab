@@ -4864,12 +4864,16 @@ class WorkspaceKinds(unittest.TestCase):
         env = self.handed_over()
         for workspace, target, message in (
                 (self.mgmt, "scale-out", "use a workload workspace for this target"),
-                (self.mgmt, "destroy", "use a workload workspace for this target"),
                 (self.workload, "authorize", "make authorize runs in the management workspace")):
             with self.subTest(workspace=workspace.name, target=target):
                 code, err = self.call(workspace, [target, ""], env)
                 self.assertEqual(code, 1, err)
                 self.assertIn(message, err)
+        management = Mock(management_only=True, directory=self.mgmt / "mgmt")
+        with patch.object(d, "Deployment", return_value=management):
+            code, err = self.call(self.mgmt, ["destroy", ""], env)
+        self.assertEqual(code, 0, err)
+        management.destroy_management.assert_called_once_with()
         self.assertFalse(self.calls.exists())
 
     def call(self, home, arguments, env):

@@ -38,6 +38,7 @@ lifecycle cleanup separate.
 | `make authorize WORKLOAD=/absolute/workload` | Seals the administrator binding of one workload and prints its digest. Run it again to authorize a scale-out plan and, after the scale-out, its new baseline. |
 | `make status` | Read-only: management identity and audit coverage. |
 | `make recover` | Continues the recorded interrupted bootstrap step. |
+| `make destroy` | Verifies that standalone management has no remaining workload, BYOH enrollment or reservation. After confirmation it removes the owned Kind runtime, verifies cleanup and archives the installation state. Run the same command to reconcile an interrupted management teardown. |
 
 **Workload workspace (Workload Operator)**
 

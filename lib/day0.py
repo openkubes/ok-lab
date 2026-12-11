@@ -41,6 +41,7 @@ from host_reuse_judge import (TOPOLOGY_GROUP_LABEL, cmd_topology_kubeconfig, cmd
                               day0_contract, endpoint_url, owned_by, strict_workload_kubeconfig,
                               provider_placement_patch, scoped_byohosts, topology_management)
 from inplace_bundle import SCALE_ACTORS, SYSTEM_NS, Stop as BundleStop, register_in_registry, registry_entries
+from management_teardown import sync_directory
 import workspace_tools
 from workspace_tools import owner_controlled, owner_only_dir, private_dir, reject_infrastructure_path, trusted_ancestors
 from provision_inputs import (address, cluster_scope, dns_label, host_inventory, object_at,
@@ -60,7 +61,7 @@ SOURCE_OPERATIONS = ("bootstrap", "enroll", "register-guard", "install-reset-gua
                      "native-reset", "hard-reset", "reset-recover", "recover")
 # Operations of a management workspace (OK-241 WP-6): bootstrap and its Guard check, the administrator targets.
 HOST_PREPARATION_OPERATIONS = ("hosts-plan", "hosts-prepare")
-MANAGEMENT_OPERATIONS = ("bootstrap", "check-bootstrap-guard-scope", "commission", "authorize", "recover",
+MANAGEMENT_OPERATIONS = ("bootstrap", "check-bootstrap-guard-scope", "commission", "authorize", "recover", "destroy",
                          "lifecycle-status", *HOST_PREPARATION_OPERATIONS)
 
 
@@ -1564,6 +1565,115 @@ class Deployment:
         self.protected_scale(lab)
         print(f"SCALE-OUT VERIFIED: {lab}. The management administrator seals the new baseline with "
               f"make authorize WORKLOAD={self.home}.")
+
+    def destroy_management(self):
+        """Retire the standalone management runtime, keeping evidence and host configuration."""
+        if self.kind != "management" or not self.direct_management:
+            raise Stop("management teardown requires the standalone management workspace created by make init")
+        host, api = self.direct_management
+        name = self.tools["KIND_CLUSTER_NAME"]
+        kubesum = self.tools["KUBECTL_SHA256"]
+        journal = self.directory / "management-teardown.json"
+        saved = read_record(journal)
+        security_inputs = {"configSHA256": self.home / "day0.yaml", "knownHostsSHA256": Path(self.known)}
+
+        def input_digests():
+            if not all(owner_controlled(path, stat.S_ISREG, mask=0o022) for path in security_inputs.values()):
+                raise Stop("management teardown inputs must be owner-controlled regular files")
+            return {key: digest(path.read_bytes()) for key, path in security_inputs.items()}
+
+        original_inputs = input_digests()
+        revision = run("git", "-C", ROOT, "rev-parse", "--verify", "HEAD", capture=True).strip()
+        sources = {}
+        for relative in ("Makefile", "lib/day0.py", "lib/day0_confirm.py", "scripts/mgmt/tools.env",
+                         "scripts/mgmt/kind-up.sh", "lib/management_teardown.py"):
+            current = ROOT / relative
+            data = run("git", "-C", ROOT, "show", f"{revision}:{relative}", capture=True)
+            if not current.is_file() or current.is_symlink() or current.read_bytes() != data.encode():
+                raise Stop(f"management teardown source differs from the reviewed checkout: {relative}")
+            sources[relative] = data
+
+        def remote(action, request):
+            argv = ["env", "-i", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root",
+                    "DOCKER_HOST=unix:///var/run/docker.sock",
+                    "bash", "-c", sources["scripts/mgmt/kind-up.sh"], "kind-up", "direct-destroy", action, name, api,
+                    kubesum, sources["lib/management_teardown.py"]]
+            try:
+                return json.loads(self.admin_ssh(host, self.known, shlex.join(argv), input=json.dumps(request), timeout=600))
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                raise Stop("management teardown check did not complete; preserve any receipt and retry only the same scope") from error
+
+        state = {"management.json": (self.receipt, stat.S_ISREG), "kubeconfig": (Path(self.kubeconfig), stat.S_ISREG),
+                 "admin": (self.home / "admin", stat.S_ISDIR),
+                 "host-preparation": (self.directory / "host-preparation", stat.S_ISDIR)}
+
+        def identity(path, kind):
+            if not os.path.lexists(path):
+                return None
+            if not owner_controlled(path, kind):
+                raise Stop(f"unsafe management evidence: {path.name}")
+            info = path.lstat()
+            return [info.st_dev, info.st_ino]
+
+        if saved is None:
+            pins, _, _ = management_pins(self.home)
+            self.api, self.ca, self.management_uid = api, pins["caSHA256"], pins["managementUID"]
+            if self.identity() != self.management_uid:
+                raise Stop("management identity differs from the completed bootstrap")
+            plan = remote("plan", {"managementUID": self.management_uid, "caSHA256": self.ca})
+            if (plan["managementUID"], plan["caSHA256"], plan["api"], plan["kind"]) != (self.management_uid, self.ca, api, name):
+                raise Stop("management teardown plan does not match the completed bootstrap")
+            saved = {"phase": "approved", "revision": revision, "host": host,
+                     "inputs": original_inputs, "plan": plan,
+                     "files": {key: identity(*value) for key, value in state.items()}}
+            confirm(f"DESTROY Kind management {name} on {host} ({api}), UID {self.management_uid}, "
+                    f"container {plan['container']}. Workloads, reservations and enrollments are absent. "
+                    "Archive management installation evidence and remove the owned Kind runtime. "
+                    "Keep the host, networking and other runtime resources.")
+            if input_digests() != original_inputs or {key: identity(*value) for key, value in state.items()} != saved["files"]:
+                raise Stop("management teardown inputs changed during confirmation")
+            save_record(journal, saved, durable=True)
+        else:
+            plan = saved["plan"]
+            if (saved["revision"] != revision or saved["host"] != host or (plan["api"], plan["kind"]) != (api, name)
+                    or saved["inputs"] != original_inputs):
+                raise Stop("management teardown inputs changed; preserve the original receipt")
+            confirm(f"Continue the recorded management teardown and archival for {host}, UID {plan['managementUID']}.")
+            if input_digests() != original_inputs:
+                raise Stop("management teardown inputs changed during confirmation")
+
+        uid = plan["managementUID"]
+        if not re.fullmatch(r"[a-f0-9-]{36}", uid):
+            raise Stop("invalid management UID in the teardown receipt")
+        if saved["phase"] == "approved":
+            result = remote("apply", plan)
+            if result != {"verified": True, "token": plan["token"], "archive": f"/root/ok-lab/teardown/{uid}"}:
+                raise Stop("management cleanup or remote archival could not be verified")
+            saved.update(phase="verified", remote=result)
+            save_record(journal, saved, durable=True)
+        elif saved["phase"] != "verified":
+            raise Stop("invalid management teardown phase")
+
+        archive = self.directory / "teardown" / uid
+        private_dir(archive.parent)
+        private_dir(archive)
+        for entry, (source, kind) in state.items():
+            destination = archive / entry
+            original, archived = identity(source, kind), identity(destination, kind)
+            expected = saved["files"][entry]
+            if original is not None and original == expected and archived is None:
+                source.rename(destination)
+                sync_directory(source.parent)
+            elif original is not None or archived != expected:
+                raise Stop(f"management evidence changed during archival: {entry}")
+        if os.path.lexists(archive / journal.name):
+            raise Stop("a management teardown receipt already exists in the archive")
+        sync_directory(archive)
+        journal.rename(archive / journal.name)
+        sync_directory(self.directory)
+        sync_directory(archive)
+        print(f"MANAGEMENT DESTROYED: owned Kind runtime and API listener removed. Evidence: {archive}. "
+              "The management workspace can run make bootstrap for a fresh installation.")
 
     def destroy(self, lab):
         """make destroy (OK-241 D3): workload teardown and deregistration only, on the existing engines: the native
@@ -4443,6 +4553,8 @@ def main():
                 raise Stop("use a workload workspace for this target")
             if explicit_inventory or os.environ.get("OKX_EXPLICIT_LAB"):
                 raise Stop("a management workspace takes no lab or inventory")
+            if operation not in ("destroy", "lifecycle-status") and os.path.lexists(home / "mgmt/management-teardown.json"):
+                raise Stop("management teardown is unresolved; continue the recorded make destroy before other operations")
             # Internal approval readbacks must not pick up a discovered inventory.
             os.environ.pop("OKC_INVENTORY", None)
         elif not os.environ.get("OKC_INVENTORY"):
@@ -4536,6 +4648,8 @@ def main():
                     deployment.authorize(os.environ.get("OKC_AUTHORIZE_WORKLOAD", ""))
                 elif operation == "recover":
                     deployment.recover(None if deployment.management_only else resolved_lab(sys.argv[2], deployment.lab))
+                elif operation == "destroy" and deployment.management_only:
+                    deployment.destroy_management()
                 elif operation in ("scale-out", "destroy"):
                     getattr(deployment, operation.replace("-", "_"))(resolved_lab(sys.argv[2], deployment.lab))
                 elif operation == "lifecycle-status" and deployment.management_only:

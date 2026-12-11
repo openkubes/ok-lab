@@ -335,6 +335,36 @@ inventory already present. After setting the workload intent, authorize it
 from management and record the authorization digest in the workload YAML.
 Then run `make bootstrap` in that workload workspace before `make reserve`.
 
+### Tear down and reinstall standalone management
+
+Finish workload teardown in each workload workspace first. A management teardown
+requires positive readback that workloads, outstanding enrollments and reservations
+are absent. An unresolved lifecycle operation, unrelated workload on management,
+unavailable API or changed management identity stops the plan.
+
+From the management workspace, run `make destroy`. Review the host, API endpoint,
+management UID and Kind container ID, then type `Okay` to approve that exact
+teardown. On the host, the runner locks the operation, verifies the same identity
+and rechecks the empty management scope. It fences new OKLab lifecycle operations
+before removing the exact Kind control-plane container and its anonymous volumes.
+Shared networks, named volumes, images, system packages, SSH, host networking, and
+the underlying machine stay in place.
+
+Require `MANAGEMENT DESTROYED`. The runner verifies that the original container,
+its Kind cluster and the management API listener are gone. The host retains its
+bootstrap state, kubeconfig and audit evidence under `/root/ok-lab/teardown/<UID>`.
+The operator workspace retains its active installation records and administrator
+bindings under `mgmt/teardown/<UID>` as private archives. Keep these directories
+restricted. The workspace keeps its configuration, verified artifact cache and
+SSH trust. An interrupted or unverified teardown keeps its receipt. Run `make
+destroy` again from the same reviewed checkout and workspace to reconcile it.
+
+After the verified result, run `make bootstrap` in the same management workspace
+to build a fresh management cluster. A new management UID requires its own
+commissioning and new workload workspaces bound to its receipt. Preserve the old
+workload workspaces as evidence. Existing bootstrap checks still apply to the
+host, including its checks for unrelated Kind clusters and listeners.
+
 ### Fresh management on a dedicated host
 
 For a standalone installation, create a management workspace from the
