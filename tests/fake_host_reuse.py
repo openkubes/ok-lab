@@ -885,6 +885,8 @@ def main():
     if kind == "destroy-guard":
         state = load()
         run_id, action = argv
+        if action == "rollout" and state["knobs"].get("destroy_legacy_rollout_failure"):
+            fail("fixture old Guard Pod remained after rollout status")
         entries = json.loads(state["guard"]["registry"])["registrations"]
         peer = state["destroy_peer"]
         if (state["destroy_slot"]["data"]["runID"] != run_id

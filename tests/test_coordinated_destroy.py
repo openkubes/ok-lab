@@ -94,6 +94,8 @@ class TwoClusters(d.Deployment):
         namespace = args[1] if args[:1] == ("-n",) else None
         if resource == "configmap/lifecycle-operation":
             result = self.slot
+        elif resource == "deployment/no-replacement-guard":
+            result, _ = self.guard_ready()
         elif resource == "configmaps":
             result = {"items": list(self.reservations.values())}
         elif resource.startswith("configmap/"):

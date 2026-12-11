@@ -299,6 +299,26 @@ PYDESTROY
       ok "last-workload stage failure keeps the original registry, protection and pre-delete checkpoint" ||
       { ko "last-workload stage failure"; cat "$T/o"; }
     python3 "$FAKE" set knobs.destroy_create_blocked false
+    python3 "$FAKE" set knobs.destroy_lost_switch false
+    python3 "$FAKE" set knobs.destroy_legacy_rollout_failure true
+    hr hard-reset <<< Okay
+    recovery_rc=$?
+    [ "$recovery_rc" != 0 ] && [ "$(rphase)" = opened ] && [ "$(st guard.cm)" = "$OLDCM" ] &&
+      [ "$(st ns_label)" = true ] && [ "$(calls 'delete --raw')" = 0 ] &&
+      [ "$(grep -c 'fixture old Guard Pod remained after rollout status' "$T/o")" = 2 ] &&
+      jq -e '.resetLabelIntent == null and .deleteSent == ""' "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json" >/dev/null &&
+      ok "interrupted withdrawal and restoration leave the original registry mounted and the reset opened" ||
+      { ko "interrupted Guard rollouts"; cat "$T/o"; }
+    python3 "$FAKE" set knobs.destroy_legacy_rollout_failure false
+    jq '.operation = "reset-recover"' "$OKC_DAY0_SCOPE" > "$T/updated"; cat "$T/updated" > "$OKC_DAY0_SCOPE"; sha_scope
+    hr reset-recover <<< Okay
+    [ "$?" = 0 ] && [ "$(rphase)" = recovered ] && [ "$(st guard.cm)" = "$OLDCM" ] &&
+      [ "$(st ns_label)" = true ] && [ "$(st destroy_slot)" = "$original_slot" ] &&
+      grep -q 'a Machine delete is denied by the guard' "$T/o" &&
+      ok "recovery from the interrupted restore verifies protection without releasing the original claim" ||
+      { ko "recover interrupted Guard restoration"; cat "$T/o"; }
+    jq '.operation = "hard-reset"' "$OKC_DAY0_SCOPE" > "$T/updated"; cat "$T/updated" > "$OKC_DAY0_SCOPE"; sha_scope
+    python3 "$FAKE" set knobs.destroy_lost_switch true
   fi
   hr hard-reset <<< Okay
   [ "$?" != 0 ] && [ "$(rphase)" = opened ] && [ "$(calls 'delete --raw')" = 0 ] &&

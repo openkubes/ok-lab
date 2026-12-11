@@ -67,6 +67,10 @@ MANAGEMENT_OPERATIONS = ("bootstrap", "check-bootstrap-guard-scope", "commission
                          "lifecycle-status", *HOST_PREPARATION_OPERATIONS)
 
 
+class GuardRolloutPending(Stop):
+    """A Guard rollout has yet to converge to its verified serving state."""
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -1897,9 +1901,9 @@ class Deployment:
             run_id = run_id or self.demo["data"]["runID"]
             plan = self.destroy_authority(run_id)
         if rolling:
-            run(*self.k, "-n", "okx-inplace-system", "rollout", "status", "deployment/no-replacement-guard",
-                "--timeout=180s", timeout=195)
-        deployment, registry = self.guard_ready(deployment_snapshot=True, verify_serving=True)
+            deployment, registry = self.wait_destroy_guard(run_id, plan)
+        else:
+            deployment, registry = self.guard_ready(deployment_snapshot=True, verify_serving=True)
         original = plan["registry"]
         expected = {ns: entry for ns, entry in original.items() if ns != self.lab}
         current = registry_entries(registry["data"]["registry.json"])
@@ -1910,6 +1914,26 @@ class Deployment:
                     != (plan["registryUID"], plan["registryName"]))
                 or self.destroy_siblings(original) != plan["siblings"]):
             raise Stop("the Guard or a sibling differs from the original destroy scope")
+
+    def wait_destroy_guard(self, run_id, plan, *, timeout=180):
+        deadline = monotonic() + timeout
+        expected = self.get("deployment/no-replacement-guard", "-n", "okx-inplace-system")
+        if expected["metadata"]["uid"] != plan["guardUID"] or guard_spec_digest(expected) != plan["guardSpecSHA256"]:
+            raise Stop("the Guard deployment differs from the original destroy scope")
+        while True:
+            self.destroy_authority(run_id)
+            try:
+                serving = self.guard_ready(deployment_snapshot=True, verify_serving=True, expected_deployment=expected)
+            except GuardRolloutPending as pending:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise Stop(f"Guard rollout did not stabilize within {timeout}s: {pending}") from None
+                sleep(min(1, remaining))
+                continue
+            self.destroy_authority(run_id)
+            if monotonic() > deadline:
+                raise Stop(f"Guard rollout did not stabilize within {timeout}s")
+            return serving
 
     def remove_retired_hosts(self, path, journal):
         plan = journal["coordination"]["plan"]
@@ -2451,7 +2475,7 @@ class Deployment:
             "OKC_DAY0_BOOTSTRAP_GUARD_UIDS": " ".join(uids),
         })
 
-    def guard_ready(self, *, deployment_snapshot=False, verify_serving=False):
+    def guard_ready(self, *, deployment_snapshot=False, verify_serving=False, expected_deployment=None):
         namespace = "okx-inplace-system"
         deployment = self.get("deployment/no-replacement-guard", "-n", namespace, missing=True)
         webhook = self.get("validatingwebhookconfiguration/okx-no-replacement-guard", missing=True)
@@ -2463,24 +2487,32 @@ class Deployment:
         [(_, ref, _, image, config, _)] = [line.split() for line in lock if line.startswith("image ")]
         pinned = f"{ref.rsplit(':', 1)[0]}@{image}"
         spec = deployment["spec"]
+        meta = deployment["metadata"]
+        if expected_deployment is not None and (
+                spec != expected_deployment["spec"] or any(
+                    meta[key] != expected_deployment["metadata"][key] for key in ("uid", "generation"))):
+            raise Stop("the Guard deployment or registry pointer changed during rollout")
         status = deployment["status"]
-        if (deployment["metadata"].get("deletionTimestamp")
-                or status.get("observedGeneration") != deployment["metadata"]["generation"]
-                or not spec.get("replicas")
-                or any(status.get(key) != spec["replicas"] for key in
-                       ("replicas", "updatedReplicas", "readyReplicas", "availableReplicas"))
+        if (meta.get("deletionTimestamp") or not spec.get("replicas")
                 or [c["image"] for c in spec["template"]["spec"]["containers"]] != [pinned]):
-            raise Stop("the pinned No-Replacement Guard deployment is not ready")
+            raise Stop("the No-Replacement Guard deployment differs from the pinned specification")
+        if (status.get("observedGeneration") != meta["generation"]
+                or any(status.get(key) != spec["replicas"] for key in
+                       ("replicas", "updatedReplicas", "readyReplicas", "availableReplicas"))):
+            raise GuardRolloutPending("the pinned No-Replacement Guard deployment is not ready")
         labels = spec["selector"]["matchLabels"]
         if not labels or spec["selector"].get("matchExpressions"):
             raise Stop("the guard deployment has an unsupported pod selector")
         pods = self.get("pods", "-n", namespace, "-l",
                         ",".join(f"{key}={value}" for key, value in labels.items()))["items"]
-        if len(pods) != spec["replicas"] or any(
-                pod["metadata"].get("deletionTimestamp") or not pod["status"].get("containerStatuses")
-                or any(not c.get("ready") or c["imageID"].split("@")[-1].split("://")[-1] not in (image, config)
-                       for c in pod["status"]["containerStatuses"]) for pod in pods):
+        statuses = [pod["status"].get("containerStatuses") or [] for pod in pods]
+        if any(c.get("imageID") and c["imageID"].split("@")[-1].split("://")[-1] not in (image, config)
+               for containers in statuses for c in containers):
             raise Stop("the guard pods do not run the pinned image")
+        if (len(pods) != spec["replicas"] or any(pod["metadata"].get("deletionTimestamp") for pod in pods)
+                or any(not containers or any(not c.get("ready") or not c.get("imageID") for c in containers)
+                       for containers in statuses)):
+            raise GuardRolloutPending("Guard Pods are not yet the exact ready, non-terminating replica set")
         expected_hooks = {f"v{kind}.no-replacement.openkubes.org" for kind in
                           ("machine", "machineset", "byomachine", "grantconfigmap", "intent", "namespace")}
         if (webhook["metadata"].get("deletionTimestamp") or len(webhook["webhooks"]) != len(expected_hooks)
@@ -2553,13 +2585,17 @@ class Deployment:
                         continue
                     target = endpoint.get("targetRef", {})
                     identity = (target.get("name"), target.get("uid"))
-                    if (target.get("kind") != "Pod" or target.get("namespace") != namespace
-                            or identity not in pod_uids or conditions.get("ready") is not True
-                            or conditions.get("terminating") is True):
+                    if target.get("kind") != "Pod" or target.get("namespace") != namespace:
                         raise Stop("Guard webhook still routes to an unverified or terminating pod")
+                    if conditions.get("terminating") is True:
+                        raise GuardRolloutPending("Guard webhook still routes to a terminating endpoint")
+                    if identity not in pod_uids:
+                        raise Stop("Guard webhook still routes to an unverified or terminating pod")
+                    if conditions.get("ready") is not True:
+                        raise GuardRolloutPending("a Guard webhook endpoint is not yet ready")
                     serving.add(identity)
             if serving != pod_uids:
-                raise Stop("Guard webhook endpoints do not cover the verified rollout")
+                raise GuardRolloutPending("Guard webhook endpoints do not cover the verified rollout")
         [registry] = [v["configMap"]["name"] for v in spec["template"]["spec"]["volumes"] if v["name"] == "registry"]
         body = self.get(f"configmap/{registry}", "-n", namespace)
         if body["metadata"].get("deletionTimestamp") or not isinstance(json.loads(body["data"]["registry.json"]).get("registrations"), list):

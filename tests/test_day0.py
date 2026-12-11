@@ -2631,7 +2631,7 @@ day0_scope -
         flow.lockfile = Mock(return_value=lock)
         labels = {"app": "guard"}
         repo = "example/guard@" + image
-        deployment = {"metadata": {"generation": 2},
+        deployment = {"metadata": {"uid": "deployment-uid", "generation": 2},
                       "spec": {"replicas": 1, "selector": {"matchLabels": labels}, "template": {"spec": {
                           "containers": [{"image": repo}], "volumes": [
                               {"name": "registry", "configMap": {"name": "registry"}}]}}},
@@ -2666,6 +2666,57 @@ day0_scope -
         owner["uid"] = "old-service"
         with self.assertRaisesRegex(d.Stop, "outside the verified Service"):
             flow.guard_ready(verify_serving=True)
+        owner["uid"] = "service-uid"
+        endpoint.update(targetRef={**endpoint["targetRef"], "uid": "pod-uid"},
+                        conditions={"ready": True, "serving": True, "terminating": False})
+
+        flow.destroy_authority = Mock()
+        plan = {"guardUID": "deployment-uid", "guardSpecSHA256": d.guard_spec_digest(deployment)}
+        old_pod = {"metadata": {"name": "old-guard", "uid": "old-uid", "deletionTimestamp": "now"},
+                   "status": {"containerStatuses": [{"ready": False, "imageID": repo}]}}
+        old_endpoint = {"targetRef": {"kind": "Pod", "namespace": system, "name": "old-guard", "uid": "old-uid"},
+                        "conditions": {"ready": False, "serving": True, "terminating": True}}
+        pods["items"].append(old_pod)
+        endpoints["items"][0]["endpoints"].append(old_endpoint)
+
+        def drain():
+            if old_pod in pods["items"]:
+                pods["items"].remove(old_pod)
+            else:
+                endpoints["items"][0]["endpoints"].remove(old_endpoint)
+
+        with patch.object(d, "sleep", side_effect=lambda _: drain()) as poll:
+            result = flow.wait_destroy_guard("run-id", plan)
+        self.assertEqual(poll.call_count, 2)
+        self.assertEqual(result, (deployment, objects["configmap/registry"]))
+        self.assertEqual(flow.destroy_authority.call_count, 4)
+
+        pods["items"].append(old_pod)
+        with patch.object(d, "monotonic", side_effect=(0, 3)), patch.object(d, "sleep") as poll:
+            with self.assertRaisesRegex(d.Stop, "did not stabilize within 3s"):
+                flow.wait_destroy_guard("run-id", plan, timeout=3)
+            poll.assert_not_called()
+        old_pod["status"]["containerStatuses"][0]["imageID"] = "sha256:" + "2" * 64
+        with patch.object(d, "sleep") as poll:
+            with self.assertRaisesRegex(d.Stop, "do not run the pinned image"):
+                flow.wait_destroy_guard("run-id", plan)
+            poll.assert_not_called()
+        old_pod["status"]["containerStatuses"][0]["imageID"] = repo
+
+        flow.destroy_authority.side_effect = [None, d.Stop("destroy authority changed")]
+        with patch.object(d, "sleep") as poll:
+            with self.assertRaisesRegex(d.Stop, "destroy authority changed"):
+                flow.wait_destroy_guard("run-id", plan)
+            poll.assert_called_once()
+        flow.destroy_authority.side_effect = None
+
+        # A new generation can appear while a terminating Pod is being drained.
+        original = copy.deepcopy(deployment)
+        flow.get.side_effect = lambda resource, *unused, **kwargs: copy.deepcopy(objects[resource])
+        with patch.object(d, "sleep", side_effect=lambda _: deployment["metadata"].update(generation=3)):
+            with self.assertRaisesRegex(d.Stop, "registry pointer changed during rollout"):
+                flow.wait_destroy_guard("run-id", plan)
+        deployment.update(original)
 
     def test_guard_registration_preflights_or_verifies_without_mutation(self):
         flow = object.__new__(d.Deployment)
