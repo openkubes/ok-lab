@@ -152,10 +152,20 @@ host_pin() {
 # the staged archive matched its approved digest. A package that is installed in another version, half-installed
 # or replaced by another runtime is never changed: the operator reconciles it. apt may not remove any package.
 direct_host_packages() {
-  local env=$1 os id version pkg key want status absent=() pins=()
+  local env=$1 release=$OS_RELEASE release_dir os id version pkg key want status absent=() pins=()
   os=$(host_pin "$env" MGMT_HOST_OS)
-  if [ ! -f "$OS_RELEASE" ] || [ -L "$OS_RELEASE" ]; then stop "cannot identify the management host OS"; fi
-  id=$(sed -n 's/^ID=//p' "$OS_RELEASE" | tr -d '"') version=$(sed -n 's/^VERSION_ID=//p' "$OS_RELEASE" | tr -d '"')
+  if [ -L "$release" ]; then
+    # Ubuntu links /etc/os-release to the vendor file. Accept only that layout, with no further symlinks.
+    [[ "$release" = */etc/os-release ]] && [ "$(stat -c %u -- "$release")" = 0 ] &&
+      readlink -- "$release" | cmp -s - <(printf '%s\n' ../usr/lib/os-release) || stop "cannot identify the management host OS"
+    release=${release%/etc/os-release}/usr/lib/os-release
+    release_dir=${release%/*}
+    [ "$(cd -P -- "$release_dir" 2>/dev/null && pwd -P)" = "$release_dir" ] || stop "cannot identify the management host OS"
+  fi
+  # Require root ownership and disallow writes by group or others.
+  [ -f "$release" ] && [ ! -L "$release" ] && [[ "$(stat -c '%u:%a' -- "$release")" =~ ^0:[0-7]*[0145][0145]$ ]] ||
+    stop "cannot identify the management host OS"
+  id=$(sed -n 's/^ID=//p' "$release" | tr -d '"') version=$(sed -n 's/^VERSION_ID=//p' "$release" | tr -d '"')
   [ "$id-$version" = "$os" ] || stop "direct management requires $os (found ${id:-unknown}-${version:-unknown})"
   for pkg in docker.io containerd runc; do
     key=MGMT_$(printf '%s' "$pkg" | tr 'a-z.' 'A-Z_')_VERSION
