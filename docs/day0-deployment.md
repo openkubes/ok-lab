@@ -412,6 +412,23 @@ inventory already present. After setting the workload intent, authorize it
 from management and record the authorization digest in the workload YAML.
 Then run `make bootstrap` in that workload workspace before `make reserve`.
 
+### Protected management release transition
+
+Use this before creating workload workspaces against the new release. Management bootstrap and its audit collector must already verify. Any workload or enrollment objects, an outstanding reservation, or an active lifecycle operation stops the transition. A commissioned idle lifecycle slot and authority are retained. The source and destination must be installed, authenticated releases for the same platform with identical runtime components and security pins.
+
+From the canonical management workspace, use the signed **destination** release to run the engine. Set both variables to the exact authenticated indexes approved for the transition.
+
+```bash
+ok installer verify "$ORIGINAL_RELEASE"
+TARGET_TREE=$(ok installer verify "$TARGET_RELEASE" --json | jq -er .directory)
+ok installer run "$TARGET_RELEASE" make -f "$TARGET_TREE/oklab/Makefile" \
+  transition-release ORIGINAL_RELEASE="$ORIGINAL_RELEASE"
+```
+
+Review the two release indexes, the management UID and the local binding changes in the plan. Authorize once with `ok`. The engine prepares the destination's locked Python environment from its packaged wheels and publishes the local workspace binding. The bootstrap receipt, original configuration bytes, and source release identity remain available for provenance verification. The existing pinned tools, hosts, Kubernetes installations, network, and audit archives are kept.
+
+If interrupted, repeat the same invocation from the same workspace to reconcile the durable authorization and binding. A completed transition reports `RELEASE TRANSITION VERIFIED` with no new plan or approval. Keep the original signed runtime installed so later `ok up` can verify the original bootstrap directly. After transition, the regular `ok up` uses the destination release and verifies completed management and collector state before skipping these steps.
+
 ### Tear down and reinstall standalone management
 
 Finish workload teardown in each workload workspace first. A management teardown

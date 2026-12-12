@@ -131,7 +131,7 @@ def confirm_administrator(deployment, operation, target, summary, *, scope, inpu
     if runtime is None:
         confirm(summary)
         return
-    confirm({"schema_version": "1", "operation": operation, "workspace": deployment.home.name,
+    plan = {"schema_version": "1", "operation": operation, "workspace": deployment.home.name,
              "topology": "byoh", "workspace_kind": deployment.kind, "target": target,
              "runtime": {"index_digest": runtime.digest, "tree_digest": runtime.tree, "engine_commit": runtime.commit},
              "scope": scope, "inputs_digest": "sha256:" + plan_digest(inputs),
@@ -139,7 +139,9 @@ def confirm_administrator(deployment, operation, target, summary, *, scope, inpu
              "changes": changes, "warnings": [summary], "protections": protections,
              "prerequisites": list(prerequisites),
              "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(timespec="seconds")
-                 .replace("+00:00", "Z")})
+                 .replace("+00:00", "Z")}
+    confirm(plan)
+    return plan
 
 
 def publish_file(path, content):
@@ -190,6 +192,7 @@ def init_workspace():
     if mode and requested_management:
         raise Stop("use MANAGEMENT for a workload workspace or MANAGEMENT_MODE for a combined deployment, not both")
     private_dir(home)
+    release_transition_ready(home)
 
     config = home / "day0.yaml"
     inventories = [home / f"inventory.{extension}" for extension in ("yaml", "yml", "json")]
@@ -673,6 +676,7 @@ def workspace_info(home=None, runtime=None):
         raise Stop("workspace-info requires an authenticated installer release")
     home = reject_infrastructure_path(home or Path.cwd())
     owner_only_dir(home)
+    release_transition_ready(home)
     if home.resolve(strict=True) != home or not (home / "Makefile").is_symlink():
         raise Stop("workspace-info requires the canonical initialized workspace")
     workspace_tools.check_makefile(home)
@@ -722,6 +726,7 @@ def management_pins(workspace, *, source_root=ROOT):
     if state.is_symlink() or not state.is_dir():
         raise Stop("the management receipt directory must be a real directory inside the management workspace")
     owner_only_dir(state)
+    release_transition_ready(home)
     makefile = home / "Makefile"
     if not makefile.is_symlink() or makefile.resolve() != source_root / "Makefile":
         raise Stop("the management workspace does not link to this reviewed checkout")
@@ -839,6 +844,8 @@ class Deployment:
     runtime = None
 
     def __init__(self, *, host_cleanup_release=None):
+        if host_cleanup_release is None:
+            release_transition_ready(Path(os.environ["OKLAB_WORKSPACE"]))
         config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment",
                            "kind", "lab", "hostPool", "management", "apiAudit", "artifacts", "audit", *WORKSPACE_KEYS)
         if config.get("kind") not in ("management", "workload") and set(WORKSPACE_KEYS) & config.keys():
@@ -1522,11 +1529,13 @@ class Deployment:
             raise Stop("audited control-plane hosts need short host names for their collector sources")
         return sources
 
-    def install_audit_collector(self, *, resume=None):
+    def install_audit_collector(self, *, resume=None, verify_only=False):
         """Join this workspace's API servers to the off-host collector (D8). Host keys come only from the pinned
         known_hosts; each audited host gets a read-only forced-command key; one confirmation for the whole step."""
         collector = self.audit_collector()
         if collector is None:
+            if verify_only:
+                raise Stop("the management audit collector is not configured")
             return
         if not self.api_audit_sha256:
             raise Stop("off-host API audit collection requires apiAudit: true in this workspace")
@@ -1557,6 +1566,8 @@ class Deployment:
                 print("AUDIT COLLECTOR VERIFIED: existing management observer")
                 self.print_audit_coverage()
                 return
+        if verify_only:
+            raise Stop("the management audit collector join is not verified")
         summary = (f"Install the off-host API audit collector on {host} (host key {fingerprint}) for "
                    f"{', '.join(sources)}. Each audited host gets a read-only forced-command key; the collector keeps "
                    f"the logs and rotated segments under {collector['path']}.")
@@ -1862,6 +1873,9 @@ class Deployment:
         state = {"management.json": (self.receipt, stat.S_ISREG), "kubeconfig": (Path(self.kubeconfig), stat.S_ISREG),
                  "admin": (self.home / "admin", stat.S_ISDIR),
                  "host-preparation": (self.directory / "host-preparation", stat.S_ISDIR)}
+        transition = self.directory / "release-transition"
+        if os.path.lexists(transition) or saved and transition.name in saved["files"]:
+            state[transition.name] = (transition, stat.S_ISDIR)
 
         def identity(path, kind):
             if not os.path.lexists(path):
@@ -2828,11 +2842,14 @@ class Deployment:
         return {"managementUID": uid, "caSHA256": self.ca, "api": self.api,
                 "apiAuditSHA256": self.api_audit_sha256}
 
-    def resume_completed_management(self, record, *, original_release=None):
+    def resume_completed_management(self, record, *, original_release=None, original_config=None):
         if not self.management_only or not self.direct_management or not record or record.get("ready") is not True:
             raise Stop("bootstrap resume requires the original completed standalone management receipt")
         self.lockfile("INPLACE_GUARD_LOCK")
         self.lockfile("INPLACE_EXTENSION_LOCK")
+        if original_release is None and os.path.lexists(self.directory / "release-transition/receipt.json"):
+            from release_transition import historical_binding
+            original_release, original_config = historical_binding(self, record)
         runtime = original_release or self.runtime
         root = runtime.directory / "oklab" if runtime is not None else ROOT
         bundle_sha = record.get("guardBundleSHA256")
@@ -2843,7 +2860,8 @@ class Deployment:
             if read_record(self.receipt) != record or any(os.path.lexists(self.directory / journal) for journal in (
                     "management-teardown.json", "management-partial-reset.json")):
                 raise Stop("completed management receipt changed or teardown is unresolved")
-            return approved_management_bootstrap_inputs(self.home, record, source_root=root)
+            return approved_management_bootstrap_inputs(self.home, record, source_root=root,
+                                                        original_config=original_config)
 
         inputs = verify_inputs()
         if self.prepare_guard_bundle(expected=bundle_sha) != bundle_sha:
@@ -5409,7 +5427,7 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
     save_record(path, record)
 
 
-def approved_management_bootstrap_inputs(home, record, *, source_root):
+def approved_management_bootstrap_inputs(home, record, *, source_root, original_config=None):
     """Verify the saved completed plan without constructing a new installation plan."""
     known, config_path = home / "known_hosts", home / "day0.yaml"
     if not owner_controlled(known, stat.S_ISREG, mask=0o022):
@@ -5417,7 +5435,9 @@ def approved_management_bootstrap_inputs(home, record, *, source_root):
     approved = record.get("bootstrapGuard", {})
     inputs = approved.get("inputs", {})
     files = inputs.get("files", {})
-    config = doc(config_path, "deployment")
+    if not owner_controlled(config_path, stat.S_ISREG, mask=0o022):
+        raise Stop("completed bootstrap requires the original owner-controlled day0.yaml path")
+    config = doc(config_path, "deployment") if original_config is None else yaml.load(original_config, UniqueKeyLoader)
     host, api = direct_management(config["management"])
     fingerprint = enroll.pinned_fingerprint(host, known)
     if (record.get("ready") is not True or approved.get("scope") != record.get("scope")
@@ -5433,8 +5453,10 @@ def approved_management_bootstrap_inputs(home, record, *, source_root):
         path = Path(path)
         if path == known:
             continue
-        if (path != config_path and not path.is_relative_to(source_root)
-                or path.resolve(strict=True) != path or digest(path.read_bytes()) != expected):
+        if (path != config_path and not path.is_relative_to(source_root) or path.resolve(strict=True) != path):
+            raise Stop(f"completed bootstrap input differs from its approval: {path.name}")
+        data = original_config if path == config_path and original_config is not None else path.read_bytes()
+        if digest(data) != expected:
             raise Stop(f"completed bootstrap input differs from its approval: {path.name}")
     known_sha, known_bytes = files[str(known)], known.read_bytes()
     if digest(known_bytes) != known_sha:
@@ -5465,8 +5487,17 @@ def original_host_preparation_pins(home, previous):
     return pins
 
 
+def release_transition_ready(home):
+    directory = home / "mgmt/release-transition"
+    if os.path.lexists(directory):
+        owner_only_dir(directory)
+        receipt = read_record(directory / "receipt.json")
+        if receipt is None or receipt.get("phase") != "complete":
+            raise Stop("management release transition is unresolved; continue the same signed transition")
+
+
 @contextmanager
-def signed_management_recovery(original_index, operation):
+def signed_management_recovery(original_index, operation, *, check_venv=True):
     current = verified_runtime(ROOT)
     if (current is None or os.geteuid() == 0
             or Path(sys.executable).resolve() != (current.directory / "bin/python3").resolve(strict=True)):
@@ -5479,7 +5510,8 @@ def signed_management_recovery(original_index, operation):
     owner_only_dir(home)
     owner_only_dir(home / "mgmt")
     # Keep the original .venv and pinned tools. Only the fixed signed interpreter runs the cleanup.
-    workspace_tools.verify_venv(home, expected_base=previous.directory / "bin/python3")
+    if check_venv:
+        workspace_tools.verify_venv(home, expected_base=previous.directory / "bin/python3")
     tools = workspace_tools.verify_tools(home)
     for key in list(os.environ):
         if key.startswith(("OKC_", "OKX_", "OK_LAB_")) and key not in (lifecycle_events.RUN_ID, lifecycle_events.RUN_DIR):
@@ -5542,6 +5574,12 @@ def main():
             if len(sys.argv) != 3:
                 raise Stop("resume-management-bootstrap requires ORIGINAL_RELEASE=<digest>")
             resume_management_bootstrap(sys.argv[2])
+            return 0
+        if sys.argv[1:2] == ["transition-release"]:
+            if len(sys.argv) != 3:
+                raise Stop("transition-release requires ORIGINAL_RELEASE=<digest>")
+            from release_transition import transition_release
+            transition_release(sys.argv[2])
             return 0
         if not os.environ.get("OKLAB_WORKSPACE"):
             raise Stop("run Day-0 targets from a deployment workspace")

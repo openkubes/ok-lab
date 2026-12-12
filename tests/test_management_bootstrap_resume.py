@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import day0 as d
 import audit_observer_stop as observer
+import release_transition as transition
 
 UID = "10000000-0000-4000-8000-000000000001"
 OLD_UID = "10000000-0000-4000-8000-000000000002"
@@ -230,6 +231,119 @@ esac''')
         with patch.object(d, "signed_management_recovery", side_effect=signed_recovery), patch.object(
                 d, "original_host_preparation_pins"), patch.object(d, "Deployment", return_value=self.flow):
             d.resume_management_bootstrap(self.previous.digest)
+
+    @contextmanager
+    def transition_fixture(self):
+        # Exercise the actual receipt, original discovery script, collector checks and filesystem moves.
+        # Only the installer attestations, Kubernetes API and venv contents stand in for packaged inputs.
+        self.invoke_cross_release()
+        self.asked.reset_mock()
+        current = self.root / "next-release"
+        for directory in (self.old, current):
+            (directory / "bin").mkdir(parents=True)
+            (directory / "bin/python3").touch()
+        self.previous.tree, self.previous.commit, self.previous.manifest_sha256 = "sha256:" + "5" * 64, "6" * 40, "7" * 64
+        self.current.directory, self.current.manifest_sha256 = current, "8" * 64
+        self.current.artifacts = current / "artifacts"
+        self.current.source = self.previous.source
+        (current / "oklab").mkdir()
+        (current / "oklab/Makefile").touch()
+        for runtime in (self.previous, self.current):
+            (runtime.directory / "ok-runtime.json").write_text(json.dumps({"oklabCommit": runtime.commit}))
+        config = self.home / "day0.yaml"
+        original = json.loads(config.read_text())
+        original["artifacts"] = {"release": {"lock": "ok-runtime.json", "sha256": self.previous.manifest_sha256}}
+        config.write_text(json.dumps(original) + " # keep operator formatting\n")
+        self.approved["files"][str(config)] = d.digest(config.read_bytes())
+        old_plan = self.plan
+        self.plan = d.plan_digest(self.approved)
+        self.state.write_text(self.state.read_text().replace(old_plan, self.plan))
+        receipt = d.read_record(self.receipt)
+        receipt["bootstrapGuard"]["inputs"] = self.approved
+        d.save_record(self.receipt, receipt)
+        (self.directory / "kubeconfig").touch(mode=0o600)
+
+        def verify_venv(home, venv=None, *, expected_base):
+            if (venv or home / ".venv").joinpath("interpreter").read_text() != str(expected_base):
+                raise d.Stop("unexpected fixture interpreter")
+
+        def stage_venv(home, staging, *, base, wheels):
+            venv = staging / "venv"
+            venv.mkdir(mode=0o700)
+            (venv / "interpreter").write_text(base)
+            return venv
+
+        @contextmanager
+        def signed_recovery(index, operation, *, check_venv):
+            self.assertEqual((index, operation, check_venv), (self.previous.digest, "transition-release", False))
+            yield self.home, self.previous
+
+        (self.home / ".venv").mkdir(mode=0o700)
+        (self.home / ".venv/interpreter").write_text(str(self.old / "bin/python3"))
+        self.flow.get = Mock()
+        with patch.object(d, "signed_management_recovery", side_effect=signed_recovery), patch.object(
+                d, "Deployment", return_value=self.flow), patch.multiple(
+                transition, verified_runtime=Mock(return_value=self.current),
+                verified_original_runtime=Mock(return_value=self.previous), verify_venv=verify_venv,
+                stage_venv=stage_venv, workload_empty=Mock(), gate_state=Mock(return_value=None)):
+            yield config
+
+    def test_release_transition_keeps_receipt_and_repeats_without_authorization(self):
+        with self.transition_fixture() as config, redirect_stdout(io.StringIO()) as output:
+            prior = self.receipt.read_bytes(), self.known.read_bytes(), self.old_archive.read_bytes()
+            original_config = config.read_text()
+            transition.transition_release(self.previous.digest)
+            self.asked.assert_called_once()
+            self.assertEqual(self.asked.call_args.args[0]["scope"], {
+                "management_uid": UID, "source_release": self.previous.digest, "target_release": self.current.digest})
+            self.assertEqual(config.read_text(), original_config.replace(self.previous.manifest_sha256,
+                                                                         self.current.manifest_sha256))
+            self.assertEqual((self.home / "Makefile").resolve(), self.current.directory / "oklab/Makefile")
+            self.asked.reset_mock()
+            transition.transition_release(self.previous.digest)
+            self.flow.bootstrap()
+            self.flow.install_audit_collector()
+            self.asked.assert_not_called()
+            self.assertIn("RELEASE TRANSITION VERIFIED", output.getvalue())
+            self.assertEqual((self.receipt.read_bytes(), self.known.read_bytes(), self.old_archive.read_bytes()), prior)
+            config.write_text(config.read_text() + "# changed after adoption\n")
+            with self.assertRaisesRegex(d.Stop, "adopted management release binding changed"):
+                self.flow.bootstrap()
+
+    def test_release_transition_resumes_after_each_binding_rename(self):
+        with self.transition_fixture(), redirect_stdout(io.StringIO()):
+            original_move = transition.move
+
+            for entry in ("original-venv", ".venv", "day0.yaml", "Makefile"):
+                def interrupted(source, target):
+                    original_move(source, target)
+                    if target.name == entry:
+                        raise OSError(f"simulated power loss after publishing {entry}")
+
+                with patch.object(transition, "move", side_effect=interrupted), self.assertRaisesRegex(OSError, "power loss"):
+                    transition.transition_release(self.previous.digest)
+                with self.assertRaisesRegex(d.Stop, "unresolved"):
+                    d.release_transition_ready(self.home)
+            self.asked.assert_called_once()
+            self.asked.reset_mock()
+            transition.transition_release(self.previous.digest)
+            self.asked.assert_not_called()
+            d.release_transition_ready(self.home)
+
+    def test_release_transition_refuses_changed_inputs_after_ok(self):
+        with self.transition_fixture(), redirect_stdout(io.StringIO()):
+            self.asked.side_effect = lambda _: self.known.write_bytes(self.known.read_bytes() + b"unauthorized\n")
+            with self.assertRaisesRegex(d.Stop, "known_hosts changed"):
+                transition.transition_release(self.previous.digest)
+            self.assertFalse((self.directory / "release-transition").exists())
+            self.assertEqual((self.home / "Makefile").resolve(), self.old / "oklab/Makefile")
+
+    def test_release_transition_refuses_incompatible_runtime_before_plan(self):
+        with self.transition_fixture(), redirect_stdout(io.StringIO()):
+            (self.current.directory / "ok-runtime.json").write_text('{"python":"unexpected"}')
+            with self.assertRaisesRegex(d.Stop, "identical runtime components"):
+                transition.transition_release(self.previous.digest)
+            self.asked.assert_not_called()
 
     def test_exact_run5_shape_reproduces_old_stop_then_verifies_resume_and_joins_collector(self):
         raw = d.bootstrap_inputs(GUARD, source_root=self.old / "oklab")
