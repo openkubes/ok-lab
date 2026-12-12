@@ -33,7 +33,7 @@ def units(source):
     return tuple(template.format(source) for template in INSTANCES)
 
 
-def scope(request):
+def scope(request, *, check_archive=True):
     if not request["sources"]:
         raise ValueError("the collector has no original observer scope")
     archive = Path(request["archive"])
@@ -53,7 +53,8 @@ def scope(request):
         trusted(path, stat.S_ISREG)
         if path.read_text() != value:
             raise ValueError(f"observer {source} no longer belongs to the original generation")
-        trusted(archive / source, stat.S_ISDIR)
+        if check_archive:
+            trusted(archive / source, stat.S_ISDIR)
         for unit, template in zip(units(source), INSTANCES):
             fields = dict(line.split("=", 1) for line in service(
                 "show", "-p", "Id,FragmentPath,DropInPaths", unit).splitlines())
@@ -102,26 +103,56 @@ def archive_files(root, *, stopped=False):
     return files
 
 
-def verify_stopped(source):
+def activation(unit):
+    # show's per-unit UnitFileState can stay cached after disable --no-reload.
+    result = subprocess.run(["systemctl", "is-enabled", unit], capture_output=True, text=True, timeout=30)
+    state = result.stdout.rstrip("\n")
+    if result.stderr or (state, result.returncode) not in {("disabled", 1), ("enabled", 0), ("static", 0)}:
+        raise ValueError(f"observer {unit} has unverified enablement ({state!r}, exit {result.returncode})")
+    return state
+
+
+def observer_status(source):
+    status = {}
     for unit in units(source):
-        fields = dict(line.split("=", 1) for line in service(
-            "show", "-p", "ActiveState,UnitFileState", unit).splitlines())
-        expected = "static" if unit == units(source)[2] else "disabled"
-        if fields != {"ActiveState": "inactive", "UnitFileState": expected}:
-            raise ValueError(f"observer {unit} did not reach the stopped state")
+        fields = dict(line.split("=", 1) for line in service("show", "-p", "ActiveState,Job", unit).splitlines())
+        if (fields.keys() != {"ActiveState", "Job"} or fields["Job"]
+                or fields["ActiveState"] not in {"active", "inactive"}):
+            raise ValueError(f"observer {unit} has an unsettled runtime state: {fields}")
+        enabled = activation(unit)
+        if (enabled == "static") != (unit == units(source)[2]):
+            raise ValueError(f"observer {unit} has unexpected enablement {enabled}")
+        status[unit] = [fields["ActiveState"], enabled]
+    return status
 
 
-def stop_observers(request, *, legacy=False):
+def stopped_status(source):
+    follow, timer, segments = units(source)
+    return {follow: ["inactive", "disabled"], timer: ["inactive", "disabled"], segments: ["inactive", "static"]}
+
+
+def verify_stopped(source):
+    status = observer_status(source)
+    for unit, expected in stopped_status(source).items():
+        if status[unit] != expected:
+            raise ValueError(f"observer {unit} did not reach the stopped state: {status[unit]}")
+
+
+def stop_observers(request, *, legacy=False, already_stopped=()):
     archive = scope(request)
     sources = sorted(request["sources"])
     before = {source: archive_files(archive / source) for source in sources}
     for source in sources:
         follow, timer, segments = units(source)
         options = ("--no-reload",) if legacy else ()
-        service("disable", *options, "--now", timer, follow)
-        service("stop", segments)
+        if source not in already_stopped:
+            service("disable", *options, "--now", timer, follow)
+            service("stop", segments)
         verify_stopped(source)
     scope(request)
+    if legacy:
+        for source in sources:
+            verify_stopped(source)
     after = {source: archive_files(archive / source, stopped=legacy) for source in sources}
     for source, files in before.items():
         for name, (size, sha) in files.items():
@@ -147,16 +178,22 @@ def seal(path, record):
         sync_dir(path.parent)
 
 
-def read_record(path):
+def read_record(path, *, sha=None):
     if not os.path.lexists(path):
         return None
     info = trusted(path, stat.S_ISREG)
     if info.st_mode & 0o077:
         raise ValueError(f"collector evidence is not private: {path.name}")
-    return json.loads(path.read_text())
+    payload = path.read_bytes()
+    if sha is not None and hashlib.sha256(payload).hexdigest() != sha:
+        raise ValueError("the original legacy journal checksum differs")
+    return json.loads(payload)
 
 
 def legacy_reconcile(request, *, apply):
+    readback = request.get("expected_readback")
+    request = {key: value for key, value in request.items() if key != "expected_readback"}
+    continuation = request.get("continuation")
     legacy = request["legacy"]
     uid = legacy["management_uid"]
     if not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", uid) or "management" not in request["sources"]:
@@ -168,8 +205,20 @@ def legacy_reconcile(request, *, apply):
         info = trusted(retired, stat.S_ISDIR)
         if info.st_mode & 0o077:
             raise ValueError("legacy evidence directory is not private")
-    expected = read_record(retired / "plan.json")
-    if expected is not None and expected != request:
+    original = request
+    journal_sha = None
+    if continuation is not None:
+        journal_sha = continuation["journalSHA256"]
+        previous = continuation["release"]
+        if (not re.fullmatch(r"[a-f0-9]{64}", journal_sha) or not re.fullmatch(r"sha256:[a-f0-9]{64}", previous)
+                or previous == legacy["recovery_release"]):
+            raise ValueError("invalid legacy recovery continuation binding")
+        original = {key: value for key, value in request.items() if key != "continuation"}
+        original["legacy"] = {**legacy, "recovery_release": previous}
+    expected = read_record(retired / "plan.json", sha=journal_sha)
+    if continuation is not None and expected is None:
+        raise ValueError("the original legacy recovery journal is missing")
+    if expected is not None and expected != original:
         raise ValueError("another reconciliation owns the legacy archive")
     if expected is None and retired.exists():
         # A terminated process can leave its private temporary journal before publishing plan.json.
@@ -178,6 +227,9 @@ def legacy_reconcile(request, *, apply):
                 raise ValueError("unowned contents in the legacy archive directory")
     checksums = read_record(retired / "stopped.json")
     finished = read_record(retired / "complete.json")
+    continued = read_record(retired / "continuation.json")
+    if continued is not None and (continuation is None or continued != request):
+        raise ValueError("another runtime owns the legacy recovery continuation")
     if (checksums or finished) and expected is None:
         raise ValueError("legacy archive has no original plan")
 
@@ -198,6 +250,8 @@ def legacy_reconcile(request, *, apply):
         return present[0].name if present else None
 
     if finished is not None:
+        if continuation is not None and continued is None:
+            raise ValueError("the previous recovery already completed")
         if checksums is None or finished != {**checksums, "archive": str(retired)}:
             raise ValueError("legacy archive completion differs from the original seal")
         for source, files in checksums["archives"].items():
@@ -225,15 +279,28 @@ def legacy_reconcile(request, *, apply):
             if path.read_text() != value:
                 raise ValueError(f"observer {source} changed during reconciliation")
             verify_stopped(source)
+    pending_state = {"phase": "pending", "staged": staged}
+    already_stopped = []
+    if continuation is not None:
+        if checksums is not None:
+            scope(request, check_archive=False)
+        states = {source: observer_status(source) for source in sorted(request["sources"])}
+        already_stopped = [source for source, status in states.items() if status == stopped_status(source)]
+        pending_state.update(observers=states, already_stopped=already_stopped,
+                             original_journal=journal_sha, sealed_archives=checksums is not None)
+        if apply and readback != pending_state:
+            raise ValueError("legacy recovery state changed after authorization")
     if not apply:
-        return {"phase": "pending", "staged": staged}
+        return pending_state
 
     if expected is None:
         retired.mkdir(mode=0o700, exist_ok=True)
         sync_dir(archive)
         seal(retired / "plan.json", request)
+    if continuation is not None and continued is None:
+        seal(retired / "continuation.json", request)
     if checksums is None:
-        checksums = stop_observers(request, legacy=True)
+        checksums = stop_observers(request, legacy=True, already_stopped=already_stopped)
         checksums["staged"] = saved.name if staged else None
         seal(retired / "stopped.json", checksums)
     for source, files in checksums["archives"].items():

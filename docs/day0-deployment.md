@@ -910,6 +910,15 @@ archive, with attribution unresolved.
 
 Repeat the same recovery command if it is interrupted. It verifies the
 recorded boundary and asks again before continuing an incomplete operation.
+
+To continue an interrupted run with a corrected signed recovery release,
+verify the previous recovery release in the installer cache and add
+`PREVIOUS_RECOVERY_RELEASE` and `PREVIOUS_JOURNAL_SHA256` to the same command.
+Use the previous release digest and the SHA-256 of the existing collector
+`plan.json` from trusted read-only evidence. The corrected runtime verifies
+that journal and the original source scope, then presents a new plan for
+personal `ok` authorization. It verifies already stopped observers without
+starting them and preserves the original journal and audit archive.
 A completed retry verifies archived bytes without stopping any observers.
 After `LEGACY AUDIT RECONCILED`, run `ok up` again from the same management
 workspace with its original release. Expect the existing bootstrap to verify

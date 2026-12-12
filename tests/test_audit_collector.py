@@ -1,5 +1,6 @@
 """OK-241 WP-7 (T-12): off-host API audit collection, the configuration contract and the rendered host scripts."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -45,6 +46,7 @@ class ObserverShutdown(unittest.TestCase):
         self.peer = archive / "peer/api.ndjson"
         self.peer.write_bytes(b"peer\n")
         self.calls = []
+        self.active = set()
         self.request = {"archive": str(archive), "sources": {"workload": self.payload},
                         "pull": hashlib.sha256(pull.read_bytes()).hexdigest(), "units": {}}
         for name, body in ac.UNITS.items():
@@ -52,17 +54,24 @@ class ObserverShutdown(unittest.TestCase):
             self.request["units"][name] = hashlib.sha256(body.encode()).hexdigest()
         self.enterContext(patch.multiple(stop, ETC=etc, SYSTEMD=systemd, PULL=pull))
         self.enterContext(patch.object(stop, "service", side_effect=self.systemctl))
+        self.enterContext(patch.object(stop, "activation", side_effect=self.activation))
+
+    def activation(self, unit):
+        if unit.startswith("okx-audit-segments@") and unit.endswith(".service"):
+            return "static"
+        return "enabled" if unit in self.active else "disabled"
 
     def systemctl(self, action, *argv):
         if action in ("disable", "stop"):
             self.calls.append((action, *argv))
+            self.active.difference_update(argv)
             return ""
         unit = argv[-1]
         if argv[1] == "Id,FragmentPath,DropInPaths":
             template = unit.replace("@workload.", "@.")
             return f"Id={unit}\nFragmentPath={stop.SYSTEMD / template}\nDropInPaths=\n"
-        state = "static" if unit.startswith("okx-audit-segments@") and unit.endswith(".service") else "disabled"
-        return f"ActiveState=inactive\nUnitFileState={state}\n"
+        self.assertEqual(argv[1], "ActiveState,Job")
+        return f"ActiveState={'active' if unit in self.active else 'inactive'}\nJob=\n"
 
     def test_only_original_observers_stop_and_archives_are_verified(self):
         stop.scope(self.request)
@@ -180,6 +189,84 @@ class ObserverShutdown(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "original generation"):
             stop.legacy_reconcile(request, apply=True)
         self.assertEqual(self.calls, [])
+
+    def continuation(self):
+        request, archive, _, _, uid = self.legacy_request()
+        previous, current = ("sha256:" + digit * 64 for digit in "12")
+        request["legacy"]["recovery_release"] = previous
+        retired = archive / f".legacy-{uid}"
+        retired.mkdir(mode=0o700)
+        journal = retired / "plan.json"
+        stop.seal(journal, request)
+        continuation = {"release": previous, "journalSHA256": hashlib.sha256(journal.read_bytes()).hexdigest()}
+        resume = {**request, "continuation": continuation, "legacy": {**request["legacy"], "recovery_release": current}}
+        for source in ("cluster-b-cp", "management"):
+            self.active.update(stop.units(source)[:2])
+        return resume, journal
+
+    def test_signed_continuation_preserves_previous_journal_and_skips_stopped_source(self):
+        request, journal = self.continuation()
+        original_bytes = journal.read_bytes()
+        plan = stop.legacy_reconcile(request, apply=False)
+        self.assertEqual(plan["already_stopped"], ["cluster-a-cp"])
+        self.assertEqual(self.calls, [])
+        result = stop.legacy_reconcile({**request, "expected_readback": plan}, apply=True)
+        self.assertEqual(result["stopped"], ["cluster-a-cp", "cluster-b-cp", "management"])
+        self.assertEqual(len(self.calls), 4)
+        self.assertTrue(all("cluster-a-cp" not in " ".join(call) for call in self.calls))
+        self.assertEqual(journal.read_bytes(), original_bytes)
+        self.assertEqual(json.loads(journal.with_name("continuation.json").read_text()), request)
+        self.assertEqual(stop.legacy_reconcile(request, apply=False), result)
+
+    def test_continuation_refuses_changed_journal_scope_runtime_and_readback(self):
+        request, journal = self.continuation()
+        plan = stop.legacy_reconcile(request, apply=False)
+        payload = journal.read_bytes()
+        journal.write_bytes(payload + b"\n")
+        with self.assertRaisesRegex(ValueError, "journal checksum"):
+            stop.legacy_reconcile(request, apply=False)
+        journal.write_bytes(payload)
+        with self.assertRaisesRegex(ValueError, "another reconciliation"):
+            stop.legacy_reconcile({**request, "sources": {"management": request["sources"]["management"]}}, apply=False)
+        with self.assertRaisesRegex(ValueError, "another reconciliation"):
+            stop.legacy_reconcile({**request, "continuation": {**request["continuation"],
+                                                               "release": "sha256:" + "3" * 64}}, apply=False)
+        self.active.update(stop.units("cluster-a-cp")[:2])
+        with self.assertRaisesRegex(ValueError, "state changed after authorization"):
+            stop.legacy_reconcile({**request, "expected_readback": plan}, apply=True)
+        self.assertFalse(journal.with_name("continuation.json").exists())
+        self.assertEqual(self.calls, [])
+
+    def test_continuation_resume_after_seal_cannot_change_corrected_runtime(self):
+        request, journal = self.continuation()
+        plan = stop.legacy_reconcile(request, apply=False)
+        with patch.object(Path, "rename", side_effect=OSError("interrupted")), self.assertRaisesRegex(OSError, "interrupted"):
+            stop.legacy_reconcile({**request, "expected_readback": plan}, apply=True)
+        self.assertTrue(journal.with_name("stopped.json").is_file())
+        foreign = {**request, "legacy": {**request["legacy"], "recovery_release": "sha256:" + "4" * 64}}
+        with self.assertRaisesRegex(ValueError, "another runtime"):
+            stop.legacy_reconcile(foreign, apply=False)
+        resumed = stop.legacy_reconcile(request, apply=False)
+        self.assertTrue(resumed["sealed_archives"])
+        self.assertEqual(stop.legacy_reconcile({**request, "expected_readback": resumed}, apply=True)["phase"], "done")
+        self.assertEqual(len(self.calls), 4)
+
+
+class ActivationReadback(unittest.TestCase):
+    def test_only_exact_fresh_status_and_exit_code_are_accepted(self):
+        for output, code, error, expected in (
+            ("disabled\n", 1, "", "disabled"), ("static\n", 0, "", "static"), ("enabled\n", 0, "", "enabled"),
+            ("disabled\n", 0, "", None), ("static\n", 1, "", None), ("masked\n", 1, "", None),
+            ("enabled-runtime\n", 0, "", None), ("disabled\n", 1, "transport error", None),
+        ):
+            with self.subTest(output=output, code=code, stderr=error), patch.object(
+                    stop.subprocess, "run", return_value=subprocess.CompletedProcess([], code, output, error)) as run:
+                if expected is None:
+                    with self.assertRaisesRegex(ValueError, "unverified enablement"):
+                        stop.activation("test.timer")
+                else:
+                    self.assertEqual(stop.activation("test.timer"), expected)
+                self.assertEqual(run.call_args.args[0], ["systemctl", "is-enabled", "test.timer"])
 
 
 class Configuration(unittest.TestCase):

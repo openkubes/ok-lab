@@ -44,8 +44,8 @@ class Recovery(unittest.TestCase):
         self.empty = self.enterContext(patch.object(teardown, "workload_empty"))
         self.enterContext(patch.object(teardown, "gate_state", return_value=None))
 
-    def execute(self, uid=OLD):
-        legacy.reconcile(self.deployment, self.home, self.previous, self.old, self.home, uid)
+    def execute(self, uid=OLD, **kwargs):
+        legacy.reconcile(self.deployment, self.home, self.previous, self.old, self.home, uid, **kwargs)
 
     def test_exact_plan_uses_one_authorization_and_rechecks_evidence(self):
         with patch.object(legacy.d, "okay", return_value=True) as okay:
@@ -85,6 +85,34 @@ class Recovery(unittest.TestCase):
             self.execute()
         okay.assert_not_called()
         self.assertEqual([item.args[1] for item in self.deployment.audit_stop.call_args_list], ["legacy-plan"])
+
+    def test_continuation_binds_both_releases_and_observed_state_to_one_new_approval(self):
+        continuation = {"release": "sha256:" + "6" * 64, "journalSHA256": "7" * 64}
+        pending = {"phase": "pending", "already_stopped": ["management"], "observers": {}, "staged": None}
+        self.deployment.audit_stop.side_effect = [pending, pending, self.done]
+        with patch.object(legacy.d, "okay", return_value=True) as okay:
+            self.execute(continuation=continuation)
+        okay.assert_called_once()
+        plan = okay.call_args.args[0]
+        self.assertEqual(plan["runtime"]["index_digest"], self.deployment.runtime.digest)
+        self.assertIn(continuation["release"], plan["warnings"][0])
+        self.assertIn(continuation["journalSHA256"], plan["warnings"][0])
+        self.assertIn("Already stopped: management", plan["warnings"][0])
+        plan_request = self.deployment.audit_stop.call_args_list[0].args[0]["request"]
+        apply_request = self.deployment.audit_stop.call_args.args[0]["request"]
+        self.assertEqual(plan_request["continuation"], continuation)
+        self.assertEqual(apply_request, {**plan_request, "expected_readback": pending})
+
+    def test_continuation_never_applies_after_decline_or_observer_change(self):
+        continuation = {"release": "sha256:" + "6" * 64, "journalSHA256": "7" * 64}
+        pending = {"phase": "pending", "already_stopped": ["management"], "staged": None}
+        for approved in (False, True):
+            with self.subTest(approved=approved), patch.object(legacy.d, "okay", return_value=approved):
+                self.deployment.audit_stop.reset_mock()
+                self.deployment.audit_stop.side_effect = [pending, {**pending, "already_stopped": []}]
+                with self.assertRaisesRegex(legacy.d.Stop, "declined|plan changed"):
+                    self.execute(continuation=continuation)
+                self.assertNotIn("legacy-apply", [x.args[1] for x in self.deployment.audit_stop.call_args_list])
 
 
 class RemoteArchive(unittest.TestCase):

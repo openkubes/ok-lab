@@ -49,8 +49,10 @@ reconcile-legacy-audit: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
 reconcile-legacy-audit: export OKC_LEGACY_RELEASE = $(LEGACY_RELEASE)
 reconcile-legacy-audit: export OKC_LEGACY_WORKSPACES = $(LEGACY_WORKSPACES)
 reconcile-legacy-audit: export OKC_LEGACY_MANAGEMENT_UID = $(LEGACY_MANAGEMENT_UID)
+reconcile-legacy-audit: export OKC_PREVIOUS_RECOVERY_RELEASE = $(PREVIOUS_RECOVERY_RELEASE)
+reconcile-legacy-audit: export OKC_PREVIOUS_JOURNAL_SHA256 = $(PREVIOUS_JOURNAL_SHA256)
 reconcile-legacy-audit:
-	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/legacy_audit.py) "$$OKC_ORIGINAL_RELEASE" "$$OKC_LEGACY_RELEASE" "$$OKC_LEGACY_WORKSPACES" "$$OKC_LEGACY_MANAGEMENT_UID"
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/legacy_audit.py) "$$OKC_ORIGINAL_RELEASE" "$$OKC_LEGACY_RELEASE" "$$OKC_LEGACY_WORKSPACES" "$$OKC_LEGACY_MANAGEMENT_UID" "$$OKC_PREVIOUS_RECOVERY_RELEASE" "$$OKC_PREVIOUS_JOURNAL_SHA256"
 
 # Inspect the authoritative binding even when the workspace runtime needs recovery.
 .PHONY: workspace-info

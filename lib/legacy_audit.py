@@ -150,7 +150,7 @@ def legacy_evidence(root, uid, old_release, collector):
             "files": hashes}
 
 
-def reconcile(deployment, home, workspace_release, legacy_release, root, uid):
+def reconcile(deployment, home, workspace_release, legacy_release, root, uid, *, continuation=None):
     collector = deployment.audit_collector()
     if collector is None or d.enroll.pinned_fingerprint(collector["sshHost"], deployment.known) != collector["sshFingerprint"]:
         raise d.Stop("legacy reconciliation requires the original pinned collector")
@@ -186,28 +186,39 @@ def reconcile(deployment, home, workspace_release, legacy_release, root, uid):
                           "staged": audit.source_env(target, management_uid), "workspace_release": workspace_release.digest,
                           "legacy_release": legacy_release.digest, "recovery_release": current.digest,
                           "inputs_sha256": d.plan_digest(proof), "live_pins_sha256": d.plan_digest(pins)}}
+    if continuation is not None:
+        request["continuation"] = continuation
     action = {"collector": collector, "request": request}
     observed = deployment.audit_stop(action, "legacy-plan")
     if observed["phase"] == "pending":
         expiry = datetime.now(timezone.utc) + timedelta(minutes=5)
+        changes = ["stop-verified-legacy-observers", "archive-legacy-audit-and-partial-stage"]
+        warnings = [f"Legacy management {uid}, workload UIDs {', '.join(proof['workloads'].values())}.",
+                    f"Collector {collector['sshHost']}, sources {', '.join(sorted(proof['sources']))}.",
+                    f"The live management workspace remains bound to {workspace_release.digest}.",
+                    f"Preserve old audit files under {directory}/.legacy-{uid}. The management archive "
+                    "may already contain lines from the live generation."]
+        if continuation is not None:
+            changes.insert(0, "continue-authorized-legacy-recovery")
+            stopped = ", ".join(observed["already_stopped"]) or "none"
+            warnings.insert(0, f"Continue the recovery from {continuation['release']} "
+                            f"using original journal SHA-256 {continuation['journalSHA256']}. "
+                            f"Already stopped: {stopped}.")
         d.confirm({"schema_version": "1", "operation": OPERATION, "workspace": home.name, "topology": "byoh",
                    "workspace_kind": "management", "target": "management", "role": "management-administrator",
                    "runtime": {"index_digest": current.digest, "tree_digest": current.tree, "engine_commit": current.commit},
                    "scope": {"management_uid": management_uid},
                    "inputs_digest": "sha256:" + request["legacy"]["inputs_sha256"],
                    "state_digest": "sha256:" + d.plan_digest({"action": action, "observed": observed}),
-                   "changes": ["stop-verified-legacy-observers", "archive-legacy-audit-and-partial-stage"],
-                   "warnings": [f"Legacy management {uid}, workload UIDs {', '.join(proof['workloads'].values())}.",
-                                f"Collector {collector['sshHost']}, sources {', '.join(sorted(proof['sources']))}.",
-                                f"The live management workspace remains bound to {workspace_release.digest}.",
-                                f"Preserve old audit files under {directory}/.legacy-{uid}. The management archive "
-                                "may already contain lines from the live generation."],
+                   "changes": changes, "warnings": warnings,
                    "protections": ["preserve-workspace-release-binding", "preserve-networking", "preserve-reservation-authority"],
                    "prerequisites": ["verified-original-management-teardown", "verified-workload-closures"],
                    "expires_at": expiry.isoformat(timespec="seconds").replace("+00:00", "Z")})
         if (read_inputs() != proof or deployment.audit_stop(action, "legacy-plan") != observed
                 or datetime.now(timezone.utc) >= expiry):
             raise d.Stop("legacy reconciliation plan changed or expired during authorization")
+        if continuation is not None:
+            action = {**action, "request": {**request, "expected_readback": observed}}
         observed = deployment.audit_stop(action, "legacy-apply")
     if (observed["phase"] != "done" or observed["stopped"] != sorted(request["sources"])
             or observed["archive"] != f"{directory}/.legacy-{uid}"
@@ -225,7 +236,7 @@ def reconcile(deployment, home, workspace_release, legacy_release, root, uid):
 
 def main(args):
     os.umask(0o077)
-    original, legacy, root, uid = args
+    original, legacy, root, uid, predecessor, journal_sha = args
     current = d.verified_runtime(d.ROOT)
     if (current is None or os.geteuid() == 0
             or Path(sys.executable).resolve() != (current.directory / "bin/python3").resolve(strict=True)):
@@ -234,6 +245,12 @@ def main(args):
     old = d.verified_original_runtime(legacy, current)
     if previous.digest == old.digest:
         raise d.Stop("legacy and current workspace releases must be distinct")
+    continuation = None
+    if predecessor or journal_sha:
+        if not predecessor or not re.fullmatch(HEX, journal_sha) or predecessor in {previous.digest, old.digest}:
+            raise d.Stop("supply the previous signed recovery release and the original journal SHA-256")
+        prior_recovery = d.verified_original_runtime(predecessor, current)
+        continuation = {"release": prior_recovery.digest, "journalSHA256": journal_sha}
     for path in ("scripts/mgmt/tools.env", "scripts/mgmt/api-audit-policy.yaml", "lib/requirements.lock"):
         if previous.source(path) != current.source(path):
             raise d.Stop(f"legacy audit recovery requires identical workspace pins: {path}")
@@ -253,7 +270,7 @@ def main(args):
             raise d.Stop("management operator lock must be an owner-only file")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         deployment = d.Deployment(host_cleanup_release=previous)
-        reconcile(deployment, home, previous, old, root, uid)
+        reconcile(deployment, home, previous, old, root, uid, continuation=continuation)
     return 0
 
 
