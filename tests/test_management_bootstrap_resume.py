@@ -1,0 +1,298 @@
+"""Completed bootstrap discovery and audit enrollment after a pinned collector join."""
+
+import base64
+from contextlib import contextmanager, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+import day0 as d
+
+UID = "10000000-0000-4000-8000-000000000001"
+OLD_UID = "10000000-0000-4000-8000-000000000002"
+GUARD_NAMESPACE = "10000000-0000-4000-8000-000000000003"
+GUARD_DEPLOYMENT = "10000000-0000-4000-8000-000000000004"
+GUARD_WEBHOOK = "10000000-0000-4000-8000-000000000005"
+HOST, COLLECTOR = "192.0.2.10", "192.0.2.20"
+API = f"https://{HOST}:6443"
+GUARD = "a" * 64
+
+
+class CompletedManagementBootstrap(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.home = self.root / "workspace"
+        self.home.mkdir(mode=0o700)
+        self.directory = self.home / "mgmt"
+        self.directory.mkdir(mode=0o700)
+        self.old = self.root / "original-release"
+        shutil.copytree(ROOT / "lib", self.old / "oklab/lib", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(ROOT / "scripts/mgmt", self.old / "oklab/scripts/mgmt")
+        (self.old / "oklab/Makefile").write_bytes((ROOT / "Makefile").read_bytes())
+        (self.home / "Makefile").symlink_to(self.old / "oklab/Makefile")
+        self.previous = SimpleNamespace(directory=self.old, digest="sha256:" + "1" * 64,
+                                        source=lambda rel: (self.old / "oklab" / rel).read_bytes())
+        self.current = SimpleNamespace(directory=ROOT.parent, digest="sha256:" + "2" * 64,
+                                       tree="sha256:" + "3" * 64, commit="4" * 40)
+        self.known = self.home / "known_hosts"
+        self.management_pin = self.public_key("management", HOST)
+        self.collector_pin = self.public_key("gateway", COLLECTOR)
+        self.known.write_bytes(self.management_pin)
+        self.known.chmod(0o600)
+        host_fp = d.enroll.pinned_fingerprint(HOST, self.known)
+        self.known.write_bytes(self.management_pin + self.collector_pin)
+        self.collector = {"sshHost": COLLECTOR, "sshFingerprint": d.enroll.pinned_fingerprint(COLLECTOR, self.known),
+                          "path": str(self.root / "archive")}
+        self.known.write_bytes(self.management_pin)
+        config = self.home / "day0.yaml"
+        config.write_text(json.dumps({"kind": "management", "apiAudit": True, "audit": {"collector": self.collector},
+                                      "management": {"mode": "fresh", "api": API, "sshHost": HOST,
+                                                     "sshFingerprint": host_fp}}))
+        self.enterContext(patch.dict(os.environ, {"OKLAB_WORKSPACE": str(self.home), "OKC_DAY0_CONFIG": str(config),
+                                                "OKC_DAY0_MANAGEMENT_HOST": HOST, "OKC_DAY0_MANAGEMENT_API": API,
+                                                "OKC_DAY0_MANAGEMENT_PIN": host_fp}))
+        self.approved = d.bootstrap_inputs(GUARD, source_root=self.old / "oklab")
+        self.plan = d.plan_digest(self.approved)
+        self.ca = d.digest(b"fixture-ca")
+        self.scope = {"managementUID": UID, "api": API, "caSHA256": self.ca, "apiAuditSHA256": d.api_audit.policy_digest(
+            {"apiAudit": True})}
+        self.receipt = self.directory / "management.json"
+        d.save_record(self.receipt, {"ready": True, "guardBundleSHA256": GUARD, "scope": self.scope,
+                                     "bootstrapGuard": {"scope": self.scope, "inputs": self.approved}})
+        self.known.write_bytes(self.management_pin + self.collector_pin)
+        self.setup_host()
+        self.setup_collector()
+        self.flow = object.__new__(d.Deployment)
+        vars(self.flow).update(home=self.home, directory=self.directory, receipt=self.receipt, runtime=self.current,
+                               kind="management", management_only=True, mode="fresh", known=str(self.known),
+                               direct_management=(HOST, API), api=API, ca=self.ca, collector=self.collector,
+                               api_audit_sha256=self.scope["apiAuditSHA256"], context="kind-ok-lab-mgmt",
+                               kubeconfig=str(self.state_dir / "mgmt.kubeconfig"),
+                               tools={"KIND_CLUSTER_NAME": "ok-lab-mgmt",
+                                      "KUBECTL_SHA256": d.digest((self.bin / "kubectl").read_bytes()),
+                                      "CAPI_LOCK_SHA256": "b" * 64, "BYOH_LOCK_SHA256": "c" * 64})
+        self.flow.identity = Mock(return_value=UID)
+        self.flow.prepare_guard_bundle = Mock(return_value=GUARD)
+        self.flow.lockfile = Mock()
+        self.flow.verify_management_audit = Mock()
+        self.flow.providers = Mock()
+        self.flow.guard_ready = Mock()
+        self.flow.admin_ssh = self.admin_ssh
+        self.run = self.enterContext(patch.object(d, "run", side_effect=self.local_run))
+        self.calls = []
+        self.asked = self.enterContext(patch.object(d, "okay", return_value=True))
+
+    def public_key(self, name, host):
+        key = self.root / name
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], timeout=10, check=True)
+        return host.encode() + b" " + b" ".join(key.with_suffix(".pub").read_bytes().split()[:2]) + b"\n"
+
+    def executable(self, name, body):
+        path = self.bin / name
+        path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+        path.chmod(0o700)
+
+    def setup_host(self):
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.state_dir = self.root / "remote"
+        self.state_dir.mkdir(mode=0o700)
+        (self.state_dir / "api-audit").mkdir()
+        (self.state_dir / "api-audit-policy.yaml").write_bytes(d.api_audit.POLICY.read_bytes())
+        (self.state_dir / "mgmt.kubeconfig").touch()
+        self.state = self.state_dir / "bootstrap.state"
+        self.state.write_text(f"DAY0_DIRECT_PLAN={self.plan}\nDAY0_API_AUDIT_SHA256={self.scope['apiAuditSHA256']}\n"
+                              f"CLUSTER=ok-lab-mgmt\nSTEP=byoh\nDAY0_IDENTITY=resume:{UID}:{self.ca}\n"
+                              f"DAY0_GUARD_NAMESPACE_UID={GUARD_NAMESPACE}\n"
+                              f"DAY0_GUARD_DEPLOYMENT_UID={GUARD_DEPLOYMENT}\n"
+                              f"DAY0_GUARD_WEBHOOK_UID={GUARD_WEBHOOK}\n"
+                              f"CLUSTERCTL_PROVENANCE=VERIFIED|build=ATTESTED|lock={'b' * 64}|fixture\n"
+                              f"BYOH_PROVENANCE=VERIFIED|build=REPRODUCED|lock={'c' * 64}|fixture\n")
+        self.executable("uname", '[ "$1" = -s ] && echo Linux && exit; echo x86_64')
+        self.executable("ip", f'echo "2: eth0 inet {HOST}/24 scope global eth0"')
+        self.executable("stat", 'if [ "$2" = "%u:%a" ]; then echo 0:700; else exec /usr/bin/stat -f "%z" "$3"; fi')
+        self.executable("sha256sum", 'exec shasum -a 256 "$@"')
+        self.executable("docker", f'case "$1" in ps) echo "ok-lab-mgmt-control-plane ok-lab-mgmt";; '
+                        f'port) echo "{HOST}:6443";; *) exit 20;; esac')
+        for program in ("sysctl", "ss", "flock", "dpkg-query", "apt-get", "apt-mark"):
+            if not (self.bin / program).exists():
+                self.executable(program, 'test "$0" = /never-execute-this')
+        tls = json.dumps({"clusters": [{"cluster": {"server": API,
+                         "certificate-authority-data": base64.b64encode(b"fixture-ca").decode()}}]})
+        namespaces = json.dumps({"items": [{"metadata": {"name": "kube-system", "uid": UID}},
+                                          {"metadata": {"name": "okx-inplace-system", "uid": GUARD_NAMESPACE},
+                                           "status": {"phase": "Active"}}]})
+        self.executable("kubectl", f'case "$*" in *"config view"*) echo {shlex.quote(tls)};; '
+                        f'*"get namespaces"*) echo {shlex.quote(namespaces)};; '
+                        f'*"get deployment no-replacement-guard"*) echo "{GUARD_DEPLOYMENT}";; '
+                        f'*"get validatingwebhookconfiguration okx-no-replacement-guard"*) echo "{GUARD_WEBHOOK}";; '
+                        '*) exit 21;; esac')
+
+    def local_run(self, *args, **kwargs):
+        if args[:2] == ("ssh-keygen", "-F"):
+            return subprocess.check_output(args, text=True, timeout=5)
+        if "verify-management" in args:
+            return None
+        self.fail(f"unexpected local operation: {args}")
+
+    def setup_collector(self):
+        self.etc, self.systemd = self.root / "etc", self.root / "systemd"
+        for path in (self.etc / "sources", self.systemd, self.root / ".ssh"):
+            path.mkdir(mode=0o700, parents=True)
+        (self.etc / "sources/management.env").write_text(f"HOST={HOST}\n")
+        (self.etc / f"sources/management.env.staged-{OLD_UID}").write_text(d.audit_collector.source_env(HOST, UID))
+        self.archive = Path(self.collector["path"])
+        self.old_archive = self.archive / f".legacy-{OLD_UID}/management/api.ndjson"
+        self.old_archive.parent.mkdir(parents=True)
+        self.old_archive.write_bytes(b"old audit evidence\n")
+        self.observer = self.root / "observer-active"
+        self.executable("flock", "exit 0")
+        self.executable("systemctl", f'''
+case "$1" in
+  show|is-active)
+    if [ "$*" = "is-active -q docker" ]; then exit 0; fi
+    if [ -f "{self.observer}" ]; then printf 'active\n'; else printf 'inactive\n'; fi ;;
+  daemon-reload) ;;
+  enable)
+    [ "$*" = "enable --now okx-audit-follow@management.service okx-audit-segments@management.timer" ]
+    touch "{self.observer}"
+    mkdir -p "{self.archive}/management/segments"
+    printf 'new audit evidence\n' > "{self.archive}/management/api.ndjson" ;;
+  *) exit 22 ;;
+esac''')
+
+    def admin_ssh(self, host, known, command, *, input=None, timeout=15):
+        self.assertEqual(known, str(self.known))
+        self.calls.append((host, command, input))
+        if host == HOST and "day0-discover" in command:
+            parts = shlex.split(command)
+            self.assertEqual(parts[:7], ["env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "bash", "-s", "--", "day0-discover"])
+            command = shlex.join(parts[3:])
+        else:
+            self.assertIn(host, (HOST, COLLECTOR))
+            if input is not None:
+                input = (input.replace(d.audit_collector.ETC, str(self.etc))
+                         .replace("/etc/systemd/system", str(self.systemd))
+                         .replace("/usr/local/sbin", str(self.bin))
+                         .replace("/root/.ssh", str(self.root / ".ssh"))
+                         .replace("/run/lock/okx-audit-collector.lock", str(self.etc / "lock")))
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "OK_LAB_WORK": str(self.state_dir),
+               "OK_LAB_BIN_DIR": str(self.bin)}
+        return subprocess.run(["sh", "-c", command], input=input, env=env, text=True, timeout=timeout,
+                              capture_output=True, check=True).stdout
+
+    def invoke_cross_release(self):
+        @contextmanager
+        def signed_recovery(index, operation):
+            self.assertEqual((index, operation), (self.previous.digest, "resume-management-bootstrap"))
+            yield self.home, self.previous
+
+        with patch.object(d, "signed_management_recovery", side_effect=signed_recovery), patch.object(
+                d, "original_host_preparation_pins"), patch.object(d, "Deployment", return_value=self.flow):
+            d.resume_management_bootstrap(self.previous.digest)
+
+    def test_exact_run5_shape_reproduces_old_stop_then_verifies_resume_and_joins_collector(self):
+        raw = d.bootstrap_inputs(GUARD, source_root=self.old / "oklab")
+        self.assertNotEqual(d.plan_digest(raw), self.plan)
+        state = self.state.read_bytes()
+        prior = self.receipt.read_bytes(), self.known.read_bytes(), self.old_archive.read_bytes()
+        with redirect_stdout(io.StringIO()) as output:
+            self.invoke_cross_release()
+        self.assertIn("BOOTSTRAP PASS: existing verified management", output.getvalue())
+        self.assertIn("AUDIT COVERED: management", output.getvalue())
+        discovery = [shlex.split(cmd) for host, cmd, _ in self.calls if host == HOST and "day0-discover" in cmd]
+        self.assertEqual(len(discovery), 2)
+        self.assertTrue(all(parts[-2] == self.plan for parts in discovery))
+        with self.assertRaises(subprocess.CalledProcessError) as old_stop:
+            self.admin_ssh(HOST, str(self.known), shlex.join([*discovery[0][:-2], d.plan_digest(raw), "management-only"]),
+                           input=self.previous.source("scripts/mgmt/kind-up.sh").decode())
+        self.assertIn("management bootstrap plan changed on resume", old_stop.exception.stderr)
+        self.assertEqual((self.receipt.read_bytes(), self.known.read_bytes(), self.old_archive.read_bytes()), prior)
+        self.assertEqual(self.state.read_bytes(), state)
+        self.assertEqual((self.etc / "sources/management.env").read_text(), d.audit_collector.source_env(HOST, UID))
+        self.assertEqual((self.archive / "management/api.ndjson").read_bytes(), b"new audit evidence\n")
+        self.assertIn("restrict,command=", (self.root / ".ssh/authorized_keys").read_text())
+        self.assertIn(self.management_pin.decode().strip(), (self.etc / "known_hosts").read_text().splitlines())
+        self.asked.assert_called_once()
+        authorization = self.asked.call_args.args[0]
+        self.assertEqual(authorization["runtime"]["index_digest"], self.current.digest)
+        self.assertEqual(authorization["scope"], {"management_uid": UID})
+        self.flow.providers.assert_called_once_with(require_gates=True)
+        self.flow.verify_management_audit.assert_called_once_with()
+        self.flow.guard_ready.assert_called_once_with(verify_serving=True)
+        self.assertEqual(self.run.call_count, 2)
+        self.assertIn("verify-management", self.run.call_args_list[0].args)
+        self.flow.prepare_guard_bundle.assert_called_once_with(expected=GUARD)
+
+    def test_changed_ssh_inputs_stop_before_discovery_or_authorization(self):
+        for pins in (self.management_pin + self.collector_pin + self.collector_pin,
+                     self.management_pin + self.collector_pin.replace(COLLECTOR.encode(), b"192.0.2.21"),
+                     self.management_pin + self.management_pin.replace(HOST.encode(), COLLECTOR.encode()),
+                     self.collector_pin.replace(COLLECTOR.encode(), HOST.encode()) + self.collector_pin,
+                     b"# unapproved change\n" + self.management_pin + self.collector_pin):
+            with self.subTest(pins=pins), self.assertRaises(d.Stop):
+                self.known.write_bytes(pins)
+                self.invoke_cross_release()
+        self.assertEqual(self.calls, [])
+        self.asked.assert_not_called()
+
+    def test_mismatched_host_checkpoint_never_reaches_collector(self):
+        original = self.state.read_text()
+        for expected, replacement, stop in (
+            (self.plan, "f" * 64, "management bootstrap plan changed on resume"),
+            (GUARD_DEPLOYMENT, OLD_UID, "does not match its CREATE checkpoint"),
+            (self.scope["apiAuditSHA256"], "f" * 64, "API audit mode changed on resume"),
+        ):
+            with self.subTest(stop=stop):
+                self.calls.clear()
+                self.state.write_text(original.replace(expected, replacement))
+                with self.assertRaises(subprocess.CalledProcessError) as error:
+                    self.invoke_cross_release()
+                self.assertIn(stop, error.exception.stderr)
+                self.assertEqual([host for host, _, _ in self.calls], [HOST])
+                self.asked.assert_not_called()
+
+    def test_declined_authorization_and_changed_pin_after_plan_do_not_join(self):
+        self.asked.return_value = False
+        with self.assertRaisesRegex(d.Stop, "authorization declined"):
+            self.invoke_cross_release()
+        self.assertEqual([host for host, _, _ in self.calls], [HOST])
+        self.calls.clear()
+        self.asked.side_effect = lambda _: self.known.write_bytes(self.management_pin + self.collector_pin * 2)
+        with self.assertRaisesRegex(d.Stop, "authorized audit collector pin"):
+            self.invoke_cross_release()
+        self.assertEqual([host for host, _, _ in self.calls], [HOST])
+        self.assertFalse(self.observer.exists())
+
+    def test_normal_completed_bootstrap_uses_same_resume_verifier(self):
+        self.flow.resume_completed_management = Mock()
+        self.flow.bootstrap()
+        self.flow.resume_completed_management.assert_called_once_with(d.read_record(self.receipt))
+        self.run.assert_not_called()
+
+    def test_completed_bootstrap_does_not_replace_missing_management_pin(self):
+        config = self.home / "day0.yaml"
+        data = json.loads(config.read_text())
+        data["artifacts"] = {"developmentSource": {"url": d.BYOH_SOURCE_URL, "commit": "1" * 40}}
+        config.write_text(json.dumps(data))
+        self.known.unlink()
+        with patch.object(d, "verified_runtime", return_value=None), patch.object(d.Deployment, "require_workspace_venv"):
+            with self.assertRaisesRegex(d.enroll.Stop, "no single pinned ED25519"):
+                d.Deployment()
+        self.run.assert_not_called()
+        self.assertFalse(self.known.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

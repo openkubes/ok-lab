@@ -125,7 +125,8 @@ def confirm(plan):
         raise Stop("authorization declined")
 
 
-def confirm_administrator(deployment, operation, target, summary, *, scope, inputs, state, changes, protections):
+def confirm_administrator(deployment, operation, target, summary, *, scope, inputs, state, changes, protections,
+                          prerequisites=("verified-management-identity", "verified-lifecycle-slot")):
     runtime = getattr(deployment, "runtime", None)
     if runtime is None:
         confirm(summary)
@@ -136,7 +137,7 @@ def confirm_administrator(deployment, operation, target, summary, *, scope, inpu
              "scope": scope, "inputs_digest": "sha256:" + plan_digest(inputs),
              "state_digest": "sha256:" + plan_digest(state), "role": "management-administrator",
              "changes": changes, "warnings": [summary], "protections": protections,
-             "prerequisites": ["verified-management-identity", "verified-lifecycle-slot"],
+             "prerequisites": list(prerequisites),
              "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(timespec="seconds")
                  .replace("+00:00", "Z")})
 
@@ -899,11 +900,12 @@ class Deployment:
                 raise Stop("fresh bootstrap uses the workspace known_hosts file")
             if self.direct_management:
                 host, api = self.direct_management
+                pin = False
                 if host_cleanup_release is None:
                     self.require_workspace_venv()   # before the first write of this workspace
-                    self.trust_host(host, self.management.get("sshFingerprint"), "management.sshFingerprint")
-                else:
-                    self.trust_host(host, self.management.get("sshFingerprint"), "management.sshFingerprint", pin=False)
+                    completed = self.management_only and (read_record(self.receipt) or {}).get("ready") is True
+                    pin = not completed
+                self.trust_host(host, self.management.get("sshFingerprint"), "management.sshFingerprint", pin=pin)
                 os.environ.update(OKC_DAY0_MANAGEMENT_HOST=host, OKC_DAY0_MANAGEMENT_API=api,
                                   OKC_DAY0_MANAGEMENT_PIN=enroll.pinned_fingerprint(host, self.known))
             self.kubeconfig = str(self.home / "mgmt/kubeconfig")
@@ -1520,7 +1522,7 @@ class Deployment:
             raise Stop("audited control-plane hosts need short host names for their collector sources")
         return sources
 
-    def install_audit_collector(self):
+    def install_audit_collector(self, *, resume=None):
         """Join this workspace's API servers to the off-host collector (D8). Host keys come only from the pinned
         known_hosts; each audited host gets a read-only forced-command key; one confirmation for the whole step."""
         collector = self.audit_collector()
@@ -1546,9 +1548,26 @@ class Deployment:
             except subprocess.CalledProcessError:
                 raise Stop(f"audited host {source} has no pinned host key") from None
             lines += [line for line in found.splitlines() if " ssh-ed25519 " in line and not line.startswith("#")]
-        confirm(f"Install the off-host API audit collector on {host} (host key {fingerprint}) for "
-                f"{', '.join(sources)}. Each audited host gets a read-only forced-command key; the collector keeps the "
-                f"logs and rotated segments under {collector['path']}.")
+        summary = (f"Install the off-host API audit collector on {host} (host key {fingerprint}) for "
+                   f"{', '.join(sources)}. Each audited host gets a read-only forced-command key; the collector keeps "
+                   f"the logs and rotated segments under {collector['path']}.")
+        if resume is None:
+            confirm(summary)
+        else:
+            release, plan, verify = resume
+            confirm_administrator(self, "resume-management-bootstrap", "management",
+                                  f"{summary} Keep the original management and its release {release.digest}.",
+                                  scope={"management_uid": management_uid},
+                                  inputs={"workspace_release": release.digest, "bootstrap_plan": plan,
+                                          "collector": collector, "sources": sources, "known_hosts": lines},
+                                  state={"management_uid": management_uid, "ca_sha256": self.ca},
+                                  changes=["join-management-audit-collector"],
+                                  protections=["preserve-workspace-release-binding", "preserve-networking",
+                                               "preserve-audit-archives"],
+                                  prerequisites=["verified-management-identity", "verified-bootstrap-checkpoint"])
+            verify()
+            if self.identity() != management_uid or self.audit_collector() != collector or self.audit_sources() != sources:
+                raise Stop("management or collector scope changed during authorization")
         self.trust_host(host, fingerprint, "audit.collector.sshFingerprint")
         addresses = {source: address_ for source, (address_, _) in sources.items()}
         owner = {"management_uid": management_uid, "cluster_uid": cluster_uid}
@@ -2594,6 +2613,9 @@ class Deployment:
         else:
             print(f"== Check management and bootstrap scope for {self.lab}", flush=True)
         record = read_record(self.receipt)
+        if self.management_only and self.direct_management and record and record.get("ready") is True:
+            self.resume_completed_management(record)
+            return
         fresh_intent = None
         guard_bundle_sha = direct_plan = None
         if self.mode == "fresh":
@@ -2778,6 +2800,58 @@ class Deployment:
         return {"managementUID": uid, "caSHA256": self.ca, "api": self.api,
                 "apiAuditSHA256": self.api_audit_sha256}
 
+    def resume_completed_management(self, record, *, original_release=None):
+        if not self.management_only or not self.direct_management or not record or record.get("ready") is not True:
+            raise Stop("bootstrap resume requires the original completed standalone management receipt")
+        self.lockfile("INPLACE_GUARD_LOCK")
+        self.lockfile("INPLACE_EXTENSION_LOCK")
+        runtime = original_release or self.runtime
+        root = runtime.directory / "oklab" if runtime is not None else ROOT
+        bundle_sha = record.get("guardBundleSHA256")
+        if not isinstance(bundle_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", bundle_sha):
+            raise Stop("completed management lacks its approved Guard bundle")
+
+        def verify_inputs():
+            if read_record(self.receipt) != record or any(os.path.lexists(self.directory / journal) for journal in (
+                    "management-teardown.json", "management-partial-reset.json")):
+                raise Stop("completed management receipt changed or teardown is unresolved")
+            return approved_management_bootstrap_inputs(
+                self.home, record, bootstrap_inputs(bundle_sha, source_root=root))
+
+        inputs = verify_inputs()
+        if self.prepare_guard_bundle(expected=bundle_sha) != bundle_sha:
+            raise Stop("rendered Guard bundle differs from the original bootstrap approval")
+        scope, plan = record["scope"], plan_digest(inputs)
+        relative = "scripts/mgmt/kind-up.sh"
+        script = runtime.source(relative) if runtime is not None else (root / relative).read_bytes()
+        if digest(script) != inputs["files"][str(root / relative)]:
+            raise Stop("management discovery differs from its approved bootstrap source")
+        host, api = self.direct_management
+        command = shlex.join(("env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "bash", "-s", "--",
+                              "day0-discover", self.tools["KIND_CLUSTER_NAME"], api, self.tools["KUBECTL_SHA256"],
+                              self.tools["CAPI_LOCK_SHA256"], self.tools["BYOH_LOCK_SHA256"],
+                              self.api_audit_sha256 or "disabled", plan, "management-only"))
+
+        def verify_discovery():
+            if verify_inputs() != inputs:
+                raise Stop("completed management bootstrap inputs changed")
+            result = self.admin_ssh(host, self.known, command, input=script.decode(), timeout=60).strip()
+            if result != f"resume:{scope['managementUID']}:{scope['caSHA256']}" or self.management_bootstrap_scope() != scope:
+                raise Stop("completed management differs from its host bootstrap checkpoint")
+
+        verify_discovery()
+        if self.api_audit_sha256:
+            self.verify_management_audit()
+        self.providers(require_gates=True)
+        self.verify_completed_management()
+        return plan, verify_discovery
+
+    def verify_completed_management(self):
+        run(*PYTHON, ROOT / "lib/byoh_grants.py", "verify-management",
+            "--kubeconfig", self.kubeconfig, "--context", self.context)
+        self.guard_ready(verify_serving=True)
+        print("BOOTSTRAP PASS: existing verified management")
+
     def finish_management_bootstrap(self, record, controllers, bundle_sha, direct_plan):
         if not bundle_sha or not direct_plan:
             raise Stop("standalone management bootstrap requires its approved Guard bundle and plan")
@@ -2791,9 +2865,7 @@ class Deployment:
         verify_rbac = (*PYTHON, ROOT / "lib/byoh_grants.py")
         kubeconfig = ("--kubeconfig", self.kubeconfig, "--context", self.context)
         if record is not None and record["ready"]:
-            run(*verify_rbac, "verify-management", *kubeconfig)
-            self.guard_ready(verify_serving=True)
-            print("BOOTSTRAP PASS: existing verified management")
+            self.verify_completed_management()
             return
 
         def verify_scope():
@@ -4362,11 +4434,12 @@ class Deployment:
             if self.get(resource, missing=True):
                 raise Stop("the guard is already present or partially installed; inspect the existing installation")
 
-    def prepare_guard_bundle(self, uid=None):
+    def prepare_guard_bundle(self, uid=None, *, expected=""):
         action = "prepare-reset-guard" if uid is not None else "prepare-bootstrap-guard"
         label = SYSTEM_NS if self.management_only else self.lab
         result = run(self.remote, "inplace", label, action, capture=True,
-                     env={**os.environ, "OKC_DAY0_RESET_GUARD_UID": uid or "", "OKC_DAY0_GUARD_BUNDLE_SHA256": ""}).splitlines()
+                     env={**os.environ, "OKC_DAY0_RESET_GUARD_UID": uid or "",
+                          "OKC_DAY0_GUARD_BUNDLE_SHA256": expected}).splitlines()
         if not result or not re.fullmatch(r"[a-f0-9]{64}", result[-1]):
             raise Stop("could not verify the rendered Guard bundle digest")
         return result[-1]
@@ -5309,6 +5382,32 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
     save_record(path, record)
 
 
+def approved_management_bootstrap_inputs(home, record, inputs):
+    """Recover the approved input digest after exactly one authorized collector pin was appended."""
+    known = home / "known_hosts"
+    if not owner_controlled(known, stat.S_ISREG, mask=0o022):
+        raise Stop("completed bootstrap requires the original owner-controlled known_hosts")
+    known_bytes = known.read_bytes()
+    if digest(known_bytes) != inputs["files"][str(known)]:
+        raise Stop("known_hosts changed during bootstrap verification")
+    approved = record.get("bootstrapGuard", {})
+    known_sha = approved.get("inputs", {}).get("files", {}).get(str(known))
+    if inputs["files"][str(known)] != known_sha:
+        # The original bootstrap adds the independently authorized audit collector pin after its ready receipt.
+        collector = audit_collector.collector_config(doc(home / "day0.yaml", "deployment"))
+        lines = known_bytes.splitlines(keepends=True)
+        suffix = lines[-1].split() if lines else []
+        if (not collector or digest(b"".join(lines[:-1])) != known_sha or len(suffix) != 3
+                or suffix[:2] != [collector["sshHost"].encode(), b"ssh-ed25519"]
+                or enroll.pinned_fingerprint(collector["sshHost"], known) != collector["sshFingerprint"]
+                or known.read_bytes() != known_bytes):
+            raise Stop("the original known_hosts changed beyond its authorized audit collector pin")
+        inputs = {**inputs, "files": {**inputs["files"], str(known): known_sha}}
+    if not record.get("guardBundleSHA256") or approved != {"scope": record["scope"], "inputs": inputs}:
+        raise Stop("the completed bootstrap inputs differ from the original signed release")
+    return inputs
+
+
 def original_host_preparation_pins(home, previous):
     """Read the original signed bootstrap binding without rebinding the workspace."""
     original = previous.directory / "oklab"
@@ -5330,33 +5429,20 @@ def original_host_preparation_pins(home, previous):
         "OKLAB_WORKSPACE": str(home), "OKC_DAY0_CONFIG": str(config_path),
         "OKC_DAY0_MANAGEMENT_HOST": host, "OKC_DAY0_MANAGEMENT_API": api, "OKC_DAY0_MANAGEMENT_PIN": fingerprint,
     })
-    approved = record.get("bootstrapGuard", {})
-    known_sha = approved.get("inputs", {}).get("files", {}).get(str(known))
-    if inputs["files"][str(known)] != known_sha:
-        # The original bootstrap adds the independently authorized audit collector pin after its ready receipt.
-        collector = audit_collector.collector_config(config)
-        lines = known.read_bytes().splitlines(keepends=True)
-        suffix = lines[-1].split() if lines else []
-        if (not collector or digest(b"".join(lines[:-1])) != known_sha or len(suffix) != 3
-                or suffix[:2] != [collector["sshHost"].encode(), b"ssh-ed25519"]
-                or enroll.pinned_fingerprint(collector["sshHost"], known) != collector["sshFingerprint"]):
-            raise Stop("the original known_hosts changed beyond its authorized audit collector pin")
-        inputs["files"][str(known)] = known_sha
-    if not record.get("guardBundleSHA256") or approved != {"scope": record["scope"], "inputs": inputs}:
-        raise Stop("the completed bootstrap inputs differ from the original signed release")
+    approved_management_bootstrap_inputs(home, record, inputs)
     return pins
 
 
-def prepare_retired_hosts(original_index):
-    """The fixed release may perform only confirmed retired residue cleanup on the original workspace."""
+@contextmanager
+def signed_management_recovery(original_index, operation):
     current = verified_runtime(ROOT)
     if (current is None or os.geteuid() == 0
             or Path(sys.executable).resolve() != (current.directory / "bin/python3").resolve(strict=True)):
-        raise Stop("run hosts-prepare-retired as the workspace owner through the fixed installer release")
+        raise Stop(f"run {operation} as the workspace owner through the fixed installer release")
     previous = verified_original_runtime(original_index, current)
     for path in ("scripts/mgmt/tools.env", "scripts/mgmt/api-audit-policy.yaml", "lib/requirements.lock"):
         if previous.source(path) != current.source(path):
-            raise Stop(f"cross-release host cleanup requires identical pins: {path}")
+            raise Stop(f"cross-release management recovery requires identical pins: {path}")
     home = reject_infrastructure_path(Path.cwd().resolve())
     owner_only_dir(home)
     owner_only_dir(home / "mgmt")
@@ -5373,6 +5459,12 @@ def prepare_retired_hosts(original_index):
         if not owner_controlled(lock_path, stat.S_ISREG):
             raise Stop("management operator lock must be an owner-only file")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield home, previous
+
+
+def prepare_retired_hosts(original_index):
+    """The fixed release may perform only confirmed retired residue cleanup on the original workspace."""
+    with signed_management_recovery(original_index, "hosts-prepare-retired") as (home, previous):
         original = original_host_preparation_pins(home, previous)
 
         def read_original():
@@ -5382,6 +5474,20 @@ def prepare_retired_hosts(original_index):
             return now
 
         Deployment(host_cleanup_release=previous).prepare_hosts(execute=True, original_pins=read_original)
+
+
+def resume_management_bootstrap(original_index):
+    with signed_management_recovery(original_index, "resume-management-bootstrap") as (home, previous):
+        link = home / "Makefile"
+        if not link.is_symlink() or link.resolve(strict=True) != previous.directory / "oklab/Makefile":
+            raise Stop("management workspace is not bound to the original signed release")
+        original_host_preparation_pins(home, previous)
+        deployment = Deployment(host_cleanup_release=previous)
+        collector = deployment.audit_collector()
+        if not collector or enroll.pinned_fingerprint(collector["sshHost"], deployment.known) != collector["sshFingerprint"]:
+            raise Stop("bootstrap resume requires the approved collector SSH pin")
+        plan, verify = deployment.resume_completed_management(read_record(deployment.receipt), original_release=previous)
+        deployment.install_audit_collector(resume=(previous, plan, verify))
 
 
 def main():
@@ -5399,6 +5505,11 @@ def main():
             if len(sys.argv) != 3:
                 raise Stop("hosts-prepare-retired requires ORIGINAL_RELEASE=<digest>")
             prepare_retired_hosts(sys.argv[2])
+            return 0
+        if sys.argv[1:2] == ["resume-management-bootstrap"]:
+            if len(sys.argv) != 3:
+                raise Stop("resume-management-bootstrap requires ORIGINAL_RELEASE=<digest>")
+            resume_management_bootstrap(sys.argv[2])
             return 0
         if not os.environ.get("OKLAB_WORKSPACE"):
             raise Stop("run Day-0 targets from a deployment workspace")

@@ -37,6 +37,12 @@ reset-partial-management: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
 reset-partial-management:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/partial_management_reset.py) "$$OKC_ORIGINAL_RELEASE"
 
+# Verify the completed bootstrap through its original signed plan, then confirm the collector join.
+.PHONY: resume-management-bootstrap
+resume-management-bootstrap: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
+resume-management-bootstrap:
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) resume-management-bootstrap "$$OKC_ORIGINAL_RELEASE"
+
 # Keep the original management release binding. Only this authenticated recovery target spans releases.
 .PHONY: hosts-prepare-retired
 hosts-prepare-retired: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)

@@ -920,9 +920,22 @@ that journal and the original source scope, then presents a new plan for
 personal `ok` authorization. It verifies already stopped observers without
 starting them and preserves the original journal and audit archive.
 A completed retry verifies archived bytes without stopping any observers.
-After `LEGACY AUDIT RECONCILED`, run `ok up` again from the same management
-workspace with its original release. Expect the existing bootstrap to verify
-and the collector to report `AUDIT COVERED: management`.
+After `LEGACY AUDIT RECONCILED`, resume from the same management workspace.
+If its original signed release stops on the completed bootstrap plan after
+adding the approved collector SSH pin, use the fixed signed release:
+
+```sh
+RECOVERY_TREE=$(ok installer verify "$RECOVERY_RELEASE" --json | jq -er .directory)
+ok installer run "$RECOVERY_RELEASE" make -f "$RECOVERY_TREE/oklab/Makefile" \
+  resume-management-bootstrap ORIGINAL_RELEASE="$WORKSPACE_RELEASE"
+```
+
+The recovery verifies the original signed bootstrap inputs and the management
+host checkpoint. It allows only the single, independently pinned collector SSH
+entry appended after the completed bootstrap. The existing workspace release
+binding and historical audit archive stay in place. Review the collector plan
+and type one `ok`. Expect `BOOTSTRAP PASS: existing verified management` and
+`AUDIT COVERED: management` once the observer has collected bytes.
 
 ## Supply-chain limits of the development installer
 
