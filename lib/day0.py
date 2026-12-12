@@ -688,32 +688,34 @@ def management_pins(workspace):
     return pins, scope["apiAuditSHA256"] is not None, config.get("artifacts")
 
 
-def bootstrap_inputs(guard_bundle_sha=None):
-    paths = [reject_infrastructure_path(Path(os.environ["OKC_DAY0_CONFIG"]).absolute()).resolve(strict=True)]
+def bootstrap_inputs(guard_bundle_sha=None, *, source_root=ROOT, environment=None):
+    env = os.environ if environment is None else environment
+    mgmt = source_root / "scripts/mgmt"
+    paths = [reject_infrastructure_path(Path(env["OKC_DAY0_CONFIG"]).absolute()).resolve(strict=True)]
     config = doc(paths[0], "deployment")
     standalone = management_only(config)
     if standalone:
-        paths += [ROOT / "lib/day0.py", ROOT / "lib/day0_confirm.py", ROOT / "lib/byoh_grants.py"]
+        paths += [source_root / "lib/day0.py", source_root / "lib/day0_confirm.py", source_root / "lib/byoh_grants.py"]
     else:
-        paths.append(Path(os.environ["OKC_INVENTORY"]).resolve(strict=True))
+        paths.append(Path(env["OKC_INVENTORY"]).resolve(strict=True))
     target = direct_management(config["management"])
     if not target:
-        paths.append(Path(os.environ["OK_LAB_MGMT_CONTRACT"]).resolve(strict=True))
-    known = Path(os.environ["OKLAB_WORKSPACE"]) / "known_hosts"
-    paths += [known, MGMT / "tools.env",
-              MGMT / "inplace-up.sh", MGMT / "remote.sh", ROOT / "lib/inplace_bundle.py"]
+        paths.append(Path(env["OK_LAB_MGMT_CONTRACT"]).resolve(strict=True))
+    known = Path(env["OKLAB_WORKSPACE"]) / "known_hosts"
+    paths += [known, mgmt / "tools.env",
+              mgmt / "inplace-up.sh", mgmt / "remote.sh", source_root / "lib/inplace_bundle.py"]
     if target or api_audit.policy_digest(config):
-        paths.append(MGMT / "kind-up.sh")
+        paths.append(mgmt / "kind-up.sh")
     if api_audit.policy_digest(config):
-        paths += [api_audit.POLICY, ROOT / "lib/api_audit.py"]
+        paths += [mgmt / api_audit.POLICY.name, source_root / "lib/api_audit.py"]
     plan = {"files": {str(path): digest(path.read_bytes()) for path in paths},
-            "route": os.environ.get("OK_LAB_GW_VIA") if not target else None}
+            "route": env.get("OK_LAB_GW_VIA") if not target else None}
     if standalone:
         plan["managementOnly"] = True
     if target:
         host, api = target
         fingerprint = enroll.pinned_fingerprint(host, known)
-        if (host, api, fingerprint) != tuple(os.environ.get(key) for key in (
+        if (host, api, fingerprint) != tuple(env.get(key) for key in (
                 "OKC_DAY0_MANAGEMENT_HOST", "OKC_DAY0_MANAGEMENT_API", "OKC_DAY0_MANAGEMENT_PIN")):
             raise Stop("direct management target or SSH pin changed")
         plan["target"] = {"host": host, "api": api, "sshFingerprint": fingerprint}
@@ -5048,6 +5050,8 @@ def main():
                 raise Stop("a management workspace takes no lab or inventory")
             if operation not in ("destroy", "lifecycle-status") and os.path.lexists(home / "mgmt/management-teardown.json"):
                 raise Stop("management teardown is unresolved; continue the recorded make destroy before other operations")
+            if os.path.lexists(home / "mgmt/management-partial-reset.json"):
+                raise Stop("partial management reset is unresolved; continue make reset-partial-management with the original release")
             # Internal approval readbacks must not pick up a discovered inventory.
             os.environ.pop("OKC_INVENTORY", None)
         elif not os.environ.get("OKC_INVENTORY"):

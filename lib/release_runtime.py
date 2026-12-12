@@ -58,6 +58,34 @@ def installed_verifiers():
     return (home / ".local/bin/ok", Path("/usr/local/bin/ok"), Path("/opt/homebrew/bin/ok"), Path("/usr/bin/ok"))
 
 
+def verified_release_record(digest, executing_release, env):
+    """Ask the trusted, separately installed CLI to authenticate a local release by digest."""
+    if not DIGEST.fullmatch(digest):
+        raise Stop("a release digest is required")
+    installed = next((path for path in installed_verifiers() if path.is_file()), None)
+    if installed is None:
+        raise Stop("the separately installed OK CLI is missing")
+    verifier = installed.resolve(strict=True)
+    if verifier.is_relative_to(executing_release):
+        raise Stop("the release verifier is not the separately installed OK CLI")
+    trusted_ancestors(installed)
+    trusted_ancestors(verifier)
+    info = verifier.stat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid())
+            or info.st_mode & 0o022 or not info.st_mode & stat.S_IXUSR or acl_grants(verifier)):
+        raise Stop("the installed OK CLI can be changed by another user")
+    verifier_env = {"HOME": pwd.getpwuid(os.getuid()).pw_dir, "PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    if env.get("XDG_DATA_HOME"):
+        verifier_env["XDG_DATA_HOME"] = env["XDG_DATA_HOME"]
+    try:
+        completed = subprocess.run([str(verifier), "installer", "verify", digest, "--json"], env=verifier_env,
+                                   capture_output=True, check=True, text=True, timeout=90)
+        record = json.loads(completed.stdout)
+    except (subprocess.SubprocessError, ValueError) as error:
+        raise Stop("could not authenticate the runtime with the installed OK CLI") from error
+    return record
+
+
 def verified_runtime(root=ROOT, environment=None):
     env = os.environ if environment is None else environment
     protocol, locator, digest, platform, platform_manifest, tree, commit, version = (
@@ -78,27 +106,7 @@ def verified_runtime(root=ROOT, environment=None):
         raise Stop("the requested release directory does not contain this OKLab tree")
     if release.stat().st_mode & 0o222:
         raise Stop("the release directory is writable")
-    installed = next((path for path in installed_verifiers() if path.is_file()), None)
-    if installed is None:
-        raise Stop("the separately installed OK CLI is missing")
-    verifier = installed.resolve(strict=True)
-    if verifier.is_relative_to(release):
-        raise Stop("the release verifier is not the separately installed OK CLI")
-    trusted_ancestors(installed)
-    trusted_ancestors(verifier)
-    info = verifier.stat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid())
-            or info.st_mode & 0o022 or not info.st_mode & stat.S_IXUSR or acl_grants(verifier)):
-        raise Stop("the installed OK CLI can be changed by another user")
-    verifier_env = {"HOME": pwd.getpwuid(os.getuid()).pw_dir, "PATH": "/usr/bin:/bin", "LC_ALL": "C"}
-    if env.get("XDG_DATA_HOME"):
-        verifier_env["XDG_DATA_HOME"] = env["XDG_DATA_HOME"]
-    try:
-        completed = subprocess.run([str(verifier), "installer", "verify", digest, "--json"], env=verifier_env,
-                                   capture_output=True, check=True, text=True, timeout=90)
-        record = json.loads(completed.stdout)
-    except (subprocess.SubprocessError, ValueError) as error:
-        raise Stop("could not authenticate the runtime with the installed OK CLI") from error
+    record = verified_release_record(digest, release, env)
     system, arch = platform_key()
     expected = {"index_digest": digest, "platform": platform, "directory": str(release),
                 "tree_sha256": tree, "manifest_digest": platform_manifest, "oklab_commit": commit, "version": version}

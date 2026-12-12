@@ -864,27 +864,47 @@ direct_transaction() (
 )
 
 direct_destroy() (
-  local action=$1 name=$2 api=$3 kubesum=$4 helper=$5 nodes node="" identity=""
+  local action=$1 name=$2 api=$3 kubesum=$4 helper=$5 partial=${6:-} nodes node="" identity=""
+  local paused=false
   [[ "$action" = plan || "$action" = apply ]] || stop "invalid management teardown action"
   [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,40}$ && "$kubesum" =~ ^[a-f0-9]{64}$ ]] ||
     stop "invalid management teardown pins"
   umask 077
   direct_host_lock
   direct_host_ready "$api"
+  if [ -n "$partial" ]; then
+    [ "$partial" = partial ] && [ -d "$WORK" ] && [ ! -L "$WORK" ] &&
+      [ "$(stat -c '%u:%a' -- "$WORK")" = 0:700 ] || stop "unsafe partial management bootstrap directory"
+  fi
   nodes=$(docker ps -a --no-trunc --filter "label=io.x-k8s.kind.cluster=$name" --format '{{.ID}} {{.Names}}') ||
     stop "cannot enumerate the management Kind containers"
   if [ -n "$nodes" ]; then
     node=${nodes%% *}
     [[ "$node" =~ ^[a-f0-9]{64}$ && "$nodes" = "$node $name-control-plane" ]] ||
       stop "management teardown requires exactly the owned Kind control-plane container"
+    if [ -n "$partial" ]; then
+      [ -f "$STATE" ] && [ ! -L "$STATE" ] &&
+        [ -f "$KUBECONFIG_FILE" ] && [ ! -L "$KUBECONFIG_FILE" ] ||
+        stop "partial management bootstrap requires its original host files"
+    fi
     [ "$(state_get CLUSTER)" = "$name" ] && [ "$(state_get STEP)" = byoh ] &&
       [ "$(sha256sum "$BIN_DIR/kubectl" | cut -d' ' -f1)" = "$kubesum" ] &&
       [ "$(docker port "$node" 6443/tcp)" = "${api#https://}" ] || stop "management runtime differs from its pins"
-    identity=$(day0_identity "$api" "$name" management-only) || exit 1
-    [ "$identity" = "$(state_get DAY0_IDENTITY)" ] && [ -n "$(state_get DAY0_GUARD_NAMESPACE_UID)" ] ||
-      stop "management identity differs from its original standalone bootstrap checkpoint"
+    if [ -n "$partial" ]; then
+      paused=$(docker inspect --type container --format '{{.State.Paused}}' "$node") ||
+        stop "cannot read the original Kind container pause state"
+      [[ "$paused" = true || "$paused" = false ]] || stop "invalid Kind container pause state"
+    fi
+    if [ "$paused" = true ]; then
+      identity=paused   # The helper requires the original durable fence and verifies the same container.
+    else
+      identity=$(day0_identity "$api" "$name" management-only) || exit 1
+      [ "$identity" = "$(state_get DAY0_IDENTITY)" ] &&
+        { [ -n "$partial" ] || [ -n "$(state_get DAY0_GUARD_NAMESPACE_UID)" ]; } ||
+        stop "management identity differs from its original standalone bootstrap checkpoint"
+    fi
   fi
-  python3 -I -B -X pycache_prefix=/dev/null -c "$helper" "$action" "$WORK" "$BIN_DIR/kubectl" "$name" "$api" "$node" "$identity"
+  python3 -I -B -X pycache_prefix=/dev/null -c "$helper" "${partial:+partial-}$action" "$WORK" "$BIN_DIR/kubectl" "$name" "$api" "$node" "$identity"
 )
 
 status() {
@@ -919,6 +939,7 @@ case "${1:-}" in
     day0_discover "$@" ;;
   direct-transaction) shift; [ "$#" -ge 4 ] || stop "incomplete direct management transaction"; direct_transaction "$@" ;;
   direct-destroy) shift; [ "$#" = 5 ] || stop "incomplete management teardown request"; direct_destroy "$@" ;;
+  direct-reset-partial) shift; [ "$#" = 5 ] || stop "incomplete partial management reset request"; direct_destroy "$@" partial ;;
   status) status ;;
   reset) shift; reset "$@" ;;
   *) sed -n '2,26p' "$0"; exit 2 ;;

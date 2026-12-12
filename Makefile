@@ -30,6 +30,13 @@ init: export OKC_INIT_PYTHON = $(PYTHON)
 init:
 	@exec "$${OKC_INIT_PYTHON:-python3}" -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) init
 
+# The original workspace still belongs to the old signed release. Run this recovery from the
+# new authenticated Makefile without rebinding the workspace or running its old virtualenv.
+.PHONY: reset-partial-management
+reset-partial-management: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
+reset-partial-management:
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/partial_management_reset.py) "$$OKC_ORIGINAL_RELEASE"
+
 retire-enrollments: export OKX_RETIRE_WITHOUT_BACKUP = $(RETIRE_WITHOUT_BACKUP)
 
 # A private deployment can link to this file and invoke the same Day-0 entry
@@ -47,6 +54,7 @@ help:
 	@echo '  make status                             read-only: management identity and audit coverage'
 	@echo '  make recover                            continue the recorded interrupted bootstrap step'
 	@echo '  make destroy                            verify management is empty, confirm teardown and archive its state'
+	@echo '  make reset-partial-management           recover an audited pre-Guard bootstrap from an older signed release'
 	@echo 'Workload workspace (Workload Operator):'
 	@echo '  make bootstrap reserve enroll provision register-guard protect    the Day-0 sequence, in this order'
 	@echo '  make lifecycle-status                   read-only: lifecycle state and audit coverage'

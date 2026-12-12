@@ -1,5 +1,6 @@
 """Offline management teardown tests. Docker, Kubernetes and SSH are recording fixtures."""
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -13,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import day0 as d
 import management_teardown as m
+import partial_management_reset as reset
 
 UID = "12345678-90ab-cdef-1234-567890abcdef"
 CA = "a" * 64
@@ -46,18 +48,32 @@ class RemoteTeardown(unittest.TestCase):
         self.tokens = ""
         self.lost_reply = False
         self.fail_patch = False
+        self.partial = self.paused = self.lost_pause = False
         original = Path.lstat
 
         def linux_root(path):
             info = original(path)
-            return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_dev=info.st_dev, st_ino=info.st_ino)
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_dev=info.st_dev, st_ino=info.st_ino, st_size=info.st_size, st_nlink=info.st_nlink)
 
         self.enterContext(patch.object(Path, "lstat", linux_root))
         self.enterContext(patch.object(m, "command", side_effect=self.command))
 
     def command(self, *args, data=None):
         self.commands.append(args)
+        if args[:2] == ("docker", "inspect"):
+            return json.dumps([{"Id": self.nodes, "State": {"Running": True, "Restarting": False, "Paused": self.paused},
+                                "Mounts": [{"Source": str(self.work / "api-audit"), "Type": "bind", "RW": True,
+                                            "Destination": "/var/log/openkubes/audit"}]}])
+        if args[:2] == ("docker", "pause"):
+            self.paused = True
+            if self.lost_pause:
+                raise subprocess.CalledProcessError(255, args)
+            return ""
         if args[:2] == ("docker", "rm"):
+            if self.partial:
+                self.assertTrue(self.paused)
+                self.assertTrue((self.work / "teardown" / UID / "audit-manifest.json").is_file())
+                self.assertFalse((self.work / "api-audit").exists())
             self.nodes = ""
             if self.lost_reply:
                 raise subprocess.CalledProcessError(255, args)
@@ -82,6 +98,8 @@ class RemoteTeardown(unittest.TestCase):
             return json.dumps(self.ns) if self.ns else ""
         if resource == "configmaps":
             return json.dumps({"items": self.config})
+        if "--ignore-not-found" in args and resource not in self.resources:
+            return ""
         if resource == "deployment/no-replacement-guard":
             return json.dumps({"spec": {"template": {"spec": {"volumes": [
                 {"name": "registry", "configMap": {"name": "registry"}}]}}}})
@@ -187,6 +205,107 @@ class RemoteTeardown(unittest.TestCase):
         self.tokens = ""
         self.plan()
 
+    def setup_partial(self):
+        self.partial = True
+        self.ns, self.config = None, []
+        (self.work / "inplace.state").unlink()
+        audit = self.work / "api-audit-policy.yaml"
+        audit.write_text("original policy")
+        (self.work / "api-audit" / "api-rotated.ndjson").write_text("rotated event")
+        binding = {"planSHA256": CA, "auditSHA256": hashlib.sha256(audit.read_bytes()).hexdigest(),
+                   "capiSHA256": CA, "byohSHA256": CA, "releaseDigest": f"sha256:{CA}", "releaseTree": f"sha256:{NODE}"}
+        (self.work / "bootstrap.state").write_text(
+            f"STEP=kind\nCLUSTER={NAME}\nDAY0_DIRECT_PLAN={CA}\nDAY0_IDENTITY=resume:{UID}:{CA}\n"
+            f"DAY0_API_AUDIT_SHA256={binding['auditSHA256']}\n"
+            f"CLUSTERCTL_PROVENANCE=VERIFIED|build=ATTESTED|lock={CA}|utc=1\n"
+            f"BYOH_PROVENANCE=VERIFIED|build=REPRODUCED|lock={CA}|utc=2\nSTEP=byoh\n")
+        return {"bootstrap": binding}
+
+    def run_partial(self, mode, request):
+        identity = "paused" if self.paused else f"resume:{UID}:{CA}"
+        return m.teardown(mode, self.work, "kubectl", NAME, API, self.nodes, identity, request, partial=True)
+
+    def test_partial_reset_archives_and_checksums_current_and_rotated_audit_before_removal(self):
+        plan = self.run_partial("plan", self.setup_partial())
+        result = self.run_partial("apply", plan)
+        archive = Path(result["archive"])
+        manifest = json.loads((archive / "audit-manifest.json").read_text())
+        self.assertEqual(set(manifest["files"]), {"api.ndjson", "api-rotated.ndjson"})
+        self.assertEqual(result["auditManifestSHA256"], hashlib.sha256((archive / "audit-manifest.json").read_bytes()).hexdigest())
+        self.assertEqual((archive / "api-audit/api-rotated.ndjson").read_text(), "rotated event")
+        self.assertEqual(self.removals(), [("docker", "rm", "-f", "-v", NODE)])
+        self.assertTrue((self.work / "unrelated").exists())
+        self.assertFalse((self.work / "bootstrap.state").exists())
+
+    def test_partial_reset_resumes_a_lost_pause_and_removal_reply(self):
+        plan = self.run_partial("plan", self.setup_partial())
+        self.lost_pause = True
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_partial("apply", plan)
+        self.assertTrue(self.paused)
+        self.assertEqual(self.removals(), [])
+        self.lost_reply = True
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_partial("apply", plan)
+        self.assertTrue(self.run_partial("apply", plan)["verified"])
+        self.assertEqual(self.removals(), [("docker", "rm", "-f", "-v", NODE)])
+        self.assertEqual(self.commands.count(("docker", "pause", NODE)), 1)
+
+    def test_partial_reset_resumes_an_interruption_after_moving_the_audit_directory(self):
+        plan = self.run_partial("plan", self.setup_partial())
+        with patch.object(m, "audit_manifest", side_effect=OSError("interrupted during hashing")):
+            with self.assertRaises(OSError):
+                self.run_partial("apply", plan)
+        self.assertTrue((self.work / "teardown" / UID / "api-audit" / "api.ndjson").exists())
+        self.assertEqual(self.removals(), [])
+        self.assertTrue(self.run_partial("apply", plan)["verified"])
+
+    def test_partial_reset_refuses_a_changed_archive_after_a_lost_removal_reply(self):
+        plan = self.run_partial("plan", self.setup_partial())
+        self.lost_reply = True
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_partial("apply", plan)
+        (self.work / "teardown" / UID / "api-audit/api-rotated.ndjson").write_text("changed")
+        with self.assertRaisesRegex(m.Stop, "checksum verification"):
+            self.run_partial("apply", plan)
+        self.assertTrue((self.work / "bootstrap.state").exists())
+
+    def test_partial_reset_rejects_conflicting_checkpoint_reservations_enrollments_and_workloads(self):
+        request = self.setup_partial()
+        with self.subTest(case="changed direct plan"):
+            with self.assertRaisesRegex(m.Stop, "original audited provider bootstrap"):
+                self.run_partial("plan", {"bootstrap": {**request["bootstrap"], "planSHA256": NODE}})
+        with self.subTest(case="commissioning"):
+            self.ns = item(m.SYSTEM) | {"status": {"phase": "Active"}}
+            with self.assertRaisesRegex(m.Stop, "reservations"):
+                self.run_partial("plan", request)
+            self.ns = None
+        for resource in ("clusters.cluster.x-k8s.io", "byohosts.infrastructure.cluster.x-k8s.io",
+                         "bootstrapkubeconfigs.infrastructure.cluster.x-k8s.io", "pods", "roles"):
+            with self.subTest(resource=resource):
+                self.resources[resource] = [item("byoh-host-foreign", namespace="default")]
+                with self.assertRaises(m.Stop):
+                    self.run_partial("plan", request)
+                self.resources.clear()
+        plan = self.run_partial("plan", request)
+        (self.work / "mgmt.kubeconfig").write_text("replaced after confirmation")
+        with self.assertRaisesRegex(m.Stop, "partial bootstrap changed"):
+            self.run_partial("apply", plan)
+        self.assertNotIn(("docker", "pause", NODE), self.commands)
+        self.assertFalse(self.removals())
+
+    def test_unrelated_paused_container_or_symlinked_audit_entry_is_never_removed(self):
+        plan = self.run_partial("plan", self.setup_partial())
+        self.paused = True
+        with self.assertRaisesRegex(m.Stop, "archive must be root-only"):
+            self.run_partial("apply", plan)
+        self.paused = False
+        (self.work / "api-audit/not-ours").symlink_to(self.work / "unrelated")
+        with self.assertRaisesRegex(m.Stop, "entry type"):
+            self.run_partial("apply", plan)
+        self.assertEqual(self.removals(), [])
+        self.assertEqual((self.work / "unrelated").read_text(), "preserve")
+
 
 class WorkspaceTeardown(unittest.TestCase):
     def test_confirmation_and_archival_leave_inputs_and_artifacts_for_reinstall(self):
@@ -227,3 +346,42 @@ class WorkspaceTeardown(unittest.TestCase):
         self.assertTrue((home / "day0.yaml").is_file())
         self.assertFalse(flow.receipt.exists())
         self.assertFalse((directory / "management-teardown.json").exists())
+
+
+class PartialWorkspaceReset(unittest.TestCase):
+    def test_confirmation_and_retry_keep_the_original_inputs_and_archive_the_guard_bundle(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        state = home / "mgmt"
+        bundle = state / "artifacts/inplace-test-bootstrap"
+        bundle.mkdir(mode=0o700, parents=True)
+        for path in (home / "day0.yaml", home / "known_hosts", bundle / "PROVENANCE.txt"):
+            d.publish_file(path, "original")
+        journal = state / reset.JOURNAL
+        binding = {"planSHA256": NODE}
+        scope = {"binding": binding, "target": {"host": "management.example.test", "api": API}, "kind": NAME}
+        plan = {"managementUID": UID, "caSHA256": CA, "api": API, "kind": NAME, "container": NODE,
+                "bootstrap": binding, "slot": None}
+        plan["token"] = d.plan_digest(plan)
+        result = {"verified": True, "token": plan["token"], "archive": f"/root/ok-lab/teardown/{UID}",
+                  "auditManifestSHA256": CA}
+        previous = SimpleNamespace(digest=f"sha256:{NODE}")
+        current = SimpleNamespace(digest=f"sha256:{CA}")
+        with (patch.object(reset, "original_scope", return_value=(scope, bundle.name)),
+              patch.object(reset, "remote_reset", side_effect=(plan, plan, OSError("connection lost"), result)) as remote):
+            with patch.object(reset, "confirm", side_effect=d.Stop("declined")):
+                with self.assertRaisesRegex(d.Stop, "declined"):
+                    reset.reset(home, current, previous)
+            self.assertFalse(journal.exists())
+            with patch.object(reset, "confirm"):
+                with self.assertRaisesRegex(OSError, "connection lost"):
+                    reset.reset(home, current, previous)
+                self.assertEqual(json.loads(journal.read_text())["phase"], "approved")
+                reset.reset(home, current, previous)
+            self.assertEqual([call.args[3] for call in remote.call_args_list], ["plan", "plan", "apply", "apply"])
+        archive = state / "teardown" / UID
+        self.assertFalse(journal.exists())
+        self.assertFalse(bundle.exists())
+        self.assertTrue((archive / bundle.name / "PROVENANCE.txt").is_file())
+        self.assertTrue((archive / reset.JOURNAL).is_file())
+        self.assertEqual((home / "day0.yaml").read_text(), "original")
+        self.assertEqual((home / "known_hosts").read_text(), "original")

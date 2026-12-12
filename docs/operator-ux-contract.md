@@ -39,6 +39,7 @@ lifecycle cleanup separate.
 | `make status` | Read-only: management identity and audit coverage. |
 | `make recover` | Continues the recorded interrupted bootstrap step. |
 | `make destroy` | Verifies that standalone management has no remaining workload, BYOH enrollment or reservation. After confirmation it removes the owned Kind runtime, verifies cleanup and archives the installation state. Run the same command to reconcile an interrupted management teardown. |
+| `make reset-partial-management ORIGINAL_RELEASE=sha256:…` | Resets an [audited pre-Guard bootstrap](day0-deployment.md#reset-an-audited-partial-management-bootstrap) after verifying and archiving the original state. Run from the original workspace through the fixed authenticated release. |
 
 **Workload workspace (Workload Operator)**
 

@@ -9,6 +9,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 
 SYSTEM = "okx-lifecycle-system"
 SLOT = "lifecycle-operation"
@@ -44,11 +45,13 @@ def encoded(value):
 
 
 def put_record(path, value):
-    with path.open("x", encoding="utf-8") as handle:
+    # Publish an entire record or none of it. A disconnected operation can create it again.
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent) as handle:
         handle.write(encoded(value) + "\n")
         handle.flush()
         os.fsync(handle.fileno())
-    sync_directory(path.parent)
+        os.link(handle.name, path)
+        sync_directory(path.parent)
 
 
 def sync_directory(path):
@@ -84,7 +87,7 @@ def open_archive(path):
     sync_directory(path.parent)
 
 
-def workload_empty(get, name):
+def workload_empty(get, name, *, partial=False):
     for resource in ("clusters.cluster.x-k8s.io", "machines.cluster.x-k8s.io", "machinedeployments.cluster.x-k8s.io",
                      "machinesets.cluster.x-k8s.io", "kubeadmcontrolplanes.controlplane.cluster.x-k8s.io",
                      "kubeadmconfigs.bootstrap.cluster.x-k8s.io",
@@ -99,14 +102,15 @@ def workload_empty(get, name):
             status = csr.get("status", {})
             conditions = [item["type"] for item in status.get("conditions", []) if item["status"] == "True"]
             terminal = conditions == ["Approved"] if status.get("certificate") else conditions in (["Denied"], ["Failed"])
-            if not terminal:
+            if partial or not terminal:
                 raise Stop("management still contains an unresolved BYOH enrollment CSR")
     for ns in get("namespaces")["items"]:
         meta = ns["metadata"]
         labels = meta.get("labels", {})
         if meta.get("deletionTimestamp") or "safety.openkubes.org/in-place-only" in labels:
             raise Stop("management has a terminating or still protected namespace")
-        if meta["name"] not in OWNED_NAMESPACES and labels.get("byoh.infrastructure.cluster.x-k8s.io/placement-required") != "true":
+        if meta["name"] not in OWNED_NAMESPACES and (
+                partial or labels.get("byoh.infrastructure.cluster.x-k8s.io/placement-required") != "true"):
             raise Stop(f"unrelated namespace in management: {meta['name']}")
     parents = {}
     for resource, allowed in (("deployments", OWNED_DEPLOYMENTS), ("daemonsets", OWNED_DAEMONSETS)):
@@ -136,6 +140,16 @@ def workload_empty(get, name):
             continue
         if not owned(meta, {"ReplicaSet", "DaemonSet"}):
             raise Stop(f"unrelated or unmanaged Pod in management: {meta['name']}")
+    if partial:
+        for resource in (f"namespace/{GUARD}", "validatingwebhookconfiguration/okx-no-replacement-guard",
+                         "configmap/ok-lab-byoh-rbac"):
+            args = ("-n", "byoh-system") if resource.startswith("configmap/") else ()
+            if get(resource, *args, missing=True) is not None:
+                raise Stop(f"partial bootstrap has unexpected {resource}")
+        for resource in ("roles", "rolebindings"):
+            if any(obj["metadata"]["name"].startswith("byoh-host-") for obj in get(resource, "-A")["items"]):
+                raise Stop("partial bootstrap still has per-host BYOH grants")
+        return
     guard = get("deployment/no-replacement-guard", "-n", GUARD)
     [volume] = [v for v in guard["spec"]["template"]["spec"]["volumes"] if v["name"] == "registry"]
     registry = get("configmap/" + volume["configMap"]["name"], "-n", GUARD)
@@ -179,12 +193,113 @@ def active_slot(plan):
             "runID": plan["token"], "operation": "management-destroy", "planSHA256": plan["token"]}
 
 
-def teardown(action, work, kubectl, name, api, node, identity, request):
+def partial_checkpoint(work, name, identity, request):
+    path = work / "bootstrap.state"
+    policy = work / "api-audit-policy.yaml"
+    if (file_identity(path, stat.S_ISREG) is None or file_identity(policy, stat.S_ISREG) is None
+            or file_identity(work / "mgmt.kubeconfig", stat.S_ISREG) is None):
+        raise Stop("the original direct bootstrap checkpoint is incomplete")
+    state = {}
+    for line in path.read_text().splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or not re.fullmatch(r"[A-Z0-9_]+", key):
+            raise Stop("invalid original bootstrap checkpoint")
+        # Existing checkpoints append STEP and provenance as each phase completes.
+        if key in state and state[key] != value and key not in ("STEP", "CLUSTERCTL_PROVENANCE", "BYOH_PROVENANCE"):
+            raise Stop(f"conflicting bootstrap checkpoint field: {key}")
+        state[key] = value
+    expected = {"STEP": "byoh", "CLUSTER": name, "DAY0_IDENTITY": identity,
+                "DAY0_DIRECT_PLAN": request["planSHA256"], "DAY0_API_AUDIT_SHA256": request["auditSHA256"]}
+    if (any(state.get(key) != value for key, value in expected.items())
+            or any(key.startswith("DAY0_GUARD_") for key in state)
+            or not state.get("CLUSTERCTL_PROVENANCE", "").startswith(
+                f"VERIFIED|build=ATTESTED|lock={request['capiSHA256']}|")
+            or not state.get("BYOH_PROVENANCE", "").startswith(
+                f"VERIFIED|build=REPRODUCED|lock={request['byohSHA256']}|")
+            or hashlib.sha256(policy.read_bytes()).hexdigest() != request["auditSHA256"]):
+        raise Stop("remote checkpoint differs from the original audited provider bootstrap")
+    return hashlib.sha256(encoded({
+        "state": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "kubeconfig": hashlib.sha256((work / "mgmt.kubeconfig").read_bytes()).hexdigest(),
+    }).encode()).hexdigest()
+
+
+def partial_container(node, work):
+    [container] = json.loads(command("docker", "inspect", "--type", "container", node))
+    mount = [entry for entry in container["Mounts"] if entry["Destination"] == "/var/log/openkubes/audit"]
+    if (container["Id"] != node or not container["State"]["Running"] or container["State"]["Restarting"]
+            or len(mount) != 1 or mount[0]["Type"] != "bind" or mount[0]["Source"] != str(work / "api-audit")
+            or mount[0]["RW"] is not True):
+        raise Stop("the original running Kind container or its audit bind mount differs")
+    return container["State"]["Paused"]
+
+
+def audit_manifest(directory):
+    root = file_identity(directory, stat.S_ISDIR)
+    if root is None:
+        raise Stop("the original audit log directory is missing")
+    files = {}
+
+    def visit(path):
+        for entry in sorted(path.iterdir()):
+            info = entry.lstat()
+            if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                raise Stop("unexpected entry type in the audit archive")
+            if info.st_dev != root[0] or info.st_uid != 0 or info.st_mode & 0o022:
+                raise Stop("unexpected ownership or filesystem in the audit archive")
+            if stat.S_ISDIR(info.st_mode):
+                visit(entry)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                with os.fdopen(os.open(entry, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
+                    os.fsync(source.fileno())
+                    digest = hashlib.file_digest(source, "sha256").hexdigest()
+                    files[entry.relative_to(directory).as_posix()] = {"bytes": info.st_size, "sha256": digest}
+            else:
+                raise Stop("unexpected entry type in the audit archive")
+        sync_directory(path)
+
+    visit(directory)
+    if "api.ndjson" not in files or not any(entry["bytes"] for entry in files.values()):
+        raise Stop("cannot prove the original management API audit log is present")
+    return files
+
+
+def archive_partial_audit(work, archive, plan, *, can_move):
+    source, dest = work / "api-audit", archive / "api-audit"
+    expected = plan["files"]["api-audit"]
+    key = archive / "audit-manifest.json"
+    before, after = file_identity(source, stat.S_ISDIR), file_identity(dest, stat.S_ISDIR)
+    if can_move and before == expected and after is None and not os.path.lexists(key):
+        # The original paused container cannot write. Move the entire bind-mounted directory without copying or
+        # losing a rotated segment. The durable fence permits the same move to be reconciled after a disconnect.
+        source.rename(dest)
+        sync_directory(work)
+        sync_directory(archive)
+        before, after = None, file_identity(dest, stat.S_ISDIR)
+    if before is not None or after is None or after != expected:
+        raise Stop("the original audit log directory changed during archival")
+    manifest = {"token": plan["token"], "files": audit_manifest(dest)}
+    if can_move and not os.path.lexists(key):
+        put_record(key, manifest)
+    expected_bytes = (encoded(manifest) + "\n").encode()
+    if file_identity(key, stat.S_ISREG) is None or key.read_bytes() != expected_bytes:
+        raise Stop("the management audit archive failed checksum verification")
+    return hashlib.sha256(expected_bytes).hexdigest()
+
+
+def teardown(action, work, kubectl, name, api, node, identity, request, *, partial=False):
+    binding = request["bootstrap"] if partial else None
+    if partial and action == "plan":
+        match = re.fullmatch(r"resume:([a-f0-9-]{36}):([a-f0-9]{64})", identity)
+        if not match:
+            raise Stop("the original management cluster is unavailable; absence cannot be verified")
+        request = {**request, "managementUID": match[1], "caSHA256": match[2]}
     uid = request["managementUID"]
     if not re.fullmatch(r"[a-f0-9-]{36}", uid) or not re.fullmatch(r"[a-f0-9]{64}", request["caSHA256"]):
         raise Stop("invalid approved management identity")
     expected = f"resume:{uid}:{request['caSHA256']}"
-    if node and identity != expected:
+    paused = partial and bool(node) and partial_container(node, work)
+    if node and identity != ("paused" if paused else expected):
         raise Stop("live management UID or CA differs from the completed bootstrap")
     kube = (kubectl, "--kubeconfig", str(work / "mgmt.kubeconfig"), "--context", f"kind-{name}", "--request-timeout=15s")
 
@@ -193,7 +308,7 @@ def teardown(action, work, kubectl, name, api, node, identity, request):
         return json.loads(result) if result or not missing else None
 
     def unused():
-        workload_empty(get, name)
+        workload_empty(get, name, partial=partial)
         # Inspect only the bootstrap request identifier and the group field, never token material.
         tokens = command(*kube, "get", "secrets", "-n", "kube-system", "--field-selector=type=bootstrap.kubernetes.io/token",
                          "-o", r'jsonpath={range .items[*]}{.metadata.annotations.byoh\.openkubes\.io/bootstrap-request-uid}'
@@ -206,12 +321,26 @@ def teardown(action, work, kubectl, name, api, node, identity, request):
     def files():
         return {entry: file_identity(work / entry, kind) for entry, kind in STATE.items()}
 
+    if partial:
+        if (set(binding) != {"planSHA256", "auditSHA256", "capiSHA256", "byohSHA256", "releaseDigest", "releaseTree"}
+                or any(not re.fullmatch(r"[a-f0-9]{64}", binding[k]) for k in (
+                    "planSHA256", "auditSHA256", "capiSHA256", "byohSHA256"))
+                or any(not re.fullmatch(r"sha256:[a-f0-9]{64}", binding[k]) for k in ("releaseDigest", "releaseTree"))):
+            raise Stop("invalid original release or bootstrap pins")
+        if node:
+            checkpoint = partial_checkpoint(work, name, expected, binding)
+
     if action == "plan":
-        if not node:
+        if not node or paused:
             raise Stop("the original management cluster is unavailable; absence cannot be verified")
         unused()
         value = {"managementUID": uid, "caSHA256": request["caSHA256"], "api": api, "kind": name,
                  "container": node, "slot": gate_state(get, uid), "files": files()}
+        if partial:
+            if (value["slot"] is not None or not value["files"]["api-audit"]
+                    or any(value["files"][entry] for entry in STATE if entry.startswith(("inplace", "40-", "50-")))):
+                raise Stop("partial bootstrap has commissioning or Guard checkpoints")
+            value.update(bootstrap=binding, checkpointSHA256=checkpoint)
         value["token"] = hashlib.sha256(encoded(value).encode()).hexdigest()
         return value
 
@@ -222,7 +351,11 @@ def teardown(action, work, kubectl, name, api, node, identity, request):
         raise Stop("approved teardown scope changed")
     archive = work / "teardown" / uid
     approved, fenced = archive / "approved.json", archive / "fenced.json"
-    if node:
+    if node and not paused:
+        if partial and (checkpoint != plan["checkpointSHA256"] or plan["slot"] is not None
+                        or os.path.lexists(archive / "audit-manifest.json")
+                        or os.path.lexists(archive / "api-audit")):
+            raise Stop("partial bootstrap changed or resumed after archival")
         unused()
         state = gate_state(get, uid, plan)
         if (state not in (plan["slot"], {"owned": True}) or files() != plan["files"]):
@@ -250,18 +383,37 @@ def teardown(action, work, kubectl, name, api, node, identity, request):
             put_record(fenced, {"token": token})
         if not record_matches(fenced, {"token": token}):
             raise Stop("management teardown fence record differs")
-        command("docker", "rm", "-f", "-v", node)
     else:
         for directory in (archive.parent, archive):
             verify_archive(directory)
         if not record_matches(approved, plan) or not record_matches(fenced, {"token": token}):
             raise Stop("no verified original teardown owns the missing management cluster")
 
+    audit_sha = None
+    if partial:
+        if node:
+            live_files = files()
+            live_files.pop("api-audit")
+            if (checkpoint != plan["checkpointSHA256"] or plan["slot"] is not None
+                    or live_files != {k: v for k, v in plan["files"].items() if k != "api-audit"}):
+                raise Stop("paused management bootstrap checkpoint changed")
+            if not paused:
+                command("docker", "pause", node)
+            if not partial_container(node, work):
+                raise Stop("the audit writer is not paused")
+        audit_sha = archive_partial_audit(work, archive, plan, can_move=bool(node))
+    if node:
+        command("docker", "rm", "-f", "-v", node)
+    if partial and node:
+        archive_partial_audit(work, archive, plan, can_move=False)
+
     if (command("docker", "ps", "-a", "--filter", f"id={plan['container']}", "--format", "{{.ID}}")
             or command("docker", "ps", "-a", "--filter", f"label=io.x-k8s.kind.cluster={name}", "--format", "{{.ID}}")
             or command("ss", "-H", "-ltn", f"sport = :{api.rsplit(':', 1)[1]}")):
         raise Stop("management Kind containers or API listener still present; preserve the teardown receipt")
-    for entry, kind in STATE.items():
+    # Keep the original bootstrap checkpoint until the last move. Fresh bootstraps refuse orphaned state.
+    for entry in sorted(STATE, key=lambda entry: entry == "bootstrap.state"):
+        kind = STATE[entry]
         before, after = file_identity(work / entry, kind), file_identity(archive / entry, kind)
         expected_file = plan["files"][entry]
         if before is not None and before == expected_file and after is None:
@@ -270,13 +422,17 @@ def teardown(action, work, kubectl, name, api, node, identity, request):
             raise Stop(f"management evidence changed during archival: {entry}")
     sync_directory(work)
     sync_directory(archive)
-    return {"verified": True, "token": token, "archive": str(archive)}
+    result = {"verified": True, "token": token, "archive": str(archive)}
+    if partial:
+        result["auditManifestSHA256"] = audit_sha
+    return result
 
 
 if __name__ == "__main__":
     try:
         mode, root, *args = sys.argv[1:]
-        print(encoded(teardown(mode, Path(root), *args, json.load(sys.stdin))))
+        partial = mode.startswith("partial-")
+        print(encoded(teardown(mode.removeprefix("partial-"), Path(root), *args, json.load(sys.stdin), partial=partial)))
     except (Stop, ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError) as error:
         if isinstance(error, subprocess.SubprocessError):
             error = "management readback or runtime action did not complete"
