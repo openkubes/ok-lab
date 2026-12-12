@@ -77,6 +77,9 @@ class HostPreparation(unittest.TestCase):
                             if spec["private_ip"] == peer)
         if name in self.unreachable:
             raise subprocess.CalledProcessError(255, ["ssh"])
+        if "# BEGIN registration residue" in script:   # hosts without retired enrollment residue
+            machine = "f" * 32 if self.management_alias else f"{(1 if self.duplicate_ids else number):032x}"
+            return f"machine_id={machine}\nresidue=none\n"
         if "systemctl --no-block reboot" in script:
             self.reboots.append(name)
             self.events.append(("reboot", name))

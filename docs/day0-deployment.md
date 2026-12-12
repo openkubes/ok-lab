@@ -370,6 +370,37 @@ not upgrade packages. If a reboot cannot be verified, keep the receipt and run
 `make hosts-plan` again after the host is reachable. A request with an unresolved
 outcome is never automatically repeated.
 
+A host that a completed enrollment retirement returned keeps its retirement seal
+under `/var/lib/okx-hard-reset/`. Retirements from earlier releases also left an
+empty `/root/.byoh` and an empty `/etc/byoh-hostagent` holding only the empty
+`.okx-bootstrap-removal` quarantine directory. `make hosts-plan` names that
+residue. `make hosts-prepare` removes only those empty directories after a
+separate `Okay`, keeps the seal and then applies the unchanged first-time checks.
+Any other file, a missing or changed seal or a running agent stops preparation.
+
+**An existing installation bound to an earlier signed release.** Keep that
+release, workspace and running management cluster. Install the fixed release
+alongside the original in the same installer cache. Verify both releases with
+the installed OK CLI. From the original management workspace, run the fixed
+Makefile only for the residue cleanup. Set `ORIGINAL_RELEASE` and `FIXED_RELEASE`
+to their exact digests and `FIXED_RELEASE_DIR` to the verified directory from
+`ok installer verify "$FIXED_RELEASE"`.
+
+```sh
+ok installer run "$FIXED_RELEASE" make -f "$FIXED_RELEASE_DIR/oklab/Makefile" \
+  hosts-prepare-retired ORIGINAL_RELEASE="$ORIGINAL_RELEASE"
+ok installer run "$ORIGINAL_RELEASE" make hosts-plan
+ok installer run "$ORIGINAL_RELEASE" make hosts-prepare
+```
+
+The first command verifies the completed original bootstrap and its pins, checks
+the management API and live host identities, and asks for approval to remove only
+the verified empty residue. It applies the unchanged readiness probe after
+cleanup. It leaves the original workspace binding, Guard, audit collector and
+Reservation Authority intact. The original release continues to run the ordinary
+targets. Run this before commissioning, without any workload or enrollments in
+management.
+
 Review the generated owner-only `authority.json` and the inventories under
 `mgmt/host-preparation/<workload>/`. They are created only after the hosts pass
 the checks, and existing conflicting files stop preparation. Independently

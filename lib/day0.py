@@ -44,7 +44,7 @@ from inplace_bundle import SCALE_ACTORS, SYSTEM_NS, Stop as BundleStop, register
 from management_teardown import sync_directory
 import workspace_tools
 import workload_access
-from release_runtime import verified_runtime
+from release_runtime import verified_original_runtime, verified_runtime
 from workspace_tools import owner_controlled, owner_only_dir, private_dir, reject_infrastructure_path, trusted_ancestors
 from provision_inputs import (address, cluster_scope, dns_label, host_inventory, object_at,
                               PROFILE, UniqueKeyLoader, placement_hosts, protected_scale_plan, provision_plan, read_documents, reservation_keys, single_object)
@@ -646,7 +646,7 @@ def management_only(config):
     raise Stop("kind must be management or workload")
 
 
-def management_pins(workspace):
+def management_pins(workspace, *, source_root=ROOT):
     """Existing-management pins for a workload, taken only from a completed standalone bootstrap receipt."""
     home = Path(workspace)
     if not home.is_absolute():
@@ -660,7 +660,7 @@ def management_pins(workspace):
         raise Stop("the management receipt directory must be a real directory inside the management workspace")
     owner_only_dir(state)
     makefile = home / "Makefile"
-    if not makefile.is_symlink() or makefile.resolve() != ROOT / "Makefile":
+    if not makefile.is_symlink() or makefile.resolve() != source_root / "Makefile":
         raise Stop("the management workspace does not link to this reviewed checkout")
     path = home / "day0.yaml"
     if not owner_controlled(path, stat.S_ISREG, mask=0o022):
@@ -680,7 +680,7 @@ def management_pins(workspace):
     kubeconfig = state / "kubeconfig"
     if not owner_controlled(kubeconfig, stat.S_ISREG):
         raise Stop("the management kubeconfig must be an owner-only regular file")
-    tools = dict(line.split("=", 1) for line in (MGMT / "tools.env").read_text().splitlines()
+    tools = dict(line.split("=", 1) for line in (source_root / "scripts/mgmt/tools.env").read_text().splitlines()
                  if line and not line.startswith("#") and "=" in line)
     pins = {"mode": "existing", "workspace": str(home), "kubeconfig": str(kubeconfig),
             "context": f"kind-{tools['KIND_CLUSTER_NAME']}", "api": scope["api"],
@@ -770,14 +770,18 @@ class Deployment:
     management_uid = None
     runtime = None
 
-    def __init__(self):
+    def __init__(self, *, host_cleanup_release=None):
         config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment",
                            "kind", "lab", "hostPool", "management", "apiAudit", "artifacts", "audit", *WORKSPACE_KEYS)
         if config.get("kind") not in ("management", "workload") and set(WORKSPACE_KEYS) & config.keys():
             raise Stop("reservation, administrator, retirement, reset, upgrade and networkCheck settings belong to workspaces "
                        "created by make init")
         self.runtime = verified_runtime(ROOT)
-        self.artifacts = artifact_selection(config, self.runtime)
+        if host_cleanup_release is not None and (
+                self.runtime is None or config.get("kind") != "management" or not management_only(config)
+                or not direct_management(config["management"])):
+            raise Stop("cross-release host cleanup requires an authenticated direct management workspace")
+        self.artifacts = artifact_selection(config, host_cleanup_release or self.runtime)
         if self.runtime is not None and config.get("kind") not in ("management", "workload"):
             raise Stop("release execution requires a standalone management or workload workspace")
         self.network = config.get("networkCheck", {})
@@ -828,8 +832,11 @@ class Deployment:
                 raise Stop("fresh bootstrap uses the workspace known_hosts file")
             if self.direct_management:
                 host, api = self.direct_management
-                self.require_workspace_venv()   # before the first write of this workspace
-                self.trust_host(host, self.management.get("sshFingerprint"), "management.sshFingerprint")
+                if host_cleanup_release is None:
+                    self.require_workspace_venv()   # before the first write of this workspace
+                    self.trust_host(host, self.management.get("sshFingerprint"), "management.sshFingerprint")
+                else:
+                    self.trust_host(host, self.management.get("sshFingerprint"), "management.sshFingerprint", pin=False)
                 os.environ.update(OKC_DAY0_MANAGEMENT_HOST=host, OKC_DAY0_MANAGEMENT_API=api,
                                   OKC_DAY0_MANAGEMENT_PIN=enroll.pinned_fingerprint(host, self.known))
             self.kubeconfig = str(self.home / "mgmt/kubeconfig")
@@ -861,7 +868,8 @@ class Deployment:
                     or gateway_api.path or gateway_api.query or gateway_api.fragment):
                 raise Stop("gateway contract needs an exact kind API host:port")
             os.environ["OK_LAB_MGMT_CONTRACT"] = str(contract)
-        self.require_workspace_venv()
+        if host_cleanup_release is None:
+            self.require_workspace_venv()
         self.k = [os.environ.get("OK_LAB_KUBECTL", "kubectl"), "--kubeconfig", self.kubeconfig,
                   "--context", self.context, "--request-timeout=30s"]
         self.remote = MGMT / "remote.sh"
@@ -911,9 +919,12 @@ class Deployment:
         hosts = host_inventory(doc(inventory, "inventory"), self.pool)
         return {name: host for name, host in hosts.items() if host["eligible"]}
 
-    def prepare_hosts(self, *, execute):
+    def prepare_hosts(self, *, execute, original_pins=None):
         """Prepare unused hosts before commissioning without touching management or workload objects."""
-        pins, _, _ = management_pins(self.home)
+        def read_management_pins():
+            return original_pins() if original_pins is not None else management_pins(self.home)[0]
+
+        pins = read_management_pins()
         self.api, self.ca, self.management_uid = (pins[key] for key in ("api", "caSHA256", "managementUID"))
         source = self.home / "hosts.yaml"
         source_sha = digest(source.read_bytes()) if owner_controlled(source, stat.S_ISREG, mask=0o022) else None
@@ -923,7 +934,7 @@ class Deployment:
             owner_only_dir(directory)
 
         def verify_management():
-            if management_pins(self.home)[0] != pins or self.identity() != self.management_uid:
+            if read_management_pins() != pins or self.identity() != self.management_uid:
                 raise Stop("management identity changed during host preparation")
             if self.get("namespace/okx-lifecycle-system", missing=True) is not None:
                 raise Stop("host preparation belongs before management commissioning")
@@ -960,7 +971,43 @@ class Deployment:
             for name in sorted(hosts):
                 spec = hosts[name]
                 self.trust_host(spec["private_ip"], spec["ssh_fingerprint"], f"hosts.yaml {name}", trust_workspace=trust)
+            residue = {}
+            machines = {management_machine}
+            for name in sorted(hosts):
+                machine, state = host_preparation.residue_facts(connect(name, host_preparation.residue_script(name)))
+                if machine == management_machine:
+                    raise Stop(f"{name} resolves to the management host")
+                if machine == "0" * 32 or machine in machines:
+                    raise Stop(f"{name} has an invalid or duplicate live machine ID")
+                if hosts[name].get("machine_id", machine) != machine:
+                    raise Stop(f"{name} machine-id differs from hosts.yaml")
+                machines.add(machine)
+                if state == "retired":
+                    residue[name] = machine
+                elif state != "none":
+                    raise Stop(f"{name}: unexpected BYOH registration state: {state.removeprefix('other:')}")
+            if residue:
+                for name in residue:
+                    print(f"{name} {hosts[name]['private_ip']} retired enrollment residue: empty /root/.byoh and "
+                          "/etc/byoh-hostagent; the retirement seal is kept", flush=True)
+                if not execute:
+                    raise Stop(f"retired enrollment residue on {', '.join(residue)}; make hosts-prepare removes it after "
+                               "confirmation")
+                check_source()
+                verify_management()
+                confirm(f"Remove the empty retired-enrollment directories on {', '.join(residue)}. Retirement seals, "
+                        "hard-clean records and audit evidence are kept.")
+                for name, machine in residue.items():
+                    check_source()
+                    verify_management()
+                    after = host_preparation.residue_facts(connect(name, host_preparation.residue_script(name, machine)))
+                    if after != (machine, "none"):
+                        raise Stop(f"{name}: registration residue removal could not be verified")
+                    print(f"RETIRED RESIDUE REMOVED: {name}", flush=True)
             facts = read_hosts()
+            if original_pins is not None:
+                print("RETIRED HOSTS READY: continue host preparation with the original release", flush=True)
+                return
             authority, inventories = host_preparation.outputs(plan, facts)
             authority_text = json.dumps(authority, indent=2, sort_keys=True) + "\n"
             inventory_text = {lab: yaml.safe_dump(inventory, sort_keys=True) for lab, inventory in inventories.items()}
@@ -4948,11 +4995,91 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
     save_record(path, record)
 
 
+def original_host_preparation_pins(home, previous):
+    """Read the original signed bootstrap binding without rebinding the workspace."""
+    original = previous.directory / "oklab"
+    if any(os.path.lexists(home / "mgmt" / journal)
+           for journal in ("management-teardown.json", "management-partial-reset.json")):
+        raise Stop("management teardown or partial reset is unresolved")
+    pins, _, _ = management_pins(home, source_root=original)
+    config_path, known = home / "day0.yaml", home / "known_hosts"
+    config = doc(config_path, "deployment")
+    artifact_selection(config, previous)
+    host, api = direct_management(config["management"])
+    if not owner_controlled(known, stat.S_ISREG, mask=0o022):
+        raise Stop("host preparation requires the original pinned management SSH identity")
+    fingerprint = enroll.pinned_fingerprint(host, known)
+    if fingerprint != config["management"].get("sshFingerprint"):
+        raise Stop("host preparation requires the original pinned management SSH identity")
+    record = read_record(home / "mgmt/management.json")
+    inputs = bootstrap_inputs(record.get("guardBundleSHA256"), source_root=original, environment={
+        "OKLAB_WORKSPACE": str(home), "OKC_DAY0_CONFIG": str(config_path),
+        "OKC_DAY0_MANAGEMENT_HOST": host, "OKC_DAY0_MANAGEMENT_API": api, "OKC_DAY0_MANAGEMENT_PIN": fingerprint,
+    })
+    approved = record.get("bootstrapGuard", {})
+    known_sha = approved.get("inputs", {}).get("files", {}).get(str(known))
+    if inputs["files"][str(known)] != known_sha:
+        # The original bootstrap adds the independently authorized audit collector pin after its ready receipt.
+        collector = audit_collector.collector_config(config)
+        lines = known.read_bytes().splitlines(keepends=True)
+        suffix = lines[-1].split() if lines else []
+        if (not collector or digest(b"".join(lines[:-1])) != known_sha or len(suffix) != 3
+                or suffix[:2] != [collector["sshHost"].encode(), b"ssh-ed25519"]
+                or enroll.pinned_fingerprint(collector["sshHost"], known) != collector["sshFingerprint"]):
+            raise Stop("the original known_hosts changed beyond its authorized audit collector pin")
+        inputs["files"][str(known)] = known_sha
+    if not record.get("guardBundleSHA256") or approved != {"scope": record["scope"], "inputs": inputs}:
+        raise Stop("the completed bootstrap inputs differ from the original signed release")
+    return pins
+
+
+def prepare_retired_hosts(original_index):
+    """The fixed release may perform only confirmed retired residue cleanup on the original workspace."""
+    current = verified_runtime(ROOT)
+    if (current is None or os.geteuid() == 0
+            or Path(sys.executable).resolve() != (current.directory / "bin/python3").resolve(strict=True)):
+        raise Stop("run hosts-prepare-retired as the workspace owner through the fixed installer release")
+    previous = verified_original_runtime(original_index, current)
+    for path in ("scripts/mgmt/tools.env", "scripts/mgmt/api-audit-policy.yaml", "lib/requirements.lock"):
+        if previous.source(path) != current.source(path):
+            raise Stop(f"cross-release host cleanup requires identical pins: {path}")
+    home = reject_infrastructure_path(Path.cwd().resolve())
+    owner_only_dir(home)
+    owner_only_dir(home / "mgmt")
+    # Keep the original .venv and pinned tools. Only the fixed signed interpreter runs the cleanup.
+    workspace_tools.verify_venv(home, expected_base=previous.directory / "bin/python3")
+    tools = workspace_tools.verify_tools(home)
+    for key in list(os.environ):
+        if key.startswith(("OKC_", "OKX_", "OK_LAB_")):
+            os.environ.pop(key)
+    os.environ.update(OKLAB_WORKSPACE=str(home), OKC_DAY0_CONFIG=str(home / "day0.yaml"),
+                      OK_LAB_KUBECTL=str(tools["kubectl"]), OK_LAB_KUSTOMIZE=str(tools["kustomize"]))
+    lock_path = home / "mgmt/operator.lock"
+    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "w") as lock:
+        if not owner_controlled(lock_path, stat.S_ISREG):
+            raise Stop("management operator lock must be an owner-only file")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        original = original_host_preparation_pins(home, previous)
+
+        def read_original():
+            now = original_host_preparation_pins(home, previous)
+            if now != original:
+                raise Stop("the original management identity changed during host preparation")
+            return now
+
+        Deployment(host_cleanup_release=previous).prepare_hosts(execute=True, original_pins=read_original)
+
+
 def main():
     os.umask(0o077)
     try:
         if sys.argv[1:] == ["init"]:
             init_workspace()
+            return 0
+        if sys.argv[1:2] == ["hosts-prepare-retired"]:
+            if len(sys.argv) != 3:
+                raise Stop("hosts-prepare-retired requires ORIGINAL_RELEASE=<digest>")
+            prepare_retired_hosts(sys.argv[2])
             return 0
         if not os.environ.get("OKLAB_WORKSPACE"):
             raise Stop("run Day-0 targets from a deployment workspace")
