@@ -1,6 +1,8 @@
 """Contract tests for the authenticated installer launch used by OKLab."""
 import json
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -88,6 +90,42 @@ class ReleaseRuntime(unittest.TestCase):
         self.record["directory"] = str(self.scratch)
         with self.assertRaisesRegex(release.Stop, "identity does not match"):
             self.verify()
+
+    def test_isolated_program_resolves_the_authenticated_management_bundle(self):
+        lib = self.root / "lib"
+        lib.mkdir()
+        script = lib / "release_runtime.py"
+        shutil.copyfile(release.__file__, script)
+        shutil.copyfile(release.ROOT / "lib/byoh_enroll.py", lib / "byoh_enroll.py")
+        # Give only the fixture process a separate installed CLI via its account lookup.
+        (lib / "workspace_tools.py").write_text(Path(workspace_tools.__file__).read_text() + (
+            "\nimport pwd\nfrom types import SimpleNamespace\n"
+            f"pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(self.scratch)!r})\n"
+        ))
+        record = self.scratch / "verified.json"
+        record.write_text(json.dumps(self.record))
+        verifier = self.scratch / ".local/bin/ok"
+        verifier.parent.mkdir(parents=True)
+        verifier.write_text("#!/bin/sh\n"
+                            '[ "$#" -eq 4 ] && [ "$1" = installer ] && [ "$2" = verify ] && '
+                            f'[ "$3" = {self.digest} ] && [ "$4" = --json ] || exit 1\n'
+                            f"cat {shlex.quote(str(record))}\n")
+        verifier.chmod(0o700)
+        lock = release.ROOT / "scripts/mgmt/capi-v1.14.4.lock"
+        bundle = self.bundle_directory / "artifacts" / "byoh" / lock.stem
+        self.bundle_directory.chmod(0o700)
+        bundle.mkdir(parents=True)
+        self.bundle_directory.chmod(0o555)
+
+        isolated = [sys.executable, "-I", "-B", "-X", "pycache_prefix=/dev/null"]
+        resolved = subprocess.run([*isolated, str(script), "bundle", lock.stem], env=self.env,
+                                  capture_output=True, text=True, timeout=15)
+        self.assertEqual(resolved.returncode, 0, resolved.stderr)
+        self.assertEqual(resolved.stdout.strip(), str(bundle))
+        checked = subprocess.run([*isolated, str(release.ROOT / "lib/capi_bundle.py"), "verify", str(lock),
+                                  resolved.stdout.strip()], capture_output=True, text=True, timeout=15)
+        self.assertEqual(checked.returncode, 1, checked.stderr)
+        self.assertIn(f"STOP: bundle {bundle}: missing ", checked.stderr)
 
     def test_workspace_release_manifest_and_offline_init_are_bound(self):
         runtime, _ = self.verify()

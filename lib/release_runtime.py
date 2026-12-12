@@ -10,6 +10,8 @@ import stat
 import subprocess
 import sys
 
+# python -I omits the script directory.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from workspace_tools import ROOT, Stop, acl_grants, platform_key, trusted_ancestors, verify_tools
 
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
