@@ -1550,13 +1550,16 @@ class Deployment:
                 f"{', '.join(sources)}. Each audited host gets a read-only forced-command key; the collector keeps the "
                 f"logs and rotated segments under {collector['path']}.")
         self.trust_host(host, fingerprint, "audit.collector.sshFingerprint")
+        addresses = {source: address_ for source, (address_, _) in sources.items()}
+        owner = {"management_uid": management_uid, "cluster_uid": cluster_uid}
+        self.admin_ssh(host, known, "sh -s", input=audit_collector.collector_install(
+            collector["path"], addresses, [], "check", **owner))
         public = self.admin_ssh(host, known, "sh -s", input=audit_collector.collector_install(
             collector["path"], {}, [], "key")).strip().splitlines()[-1]
         for source, (address_, logs) in sources.items():
             self.admin_ssh(address_, known, "sh -s", input=audit_collector.source_install(logs, public))
         self.admin_ssh(host, known, "sh -s", input=audit_collector.collector_install(
-            collector["path"], {source: address_ for source, (address_, _) in sources.items()}, lines, "observers",
-            management_uid=management_uid, cluster_uid=cluster_uid))
+            collector["path"], addresses, lines, "observers", **owner))
         print(f"AUDIT COLLECTOR INSTALLED: {', '.join(sources)} -> {host}:{collector['path']}")
         self.print_audit_coverage()
 

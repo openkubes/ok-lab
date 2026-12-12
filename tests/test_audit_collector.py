@@ -61,7 +61,7 @@ class ObserverShutdown(unittest.TestCase):
         if argv[1] == "Id,FragmentPath,DropInPaths":
             template = unit.replace("@workload.", "@.")
             return f"Id={unit}\nFragmentPath={stop.SYSTEMD / template}\nDropInPaths=\n"
-        state = "static" if unit == "okx-audit-segments@workload.service" else "disabled"
+        state = "static" if unit.startswith("okx-audit-segments@") and unit.endswith(".service") else "disabled"
         return f"ActiveState=inactive\nUnitFileState={state}\n"
 
     def test_only_original_observers_stop_and_archives_are_verified(self):
@@ -99,6 +99,87 @@ class ObserverShutdown(unittest.TestCase):
 
         with patch.object(stop, "service", side_effect=truncate), self.assertRaisesRegex(ValueError, "truncated"):
             stop.stop_observers(self.request)
+
+    def legacy_request(self):
+        uid = "11111111-2222-4333-8444-555555555555"
+        management = stop.ETC / "sources/management.env"
+        self.source.rename(management)
+        management.write_text(ac.source_env("192.0.2.10"))
+        management.chmod(0o600)
+        archive = Path(self.request["archive"])
+        (archive / "workload").rename(archive / "management")
+        for source, host in (("cluster-a-cp", "192.0.2.11"), ("cluster-b-cp", "192.0.2.12")):
+            path = stop.ETC / "sources" / f"{source}.env"
+            path.write_text(ac.source_env(host))
+            path.chmod(0o600)
+            (archive / source).mkdir()
+            (archive / source / "api.ndjson").write_text(source)
+        pending = management.with_suffix(".env.new")
+        new = ac.source_env("192.0.2.10", "11111111-2222-4333-8444-666666666666")
+        pending.write_text(new)
+        pending.chmod(0o600)
+        request = {**self.request, "sources": {"management": management.read_text(),
+                                              "cluster-a-cp": ac.source_env("192.0.2.11"),
+                                              "cluster-b-cp": ac.source_env("192.0.2.12")},
+                   "legacy": {"management_uid": uid, "staged": new}}
+
+        def loaded(action, *args):
+            if action == "show" and args[1] == "Id,FragmentPath,DropInPaths":
+                unit = args[-1]
+                template = unit.split("@")[0] + "@." + unit.rsplit(".", 1)[-1]
+                return f"Id={unit}\nFragmentPath={stop.SYSTEMD / template}\nDropInPaths=\n"
+            return self.systemctl(action, *args)
+
+        self.enterContext(patch.object(stop, "service", side_effect=loaded))
+        return request, archive, management, pending, uid
+
+    def test_legacy_recovery_moves_only_original_archives_and_preserves_partial_stage(self):
+        request, archive, management, pending, uid = self.legacy_request()
+        self.assertEqual(stop.legacy_reconcile(request, apply=False), {"phase": "pending", "staged": pending.name})
+        self.assertEqual(self.calls, [])
+        result = stop.legacy_reconcile(request, apply=True)
+        self.assertEqual(result["stopped"], ["cluster-a-cp", "cluster-b-cp", "management"])
+        self.assertEqual(len(self.calls), 6)
+        for action in self.calls:
+            self.assertNotIn("peer", " ".join(action))
+            if action[0] == "disable":
+                self.assertIn("--no-reload", action)
+        self.assertFalse((archive / "management").exists())
+        self.assertEqual((archive / f".legacy-{uid}/management/api.ndjson").read_bytes(), b"audit\n")
+        self.assertEqual((archive / "peer/api.ndjson").read_bytes(), b"peer\n")
+        self.assertFalse(pending.exists())
+        self.assertEqual(pending.with_name(f"management.env.staged-{uid}").read_text(), request["legacy"]["staged"])
+        management.write_text(request["legacy"]["staged"])
+        with patch.object(stop, "service", side_effect=AssertionError("stopped the new instance")):
+            self.assertEqual(stop.legacy_reconcile(request, apply=True), result)
+
+    def test_legacy_recovery_resumes_after_partial_archive_move(self):
+        request, archive, _, _, uid = self.legacy_request()
+        move = Path.rename
+
+        def interrupt(source, dest):
+            if source == archive / "cluster-b-cp":
+                raise OSError("interruption before rename")
+            return move(source, dest)
+
+        with patch.object(Path, "rename", interrupt), self.assertRaisesRegex(OSError, "interruption"):
+            stop.legacy_reconcile(request, apply=True)
+        self.assertTrue((archive / f".legacy-{uid}/cluster-a-cp").is_dir())
+        self.assertTrue((archive / "cluster-b-cp").is_dir())
+        calls = list(self.calls)
+        self.assertEqual(stop.legacy_reconcile(request, apply=True)["phase"], "done")
+        self.assertEqual(self.calls, calls)
+
+    def test_legacy_recovery_refuses_foreign_pending_file_and_source(self):
+        request, _, management, pending, _ = self.legacy_request()
+        pending.write_text("HOST=another-host\n")
+        with self.assertRaisesRegex(ValueError, "another installation"):
+            stop.legacy_reconcile(request, apply=True)
+        pending.write_text(request["legacy"]["staged"])
+        management.write_text(request["legacy"]["staged"])
+        with self.assertRaisesRegex(ValueError, "original generation"):
+            stop.legacy_reconcile(request, apply=True)
+        self.assertEqual(self.calls, [])
 
 
 class Configuration(unittest.TestCase):
@@ -257,6 +338,34 @@ class HostScripts(unittest.TestCase):
         expected = ac.authorized_key(PUBLIC).replace("/usr/local/sbin", str(root / "usr/local/sbin"))
         self.assertEqual((root / ".ssh/authorized_keys").read_text().splitlines(), [expected])
         self.assertEqual((root / "usr/local/sbin/okx-audit-export").read_text(), ac.export_script(ac.WORKLOAD_LOGS))
+
+    def test_active_legacy_preflight_leaves_shared_files_and_pending_source_untouched(self):
+        etc, systemd, bin_dir = self.path / "etc", self.path / "systemd", self.path / "bin"
+        for path in (etc / "sources", systemd, bin_dir):
+            path.mkdir(parents=True)
+        old = etc / "sources/management.env"
+        old.write_text("HOST=192.0.2.10\n")
+        pending = old.with_suffix(".env.new")
+        pending.write_text(ac.source_env("192.0.2.10", "11111111-2222-4333-8444-555555555555"))
+        for name in ac.UNITS:
+            (systemd / name).write_text("original template\n")
+        cmd = bin_dir / "systemctl"
+        cmd.write_text("#!/bin/sh\n[ \"$1\" = show ] || exit 99\nprintf 'active\\n'\n")
+        cmd.chmod(0o700)
+        lock = bin_dir / "flock"
+        lock.write_text("#!/bin/sh\nexit 0\n")
+        lock.chmod(0o700)
+        staged = {path: path.read_bytes() for path in [old, pending, *systemd.iterdir()]}
+        env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
+        script = ac.collector_install("/srv/archive", {"management": "192.0.2.10"}, [], "observers",
+                                      management_uid="11111111-2222-4333-8444-555555555555")
+        script = (script.replace(ac.ETC, str(etc)).replace("/etc/systemd/system", str(systemd))
+                  .replace(ac.PULL, str(bin_dir / "pull")).replace("/run/lock/okx-audit-collector.lock", str(etc / "lock")))
+        result = subprocess.run(["sh", "-s"], input=script, env=env, text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("collector source management has active observers for a different generation", result.stderr)
+        self.assertEqual({path: path.read_bytes() for path in staged}, staged)
+        self.assertFalse((bin_dir / "pull").exists())
 
     def test_coverage_needs_an_active_observer_and_archived_bytes(self):
         report = ac.coverage("management active 120 3\ncluster-a-cp-a failed 0 0\ncluster-a-cp-c active 0 0\n",

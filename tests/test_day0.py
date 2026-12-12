@@ -5710,12 +5710,12 @@ class WorkspaceKinds(unittest.TestCase):
         self.assertEqual(asked.call_count, 1)
         self.assertIn("read-only forced-command key", asked.call_args.args[0])
         self.assertEqual([call if isinstance(call, str) else call[0] for call in calls],
-                         ["check", "pin", "192.0.2.50", "192.0.2.10", "192.0.2.50", "coverage"])
+                         ["check", "pin", "192.0.2.50", "192.0.2.50", "192.0.2.10", "192.0.2.50", "coverage"])
         self.assertIn(collector["sshFingerprint"], asked.call_args.args[0])
         self.assertIn(f"grep -qxF 'restrict,command=\"{d.audit_collector.EXPORT}\" {' '.join(public.split()[:2])} "
-                      "okx-audit-collector'", calls[3][1])
+                      "okx-audit-collector'", calls[4][1])
         self.assertIn("systemctl enable --now okx-audit-follow@management.service okx-audit-segments@management.timer",
-                      calls[4][1])
+                      calls[5][1])
         self.assertIn("AUDIT COLLECTOR INSTALLED: management -> 192.0.2.50:/srv/okx-audit", out.getvalue())
         calls.clear()
         fake.audit_sources = lambda: {"management": ("192.0.2.11", "/root/ok-lab/api-audit")}

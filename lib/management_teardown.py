@@ -87,6 +87,22 @@ def open_archive(path):
     sync_directory(path.parent)
 
 
+def verify_legacy_archive(work, plan):
+    """Verify the original completed teardown on the pinned management host without touching its new runtime."""
+    uid, token = plan["managementUID"], plan["token"]
+    expected = hashlib.sha256(encoded({k: v for k, v in plan.items() if k != "token"}).encode()).hexdigest()
+    if not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", uid) or token != expected:
+        raise Stop("invalid original management teardown plan")
+    archive = work / "teardown" / uid
+    verify_archive(archive.parent)
+    verify_archive(archive)
+    if not record_matches(archive / "approved.json", plan) or not record_matches(archive / "fenced.json", {"token": token}):
+        raise Stop("the original management teardown is not proven on its host")
+    if {entry: file_identity(archive / entry, kind) for entry, kind in STATE.items()} != plan["files"]:
+        raise Stop("the archived management generation is incomplete or changed")
+    return {"verified": True, "token": token, "archive": str(archive)}
+
+
 def workload_empty(get, name, *, partial=False):
     for resource in ("clusters.cluster.x-k8s.io", "machines.cluster.x-k8s.io", "machinedeployments.cluster.x-k8s.io",
                      "machinesets.cluster.x-k8s.io", "kubeadmcontrolplanes.controlplane.cluster.x-k8s.io",
@@ -431,8 +447,12 @@ def teardown(action, work, kubectl, name, api, node, identity, request, *, parti
 if __name__ == "__main__":
     try:
         mode, root, *args = sys.argv[1:]
-        partial = mode.startswith("partial-")
-        print(encoded(teardown(mode.removeprefix("partial-"), Path(root), *args, json.load(sys.stdin), partial=partial)))
+        request = json.load(sys.stdin)
+        if mode == "verify-legacy-archive" and not args:
+            print(encoded(verify_legacy_archive(Path(root), request)))
+        else:
+            partial = mode.startswith("partial-")
+            print(encoded(teardown(mode.removeprefix("partial-"), Path(root), *args, request, partial=partial)))
     except (Stop, ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError) as error:
         if isinstance(error, subprocess.SubprocessError):
             error = "management readback or runtime action did not complete"

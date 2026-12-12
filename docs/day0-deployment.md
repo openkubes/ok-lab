@@ -881,6 +881,40 @@ that lacks a generation binding requires reconciliation before it can be
 stopped automatically. Routing, firewall state, VPN, and other observers are
 outside the shutdown scope.
 
+#### Recover a collector blocked by legacy observers
+
+Use the signed recovery release from the **existing management workspace**.
+Verify both its bound release and the legacy release in the installed
+installer cache. Supply the original legacy workspaces directory, containing
+the archived management teardown and its workload workspaces, and the old
+management UID from the teardown receipt.
+
+```sh
+RECOVERY_TREE=$(ok installer verify "$RECOVERY_RELEASE" --json | jq -er .directory)
+ok installer run "$RECOVERY_RELEASE" make -f "$RECOVERY_TREE/oklab/Makefile" \
+  reconcile-legacy-audit ORIGINAL_RELEASE="$WORKSPACE_RELEASE" \
+  LEGACY_RELEASE="$LEGACY_RELEASE" LEGACY_WORKSPACES="$LEGACY_WORKSPACES" \
+  LEGACY_MANAGEMENT_UID="$LEGACY_MANAGEMENT_UID"
+```
+
+The plan verifies the empty, uncommissioned live management API, the old
+management archive on its pinned host and the matching workload closure
+receipts. Review the cohort and type `ok`. The recovery stops only those
+observer instances and their timers. It preserves their checksummed files
+under `.legacy-<old-management-uid>` in the collector's existing archive.
+The previously staged `management.env.new`, if it matches the live
+generation, is preserved beside the source files with a generation-qualified
+name. The old management archive can already contain lines collected from the
+live API before reconciliation. Preserve those lines with the historical
+archive, with attribution unresolved.
+
+Repeat the same recovery command if it is interrupted. It verifies the
+recorded boundary and asks again before continuing an incomplete operation.
+A completed retry verifies archived bytes without stopping any observers.
+After `LEGACY AUDIT RECONCILED`, run `ok up` again from the same management
+workspace with its original release. Expect the existing bootstrap to verify
+and the collector to report `AUDIT COVERED: management`.
+
 ## Supply-chain limits of the development installer
 
 These exceptions apply to the pinned development BYOH installer and Cilium

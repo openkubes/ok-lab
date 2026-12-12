@@ -43,6 +43,15 @@ hosts-prepare-retired: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
 hosts-prepare-retired:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) hosts-prepare-retired "$$OKC_ORIGINAL_RELEASE"
 
+# Execute the signed recovery against the existing management workspace without rebinding it.
+.PHONY: reconcile-legacy-audit
+reconcile-legacy-audit: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
+reconcile-legacy-audit: export OKC_LEGACY_RELEASE = $(LEGACY_RELEASE)
+reconcile-legacy-audit: export OKC_LEGACY_WORKSPACES = $(LEGACY_WORKSPACES)
+reconcile-legacy-audit: export OKC_LEGACY_MANAGEMENT_UID = $(LEGACY_MANAGEMENT_UID)
+reconcile-legacy-audit:
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/legacy_audit.py) "$$OKC_ORIGINAL_RELEASE" "$$OKC_LEGACY_RELEASE" "$$OKC_LEGACY_WORKSPACES" "$$OKC_LEGACY_MANAGEMENT_UID"
+
 # Inspect the authoritative binding even when the workspace runtime needs recovery.
 .PHONY: workspace-info
 workspace-info:

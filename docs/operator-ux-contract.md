@@ -35,6 +35,7 @@ lifecycle cleanup separate.
 | `make hosts-plan` | Reads `hosts.yaml`, verifies the declared hosts over independently pinned SSH, and reports pending reboots before commissioning. |
 | `make hosts-prepare` | Confirms the selected reboots, verifies each host after restart, and generates the inventory and authority drafts for review. |
 | `make hosts-prepare-retired ORIGINAL_RELEASE=sha256:…` | [Confirm and clean empty retirement residue](day0-deployment.md#prepare-existing-byoh-hosts) from the fixed signed release while preserving the original management workspace binding. |
+| `make reconcile-legacy-audit` | [Confirm legacy collector recovery](day0-deployment.md#recover-a-collector-blocked-by-legacy-observers) through the signed recovery release with the original management workspace binding. |
 | `make commission` | Once per management: the reservation authority and the lifecycle slot. They are never recreated. |
 | `make authorize WORKLOAD=/absolute/workload` | Seals the administrator binding of one workload and prints its digest. Run it again to authorize a scale-out plan and, after the scale-out, its new baseline. |
 | `make status` | Read-only: management identity and audit coverage. |
