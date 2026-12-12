@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import day0 as d
+import audit_observer_stop as observer
 
 UID = "10000000-0000-4000-8000-000000000001"
 OLD_UID = "10000000-0000-4000-8000-000000000002"
@@ -89,6 +90,7 @@ class CompletedManagementBootstrap(unittest.TestCase):
         self.flow.providers = Mock()
         self.flow.guard_ready = Mock()
         self.flow.admin_ssh = self.admin_ssh
+        self.flow.audit_stop = self.collector_readback
         self.run = self.enterContext(patch.object(d, "run", side_effect=self.local_run))
         self.calls = []
         self.asked = self.enterContext(patch.object(d, "okay", return_value=True))
@@ -121,7 +123,11 @@ class CompletedManagementBootstrap(unittest.TestCase):
                               f"BYOH_PROVENANCE=VERIFIED|build=REPRODUCED|lock={'c' * 64}|fixture\n")
         self.executable("uname", '[ "$1" = -s ] && echo Linux && exit; echo x86_64')
         self.executable("ip", f'echo "2: eth0 inet {HOST}/24 scope global eth0"')
-        self.executable("stat", 'if [ "$2" = "%u:%a" ]; then echo 0:700; else exec /usr/bin/stat -f "%z" "$3"; fi')
+        self.executable("stat", '''if [ "$2" = "%u:%a" ]; then
+  case "$3" in */okx-audit-export) echo 0:755;; */authorized_keys) echo 0:600;; *) echo 0:700;; esac
+else
+  exec /usr/bin/stat -f "%z" "$3"
+fi''')
         self.executable("sha256sum", 'exec shasum -a 256 "$@"')
         self.executable("docker", f'case "$1" in ps) echo "ok-lab-mgmt-control-plane ok-lab-mgmt";; '
                         f'port) echo "{HOST}:6443";; *) exit 20;; esac')
@@ -158,11 +164,21 @@ class CompletedManagementBootstrap(unittest.TestCase):
         self.old_archive.write_bytes(b"old audit evidence\n")
         self.observer = self.root / "observer-active"
         self.executable("flock", "exit 0")
-        self.executable("systemctl", f'''
+        self.executable("systemctl", rf'''
 case "$1" in
-  show|is-active)
+  show)
+    if [ "$2 $3 $4" = "-p ActiveState --value" ]; then
+      if [ -f "{self.observer}" ]; then printf 'active\n'; else printf 'inactive\n'; fi
+      exit
+    fi
+    test "$2 $3" = "-p Id,FragmentPath,DropInPaths"
+    template="$(printf '%s' "$4" | sed 's/@[^.]*\./@./')"
+    printf 'Id=%s\nFragmentPath={self.systemd}/%s\nDropInPaths=\n' "$4" "$template" ;;
+  is-active)
     if [ "$*" = "is-active -q docker" ]; then exit 0; fi
-    if [ -f "{self.observer}" ]; then printf 'active\n'; else printf 'inactive\n'; fi ;;
+    if [ -f "{self.observer}" ]; then printf 'active\n'; else printf 'inactive\n'; exit 3; fi ;;
+  is-enabled)
+    case "$2" in okx-audit-segments@*.service) printf 'static\n';; *) printf 'enabled\n';; esac ;;
   daemon-reload) ;;
   enable)
     [ "$*" = "enable --now okx-audit-follow@management.service okx-audit-segments@management.timer" ]
@@ -171,6 +187,23 @@ case "$1" in
     printf 'new audit evidence\n' > "{self.archive}/management/api.ndjson" ;;
   *) exit 22 ;;
 esac''')
+
+    def collector_fixture_paths(self, source):
+        return (source.replace(d.audit_collector.ETC, str(self.etc))
+                .replace("/etc/systemd/system", str(self.systemd))
+                .replace("/usr/local/sbin", str(self.bin))
+                .replace("/root/.ssh", str(self.root / ".ssh"))
+                .replace("/run/lock/okx-audit-collector.lock", str(self.etc / "lock")))
+
+    def collector_readback(self, plan, action):
+        self.assertEqual(action, "management-join-status")
+        request = plan["request"]
+        fixture = {**request, "units": {name: d.digest(self.collector_fixture_paths(value).encode())
+                                        for name, value in d.audit_collector.UNITS.items()},
+                   "pull": d.digest(self.collector_fixture_paths(d.audit_collector.pull_script(str(self.archive))).encode())}
+        with patch.multiple(observer, ETC=self.etc, SYSTEMD=self.systemd, PULL=self.bin / "okx-audit-pull"), patch.dict(
+                os.environ, {"PATH": f"{self.bin}:{os.environ['PATH']}"}):
+            return observer.management_join_status(fixture)
 
     def admin_ssh(self, host, known, command, *, input=None, timeout=15):
         self.assertEqual(known, str(self.known))
@@ -182,11 +215,7 @@ esac''')
         else:
             self.assertIn(host, (HOST, COLLECTOR))
             if input is not None:
-                input = (input.replace(d.audit_collector.ETC, str(self.etc))
-                         .replace("/etc/systemd/system", str(self.systemd))
-                         .replace("/usr/local/sbin", str(self.bin))
-                         .replace("/root/.ssh", str(self.root / ".ssh"))
-                         .replace("/run/lock/okx-audit-collector.lock", str(self.etc / "lock")))
+                input = self.collector_fixture_paths(input)
         env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "OK_LAB_WORK": str(self.state_dir),
                "OK_LAB_BIN_DIR": str(self.bin)}
         return subprocess.run(["sh", "-c", command], input=input, env=env, text=True, timeout=timeout,
@@ -207,7 +236,8 @@ esac''')
         self.assertNotEqual(d.plan_digest(raw), self.plan)
         state = self.state.read_bytes()
         prior = self.receipt.read_bytes(), self.known.read_bytes(), self.old_archive.read_bytes()
-        with redirect_stdout(io.StringIO()) as output:
+        with redirect_stdout(io.StringIO()) as output, patch.object(
+                d, "bootstrap_inputs", side_effect=AssertionError("completed bootstrap reconstructed a plan")):
             self.invoke_cross_release()
         self.assertIn("BOOTSTRAP PASS: existing verified management", output.getvalue())
         self.assertIn("AUDIT COVERED: management", output.getvalue())
@@ -292,6 +322,24 @@ esac''')
                 d.Deployment()
         self.run.assert_not_called()
         self.assertFalse(self.known.exists())
+
+    def test_completed_collector_has_no_new_authorization_and_rejects_changed_export(self):
+        self.invoke_cross_release()
+        authorized = self.root / ".ssh/authorized_keys"
+        exporter = self.bin / "okx-audit-export"
+        installed = self.observer.stat().st_mtime_ns, authorized.stat().st_mtime_ns, exporter.read_bytes()
+        self.asked.reset_mock()
+        with redirect_stdout(io.StringIO()) as output:
+            self.invoke_cross_release()
+        self.asked.assert_not_called()
+        self.assertIn("AUDIT COLLECTOR VERIFIED: existing management observer", output.getvalue())
+        self.assertIn("AUDIT COVERED: management", output.getvalue())
+        self.assertEqual((self.observer.stat().st_mtime_ns, authorized.stat().st_mtime_ns, exporter.read_bytes()), installed)
+        exporter.write_text("changed export")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.invoke_cross_release()
+        self.asked.assert_not_called()
+        self.assertEqual(exporter.read_text(), "changed export")
 
 
 if __name__ == "__main__":

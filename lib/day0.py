@@ -1548,6 +1548,15 @@ class Deployment:
             except subprocess.CalledProcessError:
                 raise Stop(f"audited host {source} has no pinned host key") from None
             lines += [line for line in found.splitlines() if " ssh-ed25519 " in line and not line.startswith("#")]
+        readback = None
+        verify_installed = self.management_only and getattr(self, "runtime", None) is not None
+        if verify_installed and subprocess.run(
+                ["ssh-keygen", "-F", host, "-f", known], capture_output=True).returncode == 0:
+            readback = self.management_collector_status(collector, sources, management_uid, lines)
+            if readback["phase"] == "done":
+                print("AUDIT COLLECTOR VERIFIED: existing management observer")
+                self.print_audit_coverage()
+                return
         summary = (f"Install the off-host API audit collector on {host} (host key {fingerprint}) for "
                    f"{', '.join(sources)}. Each audited host gets a read-only forced-command key; the collector keeps "
                    f"the logs and rotated segments under {collector['path']}.")
@@ -1560,7 +1569,7 @@ class Deployment:
                                   scope={"management_uid": management_uid},
                                   inputs={"workspace_release": release.digest, "bootstrap_plan": plan,
                                           "collector": collector, "sources": sources, "known_hosts": lines},
-                                  state={"management_uid": management_uid, "ca_sha256": self.ca},
+                                  state={"management_uid": management_uid, "ca_sha256": self.ca, "collector": readback},
                                   changes=["join-management-audit-collector"],
                                   protections=["preserve-workspace-release-binding", "preserve-networking",
                                                "preserve-audit-archives"],
@@ -1568,6 +1577,8 @@ class Deployment:
             verify()
             if self.identity() != management_uid or self.audit_collector() != collector or self.audit_sources() != sources:
                 raise Stop("management or collector scope changed during authorization")
+        if readback is not None and self.management_collector_status(collector, sources, management_uid, lines) != readback:
+            raise Stop("collector installation state changed during authorization")
         self.trust_host(host, fingerprint, "audit.collector.sshFingerprint")
         addresses = {source: address_ for source, (address_, _) in sources.items()}
         owner = {"management_uid": management_uid, "cluster_uid": cluster_uid}
@@ -1579,8 +1590,25 @@ class Deployment:
             self.admin_ssh(address_, known, "sh -s", input=audit_collector.source_install(logs, public))
         self.admin_ssh(host, known, "sh -s", input=audit_collector.collector_install(
             collector["path"], addresses, lines, "observers", **owner))
+        if verify_installed and self.management_collector_status(collector, sources, management_uid, lines)["phase"] != "done":
+            raise Stop("installed management observer is not yet verified")
         print(f"AUDIT COLLECTOR INSTALLED: {', '.join(sources)} -> {host}:{collector['path']}")
         self.print_audit_coverage()
+
+    def management_collector_status(self, collector, sources, uid, lines):
+        address_, logs = sources["management"]
+        archive = collector["path"]
+        request = {"archive": archive, "sources": {"management": audit_collector.source_env(address_, uid)},
+                   "units": {name: digest(body.encode()) for name, body in audit_collector.UNITS.items()},
+                   "pull": digest(audit_collector.pull_script(archive).encode()),
+                   "source_host": address_, "known_lines": lines}
+        result = self.audit_stop({"collector": collector, "request": request}, "management-join-status")
+        if result.get("phase") == "pending":
+            return result
+        if result.get("phase") != "done":
+            raise Stop("collector management observer readback is invalid")
+        self.admin_ssh(address_, self.known, "sh -s", input=audit_collector.source_install(logs, result["key"], verify=True))
+        return result
 
     def audit_stop_plan(self, management_uid, cluster_uid=None):
         collector = self.audit_collector()
@@ -2815,8 +2843,7 @@ class Deployment:
             if read_record(self.receipt) != record or any(os.path.lexists(self.directory / journal) for journal in (
                     "management-teardown.json", "management-partial-reset.json")):
                 raise Stop("completed management receipt changed or teardown is unresolved")
-            return approved_management_bootstrap_inputs(
-                self.home, record, bootstrap_inputs(bundle_sha, source_root=root))
+            return approved_management_bootstrap_inputs(self.home, record, source_root=root)
 
         inputs = verify_inputs()
         if self.prepare_guard_bundle(expected=bundle_sha) != bundle_sha:
@@ -5382,19 +5409,37 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
     save_record(path, record)
 
 
-def approved_management_bootstrap_inputs(home, record, inputs):
-    """Recover the approved input digest after exactly one authorized collector pin was appended."""
-    known = home / "known_hosts"
+def approved_management_bootstrap_inputs(home, record, *, source_root):
+    """Verify the saved completed plan without constructing a new installation plan."""
+    known, config_path = home / "known_hosts", home / "day0.yaml"
     if not owner_controlled(known, stat.S_ISREG, mask=0o022):
         raise Stop("completed bootstrap requires the original owner-controlled known_hosts")
-    known_bytes = known.read_bytes()
-    if digest(known_bytes) != inputs["files"][str(known)]:
-        raise Stop("known_hosts changed during bootstrap verification")
     approved = record.get("bootstrapGuard", {})
-    known_sha = approved.get("inputs", {}).get("files", {}).get(str(known))
-    if inputs["files"][str(known)] != known_sha:
+    inputs = approved.get("inputs", {})
+    files = inputs.get("files", {})
+    config = doc(config_path, "deployment")
+    host, api = direct_management(config["management"])
+    fingerprint = enroll.pinned_fingerprint(host, known)
+    if (record.get("ready") is not True or approved.get("scope") != record.get("scope")
+            or inputs.get("managementOnly") is not True or inputs.get("route") is not None
+            or inputs.get("guardBundleSHA256") != record.get("guardBundleSHA256")
+            or not re.fullmatch(r"[a-f0-9]{64}", record.get("guardBundleSHA256") or "")
+            or fingerprint != config["management"].get("sshFingerprint")
+            or inputs.get("target") != {"host": host, "api": api, "sshFingerprint": fingerprint}
+            or not isinstance(files, dict)
+            or not {str(known), str(config_path), str(source_root / "scripts/mgmt/kind-up.sh")} <= files.keys()):
+        raise Stop("completed bootstrap receipt does not bind the original management inputs")
+    for path, expected in files.items():
+        path = Path(path)
+        if path == known:
+            continue
+        if (path != config_path and not path.is_relative_to(source_root)
+                or path.resolve(strict=True) != path or digest(path.read_bytes()) != expected):
+            raise Stop(f"completed bootstrap input differs from its approval: {path.name}")
+    known_sha, known_bytes = files[str(known)], known.read_bytes()
+    if digest(known_bytes) != known_sha:
         # The original bootstrap adds the independently authorized audit collector pin after its ready receipt.
-        collector = audit_collector.collector_config(doc(home / "day0.yaml", "deployment"))
+        collector = audit_collector.collector_config(config)
         lines = known_bytes.splitlines(keepends=True)
         suffix = lines[-1].split() if lines else []
         if (not collector or digest(b"".join(lines[:-1])) != known_sha or len(suffix) != 3
@@ -5402,9 +5447,6 @@ def approved_management_bootstrap_inputs(home, record, inputs):
                 or enroll.pinned_fingerprint(collector["sshHost"], known) != collector["sshFingerprint"]
                 or known.read_bytes() != known_bytes):
             raise Stop("the original known_hosts changed beyond its authorized audit collector pin")
-        inputs = {**inputs, "files": {**inputs["files"], str(known): known_sha}}
-    if not record.get("guardBundleSHA256") or approved != {"scope": record["scope"], "inputs": inputs}:
-        raise Stop("the completed bootstrap inputs differ from the original signed release")
     return inputs
 
 
@@ -5415,21 +5457,11 @@ def original_host_preparation_pins(home, previous):
            for journal in ("management-teardown.json", "management-partial-reset.json")):
         raise Stop("management teardown or partial reset is unresolved")
     pins, _, _ = management_pins(home, source_root=original)
-    config_path, known = home / "day0.yaml", home / "known_hosts"
+    config_path = home / "day0.yaml"
     config = doc(config_path, "deployment")
     artifact_selection(config, previous)
-    host, api = direct_management(config["management"])
-    if not owner_controlled(known, stat.S_ISREG, mask=0o022):
-        raise Stop("host preparation requires the original pinned management SSH identity")
-    fingerprint = enroll.pinned_fingerprint(host, known)
-    if fingerprint != config["management"].get("sshFingerprint"):
-        raise Stop("host preparation requires the original pinned management SSH identity")
     record = read_record(home / "mgmt/management.json")
-    inputs = bootstrap_inputs(record.get("guardBundleSHA256"), source_root=original, environment={
-        "OKLAB_WORKSPACE": str(home), "OKC_DAY0_CONFIG": str(config_path),
-        "OKC_DAY0_MANAGEMENT_HOST": host, "OKC_DAY0_MANAGEMENT_API": api, "OKC_DAY0_MANAGEMENT_PIN": fingerprint,
-    })
-    approved_management_bootstrap_inputs(home, record, inputs)
+    approved_management_bootstrap_inputs(home, record, source_root=original)
     return pins
 
 

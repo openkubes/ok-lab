@@ -226,9 +226,20 @@ def collector_install(archive, sources, known_lines, stage, *, management_uid=No
     return "\n".join(script) + "\n"
 
 
-def source_install(log_directory, public_key):
+def source_install(log_directory, public_key, *, verify=False):
     """The script an audited host runs (sh -s): the forced command and the restricted collector key."""
     body, line = export_script(log_directory), authorized_key(public_key)
+    if verify:
+        key = shlex.quote(public_key.split()[1])
+        return "\n".join([
+            "set -eu",
+            f"[ -f {EXPORT} ] && [ ! -L {EXPORT} ] && [ \"$(stat -c '%u:%a' {EXPORT})\" = 0:755 ]",
+            f"printf %s {shlex.quote(body)} | cmp -s - {EXPORT}",
+            "[ -f /root/.ssh/authorized_keys ] && [ ! -L /root/.ssh/authorized_keys ]",
+            "[ \"$(stat -c '%u:%a' /root/.ssh/authorized_keys)\" = 0:600 ]",
+            f"grep -qxF {shlex.quote(line)} /root/.ssh/authorized_keys",
+            f"[ \"$(grep -Fc {key} /root/.ssh/authorized_keys)\" = 1 ]",
+        ]) + "\n"
     return "\n".join([
         "set -eu", "umask 077", f"cat > {EXPORT}.new <<'OKX_AUDIT_EOF'", body.rstrip("\n"), "OKX_AUDIT_EOF",
         f"chmod 0755 {EXPORT}.new", f"mv -f {EXPORT}.new {EXPORT}",

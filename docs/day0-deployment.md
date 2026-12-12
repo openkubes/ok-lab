@@ -930,11 +930,14 @@ ok installer run "$RECOVERY_RELEASE" make -f "$RECOVERY_TREE/oklab/Makefile" \
   resume-management-bootstrap ORIGINAL_RELEASE="$WORKSPACE_RELEASE"
 ```
 
-The recovery verifies the original signed bootstrap inputs and the management
-host checkpoint. It allows only the single, independently pinned collector SSH
-entry appended after the completed bootstrap. The existing workspace release
-binding and historical audit archive stay in place. Review the collector plan
-and type one `ok`. Expect `BOOTSTRAP PASS: existing verified management` and
+The recovery verifies the saved bootstrap receipt and the management host
+checkpoint. It allows only the single, independently pinned collector SSH
+entry appended after the completed bootstrap. The existing workspace binding
+and historical audit archive stay in place. An installed collector is
+verified using its generation, active units and restricted access. A
+completed join reports `AUDIT COLLECTOR VERIFIED` without an approval prompt.
+Review the plan and type one `ok` only if the collector still needs to join.
+Expect `BOOTSTRAP PASS: existing verified management` and
 `AUDIT COVERED: management` once the observer has collected bytes.
 
 ## Supply-chain limits of the development installer

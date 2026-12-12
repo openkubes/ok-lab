@@ -138,6 +138,56 @@ def verify_stopped(source):
             raise ValueError(f"observer {unit} did not reach the stopped state: {status[unit]}")
 
 
+def management_join_status(request):
+    """Verify the generation receipt and the installed collector without writing anything."""
+    source = "management"
+    expected = request["sources"][source]
+    current = ETC / "sources/management.env"
+    staged = current.with_suffix(".env.new")
+    for path in (current, staged):
+        if os.path.lexists(path):
+            trusted(path, stat.S_ISREG)
+    if staged.exists() and staged.read_text() != expected:
+        raise ValueError("the staged management observer belongs to another installation")
+    follow, timer, segments = units(source)
+    states = {}
+    for unit in (follow, timer):
+        state = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True, timeout=30)
+        value = state.stdout.strip()
+        if state.stderr or (value, state.returncode) not in {("active", 0), ("inactive", 3), ("inactive", 4)}:
+            raise ValueError(f"{unit} has an unsettled state ({value!r}, exit {state.returncode})")
+        states[unit] = "absent" if state.returncode == 4 else value
+    if not current.exists() or current.read_text() != expected:
+        if "active" in states.values():
+            raise ValueError("active management observer belongs to another installation")
+        return {"phase": "pending", "states": states}
+    scope(request, check_archive=False)
+    if any(state != "active" for state in states.values()):
+        return {"phase": "pending", "states": states}
+    if [activation(unit) for unit in (follow, timer, segments)] != ["enabled", "enabled", "static"]:
+        raise ValueError("installed management observer enablement differs")
+    known = ETC / "known_hosts"
+    trusted(known, stat.S_ISREG)
+    host = request["source_host"]
+    query = subprocess.run(["ssh-keygen", "-F", host, "-f", str(known)], check=True,
+                           capture_output=True, text=True, timeout=30)
+    if [line for line in query.stdout.splitlines() if not line.startswith("#")] != request["known_lines"]:
+        raise ValueError("installed collector host pin differs from the authorized management pin")
+    key = ETC / "id_ed25519"
+    public = key.with_suffix(".pub")
+    if trusted(key, stat.S_ISREG).st_mode & 0o077:
+        raise ValueError("collector key is not private")
+    trusted(public, stat.S_ISREG)
+    derived = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", str(key)], check=True,
+                             capture_output=True, text=True, timeout=30)
+    if derived.stdout.split()[:2] != public.read_text().split()[:2]:
+        raise ValueError("collector public key differs from the installed key")
+    archive = Path(request["archive"]) / source
+    if os.path.lexists(archive):
+        trusted(archive, stat.S_ISDIR)
+    return {"phase": "done", "key": public.read_text().strip()}
+
+
 def stop_observers(request, *, legacy=False, already_stopped=()):
     archive = scope(request)
     sources = sorted(request["sources"])
@@ -327,8 +377,14 @@ def legacy_reconcile(request, *, apply):
 def main():
     action, = sys.argv[1:]
     request = json.load(sys.stdin)
-    if action not in ("plan", "stop", "legacy-plan", "legacy-apply"):
+    if action not in ("plan", "stop", "legacy-plan", "legacy-apply", "management-join-status"):
         raise ValueError("unsupported audit observer action")
+    if action == "management-join-status" and not os.path.lexists(LOCK):
+        result = management_join_status(request)
+        if result["phase"] != "pending":
+            raise ValueError("installed collector has no lock")
+        print(json.dumps(result, sort_keys=True))
+        return
     trusted(LOCK, stat.S_ISREG)
     with LOCK.open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -337,6 +393,8 @@ def main():
             print(json.dumps(request["sources"], sort_keys=True))
         elif action == "stop":
             print(json.dumps(stop_observers(request), sort_keys=True))
+        elif action == "management-join-status":
+            print(json.dumps(management_join_status(request), sort_keys=True))
         else:
             print(json.dumps(legacy_reconcile(request, apply=action == "legacy-apply"), sort_keys=True))
 
