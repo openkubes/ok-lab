@@ -192,6 +192,17 @@ def main():
         rejected = run("verify", bootstrap_guard, bootstrap_extension, bootstrap_directory)
         (ok if verified.returncode == 0 and rejected.returncode != 0 else ko)(
             "the bootstrap-only bundle cannot be used for ordinary live-Cluster installation")
+        standalone_directory = os.path.join(t, "standalone-bootstrap-bundle")
+        standalone = run("build-bootstrap-guard", bootstrap_guard, bootstrap_extension,
+                         "okx-inplace-system", bootstrap_registry, standalone_directory)
+        if standalone.returncode == 0:
+            manifest = os.path.join(standalone_directory, "manifest/40-guard.yaml")
+            maps = [body for body in yaml.safe_load_all(rd(manifest)) if body["kind"] == "ConfigMap"]
+            verified = run("verify-bootstrap-guard", bootstrap_guard, bootstrap_extension, standalone_directory)
+            (ok if len(maps) == 1 and maps[0].get("immutable") is True and verified.returncode == 0 else ko)(
+                "standalone Guard starts with a verified immutable ConfigMap")
+        else:
+            ko("standalone Guard starts with a verified immutable ConfigMap", standalone.stderr)
         wr(bootstrap_registry, registry())
         rejected = run("build-bootstrap-guard", bootstrap_guard, bootstrap_extension,
                        "ha1", bootstrap_registry, os.path.join(t, "invalid-bootstrap-bundle"))

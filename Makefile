@@ -43,6 +43,11 @@ hosts-prepare-retired: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
 hosts-prepare-retired:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) hosts-prepare-retired "$$OKC_ORIGINAL_RELEASE"
 
+# Inspect the authoritative binding even when the workspace runtime needs recovery.
+.PHONY: workspace-info
+workspace-info:
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) workspace-info
+
 retire-enrollments: export OKX_RETIRE_WITHOUT_BACKUP = $(RETIRE_WITHOUT_BACKUP)
 
 # A private deployment can link to this file and invoke the same Day-0 entry

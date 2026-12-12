@@ -254,6 +254,21 @@ destroy_guard_check() {
 		stop "cannot verify the original destroy scope and sibling protection"
 }
 
+bound_destroy() {
+	coordinated_destroy && jq -e 'has("destroyRecovery")' "$DAY0_RESET_SCOPE" >/dev/null
+}
+
+destroy_confirmation() {
+	local step=$1 phrase=$2 runid
+	if bound_destroy; then
+		runid=$(jq -er '.demoAuthority.data.runID' "$DAY0_RESET_SCOPE") || stop "destroy has no original run ID"
+		python_source "$ROOT/lib/day0.py" check-destroy-step "$runid" "$step" >/dev/null ||
+			stop "destroy step $step lacks valid authorization under the original lifecycle plan"
+	elif [ -n "$phrase" ]; then
+		confirm "$phrase"
+	fi
+}
+
 on_exit() {
 	local rc=$?
 	trap - EXIT
@@ -1095,7 +1110,14 @@ sys.exit(not (re.fullmatch(r"[0-9a-f-]{36}", m.get("uid", "")) and not m.get("de
 	native-reset | hard-reset) echo "DATA LOSS: This reset does not create or require an etcd backup. Without a separate backup, workload data is unrecoverable." ;;
 	esac
 	[ "$phase" != opened ] || echo "An interrupted reset of this Cluster is recorded: its steps are repeated (they are idempotent)."
-	confirm "RESET $LAB"
+	if bound_destroy && [ "$phase" != opened ]; then
+		jq -e --argjson recovery "$recovery" '
+			.destroyRecovery | if .disposition == "verify-pre-reset-snapshot" then
+				$recovery.snapshot == .snapshot and $recovery.snapshotSha == .backupSHA256
+			else $recovery == null end
+		' "$DAY0_RESET_SCOPE" >/dev/null || stop "pre-reset backup differs from the original destroy plan"
+	fi
+	destroy_confirmation reset "RESET $LAB"
 	day0_reset_scope > /dev/null
 	if [ -n "$DAY0_RESET_SCOPE" ]; then
 		objects
@@ -1158,7 +1180,7 @@ for i in json.load(open(sys.argv[1]))["items"]:
 	reset_scope opened
 	echo
 	echo "POINT OF NO RETURN: delete of Cluster $LAB, bound to its UID $cuid"
-	confirm "DELETE CLUSTER $LAB"
+	destroy_confirmation delete "DELETE CLUSTER $LAB"
 	day0_reset_scope > /dev/null
 	objects
 	[ "$(judge reset-namespace-uid "$TMPD/objects.json" "$LAB")" = "$namespace_uid" ] ||
@@ -1177,6 +1199,7 @@ for i in json.load(open(sys.argv[1]))["items"]:
 			stop "cannot seal the Cluster delete resourceVersion"
 		demo_slot
 	fi
+	destroy_confirmation delete ""
 	judge state set "$RSTATE" phase=deleting "deleteSent=$(date -u +%FT%TZ)" "deleteResourceVersion=$cluster_rv"
 	ARMED=""
 	# the delete carries the UID as a precondition: another Cluster of this name is never deleted
@@ -1212,7 +1235,7 @@ cmd_hard_reset() {
 	lock; start_log
 	local started
 	say "Reset $LAB: delete workload data, release the allocated hosts, clean Kubernetes/runtime/CNI leftovers and verify host cleanliness."
-	echo "Management, BYOH enrollments, host identities and deployment configuration are preserved. Each destructive gate requires separate confirmation."
+	echo "Management, BYOH enrollments, host identities and deployment configuration are preserved during reset."
 	HARD_RESET_STEP="native-reset"
 	started=$(date +%s)
 	cmd_native_reset
@@ -1282,7 +1305,7 @@ cmd_cleanup() {
 	list=$(targets | tr '\n' ' ')
 	for h in $list; do released_gate "$h"; host_ready "$h"; done
 	echo "Hard cleanup of the Kubernetes, runtime and CNI leftovers, one host at a time, in this order: $list"
-	confirm "CLEANUP $LAB ${ARG:-ALL}"
+	destroy_confirmation cleanup "CLEANUP $LAB ${ARG:-ALL}"
 	for h in $list; do
 		say "$h"
 		released_gate "$h"   # again, now: the state may have changed since the phrase or the previous host
@@ -1302,6 +1325,7 @@ cmd_cleanup() {
 			echo "$h was cleaned at $cleaned (after this reset): clean is not repeated, verify only"
 		else
 			if [ -n "$(rget placement)" ] && [ "$(rget placement)" != '{}' ]; then released_gate "$h"; fi
+			destroy_confirmation cleanup ""
 			run node "$h" "OKX_CONFIRM=$h okx-host-hard-clean clean" || stop "clean failed or was interrupted on $h: the series stops here. If the SSH session was lost, the unit may still run: 'make cleanup HOST=$h LAB=$LAB' waits for it and verifies"
 		fi
 		say "$h: verify over a new SSH connection"

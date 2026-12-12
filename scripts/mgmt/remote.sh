@@ -216,7 +216,7 @@ snapshot_mgmt_file() {
 }
 
 seal_management_payload() {
-  COPYFILE_DISABLE=1 tar -cf "$TMPD/payload.tar" -C "$TMPD/payload" . &&
+  python_source "$ROOT/lib/management_payload.py" "$TMPD/payload" "$TMPD/payload.tar" &&
     shasum -a 256 "$TMPD/payload.tar" | cut -d' ' -f1
 }
 
@@ -475,8 +475,8 @@ cmd_bootstrap() {
     policy=scripts/mgmt/api-audit-policy.yaml
     [ "$(shasum -a 256 "$ROOT/$policy" | cut -d' ' -f1)" = "$audit" ] || stop "API audit policy digest differs"
   fi
-  source_integrity scripts/mgmt/remote.sh scripts/mgmt/kind-up.sh scripts/mgmt/tools.env ${day0:+lib/day0_confirm.py} \
-    ${OKC_DAY0_BOOTSTRAP_INPUTS:+lib/day0.py} ${lockrel:+"$lockrel"} ${byohrel:+"$byohrel"} ${policy:+"$policy"} ${audit:+lib/api_audit.py}
+  source_integrity scripts/mgmt/remote.sh scripts/mgmt/kind-up.sh scripts/mgmt/tools.env ${day0:+lib/day0_confirm.py lib/lifecycle_events.py} \
+    ${OKC_DAY0_BOOTSTRAP_INPUTS:+lib/day0.py} ${OKC_DAY0_MANAGEMENT_HOST:+lib/management_payload.py} ${lockrel:+"$lockrel"} ${byohrel:+"$byohrel"} ${policy:+"$policy"} ${audit:+lib/api_audit.py}
   host=$(management_host) || return 1
   if [ -z "${OKC_DAY0_MANAGEMENT_HOST:-}" ]; then
     receipt_host=GATEWAY=$host
@@ -1060,7 +1060,7 @@ cmd_inplace() {
     guard_runner=scripts/mgmt/kind-up.sh
   fi
   source_integrity scripts/mgmt/remote.sh scripts/mgmt/inplace-up.sh scripts/mgmt/tools.env "scripts/mgmt/$(basename "$INPLACE_GUARD_PATH")" "scripts/mgmt/$(basename "$INPLACE_EXTENSION_PATH")" \
-    ${OKC_DAY0_CONFIG:+lib/day0_confirm.py} ${OKC_DAY0_RESET_GUARD_SHA256:+lib/day0.py} ${guard_uids:+lib/day0.py lib/inplace_bundle.py} ${guard_runner:+"$guard_runner"}
+    ${OKC_DAY0_CONFIG:+lib/day0_confirm.py lib/lifecycle_events.py} ${OKC_DAY0_RESET_GUARD_SHA256:+lib/day0.py} ${guard_uids:+lib/day0.py lib/inplace_bundle.py} ${guard_runner:+"$guard_runner"} ${guard_runner:+lib/management_payload.py}
   host=$(management_host) || return 1
   if [ -z "${OKC_DAY0_MANAGEMENT_HOST:-}" ]; then
     receipt_host=GATEWAY=$host

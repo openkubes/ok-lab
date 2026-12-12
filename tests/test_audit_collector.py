@@ -1,14 +1,17 @@
 """OK-241 WP-7 (T-12): off-host API audit collection, the configuration contract and the rendered host scripts."""
+import hashlib
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import audit_collector as ac  # noqa: E402
+import audit_observer_stop as stop
 
 FINGERPRINT = "SHA256:" + "A" * 43
 SEGMENT = "api-2026-12-10T01-02-03.456.ndjson"
@@ -21,6 +24,81 @@ def management(**changes):
                                       "path": "/srv/okx-audit"}}}
     config.update(changes)
     return config
+
+
+class ObserverShutdown(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        etc, systemd, archive = root / "etc", root / "systemd", root / "archive"
+        for directory in (etc / "sources", systemd, archive / "workload/segments", archive / "peer"):
+            directory.mkdir(parents=True)
+        pull = root / "pull"
+        pull.write_text(ac.pull_script(str(archive)))
+        self.payload = ac.source_env("192.0.2.10", "11111111-2222-4333-8444-555555555555",
+                                     "11111111-2222-4333-8444-666666666666")
+        self.source = etc / "sources/workload.env"
+        self.source.write_text(self.payload)
+        self.log = archive / "workload/api.ndjson"
+        self.log.write_bytes(b"audit\n")
+        self.segment = archive / "workload/segments" / SEGMENT
+        self.segment.write_bytes(b"rotation\n")
+        self.peer = archive / "peer/api.ndjson"
+        self.peer.write_bytes(b"peer\n")
+        self.calls = []
+        self.request = {"archive": str(archive), "sources": {"workload": self.payload},
+                        "pull": hashlib.sha256(pull.read_bytes()).hexdigest(), "units": {}}
+        for name, body in ac.UNITS.items():
+            (systemd / name).write_text(body)
+            self.request["units"][name] = hashlib.sha256(body.encode()).hexdigest()
+        self.enterContext(patch.multiple(stop, ETC=etc, SYSTEMD=systemd, PULL=pull))
+        self.enterContext(patch.object(stop, "service", side_effect=self.systemctl))
+
+    def systemctl(self, action, *argv):
+        if action in ("disable", "stop"):
+            self.calls.append((action, *argv))
+            return ""
+        unit = argv[-1]
+        if argv[1] == "Id,FragmentPath,DropInPaths":
+            template = unit.replace("@workload.", "@.")
+            return f"Id={unit}\nFragmentPath={stop.SYSTEMD / template}\nDropInPaths=\n"
+        state = "static" if unit == "okx-audit-segments@workload.service" else "disabled"
+        return f"ActiveState=inactive\nUnitFileState={state}\n"
+
+    def test_only_original_observers_stop_and_archives_are_verified(self):
+        stop.scope(self.request)
+        self.assertEqual(self.calls, [])
+        result = stop.stop_observers(self.request)
+        self.assertEqual(self.calls, [
+            ("disable", "--now", "okx-audit-segments@workload.timer", "okx-audit-follow@workload.service"),
+            ("stop", "okx-audit-segments@workload.service")])
+        self.assertEqual(result["stopped"], ["workload"])
+        self.assertEqual(result["archives"]["workload"][f"segments/{SEGMENT}"][1],
+                         hashlib.sha256(b"rotation\n").hexdigest())
+        self.assertEqual(self.peer.read_bytes(), b"peer\n")
+        self.assertEqual(self.source.read_text(), self.payload)
+        self.assertEqual(self.log.read_bytes(), b"audit\n")
+
+    def test_replaced_observer_or_symlink_stops_before_unit_changes(self):
+        self.source.write_text(self.payload.replace("666666666666", "777777777777"))
+        with self.assertRaisesRegex(ValueError, "original generation"):
+            stop.stop_observers(self.request)
+        self.source.write_text(self.payload)
+        self.segment.unlink()
+        self.segment.symlink_to(self.peer)
+        with self.assertRaisesRegex(ValueError, "unsafe collector path"):
+            stop.stop_observers(self.request)
+        self.assertEqual(self.calls, [])
+
+    def test_truncation_during_stop_cannot_be_reported_as_verified(self):
+        original = self.systemctl
+
+        def truncate(action, *args):
+            if action == "stop":
+                self.log.write_bytes(b"")
+            return original(action, *args)
+
+        with patch.object(stop, "service", side_effect=truncate), self.assertRaisesRegex(ValueError, "truncated"):
+            stop.stop_observers(self.request)
 
 
 class Configuration(unittest.TestCase):

@@ -632,7 +632,7 @@ seal "$1"
     def confirm_retirement(self, *args):
         master, slave = pty.openpty()
         try:
-            os.write(master, b"Okay\n")
+            os.write(master, b"ok\n")
             return ORIGINAL_SUBPROCESS(["make", "retire-enrollments", *args], cwd=self.workspace, env=self.env,
                                        stdin=slave, text=True, capture_output=True, timeout=120)
         finally:
@@ -1035,7 +1035,7 @@ class Day0(unittest.TestCase):
         self.token_meta = stack.enter_context(patch.object(d.enroll, "token_meta", return_value=None))
 
     def test_confirmation_is_exact_and_rejects_eof(self):
-        for answer, expected in (("Okay", 0), ("okay", 1), ("Okay ", 1), ("", 1)):
+        for answer, expected in (("ok", 0), ("OK", 1), ("Okay", 1), ("ok ", 1), ("", 1)):
             result = ORIGINAL_SUBPROCESS(
                 [sys.executable, "-I", str(ROOT / "lib/day0_confirm.py"), "Review the verified plan."],
                 input=answer + "\n" if answer else "", capture_output=True, text=True)
@@ -1046,9 +1046,9 @@ class Day0(unittest.TestCase):
         helper = str(ROOT / "lib/day0_confirm.py")
         result = ORIGINAL_SUBPROCESS(
             ["bash", "-c", '"$1" -I "$2" first && "$1" -I "$2" second', "--", sys.executable, helper],
-            input="Okay\nOkay\n", capture_output=True, text=True)
+            input="ok\nok\n", capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.count("Type Okay to continue: "), 2)
+        self.assertEqual(result.stdout.count("Type ok to continue: "), 2)
 
     def test_fleet_authorization_reuse_expiry_and_drift(self):
         receipt = self.path / "authorization.json"
@@ -1556,8 +1556,8 @@ class Day0(unittest.TestCase):
         observed = {}
         flow.get = Mock(side_effect=lambda resource, *a, **k: observed.get(resource) if k.get("missing")
                         else observed.get(resource, {"items": []}))
-        flow.providers = Mock(side_effect=[d.Stop("interrupted during topology verification"), None])
-        flow.guard_ready = Mock(return_value={"data": {"registry.json": '{"registrations":[]}'}})
+        flow.providers = Mock(side_effect=[d.Stop("interrupted during topology verification"), None, None])
+        flow.guard_ready = Mock(return_value={"immutable": True, "data": {"registry.json": '{"registrations":[]}'}})
         inputs = {"managementOnly": True, "guardBundleSHA256": "b" * 64}
         env = {"OKC_DAY0_GUARD_BUNDLE_SHA256": "b" * 64, "OKC_DAY0_DIRECT_PLAN": d.plan_digest(inputs)}
         approved = ("b" * 64, d.plan_digest(inputs))   # passed explicitly, not read from the environment
@@ -1634,6 +1634,12 @@ class Day0(unittest.TestCase):
                 return None
 
             self.run.side_effect = submit
+            flow.guard_ready.return_value["immutable"] = False
+            with self.assertRaisesRegex(d.Stop, "immutable and empty"):
+                flow.finish_management_bootstrap(original, [], *approved)
+            self.assertEqual(flow.receipt.read_bytes(), original_bytes)
+            self.run.reset_mock()
+            flow.guard_ready.return_value["immutable"] = True
             flow.finish_management_bootstrap(original, [], *approved)
             hardened, guard = [c for c in self.run.call_args_list if not c.kwargs.get("capture")]
             self.assertIn("harden-management", hardened.args)
@@ -2849,8 +2855,8 @@ day0_scope -
 
     def test_guard_registration_submission_and_bounded_recovery(self):
         for fault in ("none", "claim-response", "stage-response", "patch-response", "delayed-patch",
-                      "interrupted-rollout", "closure-response", "declined", "slot-occupied",
-                      "stage-replaced", "scope-drift", "sibling-drift"):
+                      "interrupted-rollout", "terminating-pod", "terminating-timeout",
+                      "closure-response", "declined", "slot-occupied", "stage-replaced", "scope-drift", "sibling-drift"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory(dir=self.path) as directory:
                 self.confirm.reset_mock(side_effect=True)
                 self.run.reset_mock(side_effect=True)
@@ -2901,8 +2907,14 @@ day0_scope -
                     return guard["spec"]["template"]["spec"]["volumes"][0]["configMap"]
 
                 rollout = True
+                terminating = 0
 
                 def guard_ready(**unused):
+                    nonlocal terminating
+                    if terminating:
+                        if fault != "terminating-timeout":
+                            terminating -= 1
+                        raise d.GuardRolloutPending("an old Guard pod is terminating")
                     if not rollout:
                         raise d.Stop("the pinned No-Replacement Guard deployment is not ready")
                     return copy.deepcopy((guard, objects[f'configmap/{mounted()["name"]}']))
@@ -2922,7 +2934,7 @@ day0_scope -
                     guard["metadata"]["resourceVersion"] = "2"
 
                 def execute(*args, **kwargs):
-                    nonlocal lost, rollout, late
+                    nonlocal lost, rollout, late, terminating
                     error = subprocess.CalledProcessError(1, args)
                     if args[0] == "bash":
                         output = Path(args[-1])
@@ -2969,11 +2981,22 @@ day0_scope -
                                 objects["namespace/sibling"]["metadata"]["labels"].clear()
                             if fault == "patch-response":
                                 raise error
-                    elif "rollout" in args and fault == "interrupted-rollout":
-                        rollout = False
-                        raise error
+                    elif "rollout" in args:
+                        if fault == "interrupted-rollout":
+                            rollout = False
+                            raise error
+                        if fault in ("terminating-pod", "terminating-timeout"):
+                            terminating = 1
 
                 self.run.side_effect = execute
+                if fault == "terminating-timeout":
+                    with patch.object(d, "monotonic", side_effect=[10, 190]), patch.object(d, "sleep") as pause:
+                        with self.assertRaisesRegex(d.Stop, "did not stabilize within 180s"):
+                            flow.register_guard(LAB)
+                    self.assertEqual(writes, ["active", "create", "switch"])
+                    self.assertEqual(d.read_record(journal)["submission"]["phase"], "submitting")
+                    pause.assert_not_called()
+                    continue
                 if fault == "declined":
                     self.confirm.side_effect = d.Stop("authorization declined")
                 if fault == "slot-occupied":
@@ -5673,6 +5696,7 @@ class WorkspaceKinds(unittest.TestCase):
             return public + "\n" if input and "ssh-keygen" in input else "management active 10 0\n"
 
         fake = SimpleNamespace(audit_collector=lambda: collector, api_audit_sha256="a" * 64, known=known,
+                               management_only=True, identity=lambda: self.UID,
                                audit_sources=lambda: {"management": ("192.0.2.10", "/root/ok-lab/api-audit")},
                                trust_host=lambda host, fingerprint, source, pin=True: calls.append(
                                    ("pin" if pin else "check", host, fingerprint)),
@@ -5711,6 +5735,7 @@ class WorkspaceKinds(unittest.TestCase):
         fingerprint = "SHA256:" + "A" * 43
         flow = object.__new__(d.Deployment)
         flow.known, flow.home, flow.api_audit_sha256 = str(known), self.path, "a" * 64
+        flow.management_only, flow.identity = True, lambda: self.UID
         flow.audit_collector = lambda: {"sshHost": "192.0.2.50", "sshFingerprint": fingerprint, "path": "/srv/okx-audit"}
         flow.audit_sources = lambda: {"management": ("192.0.2.10", "/root/ok-lab/api-audit")}
         remote = []

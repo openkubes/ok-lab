@@ -11,7 +11,7 @@
 set -uo pipefail
 case "${1:-}" in
   '') [ "$#" = 0 ] || exit 2 ;;
-  --reset-guard | --coordinated-destroy | --coordinated-empty-registry) [ "$#" = 1 ] || exit 2 ;;
+  --reset-guard | --coordinated-destroy | --coordinated-empty-registry | --coordinated-bound-destroy) [ "$#" = 1 ] || exit 2 ;;
   *) exit 2 ;;
 esac
 R=$(cd "$(dirname "$0")/.." && pwd)
@@ -199,7 +199,7 @@ bash "$R/scripts/host-reuse/render-guard-registry.sh" "$R/scripts/mgmt/$(tv INPL
 OLDCM=$(sed -n 's/^  name: \(okx-no-replacement-registry-.*\)$/\1/p' "$T/oldrender/guard-registry.yaml" | head -1)
 [ -n "$OLDCM" ] || { ko "the guard objects could not be rendered"; echo "RESULT: $PASS passed, $FAIL failed"; exit 1; }
 
-if [[ "${1:-}" = --coordinated-destroy || "${1:-}" = --coordinated-empty-registry ]]; then
+if [[ "${1:-}" = --coordinated-* ]]; then
   scenario; day0_workspace; native_checkpoint subset
   bootstrap_render=""
   if [ "$1" = --coordinated-empty-registry ]; then
@@ -212,6 +212,7 @@ if [[ "${1:-}" = --coordinated-destroy || "${1:-}" = --coordinated-empty-registr
 #!/bin/bash
 case " \$* " in
   *" check-destroy-guard "*) exec python3 "$FAKE" destroy-guard "\${@: -2}" ;;
+  *" check-destroy-step "*) [ "\${!#}" != "\${FAKE_DENY_DESTROY_STEP:-}" ] ;;
   *) exec python3 "\$@" ;;
 esac
 EOF
@@ -286,11 +287,30 @@ PYDESTROY
   sha_scope() { OKC_DAY0_SCOPE_SHA256=$(shasum -a 256 "$OKC_DAY0_SCOPE" | cut -d' ' -f1); }
   sha_scope
   before=$(st hosts)
+  if [ "$1" = --coordinated-bound-destroy ]; then
+    jq '.destroyRecovery = {"disposition":"without-backup","backupSHA256":null,"upgradeSealSHA256":null}' \
+      "$OKC_DAY0_SCOPE" > "$T/updated"
+    cat "$T/updated" > "$OKC_DAY0_SCOPE"; sha_scope
+    FAKE_DENY_DESTROY_STEP=reset hr hard-reset </dev/null
+    [ "$?" != 0 ] && grep -q 'reset lacks valid authorization' "$T/o" && [ "$(calls 'delete --raw')" = 0 ] &&
+      [ "$(st hosts)" = "$before" ] &&
+      ok "a rejected bound reset step cannot withdraw protection or send Cluster DELETE" ||
+      { ko "rejected bound reset"; cat "$T/o"; }
+    python3 "$FAKE" set knobs.destroy_lost_switch false
+    hr hard-reset </dev/null
+    [ "$?" = 0 ] && [ "$(rphase)" = released ] && [ "$(st cluster)" = null ] &&
+      ! grep -q 'Type ok to continue' "$T/o" && grep -q 'RESET PASS: ha1' "$T/o" &&
+      ok "verified bound reset and host cleanup need no second operator answer" ||
+      { ko "bound reset prompted or failed"; cat "$T/o"; }
+    echo "RESULT: $PASS passed, $FAIL failed"
+    [ "$FAIL" = 0 ]
+    exit
+  fi
   if [ -n "$bootstrap_render" ]; then
     bootstrap=$(st guard.maps | jq -er 'keys | .[0]') || exit 1
     original_bootstrap=$(st "guard.maps.$bootstrap")
     original_slot=$(st destroy_slot)
-    hr hard-reset <<< Okay
+    hr hard-reset <<< ok
     recovery_rc=$?
     [ "$recovery_rc" != 0 ] && [ "$(rphase)" = opened ] && [ "$(st guard.cm)" = "$OLDCM" ] &&
       [ "$(st ns_label)" = true ] && [ "$(calls 'delete --raw')" = 0 ] &&
@@ -301,7 +321,7 @@ PYDESTROY
     python3 "$FAKE" set knobs.destroy_create_blocked false
     python3 "$FAKE" set knobs.destroy_lost_switch false
     python3 "$FAKE" set knobs.destroy_legacy_rollout_failure true
-    hr hard-reset <<< Okay
+    hr hard-reset <<< ok
     recovery_rc=$?
     [ "$recovery_rc" != 0 ] && [ "$(rphase)" = opened ] && [ "$(st guard.cm)" = "$OLDCM" ] &&
       [ "$(st ns_label)" = true ] && [ "$(calls 'delete --raw')" = 0 ] &&
@@ -311,7 +331,7 @@ PYDESTROY
       { ko "interrupted Guard rollouts"; cat "$T/o"; }
     python3 "$FAKE" set knobs.destroy_legacy_rollout_failure false
     jq '.operation = "reset-recover"' "$OKC_DAY0_SCOPE" > "$T/updated"; cat "$T/updated" > "$OKC_DAY0_SCOPE"; sha_scope
-    hr reset-recover <<< Okay
+    hr reset-recover <<< ok
     [ "$?" = 0 ] && [ "$(rphase)" = recovered ] && [ "$(st guard.cm)" = "$OLDCM" ] &&
       [ "$(st ns_label)" = true ] && [ "$(st destroy_slot)" = "$original_slot" ] &&
       grep -q 'a Machine delete is denied by the guard' "$T/o" &&
@@ -320,12 +340,12 @@ PYDESTROY
     jq '.operation = "hard-reset"' "$OKC_DAY0_SCOPE" > "$T/updated"; cat "$T/updated" > "$OKC_DAY0_SCOPE"; sha_scope
     python3 "$FAKE" set knobs.destroy_lost_switch true
   fi
-  hr hard-reset <<< Okay
+  hr hard-reset <<< ok
   [ "$?" != 0 ] && [ "$(rphase)" = opened ] && [ "$(calls 'delete --raw')" = 0 ] &&
     grep -q 'the Guard switch landed but its reply was lost' "$T/o" &&
     ok "coordinated reset retains its exact pointer intent after a lost response" || { ko "Guard switch loss"; cat "$T/o"; }
   jq '.operation = "reset-recover"' "$OKC_DAY0_SCOPE" > "$T/updated"; cat "$T/updated" > "$OKC_DAY0_SCOPE"; sha_scope
-  hr reset-recover <<< Okay
+  hr reset-recover <<< ok
   recovery_rc=$?
   cohort_state() { jq -Sc 'map_values(del(.rv, .placement["ok-lab.kubernauts.io/role"]))'; }
   [ "$recovery_rc" = 0 ] && [ "$(rphase)" = recovered ] && grep -q 'RECOVERED:' "$T/o" &&
@@ -335,13 +355,13 @@ PYDESTROY
   jq '.operation = "hard-reset"' "$OKC_DAY0_SCOPE" > "$T/updated"; cat "$T/updated" > "$OKC_DAY0_SCOPE"; sha_scope
   python3 "$FAKE" set knobs.destroy_lost_switch false
   python3 "$FAKE" set knobs.delete_error_no_effect true
-  printf 'Okay\nOkay\n' | hr hard-reset
+  printf 'ok\nok\n' | hr hard-reset
   [ "$?" != 0 ] && [ "$(rphase)" = recovered ] && grep -q 'reset-delete-fence' "$T/o" &&
     ok "coordinated recovery fences the unresolved UID-and-version-bound delete before restoring protection" ||
     { ko "coordinated Cluster delete fence"; cat "$T/o"; }
   python3 "$FAKE" set knobs.delete_error_no_effect false
   python3 "$FAKE" set knobs.delete_error_after_effect true
-  printf 'Okay\nOkay\nOkay\n' | hr hard-reset
+  printf 'ok\nok\nok\n' | hr hard-reset
   [ "$?" = 0 ] && [ "$(rphase)" = released ] && [ "$(st cluster)" = null ] &&
     [ "$(st guard.registry | jq -Sc '.registrations')" = "$(st destroy_peer | jq -Sc '[. | select(. != null)]')" ] &&
     grep -q 'the delete took effect' "$T/o" && grep -q 'RESET PASS: ha1' "$T/o" &&
@@ -367,13 +387,13 @@ fi
 scenario; day0_workspace; native_checkpoint; rm "$SNAP" "$SNAP.sha256"
 topology_checkpoint=$OKLAB_WORKSPACE/workload-ha1/host-reuse/topology-state.json
 topology_hash=$(shasum -a 256 "$topology_checkpoint")
-printf 'Okay\nOkay\n' | day0_make native-reset; rc=$?
+printf 'ok\nok\n' | day0_make native-reset; rc=$?
 [ "$rc" = 0 ] && [ "$(rphase)" = released ] && [ "$(calls 'delete --raw')" = 1 ] && [ "$(calls '^DOCKER ')" = 0 ] &&
   grep -q 'DATA LOSS:' "$T/o" && grep -q 'PASS workload kubeconfig ownership and endpoint' "$T/o" &&
   [ "$topology_hash" = "$(shasum -a 256 "$topology_checkpoint")" ] &&
   jq -e '.native.artifacts | length == 9' "${topology_checkpoint%/*}/reset-state.json" >/dev/null &&
   ok "Day-0 native-reset seals the native ClusterClass checkpoint and nine artifacts without infrastructure outputs or snapshot" || { ko "Day-0 native-reset"; cat "$T/o"; }
-printf 'Okay\n' | day0_make hard-reset; rc=$?
+printf 'ok\n' | day0_make hard-reset; rc=$?
 [ "$rc" = 0 ] && grep -q 'NATIVE RESET ALREADY RELEASED' "$T/o" && [ "$(calls 'delete --raw')" = 1 ] &&
   grep -q 'VERIFY PASS:' "$T/o" && ok "Day-0 hard-reset resumes without repeating native deletion" || { ko "Day-0 hard-reset"; cat "$T/o"; }
 before=$(writes)
@@ -389,7 +409,7 @@ day0_linked_reset <<< no; rc=$?
   ok "linked Day-0 reset stops without writes when authorization is declined" || { ko "linked reset authorization"; cat "$T/o"; }
 
 touch "$FAKE_DIR/cleanfail.ha1-w-2"
-printf 'Okay\nOkay\nOkay\n' | day0_linked_reset; rc=$?
+printf 'ok\nok\nok\n' | day0_linked_reset; rc=$?
 [ "$rc" != 0 ] && [ "$(rphase)" = released ] && [ "$(calls 'delete --raw')" = 1 ] &&
   grep -q '^RESET PHASE PASS: native-reset$' "$T/o" && grep -q 'RESET FAIL: ha1 (hard-cleanup,' "$T/o" &&
   ! grep -Eq '^RESET PHASE PASS: verify-clean$|^RESET PASS:' "$T/o" &&
@@ -400,7 +420,7 @@ rm "$FAKE_DIR/cleanfail.ha1-w-2"
 # A worker cleaned before the failure must be observed and verified on retry.
 worker_receipt=$(cat "$FAKE_DIR/cleaned.ha1-w-1" 2>/dev/null || true)
 worker_clean_calls=$(calls 'OKX_CONFIRM=ha1-w-1')
-day0_linked_reset <<< Okay; rc=$?
+day0_linked_reset <<< ok; rc=$?
 [ "$rc" = 0 ] && [ "$(calls 'OKX_CONFIRM=ha1-w-1')" = "$worker_clean_calls" ] && [ "$(calls 'delete --raw')" = 1 ] &&
   [ -n "$worker_receipt" ] && [ "$worker_receipt" = "$(cat "$FAKE_DIR/cleaned.ha1-w-1")" ] &&
   grep -q 'clean is not repeated, verify only' "$T/o" &&
@@ -408,7 +428,7 @@ day0_linked_reset <<< Okay; rc=$?
   ok "linked Day-0 reset resumes without repeating deletion or completed host cleanup" || { ko "linked reset resume"; cat "$T/o"; }
 
 before=$(calls 'OKX_CONFIRM=')
-day0_linked_reset <<< Okay; rc=$?
+day0_linked_reset <<< ok; rc=$?
 [ "$rc" = 0 ] && [ "$(calls 'delete --raw')" = 1 ] && [ "$(calls 'OKX_CONFIRM=')" = "$before" ] &&
   grep -q '^RESET PASS: ha1$' "$T/o" &&
   ok "linked Day-0 reset rechecks the completed run without destructive writes" || { ko "linked reset idempotency"; cat "$T/o"; }
@@ -423,7 +443,7 @@ for obj in state["artifacts"]:
         obj["spec"]["template"]["spec"]["selector"] = {}
 fake["save"](state)
 PYOUTSCOPE
-printf 'Okay\nOkay\n' | day0_make native-reset; rc=$?
+printf 'ok\nok\n' | day0_make native-reset; rc=$?
 [ "$rc" != 0 ] && grep -q 'out-of-cohort reset template' "$T/o" &&
   [ "$(writes)" = 0 ] && [ "$(calls 'delete --raw')" = 0 ] &&
   ok "Day-0 reset rejects unclaimed out-of-cohort eligibility before any write" ||
@@ -431,7 +451,7 @@ printf 'Okay\nOkay\n' | day0_make native-reset; rc=$?
 
 scenario; day0_workspace; native_checkpoint subset; rm "$SNAP" "$SNAP.sha256"
 spare=$(st hosts.ha1-w-2)
-printf 'Okay\nOkay\nOkay\n' | day0_make hard-reset; rc=$?
+printf 'ok\nok\nok\n' | day0_make hard-reset; rc=$?
 [ "$rc" = 0 ] && [ "$(rphase)" = released ] && [ "$(st hosts.ha1-w-2)" = "$spare" ] &&
   [ "$(calls '^SSH .*root@172\.16\.0\.22')" = 0 ] &&
   jq -e '.hosts | length == 4 and (has("ha1-w-2") | not)' "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json" >/dev/null &&
@@ -442,24 +462,24 @@ scenario; day0_workspace; rm "$SNAP" "$SNAP.sha256"
 day0_make hard-reset <<< no; rc=$?
 [ "$rc" != 0 ] && [ "$(writes)" = 0 ] && grep -q 'DATA LOSS:' "$T/o" &&
   ok "Day-0 hard-reset warns and refuses an unconfirmed destructive reset without a snapshot" || { ko "Day-0 hard-reset confirmation"; cat "$T/o"; }
-printf 'Okay\nOkay\nOkay\n' | day0_make hard-reset; rc=$?
+printf 'ok\nok\nok\n' | day0_make hard-reset; rc=$?
 [ "$rc" = 0 ] && [ "$(calls 'delete --raw')" = 1 ] && [ "$(calls '^DOCKER ')" = 0 ] && grep -q 'VERIFY PASS:' "$T/o" &&
   ok "Day-0 hard-reset completes all steps without an etcd snapshot" || { ko "Day-0 hard-reset without snapshot"; cat "$T/o"; }
 
 scenario; day0_workspace; rm "$SNAP" "$SNAP.sha256"
 python3 "$FAKE" set knobs.kubeconfig_endpoint '"https://203.0.113.9:6443"'
-day0_make native-reset <<< 'Okay'; rc=$?
+day0_make native-reset <<< 'ok'; rc=$?
 [ "$rc" != 0 ] && [ "$(writes)" = 0 ] && grep -q 'does not point at its endpoint' "$T/o" &&
   ok "Day-0 reset still rejects a mismatched workload kubeconfig endpoint" || { ko "Day-0 workload identity"; cat "$T/o"; }
 python3 "$FAKE" set knobs.kubeconfig_endpoint '"https://172.16.0.10:6443"'
 python3 "$FAKE" set knobs.workload_down true
-day0_make native-reset <<< 'Okay'; rc=$?
+day0_make native-reset <<< 'ok'; rc=$?
 [ "$rc" != 0 ] && [ "$(writes)" = 0 ] && grep -q 'cannot verify the workload API' "$T/o" &&
   ok "Day-0 reset still stops on failed workload API verification" || { ko "Day-0 workload API"; cat "$T/o"; }
 
 scenario; day0_workspace; native_checkpoint
 python3 "$FAKE" set knobs.unsafe_second_kubeconfig true
-printf 'Okay\nOkay\n' | day0_make native-reset VERIFY_RESET_BACKUP=1; rc=$?
+printf 'ok\nok\n' | day0_make native-reset VERIFY_RESET_BACKUP=1; rc=$?
 [ "$rc" = 0 ] && [ "$(calls 'get secret ha1-kubeconfig')" = 1 ] &&
   [ "$(calls '^WKUBECTL .*component=etcd')" = 1 ] && [ "$(calls '^DOCKER .*snapshot restore')" = 1 ] &&
   jq -e '.recoveryBackup.snapshotSha | length == 64' "$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json" >/dev/null &&
@@ -476,7 +496,7 @@ for invalid in \
   'user {"tokenFile":"/tmp/external-token"}'; do
   scenario; day0_workspace
   python3 "$FAKE" set "knobs.kubeconfig_${invalid%% *}" "${invalid#* }"
-  day0_make native-reset <<< 'Okay'; rc=$?
+  day0_make native-reset <<< 'ok'; rc=$?
   [ "$rc" != 0 ] && [ "$(writes):$(calls '^WKUBECTL ')" = 0:0 ] && grep -q 'failed strict validation' "$T/o" &&
     ok "Day-0 refuses invalid kubeconfig before workload API or mutation (${invalid#* })" ||
     { ko "Day-0 strict kubeconfig"; cat "$T/o"; }
@@ -486,7 +506,7 @@ for target in ha1-cp-1 ha1; do
   for field in uid resourceVersion; do
     scenario; day0_workspace; native_checkpoint
     python3 "$FAKE" set knobs.label_drift "{\"name\":\"$target\",\"field\":\"$field\"}"
-    printf 'Okay\nOkay\n' | day0_make native-reset; rc=$?
+    printf 'ok\nok\n' | day0_make native-reset; rc=$?
     [ "$rc" != 0 ] && [ "$(rphase)" = opened ] && [ "$(calls "^LABEL_WRITE $target ")" = 0 ] &&
       [ "$(calls 'delete --raw')" = 0 ] && grep -q 'preserve .*reset-state.json' "$T/o" &&
       ok "Day-0 quarantine or namespace opening stops on $target $field drift" ||
@@ -498,13 +518,13 @@ for target in ha1-cp-1 ha1; do
   for field in uid resourceVersion; do
     scenario; day0_workspace; native_checkpoint
     python3 "$FAKE" set knobs.label_drift '{"name":"ha1","field":"resourceVersion"}'
-    day0_make native-reset <<< 'Okay'
+    day0_make native-reset <<< 'ok'
     reset_checkpoint=$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json
     original_scope=$(jq -S 'del(.resetLabelIntent)' "$reset_checkpoint")
     if [ "$target" = ha1 ]; then python3 "$FAKE" set ns_label false; fi
     python3 "$FAKE" set knobs.label_drift "{\"name\":\"$target\",\"field\":\"$field\"}"
     : > "$FAKE_DIR/calls.log"
-    day0_make reset-recover <<< 'Okay'; rc=$?
+    day0_make reset-recover <<< 'ok'; rc=$?
     [ "$rc" != 0 ] && [ "$original_scope" = "$(jq -S 'del(.resetLabelIntent)' "$reset_checkpoint")" ] &&
       [ "$(jq -r '.resetLabelIntent.name' "$reset_checkpoint")" = "$target" ] &&
       [ "$(calls "^LABEL_WRITE $target ")" = 0 ] && [ "$(calls 'delete --raw')" = 0 ] &&
@@ -513,14 +533,14 @@ for target in ha1-cp-1 ha1; do
   done
 done
 python3 "$FAKE" set knobs.label_drift '{}'
-day0_make reset-recover <<< 'Okay'; rc=$?
+day0_make reset-recover <<< 'ok'; rc=$?
 [ "$rc" = 0 ] && [ "$(rphase)" = recovered ] && grep -q '^RECOVERED:' "$T/o" &&
   ok "Day-0 explicit recovery restores protected native scope after drift is reconciled" ||
   { ko "Day-0 explicit recovery"; cat "$T/o"; }
 
 scenario; day0_workspace; native_checkpoint
 python3 "$FAKE" set knobs.delayed_label '"ha1-cp-1"'
-day0_make native-reset <<< 'Okay'; rc=$?
+day0_make native-reset <<< 'ok'; rc=$?
 reset_checkpoint=$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json
 saved_intent=$(jq -c .resetLabelIntent "$reset_checkpoint")
 [ "$rc" != 0 ] && [ "$(rphase)" = opened ] &&
@@ -532,12 +552,12 @@ saved_intent=$(jq -c .resetLabelIntent "$reset_checkpoint")
   ok "Day-0 persists the exact ByoHost label patch before the simulated lost response" ||
   { ko "Day-0 delayed label intent"; cat "$T/o"; }
 printf 'once:KUBECTL .*patch .*metadata/annotations\n' > "$FAKE_DIR/fail"
-day0_make reset-recover <<< 'Okay'; rc=$?
+day0_make reset-recover <<< 'ok'; rc=$?
 [ "$rc" != 0 ] && [ "$(rphase)" = opened ] && [ "$saved_intent" = "$(jq -c .resetLabelIntent "$reset_checkpoint")" ] &&
   [ "$(calls '^LABEL_WRITE ')" = 0 ] && ! grep -q '^RECOVERED:' "$T/o" &&
   ok "Day-0 restart keeps the original intent when the fence cannot be verified" ||
   { ko "Day-0 unverified delayed label fence"; cat "$T/o"; }
-day0_make reset-recover <<< 'Okay'; rc=$?
+day0_make reset-recover <<< 'ok'; rc=$?
 [ "$rc" = 0 ] && [ "$(rphase)" = recovered ] && [ "$(calls '^LABEL_FENCE ha1-cp-1 ')" = 1 ] &&
   [ "$(jq -r .resetLabelIntent "$reset_checkpoint")" = null ] &&
   ! python3 "$FAKE" complete-late-label > "$T/late" 2>&1 && grep -q 'label precondition failed' "$T/late" &&
@@ -547,20 +567,20 @@ day0_make reset-recover <<< 'Okay'; rc=$?
 
 scenario; day0_workspace; native_checkpoint
 python3 "$FAKE" set knobs.delayed_label '"ha1"'
-day0_make native-reset <<< 'Okay'; rc=$?
+day0_make native-reset <<< 'ok'; rc=$?
 reset_checkpoint=$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json
 [ "$rc" != 0 ] && jq -e '.resetLabelIntent | .resource == "namespace" and .name == "ha1" and .namespace == ""' "$reset_checkpoint" >/dev/null &&
   python3 "$FAKE" complete-late-label > "$T/late" 2>&1 && [ "$(st ns_label)" = false ] &&
   ok "Day-0 late namespace label write can take effect after the original client exits" ||
   { ko "Day-0 delayed namespace application"; cat "$T/o" "$T/late"; }
-printf 'Okay\nOkay\n' | day0_make native-reset; rc=$?
+printf 'ok\nok\n' | day0_make native-reset; rc=$?
 [ "$rc" = 0 ] && [ "$(rphase)" = released ] && [ "$(calls 'delete --raw')" = 1 ] && [ "$(calls '^LABEL_FENCE ha1 ')" = 0 ] &&
   [ "$(jq -r .resetLabelIntent "$reset_checkpoint")" = null ] &&
   ok "Day-0 resume accepts the changed version and continues using fresh namespace and host state" ||
   { ko "Day-0 namespace resume"; cat "$T/o"; }
 
 scenario; day0_workspace
-FAKE_DAY0_LATE_UID=3 day0_make native-reset <<< 'Okay'; rc=$?
+FAKE_DAY0_LATE_UID=3 day0_make native-reset <<< 'ok'; rc=$?
 [ "$rc" != 0 ] && grep -q 'namespace identity or isolation changed' "$T/o" && [ "$(writes)" = 0 ] &&
   ok "Day-0 reset rejects a namespace replacement after confirmation before any write" || { ko "Day-0 late UID"; cat "$T/o"; }
 python3 "$FAKE" set hosts.ha1-w-1.uid '"replacement"'
@@ -568,33 +588,33 @@ day0_make verify-clean; rc=$?
 [ "$rc" != 0 ] && [ "$(writes)" = 0 ] && grep -q 'recorded ByoHost UID changed' "$T/o" &&
   ok "Day-0 verify-clean rejects replaced ByoHost" || { ko "Day-0 replaced host"; cat "$T/o"; }
 scenario; day0_workspace
-printf 'Okay\nOkay\n' | FAKE_DAY0_LATE_UID=4 day0_make native-reset; rc=$?
+printf 'ok\nok\n' | FAKE_DAY0_LATE_UID=4 day0_make native-reset; rc=$?
 [ "$rc" != 0 ] && [ "$(calls 'delete --raw')" = 0 ] && [ "$(rphase)" = opened ] &&
   grep -q 'automatic protection recovery failed' "$T/o" &&
   ok "Day-0 refuses delete and automatic recovery on post-quarantine identity drift" || { ko "Day-0 ambiguous recovery"; cat "$T/o"; }
 
 scenario; day0_workspace; native_checkpoint; rm "$SNAP" "$SNAP.sha256"
 python3 "$FAKE" set ns_label false
-printf 'Okay\nno\n' | day0_make native-reset; rc=$?
+printf 'ok\nno\n' | day0_make native-reset; rc=$?
 [ "$rc" != 0 ] && [ "$(rphase)" = recovered ] && [ "$(st ns_label)" = false ] &&
   [ "$(st guard.registry)" = "$OLDREG" ] && [ "$(calls 'delete --raw')" = 0 ] &&
   ok "Day-0 guard-only reset refusal restores its UID-bound registration without activating protection" ||
   { ko "Day-0 guard-only reset recovery"; cat "$T/o"; }
-printf 'Okay\nOkay\n' | day0_make native-reset; rc=$?
+printf 'ok\nok\n' | day0_make native-reset; rc=$?
 [ "$rc" = 0 ] && [ "$(rphase)" = released ] && [ "$(st guard.registry)" = '{"registrations": []}' ] &&
   [ "$(st ns_label)" = false ] && [ "$(calls 'delete --raw')" = 1 ] &&
   ok "Day-0 native reset clears the guard-only registration before deletion" ||
   { ko "Day-0 guard-only reset"; cat "$T/o"; }
 scenario; day0_workspace; native_checkpoint
 python3 "$FAKE" set guard.registry "$(jq -nc --arg value "${OLDREG/c1c1c1c1/ffffffff}" '$value')"
-day0_make native-reset <<< 'Okay'; rc=$?
+day0_make native-reset <<< 'ok'; rc=$?
 [ "$rc" != 0 ] && [ "$(writes)" = 0 ] && grep -q 'guard registry is outside' "$T/o" &&
   ok "Day-0 refuses a foreign guard registration before any reset write" ||
   { ko "Day-0 foreign guard registration"; cat "$T/o"; }
 
 scenario; day0_workspace; native_checkpoint
 python3 "$FAKE" set knobs.sibling_cluster true
-printf 'Okay\nOkay\n' | day0_make native-reset; rc=$?
+printf 'ok\nok\n' | day0_make native-reset; rc=$?
 [ "$rc" != 0 ] && [ "$(writes)" = 0 ] && [ -z "$(rphase)" ] &&
   grep -q 'ByoHosts match the sealed cohort UIDs' "$T/o" &&
   grep -q 'shared-management reset requires verified lifecycle coordination' "$T/o" &&
@@ -604,7 +624,7 @@ printf 'Okay\nOkay\n' | day0_make native-reset; rc=$?
 # Exercise delayed registry application on both sides of the same reset checkpoint.
 scenario; day0_workspace; native_checkpoint
 python3 "$FAKE" set knobs.delayed_guard '"empty"'
-day0_make native-reset <<< 'Okay'; rc=$?
+day0_make native-reset <<< 'ok'; rc=$?
 reset_checkpoint=$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json
 [ "$rc" != 0 ] && [ "$(rphase)" = opened ] && [ "$(st guard.registry)" = "$OLDREG" ] &&
   [ "$(calls 'delete --raw')" = 0 ] &&
@@ -613,7 +633,7 @@ reset_checkpoint=$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json
   { ko "guard withdrawal intent"; cat "$T/o"; }
 original_intent=$(jq -c '.resetLabelIntent' "$reset_checkpoint")
 python3 "$FAKE" set guard.uid '"replacement"'
-day0_make reset-recover <<< 'Okay'; rc=$?
+day0_make reset-recover <<< 'ok'; rc=$?
 [ "$rc" != 0 ] && [ "$(jq -c '.resetLabelIntent' "$reset_checkpoint")" = "$original_intent" ] &&
   [ "$(calls 'patch deployment no-replacement-guard')" = 0 ] &&
   grep -q 'guard Deployment identity changed' "$T/o" &&
@@ -621,13 +641,13 @@ day0_make reset-recover <<< 'Okay'; rc=$?
   { ko "guard identity replacement"; cat "$T/o"; }
 python3 "$FAKE" set guard.uid '"g-1"'
 echo 'once:KUBECTL .*patch deployment no-replacement-guard' > "$FAKE_DIR/fail"
-day0_make reset-recover <<< 'Okay'; rc=$?
+day0_make reset-recover <<< 'ok'; rc=$?
 [ "$rc" != 0 ] && [ "$(rphase)" = opened ] &&
   [ "$(jq -c '.resetLabelIntent' "$reset_checkpoint")" = "$original_intent" ] &&
   ! grep -q '^RECOVERED:' "$T/o" &&
   ok "an unverified registry fence preserves the pending intent and refuses recovery" ||
   { ko "unverified registry fence"; cat "$T/o"; }
-day0_make reset-recover <<< 'Okay'; rc=$?
+day0_make reset-recover <<< 'ok'; rc=$?
 [ "$rc" = 0 ] && grep -q 'original guard registry write is fenced' "$T/o" &&
   [ "$(rphase)" = recovered ] && [ "$(st guard.registry)" = "$OLDREG" ] &&
   ! python3 "$FAKE" complete-late-guard > "$T/late" 2>&1 &&
@@ -637,18 +657,18 @@ day0_make reset-recover <<< 'Okay'; rc=$?
 
 scenario; day0_workspace; native_checkpoint
 python3 "$FAKE" set knobs.delayed_guard '"empty"'
-day0_make native-reset <<< 'Okay'; rc=$?
+day0_make native-reset <<< 'ok'; rc=$?
 if [ "$rc" != 0 ] && python3 "$FAKE" complete-late-guard > "$T/late" 2>&1; then
   mv "$FAKE_DIR/late-guard.json" "$FAKE_DIR/withdrawn-guard.json"
   python3 "$FAKE" set knobs.delayed_guard '"restore"'
-  day0_make reset-recover <<< 'Okay'; rc=$?
+  day0_make reset-recover <<< 'ok'; rc=$?
   reset_checkpoint=$OKLAB_WORKSPACE/workload-ha1/host-reuse/reset-state.json
   [ "$rc" != 0 ] && [ "$(rphase)" = opened ] && [ "$(st guard.registry)" = '{"registrations": []}' ] &&
     jq -e --slurpfile late "$FAKE_DIR/late-guard.json" '.resetLabelIntent.apply == $late[0]' "$reset_checkpoint" >/dev/null &&
     ! grep -q '^RECOVERED:' "$T/o" &&
     ok "a withdrawal observed on restart is reconciled and a lost restoration response remains pending" ||
     { ko "guard restoration intent"; cat "$T/o"; }
-  day0_make reset-recover <<< 'Okay'; rc=$?
+  day0_make reset-recover <<< 'ok'; rc=$?
   [ "$rc" = 0 ] && [ "$(rphase)" = recovered ] && [ "$(st guard.registry)" = "$OLDREG" ] &&
     [ "$(st ns_label)" = true ] && [ "$(calls 'delete --raw')" = 0 ] &&
     ! python3 "$FAKE" complete-late-guard > "$T/late" 2>&1 && grep -q 'guard precondition failed' "$T/late" &&

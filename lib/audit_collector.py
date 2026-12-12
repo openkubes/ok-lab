@@ -147,10 +147,17 @@ WantedBy=timers.target
 }
 
 
-def source_env(host):
+def source_env(host, management_uid=None, cluster_uid=None):
     if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host):
         raise CollectorError("audited host must be an IPv4 address or DNS name")
-    return f"HOST={host}\n"
+    text = f"HOST={host}\n"
+    if management_uid is not None:
+        for key, uid in (("MANAGEMENT_UID", management_uid), ("CLUSTER_UID", cluster_uid)):
+            if uid is not None:
+                if not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", uid):
+                    raise CollectorError("invalid audit source generation")
+                text += f"{key}={uid}\n"
+    return text
 
 
 def coverage_command(sources, archive):
@@ -167,23 +174,33 @@ def coverage_command(sources, archive):
     return "\n".join(lines)
 
 
-def collector_install(archive, sources, known_lines, stage):
+def collector_install(archive, sources, known_lines, stage, *, management_uid=None, cluster_uid=None):
     """The script the collector runs (sh -s). stage key: ensure the collector's own key and print its public half.
     stage observers: the pull script, units, pinned host keys and one env file per source; start the observers."""
-    script = ["set -eu", "umask 077", f"install -d -m 0700 {ETC} {ETC}/sources {shlex.quote(archive)}"]
+    script = ["set -eu", "umask 077", "exec 8>>/run/lock/okx-audit-collector.lock", "flock -x -w 30 8",
+              f"install -d -m 0700 {ETC} {ETC}/sources {shlex.quote(archive)}"]
     if stage == "key":
         script += [f"[ -f {KEY} ] || ssh-keygen -q -t ed25519 -N '' -C okx-audit-collector -f {KEY}",
                    f"cat {KEY}.pub"]
         return "\n".join(script) + "\n"
     files = {PULL: (pull_script(archive), "0755"),
              **{f"/etc/systemd/system/{name}": (body, "0644") for name, body in UNITS.items()},
-             **{f"{ETC}/sources/{source}.env": (source_env(host), "0600") for source, host in sources.items()}}
+             **{f"{ETC}/sources/{source}.env": (source_env(host, management_uid, cluster_uid), "0600")
+                for source, host in sources.items()}}
     for path, (body, mode) in files.items():
         marker = "OKX_AUDIT_EOF"
         if marker in body:
             raise CollectorError("rendered collector file contains the heredoc marker")
-        script += [f"cat > {path}.new <<'{marker}'", body.rstrip("\n"), marker,
-                   f"chmod {mode} {path}.new", f"mv -f {path}.new {path}"]
+        script += [f"cat > {path}.new <<'{marker}'", body.rstrip("\n"), marker]
+        if path.startswith(ETC + "/sources/"):
+            source = PurePosixPath(path).stem
+            follow, timer, segments = (f"okx-audit-follow@{source}.service", f"okx-audit-segments@{source}.timer",
+                                       f"okx-audit-segments@{source}.service")
+            script += [f"if [ -e {path} ] && ! cmp -s {path}.new {path}; then",
+                       f'  for unit in {follow} {timer} {segments}; do',
+                       '    [ "$(systemctl show -p ActiveState --value "$unit")" = inactive ]',
+                       "  done", "fi"]
+        script += [f"chmod {mode} {path}.new", f"mv -f {path}.new {path}"]
     for line in known_lines:
         if not re.fullmatch(r"[A-Za-z0-9.:\[\],-]+ ssh-ed25519 [A-Za-z0-9+/=]+", line):
             raise CollectorError("audited host keys must be pinned ed25519 known_hosts lines")

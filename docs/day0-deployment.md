@@ -55,7 +55,7 @@ workload's `day0.yaml`:
 networkCheck: {egressHost: approved-egress.example.test}
 ```
 
-Run `make network-check` and review the plan before entering `Okay`.
+Run `make network-check` and review the plan before entering `ok`.
 It uses the reviewed BYOH source already cached in the workload workspace.
 It checks TLS API readiness, Cilium on each node, Pod-to-Pod and Pod-to-Service
 traffic, cluster DNS, and TCP egress to port 443 from each node. A one-node
@@ -361,7 +361,7 @@ make hosts-prepare
 ```
 
 `make hosts-plan` verifies the declared targets without issuing service or host
-changes. `make hosts-prepare` requires `Okay` for the printed list. It only reboots
+changes. `make hosts-prepare` requires `ok` for the printed list. It only reboots
 unused hosts with both a pending reboot marker (`/run/reboot-required`) and
 `reboot: true`. It confirms each new boot ID and the original identity before
 advancing. It refuses to prepare the management host, and it stops if it finds
@@ -375,7 +375,7 @@ under `/var/lib/okx-hard-reset/`. Retirements from earlier releases also left an
 empty `/root/.byoh` and an empty `/etc/byoh-hostagent` holding only the empty
 `.okx-bootstrap-removal` quarantine directory. `make hosts-plan` names that
 residue. `make hosts-prepare` removes only those empty directories after a
-separate `Okay`, keeps the seal and then applies the unchanged first-time checks.
+separate `ok`, keeps the seal and then applies the unchanged first-time checks.
 Any other file, a missing or changed seal or a running agent stops preparation.
 
 **An existing installation bound to an earlier signed release.** Keep that
@@ -420,7 +420,7 @@ are absent. An unresolved lifecycle operation, unrelated workload on management,
 unavailable API or changed management identity stops the plan.
 
 From the management workspace, run `make destroy`. Review the host, API endpoint,
-management UID and Kind container ID, then type `Okay` to approve that exact
+management UID and Kind container ID, then type `ok` to approve that exact
 teardown. On the host, the runner locks the operation, verifies the same identity
 and rechecks the empty management scope. It fences new OKLab lifecycle operations
 before removing the exact Kind control-plane container and its anonymous volumes.
@@ -568,7 +568,7 @@ does not upgrade, downgrade, remove or replace packages, and does not
 configure the firewall. Discovery before approval stays read-only.
 
 Run `make bootstrap` in the workspace. Review the printed host, HTTPS endpoint
-and installation plan, then type `Okay`. Expect `BOOTSTRAP PASS` only after
+and installation plan, then type `ok`. Expect `BOOTSTRAP PASS` only after
 the management identity, providers, topology gates, scoped RBAC and unarmed
 Guard are verified. Set `apiAudit: true` at the top level before the initial
 bootstrap if required. WP9.17 off-host audit collection has a separate
@@ -612,7 +612,7 @@ make provision INVENTORY="$OKLAB_WORKSPACE/inventory.yaml" CLUSTER="$OKLAB_WORKS
 ```
 
 On an uninterrupted fresh run, each target displays its plan and requests the
-exact word `Okay` once. Verified no-op reruns and read-only planning do not
+exact word `ok` once. Verified no-op reruns and read-only planning do not
 prompt. A recovered bootstrap with a pre-existing gateway checkpoint can
 require separate confirmations for gateway and namespace changes. Retirement
 of previous provisioning artifacts retains its own destructive confirmation.
@@ -695,7 +695,7 @@ atomic action. The protected host directories and exclusive root access are
 part of the cleanup trust boundary.
 If provisioning stops after the Cluster UID and all host placements were
 confirmed, keep the workspace and evidence in place and run `make provision`
-again. Review the resume prompt and type `Okay` to continue the original
+again. Review the resume prompt and type `ok` to continue the original
 operation. The run verifies the original lifecycle slot, Cluster and host UIDs,
 reservations and artifacts, and confirms a fresh Secret revocation fence before
 starting temporary grants. It keeps the existing Cluster and reservations.
@@ -720,20 +720,24 @@ targets and credentials.
 | both | `make recover` | Reconcile the recorded destroy, reset, upgrade closure or standalone bootstrap Guard step. |
 | workload | `make scale-in` | Not available in this release (post-GA); it changes nothing. |
 
-Every changing step shows its plan and asks for `Okay`. Before the initial approval Make may pin a host key whose
+Every changing operation shows its scope for approval. Before the initial approval Make may pin a host key whose
 fingerprint is in YAML when the plan needs that host.
 
 **Coordinated workload destroy.** Run `make destroy` from the target workload workspace using the same management
-authority used for Guard registration. For a commissioned workload, the existing authorization checkpoint resumes
-under one management-wide lifecycle claim. The claim covers Guard withdrawal, native reset and hard clean, enrollment
-retirement, and reservation release. Verify the target and its backup disposition at the attended prompts. The shared
+authority used for Guard registration. For a commissioned workload, review the target, host fleet, reservations and
+backup disposition and enter `ok` once for the bound plan. The lifecycle claim covers the target Guard withdrawal,
+native reset and hard clean, enrollment retirement, and reservation release. Each step verifies the original claim.
+The shared
 Guard loads a target-only registry change, and every sibling must retain its namespace and Cluster identities, claims,
 reservations, API readiness, and Guard denial before the claim can close.
 
 An interrupted run keeps its claim and checkpoints. Before the Cluster delete, `make recover` restores the target
 Guard registration, protection and host eligibility after fencing any unconfirmed write. Use `make destroy` to continue
 the same claim. After the delete was submitted, recovery verifies its result against the recorded UID and version and
-continues the recorded steps. Keep the original workspace and checkpoints if verification stops.
+continues the recorded steps while the original approval is valid. The approval allows new destructive steps for
+up to 30 minutes. After expiry the engine stops before a new destructive step. Keep the original workspace and
+checkpoints for reconciliation. Already recorded closure is verified without extending approval. Earlier
+checkpoints with step-by-step approval retain their original confirmation requirements.
 
 **Scale-out.** `cluster.yaml` and `inventory.yaml` stay the only description of the topology and the hosts. Add
 one worker to `inventory.yaml` with its `machine_id`, `ssh_fingerprint` and the physical `asset_id`, and raise the
@@ -849,8 +853,8 @@ audit:
 ```
 
 `make bootstrap` ends by joining the management API server, and `make provision`
-ends by joining the workload's control-plane API servers. Before `Okay` Make only
-checks an existing collector pin; after one `Okay`, it pins the collector key from
+ends by joining the workload's control-plane API servers. Before `ok` Make only
+checks an existing collector pin; after one `ok`, it pins the collector key from
 `sshFingerprint`, takes each API server's host key only from the workspace
 `known_hosts`, and installs:
 
@@ -867,6 +871,15 @@ followed copy can repeat lines; the archived rotated segments are exact copies.
 coverage back from the collector: `AUDIT COVERED` needs an active observer and
 archived bytes; everything else is `AUDIT NOT COVERED`. Make never removes the
 durable host copies or the archive.
+
+The collector binds each observer to the management UID and, for workloads, the
+workload Cluster UID. A coordinated workload destroy stops only that workload's
+observers after its teardown has been verified. Management destroy then stops
+the management observer. Both verify the exact units and original source
+binding and record retained archive checksums. A source from an earlier release
+that lacks a generation binding requires reconciliation before it can be
+stopped automatically. Routing, firewall state, VPN, and other observers are
+outside the shutdown scope.
 
 ## Supply-chain limits of the development installer
 
@@ -932,7 +945,7 @@ server-enforced parts of the contract.
 
 Use the same private workspace and deployment configuration throughout.
 These targets resolve the original management and enrollment receipts, YAML
-or JSON inventory and dedicated SSH trust ledger. Use `Okay` at each
+or JSON inventory and dedicated SSH trust ledger. Use `ok` at each
 Day-0 confirmation. The reset, protection, artifact-retirement and enrollment
 retirement authorizations remain separate.
 
@@ -964,7 +977,7 @@ no authority to alter controllers or gateway configuration.
 For fresh management created by the Day-0 gateway bootstrap, use the
 existing installer with the same private gateway contract declared in
 `day0.yaml`. The build is local and verifies the pinned artifacts. Each
-write requests its own `Okay`. Use these steps before upgrade preparation.
+write requests its own `ok`. Use these steps before upgrade preparation.
 
 ```sh
 export OKC_DAY0_CONFIG="$DAY0_CONFIG"
@@ -993,7 +1006,7 @@ Day-0 bootstrap prepares the management providers and scoped RBAC. If the
 guard has never been installed on that bootstrap-managed cluster, install
 the reset prerequisite with `make install-reset-guard LAB="$LAB"` using the
 same `DAY0_CONFIG` and `INVENTORY`. This uses the existing pinned in-place
-bundle builder and guard installer and asks the operator to type `Okay`.
+bundle builder and guard installer and asks the operator to type `ok`.
 It leaves the workload namespace unlabelled and the extension undeployed.
 The installer needs the existing cert-manager CRD and a verified bundle
 or the usual independent image reproduction prerequisites.

@@ -479,7 +479,7 @@ def split(text):
     return {f"manifest/{step}.yaml": "---\n".join(doc for _, _, _, doc in objs).encode() for step, objs in steps.items()}
 
 
-def check_manifests(files, locks, lab, registry=None, *, bootstrap=False):
+def check_manifests(files, locks, lab, registry=None, *, bootstrap=False, original_bootstrap=False):
     """independent of the renderer: the two pinned images only, Fail webhooks, the known namespaces, the registry"""
     text = "---\n".join(files[f].decode() for f in sorted(files))
     images = sorted(re.findall(r"(?m)^\s*(?:- )?image:\s*(\S+)\s*$", text))
@@ -500,6 +500,8 @@ def check_manifests(files, locks, lab, registry=None, *, bootstrap=False):
     if not spaces <= {SYSTEM_NS, lab} or SYSTEM_NS not in spaces:
         raise Stop(f"manifest objects in the namespaces {sorted(spaces)}, expected only {SYSTEM_NS} and {lab}")
     guard = files["manifest/40-guard.yaml"].decode()
+    if bootstrap and lab == SYSTEM_NS and not original_bootstrap:
+        bootstrap_registry(guard, verify=True)
     found = re.findall(r"(?m)^  registry\.json: (.*)$", guard)
     if len(found) != 1:
         raise Stop("guard step does not hold exactly one registry.json")
@@ -513,6 +515,19 @@ def check_manifests(files, locks, lab, registry=None, *, bootstrap=False):
     if registry is not None and json.loads(value) != json.loads(registry):
         raise Stop("the registry in the manifest is not the reviewed registry")
     return uid
+
+
+def bootstrap_registry(manifest, *, verify=False):
+    rows = documents(manifest)
+    [record] = [row for row in rows if row[0] == "ConfigMap" and row[2] == SYSTEM_NS
+                and re.fullmatch(r"okx-no-replacement-registry-[a-z0-9]+", row[1])]
+    body = record[3]
+    fields = re.findall(r"(?m)^immutable:[ \t]*(.*)$", body)
+    if fields == ["true"]:
+        return manifest
+    if fields or verify:
+        raise Stop("standalone bootstrap requires exactly one immutable Guard registry")
+    return "---\n".join(("immutable: true\n" + row[3]) if row == record else row[3] for row in rows)
 
 
 def sums(files):
@@ -613,6 +628,8 @@ def render_checked_sources(src, extension_src, lab, registry, locks, kustomize, 
     if mixed_sources(locks):
         retained = render(extension_src, lab, registry, locks, kustomize, package_target)
         compare_guard_delta(retained, manifest, *locks)
+    if bootstrap and lab == SYSTEM_NS:
+        manifest = bootstrap_registry(manifest)
     files = split(manifest)
     check_manifests(files, locks, lab, registry, bootstrap=bootstrap)
     return files
@@ -722,7 +739,7 @@ def build(guard_path, extension_path, lab, registry_path, out, package_target=No
     print(f"bundle {out}: guard and extension REPRODUCED at {meta['source_commit'][:12]}, registry of Cluster {lab} ({uid})")
 
 
-def verify(guard_path, extension_path, d, approval=None, *, bootstrap=False):
+def verify(guard_path, extension_path, d, approval=None, *, bootstrap=False, original_bootstrap=False):
     locks = parse_locks(guard_path, extension_path)
     if not os.path.isdir(d) or os.path.islink(d):
         raise Stop(f"bundle {d} is missing (build it: lib/inplace_bundle.py build)")
@@ -754,7 +771,7 @@ def verify(guard_path, extension_path, d, approval=None, *, bootstrap=False):
     for step, doc in files.items():   # each file holds exactly the objects of its step
         if split("---\n".join(files[f].decode() for f in sorted(files)))[step] != doc:
             raise Stop(f"bundle: {step} does not hold exactly the objects of its rollout step")
-    uid = check_manifests(files, locks, lab, bootstrap=bootstrap)
+    uid = check_manifests(files, locks, lab, bootstrap=bootstrap, original_bootstrap=original_bootstrap)
     if prov.get("CLUSTER_UID") != uid:
         raise Stop("bundle: the registry is not the one of its provenance record")
     bundle_sha = hashlib.sha256(hashlib.sha256(manifest_sums).digest() + hashlib.sha256(provenance).digest()).hexdigest()

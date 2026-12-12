@@ -1,0 +1,168 @@
+"""Contract transport tests using real files and actual isolated helper subprocesses."""
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+import day0 as d
+import lifecycle_events as events
+from release_runtime import Runtime
+from workspace_tools import scaffold
+
+
+class LifecycleRun(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.path = self.home / "ok/runs/run-001"
+        self.path.mkdir(mode=0o700, parents=True)
+        self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.home),
+                          events.RUN_ID: self.path.name, events.RUN_DIR: str(self.path)}, clear=False))
+
+    def rows(self):
+        return [json.loads(line) for line in (self.path / events.STREAM).read_text().splitlines()]
+
+    def test_child_prompt_uses_same_run_and_consumes_only_the_real_answer(self):
+        def work():
+            child = d.run("bash", "-c", 'exec "$@"', "bash",
+                          sys.executable, "-I", "-B", ROOT / "lib/day0_confirm.py", "Review the verified step.",
+                          input="ok\n", timeout=10)
+            return 0 if child is None else 1
+
+        self.assertEqual(events.run_entry("bootstrap", work), 0)
+        rows = self.rows()
+        self.assertEqual([r["sequence"] for r in rows], [1, 2, 3, 4])
+        self.assertEqual({r["run_id"] for r in rows}, {self.path.name})
+        self.assertEqual([r["code"] for r in rows],
+                         ["LIFECYCLE_STARTED", "AUTHORIZATION_REQUIRED", "PLAN_AUTHORIZED", "LIFECYCLE_RESULT"])
+        self.assertFalse((self.path / "authorization.json").exists())
+        self.assertEqual(json.loads((self.path / "result.json").read_text())["exit_status"], 0)
+        self.assertEqual((self.path / events.STREAM).stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.path / "result.json").stat().st_mode & 0o777, 0o600)
+
+    def test_eof_does_not_authorize_even_with_an_inherited_yes_setting(self):
+        def work():
+            try:
+                d.run(sys.executable, "-I", "-B", ROOT / "lib/day0_confirm.py", "Review.",
+                      input="", timeout=10, env={**os.environ, "OKC_APPROVED": "yes"})
+            except subprocess.CalledProcessError:
+                return 1
+            self.fail("authorization accepted on EOF")
+
+        self.assertEqual(events.run_entry("bootstrap", work), 1)
+        self.assertEqual([r["code"] for r in self.rows()][-2:],
+                         ["AUTHORIZATION_DECLINED", "LIFECYCLE_RESULT"])
+        self.assertEqual(json.loads((self.path / "result.json").read_text())["outcome"], "stopped")
+        self.assertFalse((self.path / "authorization.json").exists())
+
+    def test_bound_plan_uses_one_real_answer_and_projects_the_same_plan_id(self):
+        executable = [
+            sys.executable, "-I", "-B", "-c",
+            "import json,sys; sys.path.insert(0,sys.argv[1]); "
+            "from lifecycle_events import run_entry; from day0_confirm import okay; "
+            "sys.exit(run_entry('register-guard',lambda: 0 if okay(json.loads(sys.argv[2])) else 1))",
+            str(ROOT / "lib"),
+        ]
+        plan = {"target": "workload", "role": "management-administrator",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()}
+        result = subprocess.run([*executable, json.dumps(plan)], input=b"ok\n", capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        events_read = self.rows()
+        self.assertEqual([row["code"] for row in events_read], ["LIFECYCLE_STARTED", "LIFECYCLE_PLAN",
+                         "AUTHORIZATION_REQUIRED", "PLAN_AUTHORIZED", "LIFECYCLE_RESULT"])
+        projected = json.loads((self.path / "plan.json").read_text())
+        proof = json.loads((self.path / "authorization.json").read_text())
+        self.assertEqual(projected, events_read[1]["details"]["plan"])
+        self.assertEqual(proof, events_read[3]["details"]["authorization"])
+        self.assertEqual(proof["plan_id"], events_read[2]["details"]["plan_id"])
+        self.assertEqual((proof["role"], proof["method"]), ("management-administrator", "interactive"))
+
+    def test_init_scaffold_does_not_claim_the_outer_run(self):
+        with patch("workspace_tools.subprocess.run") as child:
+            scaffold(self.home, sys.executable)
+        environment = child.call_args.kwargs["env"]
+        self.assertEqual(environment["OKC_INIT_WORKSPACE"], str(self.home))
+        self.assertFalse({events.RUN_ID, events.RUN_DIR, events.RUN_FD} & environment.keys())
+
+    def test_existing_evidence_is_never_reused_or_overwritten(self):
+        result = self.path / "result.json"
+        result.write_text("original")
+        work = lambda: self.fail("operation ran with an already used run directory")
+        self.assertEqual(events.run_entry("status", work), 1)
+        self.assertEqual(result.read_text(), "original")
+        self.assertFalse((self.path / events.STREAM).exists())
+
+    def test_mismatch_and_symlink_are_refused_before_any_engine_action(self):
+        work = lambda: self.fail("engine ran with an unsafe run directory")
+        with patch.dict(os.environ, {events.RUN_ID: "run-other"}):
+            self.assertEqual(events.run_entry("bootstrap", work), 1)
+        wrong = self.home / "actual"
+        wrong.mkdir(mode=0o700)
+        self.path.rmdir()
+        self.path.symlink_to(wrong, target_is_directory=True)
+        self.assertEqual(events.run_entry("bootstrap", work), 1)
+        self.assertEqual(list(wrong.iterdir()), [])
+
+    def test_partial_or_group_accessible_run_configuration_fails_closed(self):
+        work = lambda: self.fail("operation ran with incomplete or shared run configuration")
+        with patch.dict(os.environ, {events.RUN_DIR: ""}):
+            self.assertEqual(events.run_entry("bootstrap", work), 1)
+        self.path.chmod(0o750)
+        self.assertEqual(events.run_entry("bootstrap", work), 1)
+        self.assertEqual(list(self.path.iterdir()), [])
+
+    def test_result_uses_only_validated_metadata_and_an_atomic_projection(self):
+        def work():
+            events.workspace_result({"kind": "management", "topology": "byoh", "target": "management",
+                                     "engine_commit": "a" * 40,
+                                     "runtime": {"index_digest": "sha256:" + "b" * 64,
+                                                 "tree_digest": "sha256:" + "c" * 64}})
+            events.binding_result("workload", "d" * 64, self.home / "day0.yaml")
+            return 0
+
+        self.assertEqual(events.run_entry("authorize", work), 0)
+        item = self.rows()[-1]
+        result = item["details"]["result"]
+        self.assertEqual(item["target"], "management")
+        self.assertEqual(result, json.loads((self.path / "result.json").read_text()))
+        self.assertEqual(set(result["administrator_binding"]), {"workload", "sha256", "day0_path"})
+        self.assertFalse(list(self.path.glob(".lifecycle-*")))
+        self.assertNotIn("plan_id", result)
+
+
+class WorkspaceInfo(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (self.home / "Makefile").symlink_to(ROOT / "Makefile")
+        self.runtime = Runtime(ROOT.parent, "sha256:" + "1" * 64, "2" * 40, "sha256:" + "3" * 64, "4" * 64)
+        self.config = self.home / "day0.yaml"
+        self.data = {"kind": "management", "apiAudit": True,
+                     "management": {"mode": "fresh", "sshHost": "management.example.test", "api": "https://192.0.2.10:6443"},
+                     "artifacts": {"release": {"lock": "ok-runtime.json", "sha256": self.runtime.manifest_sha256}}}
+        self.config.write_text(json.dumps(self.data))
+
+    def test_info_returns_the_verified_binding_without_network_access_or_state_changes(self):
+        before = self.config.read_bytes()
+        with patch.object(d, "run", side_effect=AssertionError("workspace-info reached a live command")):
+            result = d.workspace_info(self.home, self.runtime)
+        self.assertEqual(result["runtime"], {"index_digest": self.runtime.digest, "tree_digest": self.runtime.tree})
+        self.assertEqual(result["target"], "management")
+        self.assertNotIn("management_uid", result)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertFalse((self.home / "mgmt").exists())
+
+    def test_conflicting_release_binding_is_refused(self):
+        self.data["artifacts"]["release"]["sha256"] = "0" * 64
+        self.config.write_text(json.dumps(self.data))
+        with self.assertRaisesRegex(d.Stop, "differs from the authenticated runtime manifest"):
+            d.workspace_info(self.home, self.runtime)
+
+
+if __name__ == "__main__":
+    unittest.main()

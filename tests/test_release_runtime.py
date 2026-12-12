@@ -1,5 +1,7 @@
 """Contract tests for the authenticated installer launch used by OKLab."""
+import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -91,12 +93,7 @@ class ReleaseRuntime(unittest.TestCase):
         with self.assertRaisesRegex(release.Stop, "identity does not match"):
             self.verify()
 
-    def test_isolated_program_resolves_the_authenticated_management_bundle(self):
-        lib = self.root / "lib"
-        lib.mkdir()
-        script = lib / "release_runtime.py"
-        shutil.copyfile(release.__file__, script)
-        shutil.copyfile(release.ROOT / "lib/byoh_enroll.py", lib / "byoh_enroll.py")
+    def install_fixture_verifier(self, lib):
         # Give only the fixture process a separate installed CLI via its account lookup.
         (lib / "workspace_tools.py").write_text(Path(workspace_tools.__file__).read_text() + (
             "\nimport pwd\nfrom types import SimpleNamespace\n"
@@ -105,12 +102,20 @@ class ReleaseRuntime(unittest.TestCase):
         record = self.scratch / "verified.json"
         record.write_text(json.dumps(self.record))
         verifier = self.scratch / ".local/bin/ok"
-        verifier.parent.mkdir(parents=True)
+        verifier.parent.mkdir(parents=True, exist_ok=True)
         verifier.write_text("#!/bin/sh\n"
                             '[ "$#" -eq 4 ] && [ "$1" = installer ] && [ "$2" = verify ] && '
                             f'[ "$3" = {self.digest} ] && [ "$4" = --json ] || exit 1\n'
                             f"cat {shlex.quote(str(record))}\n")
         verifier.chmod(0o700)
+
+    def test_isolated_program_resolves_the_authenticated_management_bundle(self):
+        lib = self.root / "lib"
+        lib.mkdir()
+        script = lib / "release_runtime.py"
+        shutil.copyfile(release.__file__, script)
+        shutil.copyfile(release.ROOT / "lib/byoh_enroll.py", lib / "byoh_enroll.py")
+        self.install_fixture_verifier(lib)
         lock = release.ROOT / "scripts/mgmt/capi-v1.14.4.lock"
         bundle = self.bundle_directory / "artifacts" / "byoh" / lock.stem
         self.bundle_directory.chmod(0o700)
@@ -126,6 +131,41 @@ class ReleaseRuntime(unittest.TestCase):
                                   resolved.stdout.strip()], capture_output=True, text=True, timeout=15)
         self.assertEqual(checked.returncode, 1, checked.stderr)
         self.assertIn(f"STOP: bundle {bundle}: missing ", checked.stderr)
+
+    def test_linked_make_reports_verified_workspace_without_an_authorization(self):
+        for directory in ("lib", "scripts"):
+            shutil.copytree(release.ROOT / directory, self.root / directory, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copyfile(release.ROOT / "Makefile", self.root / "Makefile")
+        self.install_fixture_verifier(self.root / "lib")
+        home = self.scratch / "management with spaces"
+        home.mkdir(mode=0o700)
+        (home / "Makefile").symlink_to(self.root / "Makefile")
+        config = home / "day0.yaml"
+        manifest_sha = hashlib.sha256((self.bundle_directory / "ok-runtime.json").read_bytes()).hexdigest()
+        body = {"kind": "management", "apiAudit": True,
+                "management": {"mode": "fresh", "sshHost": "audit.test", "api": "https://192.0.2.10:6443"},
+                "artifacts": {"release": {"lock": "ok-runtime.json", "sha256": manifest_sha}}}
+        config.write_text(json.dumps(body))
+        for name, result in (("matching", 0), ("conflicting", 2)):
+            state = self.scratch / "state"
+            path = state / "ok/runs" / name
+            path.mkdir(mode=0o700, parents=True)
+            run = subprocess.run(["make", "workspace-info"], cwd=home, capture_output=True, timeout=15, text=True,
+                                 env={**self.env, "XDG_STATE_HOME": str(state), "OKC_RUN_ID": name,
+                                      "OKC_RUN_DIR": str(path), "PATH": f"{Path(sys.executable).parent}:{os.defpath}"})
+            self.assertEqual(run.returncode, result, run.stderr)
+            rows = [json.loads(line) for line in (path / "events.ndjson").read_text().splitlines()]
+            self.assertEqual([row["code"] for row in rows], ["LIFECYCLE_STARTED", "LIFECYCLE_RESULT"])
+            metadata = rows[-1]["details"]["result"]
+            if result == 0:
+                self.assertEqual(metadata["workspace"]["runtime"]["index_digest"], self.digest)
+                self.assertEqual(metadata["exit_status"], 0)
+                body["artifacts"]["release"]["sha256"] = "0" * 64
+                config.write_text(json.dumps(body))
+            else:
+                self.assertEqual(metadata["outcome"], "stopped")
+            self.assertEqual({entry.name for entry in home.iterdir()}, {"day0.yaml", "Makefile"})
+            self.assertEqual({entry.name for entry in path.iterdir()}, {"result.json", "events.ndjson"})
 
     def test_workspace_release_manifest_and_offline_init_are_bound(self):
         runtime, _ = self.verify()

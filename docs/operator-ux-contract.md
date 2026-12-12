@@ -2,7 +2,7 @@
 
 OpenKubes is operated with Make and YAML only. There are two roles and two kinds of workspace. Every command runs
 inside its workspace without arguments, except `make init` and `make authorize`. Every change shows its plan and asks
-for `Okay`; declining changes no host, no management object and no workload record. Before `Okay`, Make may only pin
+for `ok`; declining changes no host, no management object and no workload record. Before `ok`, Make may only pin
 a host key whose fingerprint you wrote in YAML, when the command needs that host to plan. The rationale is in
 [day0-security.md](day0-security.md).
 

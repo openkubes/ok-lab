@@ -493,8 +493,14 @@ class Interruptions:
 def scaffold(home, interpreter):
     """The Day-0 part of make init (templates and the Makefile link), run by the new, verified .venv. Its message is
     returned, not shown: make init shows it only once the whole transaction succeeded."""
+    import lifecycle_events
+
+    # Scaffold has no separate operator prompt or result. The outer init owns the run.
+    environment = {key: value for key, value in os.environ.items()
+                   if key not in (lifecycle_events.RUN_ID, lifecycle_events.RUN_DIR, lifecycle_events.RUN_FD)}
+    environment["OKC_INIT_WORKSPACE"] = str(home)
     return subprocess.run([str(interpreter), "-I", *SOURCE_ONLY, str(ROOT / "lib/day0.py"), "init"], check=True,
-                          stdout=subprocess.PIPE, env={**os.environ, "OKC_INIT_WORKSPACE": str(home)}).stdout
+                          stdout=subprocess.PIPE, env=environment).stdout
 
 
 def exists(path):
@@ -671,6 +677,7 @@ def main(argv):
     home = workspace()
     release_python = (runtime.directory / "bin/python3").resolve(strict=True) if runtime else None
     if operation == "init":
+        import lifecycle_events
         if release_python is not None and Path(sys.executable).resolve() != release_python:
             raise Stop("make init needs the authenticated release interpreter")
         # venv records the invoking executable's directory as its home. Use the actual Python
@@ -678,6 +685,9 @@ def main(argv):
         initialize(home, base=str(release_python) if release_python else sys.executable,
                    interruptions=Interruptions(restore=False),
                    artifacts=runtime.artifacts if runtime else None)   # shows the Day-0 message on success
+        if runtime is not None and lifecycle_events.active() is not None:
+            from day0 import workspace_info
+            lifecycle_events.workspace_result(workspace_info(home, runtime))
     elif operation == "check-venv":
         owner_only_dir(home)
         print(verify_venv(home, expected_base=release_python))
@@ -691,6 +701,8 @@ def run(argv):
     try:
         return main(argv)
     except (Stop, OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
+        import lifecycle_events
+        lifecycle_events.failure("stopped" if isinstance(error, Stop) else "failed")
         if isinstance(error, subprocess.CalledProcessError):
             error = f"{Path(error.cmd[0]).name} failed (exit {error.returncode})"
         print(f"STOP: {error}", file=sys.stderr)
@@ -703,4 +715,10 @@ def run(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(run(sys.argv[1:]))
+    arguments = sys.argv[1:]
+    if arguments == ["init"]:
+        import lifecycle_events
+        requested_home = os.environ.get("OKC_INIT_WORKSPACE")
+        sys.exit(lifecycle_events.run_entry("init", lambda: run(arguments),
+                                            workspace=Path(requested_home) if requested_home else None))
+    sys.exit(run(arguments))

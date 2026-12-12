@@ -228,7 +228,12 @@ digest=$(scope_digest)
 authorization="$evidence/retirement-authorization-$digest.json"
 now=$(date +%s)
 approved=no
-if [[ -e "$authorization" || -L "$authorization" ]]; then
+destroy_expiry=
+if [ -n "$day0" ] && jq -e 'has("authorizationExpires")' "$scope" >/dev/null; then
+  destroy_expiry=$(jq -er '.authorizationExpires | select(type == "number" and floor == .)' "$scope")
+  [ "$destroy_expiry" -gt "$now" ] || { echo 'STOP: original coordinated destroy authorization expired' >&2; exit 1; }
+  approved=yes
+elif [[ -e "$authorization" || -L "$authorization" ]]; then
   [[ -f "$authorization" && ! -L "$authorization" ]]
   jq -e --arg digest "$digest" --arg run "$run" --argjson now "$now" '
     .digest==$digest and .run==$run and (.issued|type=="number" and floor==.) and
@@ -256,7 +261,7 @@ if [[ "$approved" == no ]]; then
     '{digest:$digest,run:$run,issued:$issued,expires:($issued+1800)}' > "$receipt"
   mv -f "$receipt" "$authorization"
 fi
-expires=$(jq -er .expires "$authorization")
+expires=${destroy_expiry:-$(jq -er .expires "$authorization")}
 
 retire_host() {
   check_fleet_inputs

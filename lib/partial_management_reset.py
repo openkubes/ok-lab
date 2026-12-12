@@ -102,7 +102,7 @@ def original_scope(home, original, saved):
         raise Stop("the original Guard bundle belongs to a different release")
     with redirect_stdout(io.StringIO()) as output:
         inplace_bundle.verify(root / "scripts/mgmt" / guard, root / "scripts/mgmt" / extension,
-                              bundle, "--digest", bootstrap=True)
+                              bundle, "--digest", bootstrap=True, original_bootstrap=True)
     guard_sha = output.getvalue().splitlines()[-1]
     inputs = bootstrap_inputs(guard_sha, source_root=root, environment={
         "OKLAB_WORKSPACE": str(home), "OKC_DAY0_CONFIG": str(config_path),
@@ -222,8 +222,17 @@ def main():
         reset(home, current, previous)
 
 
-if __name__ == "__main__":
+def run():
     try:
         main()
+        return 0
     except (Stop, inplace_bundle.Stop, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
-        sys.exit(f"STOP: {error}")
+        lifecycle_events.failure("stopped" if isinstance(error, Stop) else "failed")
+        print(f"STOP: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    import lifecycle_events
+
+    sys.exit(lifecycle_events.run_entry("reset-partial-management", run))

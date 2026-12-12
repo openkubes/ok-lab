@@ -70,11 +70,11 @@ export PATH="$B:$PATH" OKLAB_WORKSPACE=$T/home OK_LAB_BIN=$B/lab FAKE_LOG=$T/log
 export OK_LAB_HOME=$T/infra
 mkdir -p "$OK_LAB_HOME/wg"; printf 'cHJpdmF0ZS1rZXktZm9yLXRlc3RzLW9ubHktMDAwMDA=\n' > "$OK_LAB_HOME/wg/mac.key"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null   # scratch repo: no user hooks, signing or global config
-G=$T/repo; mkdir -p "$G/scripts"; cp -R "$R/scripts/mgmt" "$R/scripts/node" "$R/scripts/host-reuse" "$G/scripts/"
+G=$T/repo; mkdir -p "$G/scripts"; cp -R "$R/scripts/mgmt" "$R/scripts/node" "$R/scripts/host-reuse" "$R/scripts/upgrade" "$G/scripts/"
 printf '*.bak\n__pycache__/\n' > "$G/.gitignore"
 g() { git -C "$G" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false "$@"; }
 # CAPI bundle mode (Gate B7.2): a small fake lock in the scratch repository and its bundle under $OKLAB_WORKSPACE
-mkdir -p "$G/lib"; cp "$R/lib/capi_bundle.py" "$R/lib/workspace_tools.py" "$R/lib/byoh_enroll.py" "$G/lib/"
+mkdir -p "$G/lib"; cp "$R/lib/capi_bundle.py" "$R/lib/workspace_tools.py" "$R/lib/byoh_enroll.py" "$R/lib/release_runtime.py" "$G/lib/"
 install -d -m 700 "$OKLAB_WORKSPACE/mgmt"
 CB=$OKLAB_WORKSPACE/mgmt/artifacts/capi-v1.14.4; mkdir -p "$CB/bin" "$CB/repo/cluster-api/v1.14.4"
 echo fake-clusterctl > "$CB/bin/clusterctl"; echo "# core" > "$CB/repo/cluster-api/v1.14.4/core-components.yaml"
@@ -247,11 +247,11 @@ EOF
   : > "$FAKE_LOG"
   printf 'No\n' | remote bootstrap --byoh --day0-scope fresh > "$T/o" 2>&1 || :
   grep -q 'not confirmed' "$T/o" && [ ! -s "$FAKE_LOG" ] || exit 1
-  printf 'Okay\n' | OKC_PYTHON=$B/confirm-and-drift remote bootstrap --byoh --day0-scope fresh > "$T/o" 2>&1 || :
+  printf 'ok\n' | OKC_PYTHON=$B/confirm-and-drift remote bootstrap --byoh --day0-scope fresh > "$T/o" 2>&1 || :
   grep -q 'plan changed before upload' "$T/o" && [ ! -s "$FAKE_LOG" ] || exit 1
   sed -i.o '$d' "$OKC_DAY0_CONFIG"; rm -f "$OKC_DAY0_CONFIG.o"
   : > "$FAKE_LOG"
-  printf 'Okay\n' | remote bootstrap --byoh --day0-scope fresh > "$T/o" 2>&1 || exit 1
+  printf 'ok\n' | remote bootstrap --byoh --day0-scope fresh > "$T/o" 2>&1 || exit 1
   [ "$(wc -l < "$FAKE_LOG" | tr -d ' ')" = 1 ] &&
     grep -q "SSH .*root@192.0.2.25 direct-transaction '$(sh256 "$FAKE_LOG.archive")' 'install' 'https://192.0.2.15:6443'" "$FAKE_LOG" || exit 1
   receipt=$(sed -n 's/^.*== evidence: //p' "$T/o")
@@ -280,13 +280,13 @@ EOF
   : > "$FAKE_LOG"
   if remote bootstrap-discover > "$T/o" 2>&1; then exit 1; fi
   grep -q 'plan changed before discovery' "$T/o" && [ ! -s "$FAKE_LOG" ] || exit 1
-  if printf 'Okay\n' | OKC_PYTHON=$B/restore-approved-checkout remote bootstrap --byoh --day0-scope fresh > "$T/o" 2>&1; then exit 1; fi
+  if printf 'ok\n' | OKC_PYTHON=$B/restore-approved-checkout remote bootstrap --byoh --day0-scope fresh > "$T/o" 2>&1; then exit 1; fi
   grep -q 'staged management input scripts/mgmt/kind-up.sh differs' "$T/o" && [ ! -s "$FAKE_LOG" ] || exit 1
   g checkout -q --detach "$FIXTURE_APPROVED_HEAD"
   printf '# different clean committed tools\n' >> "$G/scripts/mgmt/tools.env"
   g commit -qam 'Different fixture tools' || exit 1
   : > "$FAKE_LOG"
-  if printf 'Okay\n' | OKC_PYTHON=$B/restore-approved-checkout remote bootstrap --byoh --day0-scope fresh > "$T/o" 2>&1; then exit 1; fi
+  if printf 'ok\n' | OKC_PYTHON=$B/restore-approved-checkout remote bootstrap --byoh --day0-scope fresh > "$T/o" 2>&1; then exit 1; fi
   grep -q 'staged management input scripts/mgmt/tools.env differs' "$T/o" && [ ! -s "$FAKE_LOG" ] || exit 1
   echo "VERIFIED: changed bootstrap runner and tools were rejected with zero SSH calls"
 
@@ -358,10 +358,10 @@ PY
     fi
     printf '# modified after approval\n' >> "$bundle/manifest/40-guard.yaml"
     (cd "$bundle" && shasum -a 256 manifest/40-guard.yaml > SHA256SUMS && shasum -a 256 --check --quiet SHA256SUMS) || exit 1
-    if printf 'Okay\n' | OKC_DAY0_GUARD_BUNDLE_SHA256=$approved remote inplace ha1 "$install_action" > "$T/o" 2>&1; then exit 1; fi
+    if printf 'ok\n' | OKC_DAY0_GUARD_BUNDLE_SHA256=$approved remote inplace ha1 "$install_action" > "$T/o" 2>&1; then exit 1; fi
     grep -q 'staged Guard bundle differs from the approved digest' "$T/o" && [ ! -s "$FAKE_LOG" ] || exit 1
     replacement=$(remote inplace ha1 "prepare-$action") || exit 1
-    if printf 'Okay\n' | OKC_DAY0_GUARD_BUNDLE_SHA256=$replacement remote inplace ha1 "$install_action" > "$T/o" 2>&1; then exit 1; fi
+    if printf 'ok\n' | OKC_DAY0_GUARD_BUNDLE_SHA256=$replacement remote inplace ha1 "$install_action" > "$T/o" 2>&1; then exit 1; fi
     grep -q 'Guard bundle digest differs from the authorized plan' "$T/o" && [ ! -s "$FAKE_LOG" ] || exit 1
     printf 'kind: Deployment\n' > "$bundle/manifest/40-guard.yaml"
     (cd "$bundle" && shasum -a 256 manifest/40-guard.yaml > SHA256SUMS)
@@ -390,7 +390,7 @@ PY
     cmp -s "$G/scripts/mgmt/kind-up.sh" "$FAKE_LOG.runner" &&
     grep -qx "PAYLOAD_SHA256=$(sh256 "$FAKE_LOG.archive")" "$receipt" || exit 1
   : > "$FAKE_LOG"
-  printf 'Okay\n' | FAKE_GW_CA=Zml4dHVyZS1jYQ== OKC_DAY0_GUARD_BUNDLE_SHA256=$reset_sha \
+  printf 'ok\n' | FAKE_GW_CA=Zml4dHVyZS1jYQ== OKC_DAY0_GUARD_BUNDLE_SHA256=$reset_sha \
     OKC_DAY0_GUARD_PLAN=$reset_plan remote inplace ha1 guard > "$T/o" 2>&1 || exit 1
   receipt=$(sed -n 's/^.*== evidence: //p' "$T/o")
   grep -qx "AUTHORIZED_PLAN_SHA256=$OKC_DAY0_RESET_GUARD_SHA256" "$receipt" &&
