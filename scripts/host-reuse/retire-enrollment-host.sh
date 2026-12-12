@@ -13,9 +13,6 @@ state=/var/lib/byoh-hostagent
 history=/var/lib/okx-hard-reset/host-reuse
 [[ "$(id -u)" = 0 && "$(hostname)" = "$1" && "$(cat /etc/machine-id)" = "$2" ]]
 seal="$history.sealed-$7"
-no_agent_process() {
-  if pgrep -x byoh-hostagent >/dev/null; then return 1; else test "$?" = 1; fi
-}
 retired() {
   local file
   for file in "$bin" "$unit" "$cfg" "$default" "$bootstrap" "$state" "$history"; do
@@ -28,6 +25,66 @@ retired() {
   cmp -s "$seal/kept.before" "$seal/kept.after" || return 1
   [ "$(systemctl show -p ActiveState --value "$service")" = inactive ] && no_agent_process
 }
+# BEGIN registration residue (also run by host preparation; only rmdir, so an unknown file can never be removed)
+# A completed retirement can leave two empty directories: /root/.byoh (its config was unlinked) and
+# /etc/byoh-hostagent with the empty quarantine directory .okx-bootstrap-removal of the bootstrap credential removal.
+no_agent_process() {
+  if pgrep -x byoh-hostagent >/dev/null; then return 1; else test "$?" = 1; fi
+}
+residue_owner=0
+residue_state() {   # prints none, retired, or other:<reason>; read-only
+  local path seals seal entry
+  if [ ! -e /root/.byoh ] && [ ! -L /root/.byoh ] && [ ! -e /etc/byoh-hostagent ] && [ ! -L /etc/byoh-hostagent ]; then
+    echo none; return 0
+  fi
+  for path in /usr/bin/byoh-hostagent /etc/systemd/system/byoh-hostagent.service /etc/default/byoh-hostagent \
+      /root/.byoh/config /etc/byoh-hostagent/bootstrap-kubeconfig /var/lib/byoh-hostagent /var/lib/okx-hard-reset/host-reuse; do
+    if [ -e "$path" ] || [ -L "$path" ]; then echo "other:$path is present"; return 0; fi
+  done
+  if [ ! -e /var/lib/okx-hard-reset ] && [ ! -L /var/lib/okx-hard-reset ]; then
+    echo "other:no retirement seal"; return 0
+  fi
+  [ -n "$(find /var/lib/okx-hard-reset -maxdepth 0 -type d -user "$residue_owner" ! -perm -020 ! -perm -002)" ] ||
+    { echo "other:unsafe retirement seal directory"; return 0; }
+  seals=0
+  for seal in /var/lib/okx-hard-reset/host-reuse.sealed-*; do
+    [ -e "$seal" ] || [ -L "$seal" ] || continue
+    [ -n "$(find "$seal" -maxdepth 0 -type d -user "$residue_owner" ! -perm -020 ! -perm -002)" ] ||
+      { echo "other:unsafe retirement seal $seal"; return 0; }
+    for entry in kept.before kept.after record.log; do
+      [ -n "$(find "$seal/$entry" -maxdepth 0 -type f -user "$residue_owner" ! -perm -020 ! -perm -002 ! -empty)" ] ||
+        { echo "other:incomplete retirement seal $seal"; return 0; }
+    done
+    cmp -s "$seal/kept.before" "$seal/kept.after" || { echo "other:retirement seal $seal changed kept state"; return 0; }
+    seals=$((seals + 1))
+  done
+  [ "$seals" -gt 0 ] || { echo "other:no retirement seal"; return 0; }
+  if [ -e /root/.byoh ] || [ -L /root/.byoh ]; then
+    [ -n "$(find /root/.byoh -maxdepth 0 -type d -user "$residue_owner" ! -perm -020 ! -perm -002 -empty)" ] || { echo "other:/root/.byoh is not an empty root directory"; return 0; }
+  fi
+  if [ -e /etc/byoh-hostagent ] || [ -L /etc/byoh-hostagent ]; then
+    [ -n "$(find /etc/byoh-hostagent -maxdepth 0 -type d -user "$residue_owner" ! -perm -020 ! -perm -002)" ] || { echo "other:/etc/byoh-hostagent is not a root directory"; return 0; }
+    for entry in /etc/byoh-hostagent/* /etc/byoh-hostagent/.[!.]* /etc/byoh-hostagent/..?*; do
+      [ -e "$entry" ] || [ -L "$entry" ] || continue
+      [ "$entry" = /etc/byoh-hostagent/.okx-bootstrap-removal ] || { echo "other:$entry is present"; return 0; }
+      [ -n "$(find "$entry" -maxdepth 0 -type d -user "$residue_owner" -perm 0700 -empty)" ] ||
+        { echo "other:$entry is not the empty quarantine directory"; return 0; }
+    done
+  fi
+  [ "$(systemctl show -p ActiveState --value byoh-hostagent.service)" = inactive ] || { echo "other:byoh-hostagent is not inactive"; return 0; }
+  no_agent_process || { echo "other:byoh-hostagent process absence could not be verified"; return 0; }
+  echo retired
+}
+remove_registration_residue() {   # removes only the empty retirement residue, then requires none
+  local state
+  state=$(residue_state)
+  case "$state" in none) return 0 ;; retired) ;; *) echo "STOP: registration residue: ${state#other:}" >&2; return 1 ;; esac
+  [ ! -e /etc/byoh-hostagent/.okx-bootstrap-removal ] || rmdir /etc/byoh-hostagent/.okx-bootstrap-removal
+  [ ! -e /etc/byoh-hostagent ] || rmdir /etc/byoh-hostagent
+  [ ! -e /root/.byoh ] || rmdir /root/.byoh
+  [ "$(residue_state)" = none ]
+}
+# END registration residue
 if [ "$mode" = retired ]; then retired; exit; fi
 [[ "$mode" = check || "$mode" = retire ]]
 /usr/local/bin/okx-host-hard-clean verify
@@ -65,4 +122,5 @@ unlink "$unit"
 find "$state" -xdev -depth -delete
 systemctl daemon-reload
 retired
+remove_registration_residue
 printf 'RETIRE PASS %s, prior hard-clean evidence preserved under %s\n' "$1" "$seal"

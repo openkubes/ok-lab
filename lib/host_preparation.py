@@ -3,6 +3,7 @@
 import re
 import shlex
 import stat
+from pathlib import Path
 from types import SimpleNamespace
 
 import byoh_enroll as enroll
@@ -55,6 +56,28 @@ else
     echo reboot_required=no
 fi
 '''
+
+
+RETIRE_HELPER = Path(__file__).resolve().parents[1] / "scripts/host-reuse/retire-enrollment-host.sh"
+
+
+def residue_script(name, machine=None):
+    """The retirement helper's own residue functions: read-only state, or (with the checked machine ID) removal."""
+    text = RETIRE_HELPER.read_text()
+    begin, end = text.index("# BEGIN registration residue"), text.index("# END registration residue")
+    script = ["set -eu", 'test "$(id -u)" = 0', f'test "$(hostname)" = {shlex.quote(name)}', text[begin:end]]
+    if machine is not None:
+        script += [f'test "$(cat /etc/machine-id)" = {shlex.quote(machine)}', "remove_registration_residue"]
+    script += ["printf 'machine_id=%s\\n' \"$(cat /etc/machine-id)\"", "printf 'residue=%s\\n' \"$(residue_state)\""]
+    return "\n".join(script) + "\n"
+
+
+def residue_facts(output):
+    lines = output.splitlines()
+    facts = dict(line.split("=", 1) for line in lines if "=" in line)
+    if len(lines) != 2 or set(facts) != {"machine_id", "residue"} or not MACHINE_ID.fullmatch(facts["machine_id"]):
+        raise enroll.Stop("incomplete registration residue facts")
+    return facts["machine_id"], facts["residue"]
 
 
 def read_plan(path):

@@ -122,6 +122,19 @@ def verified_runtime(root=ROOT, environment=None):
     return Runtime(release, digest, commit, tree, hashlib.sha256(manifest_bytes).hexdigest())
 
 
+def verified_original_runtime(index, current):
+    if not DIGEST.fullmatch(index) or index == current.digest:
+        raise Stop("select the original release by digest, distinct from the fixed release")
+    record = verified_release_record(index, current.directory, os.environ)
+    directory = Path(record["directory"])
+    env = dict(zip(SELECTORS, (HANDOFF, str(directory), index, record["platform"], record["manifest_digest"],
+                               record["tree_sha256"], record["oklab_commit"], record["version"])))
+    if "XDG_DATA_HOME" in os.environ:
+        env["XDG_DATA_HOME"] = os.environ["XDG_DATA_HOME"]
+    return verified_runtime(root=directory / "oklab", environment=env)
+
+
+
 def main(args):
     try:
         runtime = verified_runtime()

@@ -19,23 +19,11 @@ from day0 import (Deployment, artifact_selection, bootstrap_inputs, confirm, dec
                   direct_management, doc, management_only, plan_digest, read_record, save_record)
 import inplace_bundle
 from management_teardown import sync_directory
-from release_runtime import DIGEST, HANDOFF, ROOT, SELECTORS, Stop, verified_release_record, verified_runtime
+from release_runtime import DIGEST, ROOT, Stop, verified_original_runtime, verified_runtime
 from workspace_tools import owner_controlled, owner_only_dir, reject_infrastructure_path
 
 JOURNAL = "management-partial-reset.json"
 HEX = re.compile(r"[a-f0-9]{64}")
-
-
-def original_runtime(index, current):
-    if not DIGEST.fullmatch(index) or index == current.digest:
-        raise Stop("select the original release by digest, distinct from the fixed release")
-    record = verified_release_record(index, current.directory, os.environ)
-    directory = Path(record["directory"])
-    env = dict(zip(SELECTORS, (HANDOFF, str(directory), index, record["platform"], record["manifest_digest"],
-                               record["tree_sha256"], record["oklab_commit"], record["version"])))
-    if "XDG_DATA_HOME" in os.environ:
-        env["XDG_DATA_HOME"] = os.environ["XDG_DATA_HOME"]
-    return verified_runtime(root=directory / "oklab", environment=env)
 
 
 def owner_file(path, mask=0o077):
@@ -226,7 +214,7 @@ def main():
     home = reject_infrastructure_path(Path.cwd().resolve())
     owner_only_dir(home)
     owner_only_dir(home / "mgmt")
-    previous = original_runtime(index, current)
+    previous = verified_original_runtime(index, current)
     lock = home / "mgmt/operator.lock"
     with os.fdopen(os.open(lock, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "w") as handle:
         owner_file(lock)

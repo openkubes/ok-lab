@@ -37,6 +37,12 @@ reset-partial-management: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
 reset-partial-management:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/partial_management_reset.py) "$$OKC_ORIGINAL_RELEASE"
 
+# Keep the original management release binding. Only this authenticated recovery target spans releases.
+.PHONY: hosts-prepare-retired
+hosts-prepare-retired: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
+hosts-prepare-retired:
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) hosts-prepare-retired "$$OKC_ORIGINAL_RELEASE"
+
 retire-enrollments: export OKX_RETIRE_WITHOUT_BACKUP = $(RETIRE_WITHOUT_BACKUP)
 
 # A private deployment can link to this file and invoke the same Day-0 entry
@@ -49,6 +55,7 @@ help:
 	@echo '  make bootstrap                          install and verify the management cluster, then join the audit collector'
 	@echo '  make hosts-plan                         verify hosts.yaml identities and report maintenance before commissioning'
 	@echo '  make hosts-prepare                      confirm selected reboots and generate inventory and authority drafts'
+	@echo '  make hosts-prepare-retired              confirm residue cleanup for a workspace bound to an earlier signed release'
 	@echo '  make commission                         once: the reservation authority and the lifecycle slot'
 	@echo '  make authorize WORKLOAD=/abs/workload   seal the administrator binding of one workload; prints its digest'
 	@echo '  make status                             read-only: management identity and audit coverage'
