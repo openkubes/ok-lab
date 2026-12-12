@@ -109,7 +109,10 @@ if [ -n "${OKC_DAY0_CONFIG:-}" ]; then
              -o UpdateHostKeys=no -o ControlMaster=no -o ControlPath=none
              -o KnownHostsCommand=none -o VerifyHostKeyDNS=no)
 fi
-TMPD=$(mktemp -d); trap 'rm -rf -- "$TMPD"' EXIT
+# The payload copies keep the read-only modes of the signed release (cp -R); make this script's own temporary
+# tree owner-writable before removing it, or rm fails and, under set -e, turns a completed run into exit 1.
+cleanup_tmpd() { find -P "$TMPD" -type d -exec chmod u+w {} +; rm -rf -- "$TMPD"; }
+TMPD=$(mktemp -d); trap cleanup_tmpd EXIT
 stop() { echo "STOP: $*" >&2; exit 1; }
 confirm() { local ans; printf 'Type exactly "%s" to continue: ' "$1"; read -r ans || true; [ "$ans" = "$1" ] || stop "not confirmed; nothing was changed"; }
 jget() { python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); [d := d[k] for k in sys.argv[2:]]; print(d if not isinstance(d, (list, dict)) else json.dumps(d))' "$@"; }

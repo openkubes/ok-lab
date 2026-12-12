@@ -721,6 +721,41 @@ before any change with `GA blocker S-1` until the release that closes it.
 **Workload upgrade.** `make upgrade-check` reports the in-place prerequisites. Until GA blocker B-1 is closed,
 `make upgrade` stops before any change and says so.
 
+### Reset an audited partial management bootstrap
+
+Use this recovery when the original signed release reached the recorded BYOH
+provider checkpoint and stopped before the workspace received a management
+kubeconfig or installed Guard. Keep the original management workspace, including
+`day0.yaml`, `known_hosts`, the bootstrap receipt and the prepared Guard bundle.
+Keep both releases installed in the same installer cache and verifiable by the
+installed OK CLI.
+
+In the original management workspace, set `ORIGINAL_RELEASE` to the digest that
+ran bootstrap, and `FIXED_RELEASE` to the release containing this command. Use the
+verified directory reported by `ok installer verify "$FIXED_RELEASE"` for
+`FIXED_RELEASE_DIR`. Run the fixed Makefile explicitly so the original workspace
+configuration still binds to the old runtime.
+
+```sh
+ok installer run "$FIXED_RELEASE" make -f "$FIXED_RELEASE_DIR/oklab/Makefile" \
+  reset-partial-management ORIGINAL_RELEASE="$ORIGINAL_RELEASE"
+```
+
+Review the SSH target, API endpoint, cluster UID, container ID, original release
+and bootstrap plan digest before confirming. The host runner checks that
+workloads, reservations, enrollment and Guard changes are absent. It fences the
+operation, pauses the one owned Kind container, archives the original active
+and rotated API audit files under `/root/ok-lab/teardown/<management-uid>/api-audit/`,
+and verifies the per-file SHA-256 manifest before removing the container. Host
+packages, networks and other runtime resources stay in place.
+
+If the command is interrupted, keep both release digests and run the same
+command from the same workspace. The receipts distinguish an interrupted pause,
+archival and removal. If the identity or evidence differs, preserve the receipts
+and resolve the discrepancy before proceeding. After `PARTIAL MANAGEMENT RESET
+VERIFIED`, retain the local receipt and remote audit archive, then start a
+fresh management installation with the fixed release.
+
 ## First-boot API audit logs
 
 Set `apiAudit: true` at the top level of the private `day0.yaml` before running
