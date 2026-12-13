@@ -966,7 +966,12 @@ audit:
 ```
 
 `make bootstrap` ends by joining the management API server, and `make provision`
-ends by joining the workload's control-plane API servers. Before `ok` Make only
+ends by joining the workload's control-plane API servers. A fresh standalone
+management bootstrap includes the collector address, SSH fingerprint and
+archive path in its single approval. The engine rechecks the approved inputs
+and the resulting management identity before the collector join. If bootstrap
+was already completed and the collector join is pending, the next invocation
+asks once for the pending join. Before `ok` Make only
 checks an existing collector pin; after one `ok`, it pins the collector key from
 `sshFingerprint`, takes each API server's host key only from the workspace
 `known_hosts`, and installs:

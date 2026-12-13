@@ -787,6 +787,8 @@ def bootstrap_inputs(guard_bundle_sha=None, *, source_root=ROOT, environment=Non
             "route": env.get("OK_LAB_GW_VIA") if not target else None}
     if standalone:
         plan["managementOnly"] = True
+        if target and config.get("audit") is not None:
+            plan["auditCollector"] = audit_collector.collector_config(config)
     if target:
         host, api = target
         fingerprint = enroll.pinned_fingerprint(host, known)
@@ -1552,7 +1554,7 @@ class Deployment:
             raise Stop("audited control-plane hosts need short host names for their collector sources")
         return sources
 
-    def install_audit_collector(self, *, resume=None, verify_only=False, check_only=False):
+    def install_audit_collector(self, *, resume=None, bootstrap=None, verify_only=False, check_only=False):
         """Join this workspace's API servers to the off-host collector (D8). Host keys come only from the pinned
         known_hosts; each audited host gets a read-only forced-command key; one confirmation for the whole step."""
         collector = self.audit_collector()
@@ -1603,7 +1605,18 @@ class Deployment:
         summary = (f"Install the off-host API audit collector on {host} (host key {fingerprint}) for "
                    f"{', '.join(sources)}. Each audited host gets a read-only forced-command key; the collector keeps "
                    f"the logs and rotated segments under {collector['path']}.")
-        if resume is None:
+        if bootstrap is not None:
+            inputs, discovery = bootstrap
+            ready = read_record(self.receipt) or {}
+            if (resume is not None or not self.management_only or ready.get("ready") is not True
+                    or ready.get("bootstrapGuard", {}).get("inputs") != inputs
+                    or ready.get("scope") != self.management_bootstrap_scope()
+                    or discovery != f"resume:{management_uid}:{self.ca}"
+                    or inputs.get("auditCollector") != collector
+                    or sources != {"management": (inputs["target"]["host"], audit_collector.MANAGEMENT_LOGS)}
+                    or bootstrap_inputs(inputs["guardBundleSHA256"]) != inputs):
+                raise Stop("management or collector scope changed after bootstrap authorization")
+        elif resume is None:
             if getattr(self, "up", None) is None:
                 confirm(summary)
             else:
@@ -2744,8 +2757,10 @@ class Deployment:
         record = read_record(self.receipt)
         if self.management_only and self.direct_management and record and record.get("ready") is True:
             self.resume_completed_management(record)
+            self.install_audit_collector()
             return
         fresh_intent = None
+        audit_bootstrap = None
         guard_bundle_sha = direct_plan = None
         if self.mode == "fresh":
             if self.direct_management:
@@ -2760,6 +2775,8 @@ class Deployment:
                     if prior_sha != guard_bundle_sha:
                         raise Stop("rendered Guard bundle differs from the original bootstrap approval")
                 fresh_intent = bootstrap_inputs(guard_bundle_sha)
+                if self.management_only and fresh_intent.get("auditCollector") != self.audit_collector():
+                    raise Stop("management audit collector changed during bootstrap planning")
                 os.environ["OKC_DAY0_GUARD_BUNDLE_SHA256"] = guard_bundle_sha
                 direct_plan = plan_digest(fresh_intent)
                 os.environ["OKC_DAY0_DIRECT_PLAN"] = direct_plan   # for the bound child processes
@@ -2809,6 +2826,8 @@ class Deployment:
                 run(self.remote, "kubeconfig")
                 if expected != "fresh" and f"resume:{self.identity()}:{self.ca}" != expected:
                     raise Stop("installed management identity differs from the remote checkpoint")
+                if fresh_intent and fresh_intent.get("auditCollector"):
+                    audit_bootstrap = (fresh_intent, expected)
                 if discovered != "fresh" and not self.direct_management:
                     fresh_intent = None
             else:
@@ -2819,6 +2838,7 @@ class Deployment:
         controllers = self.providers(require_gates=self.mode == "existing" or bool(record and record.get("ready")))
         if self.management_only:
             self.finish_management_bootstrap(record, controllers, guard_bundle_sha, direct_plan)
+            self.install_audit_collector(bootstrap=audit_bootstrap)
             return
         namespace = self.get(f"namespace/{self.lab}", missing=True)
         demo = os.environ.get("WP917_DEMO") == "1"
@@ -5744,8 +5764,8 @@ def main():
         if not os.environ.get("OKLAB_WORKSPACE"):
             raise Stop("run Day-0 targets from a deployment workspace")
         home = reject_infrastructure_path(os.environ["OKLAB_WORKSPACE"])
-        if len(sys.argv) in (2, 3) and sys.argv[1] == "check-bootstrap-inputs":
-            expected_audit = sys.argv[2] if len(sys.argv) == 3 else None
+        if len(sys.argv) in (2, 3, 6) and sys.argv[1] == "check-bootstrap-inputs":
+            expected_audit = (sys.argv[2] or None) if len(sys.argv) > 2 else None
             guard = expected_audit in ("--bootstrap-guard", "--reset-guard")
             approved = json.loads(os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"])
             inputs = bootstrap_inputs(approved.get("guardBundleSHA256"))
@@ -5763,6 +5783,23 @@ def main():
                 if ("target" not in inputs or approval["inputs"] != inputs or plan_digest(approval) != os.environ[key]
                         or not bundle_sha or bundle_sha != os.environ["OKC_DAY0_GUARD_BUNDLE_SHA256"]):
                     raise Stop("Guard bundle digest differs from the authorized plan")
+            if len(sys.argv) == 6:
+                option, discovery, summary = sys.argv[3:]
+                if option != "--confirm" or guard or not re.fullmatch(r"fresh|resume:[a-f0-9-]{36}:[a-f0-9]{64}", discovery):
+                    raise Stop("invalid bootstrap authorization scope")
+                collector = inputs.get("auditCollector")
+                if collector is None:
+                    confirm(summary)
+                else:
+                    summary += (f" Join the management API to the off-host audit collector {collector['sshHost']} "
+                                f"({collector['sshFingerprint']}) and retain audit logs at {collector['path']}.")
+                    confirm_administrator(SimpleNamespace(runtime=verified_runtime(ROOT), home=home, kind="management"),
+                                          "bootstrap", "management", summary,
+                                          scope={"management": inputs["target"], "collector": collector},
+                                          inputs=inputs, state={"management_discovery": discovery},
+                                          changes=["bootstrap-management", "join-management-audit-collector"],
+                                          protections=["restrict-collector-to-read-only-audit", "retain-audit-archives"],
+                                          prerequisites=["verified-management-ssh-pin", "configured-collector-ssh-fingerprint"])
             return 0
         if len(sys.argv) == 7 and sys.argv[1] == "check-host-tools-authorization":
             check_host_tools_authorization(*sys.argv[2:])
@@ -6029,8 +6066,7 @@ def main():
                           else nullcontext()):
                         {"bootstrap": deployment.bootstrap, "enroll": deployment.enroll_hosts,
                          "provision": deployment.provision}[operation]()
-                    if (operation == "bootstrap" and deployment.management_only) or (
-                            operation == "provision" and not deployment.management_only):
+                    if operation == "provision" and not deployment.management_only:
                         deployment.install_audit_collector()   # last: the API servers exist and are verified
             finally:
                 print(f"TIMING day0={operation} elapsedSeconds={monotonic() - started:.2f}", file=sys.stderr)

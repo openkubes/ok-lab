@@ -509,15 +509,16 @@ cmd_bootstrap() {
     echo "== clusterctl exception: ${exc:-none}${exc:+ (record sha256 $EXC_SHA, expires $EXC_EXPIRES; valid for this call only)}"
     [ -z "$lockrel" ] || echo "== CAPI bundle: $CAPI_BUNDLE_DIR ($lockrel; build provenance ATTESTED)"; fi
   if [ -n "$day0" ]; then
+    local summary="Install or resume the pinned management cluster on $host${api:+ ($api)}."
+    [ -z "$audit" ] || echo "Enable metadata-only API auditing from first boot and preserve logs on the management host."
     if [ -n "${OKC_DAY0_BOOTSTRAP_INPUTS:-}" ]; then
       if { [ "$day0" != fresh ] && [ -z "$audit$direct" ]; } ||
-        ! python_source "$ROOT/lib/day0.py" check-bootstrap-inputs ${audit:+"$audit"}; then
-        stop "cannot establish the Day-0 bootstrap plan"
+        ! python_source "$ROOT/lib/day0.py" check-bootstrap-inputs "$audit" --confirm "$day0" "$summary"; then
+        stop "Day-0 bootstrap not confirmed; nothing was changed"
       fi
+    else
+      python_source "$ROOT/lib/day0_confirm.py" "$summary" || stop "not confirmed; nothing was changed"
     fi
-    [ -z "$audit" ] || echo "Enable metadata-only API auditing from first boot and preserve logs on the management host."
-    python_source "$ROOT/lib/day0_confirm.py" "Install or resume the pinned management cluster on $host${api:+ ($api)}." ||
-      stop "not confirmed; nothing was changed"
   else
     confirm "$phrase"
   fi

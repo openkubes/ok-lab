@@ -241,7 +241,9 @@ PY
 set -e
 policy=(); [ "$1 $2 $3" = "-B -X pycache_prefix=/dev/null" ] && { policy=("${@:1:3}"); shift 3; }   # SEC-1 prefix
 "$FIXTURE_PYTHON" "${policy[@]}" "$@"
-case "$2" in */day0_confirm.py) echo '# changed' >> "$OKC_DAY0_CONFIG" ;; esac
+if [ "$3" = check-bootstrap-inputs ] && [ "${5:-}" = --confirm ]; then
+  echo '# changed' >> "$OKC_DAY0_CONFIG"
+fi
 EOF
   chmod +x "$B/confirm-and-drift"
   : > "$FAKE_LOG"
@@ -259,6 +261,32 @@ EOF
     grep -qx "RUNNER_SHA256=$(sh256 "$G/scripts/mgmt/kind-up.sh")" "$receipt" &&
     cmp -s "$G/scripts/mgmt/kind-up.sh" "$FAKE_LOG.runner" &&
     grep -qx "PAYLOAD_SHA256=$(sh256 "$FAKE_LOG.archive")" "$receipt" || exit 1
+
+  (
+    standalone_config=$OKLAB_WORKSPACE/standalone.yaml
+    printf '%s\n' 'kind: management' 'apiAudit: true' \
+      'management: {mode: fresh, sshHost: 192.0.2.25, api: "https://192.0.2.15:6443"}' \
+      "audit: {collector: {sshHost: 192.0.2.44, sshFingerprint: '$FP', path: /srv/test-audit}}" > "$standalone_config"
+    standalone_inputs=$(OKC_DAY0_CONFIG="$standalone_config" python3 - "$G/lib" <<'PY'
+import json, os, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import day0
+inputs = day0.bootstrap_inputs(json.loads(os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"])["guardBundleSHA256"])
+print(day0.plan_digest(inputs))
+print(json.dumps(inputs))
+PY
+    ) || exit 1
+    standalone_audit=$(shasum -a 256 "$G/scripts/mgmt/api-audit-policy.yaml" | cut -d' ' -f1)
+    : > "$FAKE_LOG"
+    printf 'ok\n' | OKC_DAY0_CONFIG="$standalone_config" OKC_DAY0_DIRECT_PLAN=${standalone_inputs%%$'\n'*} \
+      OKC_DAY0_BOOTSTRAP_INPUTS=${standalone_inputs#*$'\n'} \
+      remote bootstrap --byoh --day0-scope fresh --api-audit "$standalone_audit" > "$T/o" 2>&1 || exit 1
+    grep -q "audit collector 192.0.2.44 ($FP) and retain audit logs at /srv/test-audit" "$T/o" &&
+      [ "$(grep -c 'Type ok to continue:' "$T/o")" = 1 ] &&
+      [ "$(wc -l < "$FAKE_LOG" | tr -d ' ')" = 1 ] || exit 1
+    echo "VERIFIED: one direct bootstrap confirmation includes the pinned collector and archive"
+  ) || exit 1
 
   # Model a checkout moved to another clean commit after plan capture. The
   # old check read the working tree again, which could already be restored.

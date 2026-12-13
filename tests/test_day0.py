@@ -1050,6 +1050,27 @@ class Day0(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.count("Type ok to continue: "), 2)
 
+    def test_signed_management_bootstrap_presents_one_plan_including_the_collector(self):
+        collector = {"sshHost": "192.0.2.50", "sshFingerprint": "SHA256:" + "A" * 43, "path": "/srv/audit"}
+        inputs = {"target": {"host": "192.0.2.25", "api": "https://192.0.2.25:6443"},
+                  "guardBundleSHA256": "b" * 64, "auditCollector": collector}
+        config = self.path / "day0.yaml"
+        config.write_text(json.dumps({"apiAudit": True}))
+        policy = d.api_audit.policy_digest({"apiAudit": True})
+        runtime = SimpleNamespace(digest="sha256:" + "c" * 64, tree="sha256:" + "d" * 64, commit="e" * 40)
+        env = {"OKLAB_WORKSPACE": str(self.path), "OKC_DAY0_CONFIG": str(config),
+               "OKC_DAY0_BOOTSTRAP_INPUTS": json.dumps(inputs), "OKC_DAY0_DIRECT_PLAN": d.plan_digest(inputs)}
+        argv = ["day0.py", "check-bootstrap-inputs", policy, "--confirm", "fresh", "Install management."]
+        with patch.dict(os.environ, env), patch.object(sys, "argv", argv), \
+                patch.object(d, "bootstrap_inputs", return_value=inputs), patch.object(d, "verified_runtime", return_value=runtime):
+            self.assertEqual(d.main(), 0)
+        self.confirm.assert_called_once()
+        plan = self.confirm.call_args.args[0]
+        self.assertEqual(plan["operation"], "bootstrap")
+        self.assertEqual(plan["scope"]["collector"], collector)
+        self.assertEqual(plan["changes"], ["bootstrap-management", "join-management-audit-collector"])
+        self.assertEqual(plan["inputs_digest"], "sha256:" + d.plan_digest(inputs))
+
     def test_fleet_authorization_reuse_expiry_and_drift(self):
         receipt = self.path / "authorization.json"
         plan = {"lab": LAB, "scope": {"api": "https://management.example.test:6443",
@@ -1531,6 +1552,28 @@ class Day0(unittest.TestCase):
         self.mock.providers.assert_not_called()
         self.mock.grant.assert_not_called()
         self.assertFalse(self.mock.receipt.exists())
+
+    def test_management_bootstrap_joins_the_collector_only_after_the_authorized_host_checkpoint(self):
+        flow = self.mock
+        flow.mode, flow.receipt = "fresh", self.path / "management.json"
+        flow.management_only = True
+        flow.direct_management = ("192.0.2.25", "https://192.0.2.25:6443")
+        flow.prepare_guard_bundle.return_value = "b" * 64
+        flow.remote, flow.kubeconfig = "fake-remote", str(self.path / "kubeconfig")
+        flow.ca, flow.identity.return_value = "a" * 64, "10000000-0000-4000-8000-000000000001"
+        flow.providers.return_value = []
+        flow.audit_collector.return_value = {"sshHost": "192.0.2.50", "path": "/srv/audit"}
+        flow.tools = {"MGMT_HOST_OS": "ubuntu-24.04", "MGMT_DOCKER_IO_VERSION": "docker",
+                      "MGMT_CONTAINERD_VERSION": "containerd", "MGMT_RUNC_VERSION": "runc"}
+        inputs = {"guardBundleSHA256": "b" * 64, "auditCollector": flow.audit_collector.return_value}
+        checkpoint = f"resume:{flow.identity.return_value}:{flow.ca}"
+        self.run.side_effect = ["fresh\n", None, checkpoint + "\n", None]
+        with patch.object(d, "bootstrap_inputs", return_value=inputs), patch.dict(os.environ):
+            d.Deployment.bootstrap(flow)
+        flow.finish_management_bootstrap.assert_called_once_with(None, [], "b" * 64, d.plan_digest(inputs))
+        flow.install_audit_collector.assert_called_once_with(bootstrap=(inputs, checkpoint))
+        self.confirm.assert_not_called()
+
     def test_stage_resume_accepts_only_same_request_and_safe_tls_defaults(self):
         self.mock.api = "https://management.example.test:6444"
         d.enroll.A.api = self.mock.api
@@ -5846,6 +5889,26 @@ python_source() { "$PYTHON" -I -B -X pycache_prefix=/dev/null "$DRIVER" "$@"; }
         self.assertIn("systemctl enable --now okx-audit-follow@management.service okx-audit-segments@management.timer",
                       calls[5][1])
         self.assertIn("AUDIT COLLECTOR INSTALLED: management -> 192.0.2.50:/srv/okx-audit", out.getvalue())
+        fake.receipt = self.path / "management.json"
+        fake.ca = "f" * 64
+        scope = {"managementUID": self.UID, "caSHA256": fake.ca}
+        fake.management_bootstrap_scope = lambda: scope
+        inputs = {"target": {"host": "192.0.2.10"}, "auditCollector": collector, "guardBundleSHA256": "b" * 64}
+        d.save_record(fake.receipt, {"ready": True, "scope": scope, "bootstrapGuard": {"inputs": inputs}})
+        approved = (inputs, f"resume:{self.UID}:{fake.ca}")
+        calls.clear()
+        with patch.object(d, "bootstrap_inputs", return_value={**inputs, "drifted": True}), \
+                patch.object(d, "okay") as asked, self.assertRaisesRegex(d.Stop, "changed after bootstrap authorization"):
+            d.Deployment.install_audit_collector(fake, bootstrap=approved)
+        asked.assert_not_called()
+        self.assertEqual([call[0] for call in calls], ["check"])
+        calls.clear()
+        with patch.object(d, "bootstrap_inputs", return_value=inputs), patch.object(d, "okay") as asked, \
+                redirect_stdout(io.StringIO()):
+            d.Deployment.install_audit_collector(fake, bootstrap=approved)
+        asked.assert_not_called()
+        self.assertEqual([call if isinstance(call, str) else call[0] for call in calls],
+                         ["check", "pin", "192.0.2.50", "192.0.2.50", "192.0.2.10", "192.0.2.50", "coverage"])
         calls.clear()
         fake.audit_sources = lambda: {"management": ("192.0.2.11", "/root/ok-lab/api-audit")}
         with patch.object(d, "okay", return_value=True) as asked, \
