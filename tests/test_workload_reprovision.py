@@ -77,6 +77,7 @@ class ReprovisionCycle(unittest.TestCase):
         self.engine.bootstrap.side_effect = self.bootstrap
         self.engine.identity.return_value = uid(1)
         self.engine.audit_collector.return_value = None
+        self.engine.enrollment_continuation.return_value = None
         self.engine.demo_admin_binding.return_value = self.auth
         self.engine.reservation_authority.return_value = ({}, "authority")
         self.engine.grant.return_value = ""

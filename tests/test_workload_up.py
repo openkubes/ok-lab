@@ -24,6 +24,7 @@ class UnifiedUp(unittest.TestCase):
                                                  events.RUN_ID: self.run_dir.name, events.RUN_DIR: str(self.run_dir)}))
         self.deployment = Mock()
         self.deployment.destroy_resume_release = None
+        self.deployment.enrollment_continuation.return_value = None
         self.deployment.kind, self.deployment.lab = "workload", "example"
         self.deployment.home = self.deployment.directory = self.home
         self.deployment.runtime = SimpleNamespace(digest="sha256:" + "a" * 64, tree="sha256:" + "b" * 64, commit="c" * 40)
@@ -54,7 +55,7 @@ class UnifiedUp(unittest.TestCase):
         approval.plan = {"target": "example", "role": "workload-operator", "changes": steps,
                          "expires_at": "2099-12-13T00:00:00Z"}
 
-        def authorized(*_args):
+        def authorized(*_args, **_kwargs):
             approval.run = events.active()
             return approval
 
@@ -76,6 +77,17 @@ class UnifiedUp(unittest.TestCase):
             with self.assertRaisesRegex(d.Stop, "reserve has an unresolved receipt"):
                 up.remaining(self.deployment)
         self.deployment.reservation_plan.assert_not_called()
+
+    def test_only_the_original_enrollment_receipt_can_supply_the_continuation(self):
+        (self.home / "demo-enroll.json").write_text('{"phase":"active"}')
+        claim = {"receipt": {"uid": "slot", "data": {"phase": "active", "operation": "enroll"}}}
+        with patch.object(up, "verify_completed", side_effect=[True, True, False, False, False, False]) as verify:
+            self.deployment.audit_collector.return_value = None
+            self.assertEqual(up.remaining(self.deployment, claim), ["enroll", "provision", "register-guard", "protect"])
+        self.assertEqual(verify.call_args_list[1].kwargs["continuation"], claim["receipt"])
+        with patch.object(up, "verify_completed", side_effect=[True, True, False]):
+            with self.assertRaisesRegex(d.Stop, "enroll has an unresolved receipt"):
+                up.remaining(self.deployment)
 
     def test_planner_requires_prior_guard_delegation_and_fences_workspace_drift(self):
         workload = self.deployment

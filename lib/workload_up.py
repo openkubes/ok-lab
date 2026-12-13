@@ -65,7 +65,7 @@ def private_bytes(path, *, missing=False):
     return path.read_bytes()
 
 
-def remaining(deployment):
+def remaining(deployment, enrollment=None):
     bootstrap = verify_completed(deployment, "bootstrap")
     if not bootstrap:
         if not reprovision.adopted_namespace(deployment) and (
@@ -82,9 +82,12 @@ def remaining(deployment):
             if deployment.audit_collector() is None:
                 complete = True
         else:
-            complete = verify_completed(deployment, step, include_audit=False)
+            continuation = ({key: enrollment["receipt"][key] for key in ("uid", "data")}
+                            if enrollment is not None and step == "reserve" else None)
+            complete = (verify_completed(deployment, step, include_audit=False, continuation=continuation)
+                        if continuation is not None else verify_completed(deployment, step, include_audit=False))
             path = deployment.directory / f"{RECEIPTS[step]}.json"
-            if not complete and os.path.lexists(path):
+            if not complete and os.path.lexists(path) and not (step == "enroll" and enrollment is not None):
                 raise d.Stop(f"{step} has an unresolved receipt; use its existing recovery path")
             if complete and any(item != "audit-collector" for item in pending):
                 raise d.Stop(f"{step} has a receipt beyond an incomplete earlier lifecycle stage")
@@ -94,9 +97,10 @@ def remaining(deployment):
 
 
 class Approval:
-    def __init__(self, deployment, steps, scratch, previous=None, *, continuation=None):
+    def __init__(self, deployment, steps, scratch, previous=None, *, continuation=None, enrollment=None):
         self.d, self.steps, self.scratch = deployment, steps, scratch
         self.continuation = continuation
+        self.enrollment = enrollment
         self.run = lifecycle_events.active()
         if self.run is None:
             raise d.Stop("run the unified workload plan through ok up")
@@ -119,7 +123,7 @@ class Approval:
         delegated = workload.get("upGuard")
         # A completed destroy may replace the immutable registry object while restoring the exact delegated
         # entries. Bind the newly observed registry in this plan and retain the original serving Guard identity.
-        if (previous is not None or continuation is not None) and delegated:
+        if (previous is not None or continuation is not None or enrollment is not None) and delegated:
             delegated = {**delegated, "registryUID": self.guard["registryUID"], "registryName": self.guard["registryName"]}
         if "register-guard" in steps and (delegated != self.guard
                                           or self.d.lab in self.guard["registry"]):
@@ -154,6 +158,10 @@ class Approval:
             if previous["slot"] != self.slot:
                 raise d.Stop("the lifecycle slot changed during reprovisioning discovery")
             self.bound_inputs["previous_generation"] = previous
+        if enrollment is not None:
+            if self.slot != enrollment["slot"] or self.cluster is not None or self.host_pins != self.original_pins:
+                raise d.Stop("the original enrollment slot, workload identity or SSH pins changed")
+            self.bound_inputs["resume_enrollment"] = enrollment
         self.plan = {"schema_version": "1", "operation": "up", "workspace": self.d.home.name, "workspace_kind": "workload",
                      "topology": "byoh", "target": self.d.lab, "role": "workload-operator",
                      "summary": f"Bring workload {self.d.lab} up on {len(self.d.hosts)} authorized hosts and verify protection.",
@@ -179,6 +187,9 @@ class Approval:
             self.plan["inputs_digest"] = "sha256:" + d.plan_digest(self.bound_inputs)
             self.plan["scope"]["original_run"] = continuation["run_id"]
             self.plan["summary"] = f"Continue the recorded workload {deployment.lab} from provisioning."
+        if enrollment is not None:
+            self.plan["scope"]["original_slot_run"] = enrollment["receipt"]["data"]["runID"]
+            self.plan["summary"] = f"Continue the recorded workload {deployment.lab} from enrollment."
             self.plan["warnings"] += ["The completed steps before provisioning have been verified and will be skipped."]
             self.plan["prerequisites"] += ["verified-original-approval-and-active-provisioning-slot",
                                            "verified-previous-secret-revocation"]
@@ -302,7 +313,9 @@ class Approval:
 
     def finish_step(self, step):
         live = self.read_slot()
-        advance = step in EPOCH_STAGES and not (self.continuation is not None and step == "provision")
+        resuming = (self.continuation is not None and step == "provision"
+                    or getattr(self, "enrollment", None) is not None and step == "enroll")
+        advance = step in EPOCH_STAGES and not resuming
         epoch = str(int(self.slot["data"]["epoch"]) + advance)
         if (live["data"] != {"epoch": epoch, "managementUID": self.management, "phase": "idle"}
                 or step not in EPOCH_STAGES and live != self.slot):
@@ -342,9 +355,12 @@ def execute(deployment, previous_workspace=None):
         return
     previous, pending = reprovision.candidate(deployment, previous_workspace)
     snapshot = previous.snapshot(pending) if previous else None
+    enrollment = deployment.enrollment_continuation() if previous is None else None
     steps = ([reprovision.STEP, *[step for step in STAGES
                                  if step != "audit-collector" or deployment.audit_collector() is not None]]
-             if previous else remaining(deployment))
+             if previous else remaining(deployment, enrollment))
+    if enrollment is not None and steps[:1] != ["enroll"]:
+        raise d.Stop("the enrollment claim has no verified bootstrap and reservation prefix")
     if not steps:
         print(f"WORKLOAD VERIFIED NO-OP: {deployment.lab}", flush=True)
         run = lifecycle_events.active()
@@ -355,11 +371,10 @@ def execute(deployment, previous_workspace=None):
             f"namespace/{deployment.lab}")["metadata"].get("labels", {}).get("safety.openkubes.org/in-place-only"):
         raise d.Stop("the protected workload has unfinished steps; preserve Guard protection")
     with tempfile.TemporaryDirectory(prefix="workload-up-", dir=deployment.directory) as directory:
-        approval = (Approval(deployment, steps, Path(directory), snapshot) if previous else
-                    Approval(deployment, steps, Path(directory)))
+        approval = Approval(deployment, steps, Path(directory), snapshot, enrollment=enrollment)
         if (approval.slot["data"] != {"managementUID": approval.management, "phase": "idle",
                                       "epoch": approval.slot["data"]["epoch"]}
-                and (not pending or approval.slot["data"] != pending["active"])):
+                and (not pending or approval.slot["data"] != pending["active"]) and enrollment is None):
             raise d.Stop("another operation holds the original lifecycle slot; use its recovery path")
         d.confirm(approval.plan)
         approval.authorized()
@@ -370,7 +385,7 @@ def execute(deployment, previous_workspace=None):
             rechecked, continuation = reprovision.candidate(deployment, previous_workspace)
             if continuation != pending or rechecked is None or rechecked.snapshot(pending) != snapshot:
                 raise d.Stop("the previous generation changed during authorization")
-        elif remaining(deployment) != steps:
+        elif deployment.enrollment_continuation() != enrollment or remaining(deployment, enrollment) != steps:
             raise d.Stop("workload completion changed during authorization")
         approval.record_run()
         if previous is None:
@@ -398,9 +413,10 @@ def perform(approval, previous=None, snapshot=None, pending=None):
         elif step == "register-guard":
             deployment.register_guard(deployment.lab)
         else:
-            with deployment.demo_operation(step):
+            with deployment.demo_operation(step) as run_step:
                 if step == "enroll":
-                    deployment.enroll_hosts()
+                    if run_step is not False:
+                        deployment.enroll_hosts()
                 elif step == "provision":
                     deployment.provision()
                 else:

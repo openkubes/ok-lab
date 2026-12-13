@@ -2485,7 +2485,8 @@ day0_scope -
                 flow.reservation_plan(flow.lab)
 
     def test_demo_slot_closes_only_after_terminal_enrollment_and_audit(self):
-        for fault in ("none", "ssh-response", "leftover-bootstrap", "denial-audit", "slot-drift"):
+        for fault in ("none", "ssh-response", "resume-ssh", "foreign-resume", "leftover-bootstrap",
+                      "denial-audit", "slot-drift", "retired-csr"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory(dir=self.path) as directory:
                 flow = object.__new__(d.Deployment)
                 flow.lab = LAB
@@ -2507,6 +2508,8 @@ day0_scope -
                 def get(resource, *unused):
                     if resource == "configmap/lifecycle-operation":
                         return copy.deepcopy(slot)
+                    if resource == d.CSR and fault == "retired-csr":
+                        return {"items": [{"metadata": {"name": f"byoh-csr-{LAB}.{HOST}"}}]}
                     return {"items": [{}] if resource == d.BKC and fault == "leftover-bootstrap" else []}
 
                 def patch_slot(namespace, resource, before, after):
@@ -2524,12 +2527,19 @@ day0_scope -
                         with flow.demo_operation("enroll"):
                             self.assertEqual(slot["data"]["phase"], "active")
                             self.assertEqual(d.read_record(flow.directory / "demo-enroll.json")["phase"], "active")
-                            if fault == "ssh-response":
+                            if fault in ("ssh-response", "resume-ssh", "foreign-resume") and flow.up is None:
                                 raise d.Stop("uncertain SSH response")
                             if fault == "slot-drift":
                                 slot["data"]["runID"] = "bad"
 
-                    if fault == "none":
+                    flow.up = None
+                    if fault == "retired-csr":
+                        with self.assertRaisesRegex(d.Stop, "existing host CSRs"):
+                            execute()
+                        self.assertEqual(slot["data"]["phase"], "idle")
+                        self.assertFalse((flow.directory / "demo-enroll.json").exists())
+                        flow.reservation_slot.assert_not_called()
+                    elif fault == "none":
                         execute()
                         self.assertEqual(slot["data"]["phase"], "idle")
                         self.assertEqual(d.read_record(flow.directory / "demo-enroll.json")["phase"], "done")
@@ -2539,6 +2549,20 @@ day0_scope -
                             execute()
                         self.assertEqual(slot["data"]["phase"], "active")
                         self.assertEqual(flow.reservation_slot.call_count, 1)
+                        if fault in ("resume-ssh", "foreign-resume"):
+                            original = dict(slot["data"])
+                            flow.up = Mock(enrollment=flow.enrollment_continuation())
+                            if fault == "foreign-resume":
+                                slot["metadata"]["uid"] = "foreign-slot"
+                                with self.assertRaisesRegex(d.Stop, "original active claim"):
+                                    execute()
+                                self.assertEqual(flow.reservation_slot.call_count, 1)
+                            else:
+                                execute()
+                                self.assertEqual(slot["data"], {"phase": "idle", "epoch": original["epoch"],
+                                                                "managementUID": "management"})
+                                self.assertEqual(d.read_record(flow.directory / "demo-enroll.json")["data"], original)
+                                self.assertEqual(flow.reservation_slot.call_count, 2)
                     with self.assertRaises(d.Stop):
                         execute()
 

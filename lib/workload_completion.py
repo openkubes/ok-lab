@@ -31,9 +31,10 @@ def require_idle_slot(deployment, scope, uid, active, operation, *, continuation
     meta, data = slot["metadata"], slot["data"]
     old_epoch, epoch = active.get("epoch", ""), data.get("epoch", "")
     idle = data == {"managementUID": scope["managementUID"], "phase": "idle", "epoch": epoch}
-    resuming = (continuation is not None and operation in ("reserve", "enroll")
+    later_operation = {"reserve": ("enroll", "provision"), "enroll": ("provision",)}
+    resuming = (continuation is not None and data.get("operation") in later_operation.get(operation, ())
                 and data == continuation["data"] and meta.get("uid") == continuation["uid"]
-                and data["operation"] == "provision" and data["phase"] == "active" and epoch != old_epoch)
+                and data["phase"] == "active" and epoch != old_epoch)
     if (not uid or (meta.get("namespace"), meta.get("name"), meta.get("uid")) != (namespace, "lifecycle-operation", uid)
             or meta.get("deletionTimestamp") or slot.get("immutable")
             or not re.fullmatch(r"[1-9][0-9]{0,15}", old_epoch) or not re.fullmatch(r"[1-9][0-9]{0,15}", epoch)

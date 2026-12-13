@@ -1,5 +1,6 @@
 """Coordinated destroy authorization tests with offline management readback."""
 
+import base64
 import copy
 import json
 import os
@@ -45,8 +46,25 @@ class BoundDestroy(unittest.TestCase):
         flow.enrolled_host_uids = Mock(return_value=host_uids)
         flow.recorded_reservations = Mock(return_value={"asset-cp": "asset-id"})
         flow.destroy_reservations = lambda uid: self.reservations
-        flow.get = lambda resource, *args, **kwargs: copy.deepcopy(
-            self.slot if resource == "configmap/lifecycle-operation" else self.cluster)
+        certificate = b"fixture-certificate"
+        request = {"signerName": "fixture"}
+        self.csr = {"metadata": {"uid": "request-uid", "resourceVersion": "23"}, "spec": request,
+                    "status": {"certificate": base64.b64encode(certificate).decode(),
+                               "conditions": [{"type": "Approved", "status": "True", "reason": d.APPROVAL,
+                                               "message": "fixture-nonce"}]}}
+        d.save_record(flow.directory / "host-cp.json", {
+            "complete": True, "hostUID": "host-uid", "tokenProof": {"deniedAt": 5}, "nonce": "fixture-nonce",
+            "approval": {"uid": "request-uid", "spec": d.digest(json.dumps(request, sort_keys=True).encode())},
+            "certSHA256": d.digest(certificate)})
+
+        def get(resource, *args, **kwargs):
+            if resource == "configmap/lifecycle-operation":
+                return copy.deepcopy(self.slot)
+            if resource == f"{d.CSR}/byoh-csr-workload.cp":
+                return copy.deepcopy(self.csr)
+            return copy.deepcopy(self.cluster)
+
+        flow.get = get
         name = "okx-no-replacement-registry-original"
         flow.guard_ready = Mock(return_value=(
             {"metadata": {"uid": "guard"}, "spec": {"replicas": 1, "strategy": {"type": "RollingUpdate",
@@ -73,6 +91,14 @@ class BoundDestroy(unittest.TestCase):
         self.flow.reset = lambda *args: calls.append("reset")
         self.flow.retire_enrollments = lambda *args: calls.append("retire")
         self.flow.remove_retired_hosts = lambda *args: calls.append("remove-enrollments")
+
+        def remove_request(path, obj):
+            self.assertTrue(path.endswith("/certificatesigningrequests/byoh-csr-workload.cp"))
+            self.assertEqual(obj["metadata"], {"uid": "request-uid", "resourceVersion": "23"})
+            calls.append("remove-csr")
+            self.csr = None
+
+        self.flow.delete_destroy_object = remove_request
         self.flow.release_reservations = lambda *args: calls.append("release")
         self.flow.verify_destroy_closure = lambda *args: calls.append("verify")
         self.flow.close_destroy = lambda *args: calls.append("close")
@@ -83,9 +109,22 @@ class BoundDestroy(unittest.TestCase):
         self.assertEqual(shown["role"], "workload-operator")
         self.assertIn("Backup policy: without-backup", shown["warnings"])
         self.assertEqual(shown["scope"]["cluster_uid"], self.cluster_uid)
-        self.assertEqual(calls, ["source", "reset", "retire", "remove-enrollments", "release", "verify", "close"])
+        self.assertEqual(calls, ["source", "reset", "retire", "remove-enrollments", "remove-csr",
+                                 "release", "verify", "close"])
         saved = d.read_record(self.flow.directory / "destroy.json")
         self.assertEqual(shown["state_digest"], "sha256:" + d.plan_digest(saved["coordination"]))
+
+    def test_replaced_csr_is_never_deleted_and_normal_gc_is_idempotent(self):
+        with patch.object(d, "okay", return_value=True):
+            journal = self.flow.authorize_destroy(self.provision)
+        self.flow.destroy_step = Mock()
+        self.flow.delete_destroy_object = Mock()
+        self.csr["metadata"]["uid"] = "foreign"
+        with self.assertRaisesRegex(d.Stop, "sealed operator decision"):
+            self.flow.remove_retired_csrs(journal)
+        self.csr = None
+        self.flow.remove_retired_csrs(journal)
+        self.flow.delete_destroy_object.assert_not_called()
 
     def test_declined_or_changed_scope_cannot_claim_slot(self):
         self.flow.reservation_slot = Mock(side_effect=AssertionError("unexpected slot claim"))

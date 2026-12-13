@@ -2082,6 +2082,7 @@ class Deployment:
                 save_record(path, journal, durable=True)
         if journal["phase"] == "retiring":
             self.remove_retired_hosts(path, journal)
+            self.remove_retired_csrs(journal)
         if journal["phase"] in ("reset", "retiring"):
             journal["phase"] = "retired"
             save_record(path, journal, durable=True)
@@ -2195,7 +2196,8 @@ class Deployment:
                      "inputs_digest": "sha256:" + plan_digest(plan["inputs"]),
                      "state_digest": "sha256:" + plan_digest(prepared),
                      "changes": ["withdraw-target-guard-registration", "reset-target-cluster", "verify-host-cleanup",
-                                 "retire-target-enrollments", "release-target-reservations"],
+                                 "retire-target-enrollments", "remove-original-enrollment-csrs",
+                                 "release-target-reservations"],
                      "warnings": ["Workload Kubernetes data will be removed.",
                                   "Backup policy: " + plan["recovery"]["disposition"],
                                   "Hosts: " + ", ".join(sorted(plan["hosts"])),
@@ -2263,6 +2265,7 @@ class Deployment:
             plan["hostIdentities"] = hosts
             plan["reservationState"] = live_reservations
             plan["auditStop"] = self.audit_stop_plan(scope["managementUID"], cluster_uid)
+            plan["enrollmentCSRs"] = self.destroy_csr_plan(host_uids)
         active = {**before["data"], "phase": "active", "epoch": str(int(epoch) + 1), "runID": run_id,
                   "operation": "destroy", "planSHA256": plan_digest(plan)}
         return {"before": before, "active": active, "plan": plan}
@@ -2491,6 +2494,32 @@ class Deployment:
         except subprocess.CalledProcessError:
             pass
 
+    def destroy_csr_plan(self, hosts):
+        requests = {}
+        for name, uid in sorted(hosts.items()):
+            record = read_record(self.directory / f"host-{name}.json") or {}
+            if not record.get("complete") or record.get("hostUID") != uid or not record.get("tokenProof", {}).get("deniedAt"):
+                raise Stop(f"destroy has no completed, revoked enrollment receipt for {name}")
+            resource = f"byoh-csr-{self.lab}.{name}"
+            proof = {key: record[key] for key in ("approval", "nonce", "certSHA256")}
+            csr = self.get(f"{CSR}/{resource}", missing=True)
+            if csr is not None:
+                verify_enrollment_csr(proof, csr)
+            requests[resource] = proof
+        return requests
+
+    def remove_retired_csrs(self, journal):
+        operation = journal["coordination"]
+        for name, proof in sorted(operation["plan"].get("enrollmentCSRs", {}).items()):
+            self.destroy_step(operation["active"]["runID"], "remove-enrollment")
+            csr = self.get(f"{CSR}/{name}", missing=True)
+            if csr is None:
+                continue
+            verify_enrollment_csr(proof, csr)
+            self.delete_destroy_object(f"/apis/certificates.k8s.io/v1/certificatesigningrequests/{name}", csr)
+            if self.get(f"{CSR}/{name}", missing=True) is not None:
+                raise Stop(f"retired enrollment CSR {name} has not been removed")
+
     def verify_destroy_closure(self, journal):
         plan = journal["coordination"]["plan"]
         reset = read_record(self.work / "host-reuse/reset-state.json") or {}
@@ -2506,7 +2535,8 @@ class Deployment:
                 or set(journal["removedEnrollments"]) != plan["hosts"].keys()
                 or namespace["uid"] != plan["namespaceUID"] or namespace.get("deletionTimestamp")
                 or "safety.openkubes.org/in-place-only" in namespace.get("labels", {})
-                or self.get(kinds, "-n", self.lab)["items"] or self.destroy_reservations(plan["namespaceUID"])):
+                or self.get(kinds, "-n", self.lab)["items"] or self.destroy_reservations(plan["namespaceUID"])
+                or any(self.get(f"{CSR}/{name}", missing=True) for name in plan.get("enrollmentCSRs", {}))):
             raise Stop("destroy effects have not reached their recorded terminal state; keep the lifecycle slot")
         self.check_destroy_guard(withdrawn=True, closing=journal)
 
@@ -4044,9 +4074,30 @@ class Deployment:
                             "intent": doc(Path(os.environ["OKC_CLUSTER"]), "Cluster"),
                             "reservation": reservation, "trust": trust or digest(Path(self.known).read_bytes())})
 
+    def enrollment_continuation(self):
+        receipt = read_record(self.directory / "demo-enroll.json") or {}
+        if receipt.get("phase") not in ("active", "verified"):
+            return None
+        scope = self.checked_scope()
+        reservation = self.reservation_plan(self.lab, require_bound=True)
+        slot = self.get("configmap/lifecycle-operation", "-n", "okx-lifecycle-system")
+        meta, active = slot["metadata"], receipt["data"]
+        idle = {"managementUID": scope["managementUID"], "epoch": active["epoch"], "phase": "idle"}
+        if ((meta.get("namespace"), meta.get("name"), meta.get("uid")) !=
+                ("okx-lifecycle-system", "lifecycle-operation", receipt["uid"])
+                or not meta.get("uid") or not meta.get("resourceVersion") or meta.get("deletionTimestamp")
+                or slot.get("immutable") or not re.fullmatch(r"[1-9][0-9]{0,15}", active["epoch"])
+                or not re.fullmatch(r"[a-f0-9]{32}", active.get("runID", ""))
+                or active != {**idle, "phase": "active", "operation": "enroll", "runID": active["runID"],
+                              "planSHA256": self.demo_plan_digest("enroll", scope, reservation)}
+                or (slot["data"] != active and (receipt["phase"], slot["data"]) != ("verified", idle))
+                or self.get("clusters.cluster.x-k8s.io", "-n", self.lab)["items"]):
+            raise Stop("enrollment cannot resume outside its original active claim and reserved cohort")
+        return {"slot": slot, "receipt": receipt}
+
     @contextmanager
     def demo_operation(self, operation):
-        """An interrupted provision can continue only under its original active claim."""
+        """Continue an interrupted enrollment or provision only under its original claim."""
         scope = self.checked_scope()
         if scope.get("apiAuditSHA256") and operation in ("enroll", "provision"):
             self.verify_management_audit()
@@ -4063,24 +4114,49 @@ class Deployment:
             raise Stop("the lifecycle slot is unavailable; preserve the operation for reconciliation")
         path = self.directory / f"demo-{operation}.json"
         previous = read_record(path)
+        enrollment = getattr(getattr(self, "up", None), "enrollment", None) if operation == "enroll" else None
         resume = operation == "provision" and previous is not None
-        if not resume and data != idle:
+        if not (resume or enrollment) and data != idle:
             raise Stop("the lifecycle slot is unavailable; preserve the operation for reconciliation")
         if getattr(self, "up", None) is not None:
             self.up.require(operation, slot=before)
-        if not resume and previous is not None:
+        if enrollment is not None and (enrollment != self.enrollment_continuation() or enrollment["slot"] != before):
+            raise Stop("the recorded enrollment changed during continuation")
+        if not (resume or enrollment) and previous is not None:
             raise Stop("this operation was already attempted; preserve the operation for reconciliation")
-        if operation == "enroll":
+        if operation == "enroll" and enrollment is None:
             if (self.get(f"{BYOHOST},{BKC},clusters.cluster.x-k8s.io", "-n", self.lab)["items"]
                     or any(read_record(self.directory / f"host-{name}.json") for name in self.hosts)):
                 raise Stop("enrollment needs a fresh scoped cohort")
+            targets = {f"byoh-csr-{self.lab}.{name}" for name in self.hosts}
+            existing = {item["metadata"]["name"] for item in self.get(CSR)["items"]} & targets
+            if existing:
+                raise Stop(f"enrollment preflight found existing host CSRs: {', '.join(sorted(existing))}")
         if operation in ("provision", "protect"):
             prior_operation = "enroll" if operation == "provision" else "provision"
             receipt = read_record(self.directory / f"demo-{prior_operation}.json")
             if not receipt or receipt["phase"] != "done" or receipt["evidence"]["reservations"] != reservation[1]:
                 raise Stop(f"{operation} requires the original completed {prior_operation} operation")
         plan_sha = self.demo_plan_digest(operation, scope, reservation)
-        if resume:
+        if enrollment is not None:
+            active, live = previous["data"], before
+            original = {"uid": meta["uid"], "data": active}
+            if previous["phase"] == "verified":
+                from workload_completion import verify_enrollment
+
+                if previous["evidence"]["reservations"] != reservation[1]:
+                    raise Stop("verified enrollment reservations differ from the original claim")
+                verify_enrollment(self, previous)
+                self.grant("verify-secret-denials", capture=True)
+                yield False
+                self.up.require(operation)
+                if self.enrollment_continuation() != enrollment:
+                    raise Stop("verified enrollment changed before closure")
+                if data == active:
+                    self.reservation_slot(namespace, ref, live, {**idle, "epoch": active["epoch"]})
+                save_record(path, {**previous, "phase": "done"}, durable=True)
+                return
+        elif resume:
             checkpoint = read_record(self.work / "host-reuse/topology-state.json") or {}
             original = {"uid": meta["uid"], "data": data}
             if (previous != {"phase": "active", **original}
@@ -4106,7 +4182,7 @@ class Deployment:
             live = self.reservation_slot(namespace, ref, before, active)
             save_record(path, {"phase": "active", **original}, durable=True)
         self.demo = original
-        yield
+        yield True
         self.check_demo_slot()
         if self.checked_scope(allow_protected=operation == "protect") != scope:
             raise Stop("the operation scope changed at completion")
@@ -5421,6 +5497,10 @@ def approved_csr(deployment, path, record, obj, csr, *, host_exists=False, autho
         run(*deployment.k, "patch", f"{CSR}/{enroll.csr_name()}", "--subresource=approval", "--type=json",
             "-p", json.dumps(patch))
         csr = deployment.get(f"{CSR}/{enroll.csr_name()}")
+    verify_csr_approval(record, csr)
+
+
+def verify_csr_approval(record, csr):
     approval = record.get("approval")
     conditions = csr.get("status", {}).get("conditions", [])
     if (not approval or csr["metadata"]["uid"] != approval["uid"]
@@ -5429,6 +5509,13 @@ def approved_csr(deployment, path, record, obj, csr, *, host_exists=False, autho
             or any(conditions[0].get(key) != value for key, value in
                    {"reason": APPROVAL, "status": "True", "message": record["nonce"]}.items())):
         raise Stop("CSR approval does not match the sealed operator decision")
+
+
+def verify_enrollment_csr(proof, csr):
+    verify_csr_approval(proof, csr)
+    certificate = base64.b64decode(csr["status"].get("certificate", ""), validate=True)
+    if not certificate or digest(certificate) != proof["certSHA256"] or csr["metadata"].get("deletionTimestamp"):
+        raise Stop("retired CSR does not match the original issued certificate")
 
 
 def installed_certificate():

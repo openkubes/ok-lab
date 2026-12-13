@@ -407,18 +407,15 @@ lifecycle_interlock() {
 	st=$(judge state get "$WORKDIR/upgrade/state.json" stage) || stop "the state of the in-place upgrade of lab $LAB is unreadable ($WORKDIR/upgrade/state.json)"
 	[ -z "$st" ] || [ "$st" = closed ] || stop "an in-place upgrade run of lab $LAB is open (stage $st): finish it and close it with 'make upgrade-close LAB=$LAB' before a host-reuse run"
 }
-lock() {   # one changing run per lab. The lock appears complete (with its pid) through a hard link, or not at all:
-	# there is no moment in which it exists without an owner, and a lock that is left is never taken over
+lock() {
 	[ -z "$LOCKED" ] || return 0
-	local tmp pid
 	install -d -m 700 "$HRDIR"
-	[ ! -d "$HRDIR/lock" ] || stop "$HRDIR/lock is a directory (a lock of an earlier version): make sure no host-reuse run is active, then remove it"
-	tmp=$(mktemp "$HRDIR/.lock.XXXXXX"); echo $$ > "$tmp"
-	if ln "$tmp" "$HRDIR/lock" 2> /dev/null; then rm -f "$tmp"; LOCKED=1; lifecycle_interlock; topology_interlock; return 0; fi
-	rm -f "$tmp"
-	pid=$(cat "$HRDIR/lock" 2> /dev/null || true)
-	if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2> /dev/null; then stop "another host-reuse run of lab $LAB is active (pid $pid)"; fi
-	stop "the lock of a run that is gone is left ($HRDIR/lock, pid '${pid:-unreadable}'): make sure no host-reuse run is active, then remove that file"
+	# The inherited descriptor keeps the kernel lock for this process and any children.
+	exec 9<"$HRDIR"
+	python_source "$ROOT/lib/host_reuse_lock.py" "$HRDIR" "$$" "$LAB"
+	LOCKED=1
+	lifecycle_interlock
+	topology_interlock
 }
 start_log() {
 	[ -z "${LOG_STARTED:-}" ] || return 0
