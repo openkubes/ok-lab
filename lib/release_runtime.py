@@ -18,6 +18,7 @@ DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 RELEASE_PROTOCOL = "oklab-verified-installer/v1"
 HANDOFF = "ok-installer-handoff/v1"
+DEVELOPMENT_HANDOFF = "ok-installer-development/v1"
 SELECTORS = ("OK_INSTALLER_HANDOFF", "OK_INSTALLER_RELEASE_DIR", "OK_INSTALLER_RELEASE_DIGEST",
              "OK_INSTALLER_PLATFORM", "OK_INSTALLER_MANIFEST_DIGEST", "OK_INSTALLER_TREE_DIGEST",
              "OK_INSTALLER_OKLAB_COMMIT", "OK_INSTALLER_VERSION")
@@ -30,6 +31,7 @@ class Runtime:
     commit: str
     tree: str
     manifest_sha256: str
+    development_session: str | None = None
 
     @property
     def artifacts(self):
@@ -58,11 +60,11 @@ def installed_verifiers():
     return (home / ".local/bin/ok", Path("/usr/local/bin/ok"), Path("/opt/homebrew/bin/ok"), Path("/usr/bin/ok"))
 
 
-def verified_release_record(digest, executing_release, env):
-    """Ask the trusted, separately installed CLI to authenticate a local release by digest."""
-    if not DIGEST.fullmatch(digest):
-        raise Stop("a release digest is required")
-    installed = next((path for path in installed_verifiers() if path.is_file()), None)
+def installed_cli(executing_release, env, *arguments):
+    """Call the installed verifier independently of runtime content."""
+    development = arguments[0] in ("development-session", "verify-development")
+    candidates = (Path("/usr/bin/ok"),) if development else installed_verifiers()
+    installed = next((path for path in candidates if path.is_file()), None)
     if installed is None:
         raise Stop("the separately installed OK CLI is missing")
     verifier = installed.resolve(strict=True)
@@ -71,19 +73,43 @@ def verified_release_record(digest, executing_release, env):
     trusted_ancestors(installed)
     trusted_ancestors(verifier)
     info = verifier.stat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid())
+    owners = (0,) if development else (0, os.getuid())
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid not in owners
             or info.st_mode & 0o022 or not info.st_mode & stat.S_IXUSR or acl_grants(verifier)):
         raise Stop("the installed OK CLI can be changed by another user")
     verifier_env = {"HOME": pwd.getpwuid(os.getuid()).pw_dir, "PATH": "/usr/bin:/bin", "LC_ALL": "C"}
     if env.get("XDG_DATA_HOME"):
         verifier_env["XDG_DATA_HOME"] = env["XDG_DATA_HOME"]
     try:
-        completed = subprocess.run([str(verifier), "installer", "verify", digest, "--json"], env=verifier_env,
+        completed = subprocess.run([str(verifier), "installer", *arguments], env=verifier_env,
                                    capture_output=True, check=True, text=True, timeout=90)
         record = json.loads(completed.stdout)
     except (subprocess.SubprocessError, ValueError) as error:
         raise Stop("could not authenticate the runtime with the installed OK CLI") from error
     return record
+
+
+def verified_release_record(digest, executing_release, env):
+    """Authenticate a local production release by its signed digest."""
+    if not DIGEST.fullmatch(digest):
+        raise Stop("a release digest is required")
+    return installed_cli(executing_release, env, "verify", digest, "--json")
+
+
+def development_session(release, env, *related):
+    workspace = env.get("OKLAB_WORKSPACE") or env.get("OKC_INIT_WORKSPACE") or str(Path.cwd())
+    extra = [env[key] for key in ("OKC_INIT_MANAGEMENT", "OKC_AUTHORIZE_WORKLOAD") if env.get(key)]
+    session = installed_cli(release, env, "development-session", str(release), workspace, *extra, *related)
+    if not isinstance(session, str) or not DIGEST.fullmatch(session):
+        raise Stop("the development lab session is unverified")
+    return session
+
+
+def authorization_matches(runtime, proof):
+    session = getattr(runtime, "development_session", None)
+    if session is None:
+        return proof.get("method") == "interactive" and "development_session" not in proof
+    return proof.get("method") == "development-session" and proof.get("development_session") == session
 
 
 def verified_runtime(root=ROOT, environment=None):
@@ -97,7 +123,7 @@ def verified_runtime(root=ROOT, environment=None):
         return None
     if env.get("OK_INSTALLER_VERIFIER"):
         raise Stop("release execution cannot select a different verifier")
-    if (protocol != HANDOFF or not Path(locator).is_absolute() or not all((platform, commit, version))
+    if (protocol not in (HANDOFF, DEVELOPMENT_HANDOFF) or not Path(locator).is_absolute() or not all((platform, commit, version))
             or not all(DIGEST.fullmatch(value) for value in (digest, platform_manifest, tree))
             or env.get("OK_INSTALLER_RELEASE", locator) != locator):
         raise Stop("release execution requires the installed OK CLI and a digest-pinned launch")
@@ -106,10 +132,19 @@ def verified_runtime(root=ROOT, environment=None):
         raise Stop("the requested release directory does not contain this OKLab tree")
     if release.stat().st_mode & 0o222:
         raise Stop("the release directory is writable")
-    record = verified_release_record(digest, release, env)
     system, arch = platform_key()
-    expected = {"index_digest": digest, "platform": platform, "directory": str(release),
-                "tree_sha256": tree, "manifest_digest": platform_manifest, "oklab_commit": commit, "version": version}
+    session = None
+    if protocol == DEVELOPMENT_HANDOFF:
+        if version != "development" or digest != tree:
+            raise Stop("development requires its explicit local tree digest")
+        session = development_session(release, env)
+        record = installed_cli(release, env, "verify-development", digest, str(release))
+        expected = {"platform": platform, "directory": str(release), "tree_digest": tree,
+                    "manifest_digest": platform_manifest, "oklab_commit": commit}
+    else:
+        record = verified_release_record(digest, release, env)
+        expected = {"index_digest": digest, "platform": platform, "directory": str(release),
+                    "tree_sha256": tree, "manifest_digest": platform_manifest, "oklab_commit": commit, "version": version}
     if (record != expected or platform != f"{system.lower()}/{arch.lower()}" or not COMMIT.fullmatch(commit)):
         raise Stop("the verified release identity does not match this runtime")
     manifest_bytes = (release / "ok-runtime.json").read_bytes()
@@ -119,7 +154,7 @@ def verified_runtime(root=ROOT, environment=None):
             or manifest.get("platform") != platform or manifest.get("complete") is not True
             or manifest.get("missing") != [] or (root / ".oklab-commit").read_text().strip() != commit):
         raise Stop("the authenticated installer runtime is incomplete or does not match its OKLab commit")
-    return Runtime(release, digest, commit, tree, hashlib.sha256(manifest_bytes).hexdigest())
+    return Runtime(release, digest, commit, tree, hashlib.sha256(manifest_bytes).hexdigest(), session)
 
 
 def verified_original_runtime(index, current):

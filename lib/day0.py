@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Day-zero entry points over the existing management, enrollment and topology helpers."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from io import StringIO
 from copy import deepcopy
@@ -16,7 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, sleep, time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -45,7 +46,7 @@ from inplace_bundle import SCALE_ACTORS, SYSTEM_NS, Stop as BundleStop, register
 from management_teardown import sync_directory
 import workspace_tools
 import workload_access
-from release_runtime import verified_original_runtime, verified_runtime
+from release_runtime import development_session, verified_original_runtime, verified_runtime
 from workspace_tools import owner_controlled, owner_only_dir, private_dir, reject_infrastructure_path, trusted_ancestors
 from provision_inputs import (address, cluster_scope, dns_label, host_inventory, object_at,
                               PROFILE, UniqueKeyLoader, placement_hosts, protected_scale_plan, provision_plan, read_documents, reservation_keys, single_object)
@@ -944,6 +945,9 @@ class Deployment:
         else:
             if config.get("kind") == "workload":
                 # Pins handed over by `make init MANAGEMENT=...` stay bound to the original receipt.
+                if getattr(self.runtime, "development_session", None) is not None:
+                    if development_session(self.runtime.directory, os.environ, self.management["workspace"]) != self.runtime.development_session:
+                        raise Stop("development session changed while binding the management workspace")
                 source_root = destroy_resume_release.directory / "oklab" if destroy_resume_release else ROOT
                 pins, _, artifacts = management_pins(self.management["workspace"], source_root=source_root)
                 if self.management != pins:
@@ -1050,7 +1054,9 @@ class Deployment:
         if not host_preparation.MACHINE_ID.fullmatch(management_machine) or management_machine == "0" * 32:
             raise Stop("cannot verify the management host's machine ID")
         hosts = plan["hosts"]
-        with tempfile.TemporaryDirectory(prefix="oklab-host-trust-") as scratch:
+        names = sorted(hosts)
+        with (tempfile.TemporaryDirectory(prefix="oklab-host-trust-") as scratch,
+              ThreadPoolExecutor(max_workers=4) as readers):
             trust = reject_infrastructure_path(Path(scratch).resolve())
             owner_only_dir(trust)
             known = trust / "known_hosts"
@@ -1066,15 +1072,17 @@ class Deployment:
                 return facts
 
             def read_hosts():
-                return {name: probe(name) for name in sorted(hosts)}
+                return dict(zip(names, readers.map(probe, names), strict=True))
 
-            for name in sorted(hosts):
+            def read_residue(name):
+                return host_preparation.residue_facts(connect(name, host_preparation.residue_script(name)))
+
+            for name in names:
                 spec = hosts[name]
                 self.trust_host(spec["private_ip"], spec["ssh_fingerprint"], f"hosts.yaml {name}", trust_workspace=trust)
             residue = {}
             machines = {management_machine}
-            for name in sorted(hosts):
-                machine, state = host_preparation.residue_facts(connect(name, host_preparation.residue_script(name)))
+            for name, (machine, state) in zip(names, readers.map(read_residue, names), strict=True):
                 if machine == management_machine:
                     raise Stop(f"{name} resolves to the management host")
                 if machine == "0" * 32 or machine in machines:
@@ -4725,13 +4733,16 @@ class Deployment:
         [unit] = [row[2] for row in rows if row and row[0] == "file"]
         return agent, unit
 
-    def select_enrollment_host(self, name, host, hashes, bundle=None):
+    def enrollment_host(self, name, host, hashes, bundle):
         agent, unit = hashes
-        enroll.A = SimpleNamespace(kubeconfig=self.kubeconfig, context=self.context, namespace=self.lab,
-                                   host=name, address=host["address"], machine_id=host["machineID"],
-                                   known_hosts=self.known, api=self.api, agent_dir=bundle,
-                                   agent_sha256=agent, unit_sha256=unit, day0=True,
-                                   csr_audit=self.directory / f"csr-{name}.log")
+        return SimpleNamespace(kubeconfig=self.kubeconfig, context=self.context, namespace=self.lab,
+                               host=name, address=host["address"], machine_id=host["machineID"],
+                               known_hosts=self.known, api=self.api, agent_dir=bundle,
+                               agent_sha256=agent, unit_sha256=unit, day0=True,
+                               csr_audit=self.directory / f"csr-{name}.log")
+
+    def select_enrollment_host(self, name, host, hashes, bundle=None):
+        enroll.A = self.enrollment_host(name, host, hashes, bundle)
 
     def enroll_fleet(self, scope, scope_check, path, allowed_hosts):
         if self.known != str(self.home / "known_hosts") or not Path(self.known).is_file():
@@ -4750,9 +4761,15 @@ class Deployment:
 
         fleet = sorted(scope["hosts"].items())
         plan = current_plan()
-        pending = False
-        for name, host in fleet:
-            self.select_enrollment_host(name, host, (agent, unit), bundle)
+        def with_host(task, item):
+            name, host = item
+            token = enroll.host_arguments.set(self.enrollment_host(name, host, (agent, unit), bundle))
+            try:
+                return task(name, host)
+            finally:
+                enroll.host_arguments.reset(token)
+
+        def preflight(name, host):
             with report_progress(f"preflight {name} ({', '.join(host['roles'])})"):
                 record = read_record(self.directory / f"host-{name}.json")
                 if record:
@@ -4762,14 +4779,22 @@ class Deployment:
                     enroll.check_host(enroll.host_facts(), failures)
                     if failures:
                         raise Stop("; ".join(failures))
-            pending |= not (record and record.get("complete"))
+                return record
+
+        with ThreadPoolExecutor(max_workers=4) as readers:
+            records = list(readers.map(lambda item: with_host(preflight, item), fleet))
+        pending = any(not (record and record.get("complete")) for record in records)
         if current_plan() != plan:
             raise Stop("enrollment plan changed during verification")
         up = getattr(self, "up", None)
         authorization = authorize_fleet(path, plan, up=up) if pending else None
         authorization_digest = plan_digest(authorization) if pending else None
 
+        stopped = Event()
+
         def authorized():
+            if stopped.is_set():
+                raise Stop("another host stopped enrollment; preserve the fleet receipts")
             if up is not None:
                 up.require("enroll")
             if getattr(self, "demo", None):
@@ -4784,10 +4809,49 @@ class Deployment:
                 raise Stop("enrollment authorization expired or its scope changed")
             return receipt["expires"]
 
-        for name, host in fleet:
-            self.select_enrollment_host(name, host, (agent, unit), bundle)
-            with report_progress(f"verify or enroll {name} ({', '.join(host['roles'])})"):
-                enroll_one(self, name, host, authorized=authorized, authorization_digest=authorization_digest, scope_check=scope_check)
+        def enroll_host(name, host, *, stage_only=False, admission=None):
+            verb = "stage tools and agent on" if stage_only else "verify or enroll"
+            with report_progress(f"{verb} {name} ({', '.join(host['roles'])})"):
+                enroll_one(self, name, host, authorized=authorized, authorization_digest=authorization_digest,
+                           scope_check=scope_check, stage_only=stage_only, admission=admission)
+
+        def parallel_task(executor, task):
+            def worker(item):
+                if not stopped.is_set():
+                    try:
+                        with_host(task, item)
+                    except BaseException:
+                        stopped.set()
+                        raise
+
+            try:
+                list(executor.map(worker, fleet))
+            except BaseException:
+                stopped.set()
+                raise
+
+        if pending and all(record is None for record in records):
+            # Preserve the global pending-CSR fence. Once one host's CSR is
+            # approved, registration and revocation can overlap the next CSR.
+            csr = Lock()
+
+            @contextmanager
+            def admission():
+                with csr:
+                    if stopped.is_set():
+                        raise Stop("another host stopped enrollment before CSR admission")
+                    try:
+                        yield
+                    except BaseException:
+                        stopped.set()
+                        raise
+
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                parallel_task(executor, lambda name, host: enroll_host(name, host, stage_only=True))
+                parallel_task(executor, lambda name, host: enroll_host(name, host, admission=admission))
+        else:
+            for item in fleet:
+                with_host(enroll_host, item)
         with report_progress(f"verify final scoped grants for {self.lab}"):
             self.grant("verify") if allowed_hosts == self.hosts else self.grant("verify", hosts=allowed_hosts)
         print(f"ENROLL PASS: {self.lab} ({len(fleet)} verified identities)")
@@ -4898,8 +4962,8 @@ class Deployment:
         self.host_reuse(operation, scope, inputs, host_uids)
 
     def enrolled_host_uids(self, known_hosts, hosts=None):
-        host_uids = {}
-        for name, host in (self.hosts if hosts is None else hosts).items():
+        def verify(item):
+            name, host = item
             record = read_record(self.directory / f"host-{name}.json")
             current = self.get(f"{BYOHOST}/{name}", "-n", self.lab)
             if not record or not record.get("complete") or record["identity"] != host:
@@ -4907,8 +4971,10 @@ class Deployment:
             check_enrolled_host(current, record)
             if enroll.pinned_fingerprint(host["address"], known_hosts) != record["sshFingerprint"]:
                 raise Stop(f"{name} SSH pin differs from its enrollment receipt")
-            host_uids[name] = record["hostUID"]
-        return host_uids
+            return name, record["hostUID"]
+
+        with ThreadPoolExecutor(max_workers=4) as readers:
+            return dict(readers.map(verify, (self.hosts if hosts is None else hosts).items()))
 
     def lifecycle_hosts(self, enrollment=None):
         path = self.work / "host-reuse/topology-state.json"
@@ -5318,7 +5384,7 @@ def approved_csr(deployment, path, record, obj, csr, *, host_exists=False, autho
         if record.get("approval") and record["approval"] != approval:
             raise Stop("pending CSR differs from the original approval")
         if authorized is None:
-            confirm(f"Approve the verified enrollment certificate request for {enroll.A.host} in {deployment.lab}.")
+            confirm(f"Approve the verified enrollment certificate request for {enroll.arguments().host} in {deployment.lab}.")
         (scope_check or deployment.checked_scope)()
         facts = check_host(record, record["identity"])
         if authorized is not None and facts.get("enabled") != "disabled":
@@ -5341,7 +5407,7 @@ def approved_csr(deployment, path, record, obj, csr, *, host_exists=False, autho
         ]}}]
         deployment.byoh_provider()
         if authorized is not None:
-            if deployment.get(f"{BYOHOST}/{enroll.A.host}", "-n", deployment.lab, missing=True):
+            if deployment.get(f"{BYOHOST}/{enroll.arguments().host}", "-n", deployment.lab, missing=True):
                 raise Stop("ByoHost appeared before CSR approval")
         token_deadline = require_token(current_request)
         if authorized is not None:
@@ -5389,7 +5455,7 @@ def observe_bootstrap(path, record, obj, scope):
     record["tokenProof"] = {"requestUID": record["requestUID"], "file": file_identity,
                             "expires": expires, "authenticatedAt": observed}
     save_record(path, record)
-    print(f"PASS {enroll.A.host}: original bootstrap credential authenticated", flush=True)
+    print(f"PASS {enroll.arguments().host}: original bootstrap credential authenticated", flush=True)
 
 
 def observe_revocation(path, record, scope):
@@ -5411,7 +5477,7 @@ def observe_revocation(path, record, scope):
         if status == 401 and proof["authenticatedAt"] <= observed < proof["expires"]:
             proof["deniedAt"] = observed
             save_record(path, record)
-            print(f"PASS {enroll.A.host}: former bootstrap credential returned HTTP 401 before expiry", flush=True)
+            print(f"PASS {enroll.arguments().host}: former bootstrap credential returned HTTP 401 before expiry", flush=True)
             return
         sleep(1)
     raise Stop("no unambiguous HTTP 401 for the original bootstrap credential before expiry")
@@ -5446,105 +5512,109 @@ def persist_fresh_enrollment(deployment, resource, record, scope, authorized, *,
     record["agentPersistent"] = True
 
 
-def enroll_one(deployment, name, identity, *, authorized=None, authorization_digest=None, scope_check=None):
+def enroll_one(deployment, name, identity, *, authorized=None, authorization_digest=None, scope_check=None,
+               stage_only=False, admission=None):
     checked_scope = scope_check or deployment.checked_scope
     path = deployment.directory / f"host-{name}.json"
-    record = read_record(path)
-    resource = f"{BYOHOST}/{name}"
-    host = deployment.get(resource, "-n", deployment.lab, missing=True)
-    if record is None:
-        if host or enroll.plan():
-            raise Stop(f"{name} is already registered or failed the fresh enrollment plan")
-        facts = enroll.host_facts()
-        record = {"nonce": uuid.uuid4().hex, "identity": identity, "sshFingerprint": facts["fingerprint"]}
-        if authorized is None:
-            confirm(f"Enroll {name} in {deployment.lab} with the pinned BYOH agent.")
-        else:
-            authorized()
-        save_record(path, record)
-    facts = check_host(record, identity)
-    if record.get("complete"):
-        scope = checked_scope()
-        check_enrolled_host(host, record)
-        enroll.verify_registered()
-        if installed_certificate() != [record["certSHA256"], "-"]:
-            raise Stop("the completed Day-0 client certificate changed")
-        if enroll.token_meta(enroll.token_id(record["requestUID"])):
-            raise Stop("recorded bootstrap token is still present")
-        if authorized is not None:
-            day0_authn.host_certificate(scope, record["certSHA256"])
-        if record.get("agentPersistent"):
-            enroll.verify_boot_link()
-        revalidate_enrollment(deployment, resource, record, scope, scope_check=scope_check)
-        return
-    if host and not record.get("approval"):
-        raise Stop(f"{name} has an unrecorded ByoHost")
-    obj = enroll.bkc()
-    if obj:
-        check_request(record, obj)
-    if authorized is not None and record.get("staged") and facts.get("enabled") != "disabled":
-        if (facts.get("enabled") != "enabled" or not record.get("hostUID")
-                or not record.get("tokenProof", {}).get("deniedAt") or obj or enroll.CRED in facts["present"]):
-            raise Stop("unexpected BYOH agent enablement before verified bootstrap cleanup")
-    if not record.get("staged"):
-        if (facts.get("active") == "active" or {enroll.PERMANENT, enroll.TMPKEY} & facts["present"]
-                or enroll.csrs_for_host() or (not obj and enroll.CRED in facts["present"])):
-            raise Stop("unexpected identity or agent activity before staging")
-        if authorized is not None and not obj and (record.get("creatingRequest") or record.get("requestUID")):
-            raise Stop("the original bootstrap create is unresolved; no replacement request will be issued")
-        if authorized is None:
-            run(deployment.remote, "host-tools-explicit", name, identity["address"], identity["machineID"])
-        else:
-            authorized()
-            run(deployment.remote, "host-tools-day0", deployment.lab, name, identity["address"],
-                identity["machineID"], authorization_digest)
-            authorized()
-        enroll.stage_files(resume=True, **({"authorized": authorized} if authorized is not None else {}))
-        checked_scope()
-        deployment.byoh_provider()
-
-        def record_request(uid):
-            if uid is None:
-                record["creatingRequest"] = True
-            elif record.get("requestUID") not in (None, uid):
-                raise Stop("the original bootstrap request UID changed")
+    with admission() if admission is not None else nullcontext():
+        record = read_record(path)
+        resource = f"{BYOHOST}/{name}"
+        host = deployment.get(resource, "-n", deployment.lab, missing=True)
+        if record is None:
+            if host or enroll.plan():
+                raise Stop(f"{name} is already registered or failed the fresh enrollment plan")
+            facts = enroll.host_facts()
+            record = {"nonce": uuid.uuid4().hex, "identity": identity, "sshFingerprint": facts["fingerprint"]}
+            if authorized is None:
+                confirm(f"Enroll {name} in {deployment.lab} with the pinned BYOH agent.")
             else:
-                record["requestUID"] = uid
+                authorized()
             save_record(path, record)
-
-        staging = {"authorized": authorized, "record_request": record_request} if authorized is not None else {}
-        enroll.stage_credential(enrollment=record["nonce"], obj=obj, **staging)
+        facts = check_host(record, identity)
+        if record.get("complete"):
+            scope = checked_scope()
+            check_enrolled_host(host, record)
+            enroll.verify_registered()
+            if installed_certificate() != [record["certSHA256"], "-"]:
+                raise Stop("the completed Day-0 client certificate changed")
+            if enroll.token_meta(enroll.token_id(record["requestUID"])):
+                raise Stop("recorded bootstrap token is still present")
+            if authorized is not None:
+                day0_authn.host_certificate(scope, record["certSHA256"])
+            if record.get("agentPersistent"):
+                enroll.verify_boot_link()
+            revalidate_enrollment(deployment, resource, record, scope, scope_check=scope_check)
+            return
+        if host and not record.get("approval"):
+            raise Stop(f"{name} has an unrecorded ByoHost")
         obj = enroll.bkc()
-        if not obj:
-            raise Stop("staged bootstrap request missing")
-        check_request(record, obj)
-        record.update(staged=True, requestUID=obj["metadata"]["uid"])
-        save_record(path, record)
-    elif not obj and not record.get("hostUID"):
-        raise Stop("original bootstrap request disappeared before verified enrollment")
-
-    csr = deployment.get(f"{CSR}/{enroll.csr_name()}", missing=True)
-    if not csr and not record.get("approval"):
-        if not record.get("starting") and facts.get("active") == "active":
-            raise Stop("unexpected running agent before start")
-        record["starting"] = True
-        save_record(path, record)
-        if facts.get("active") != "active":
+        if obj:
+            check_request(record, obj)
+        if authorized is not None and record.get("staged") and facts.get("enabled") != "disabled":
+            if (facts.get("enabled") != "enabled" or not record.get("hostUID")
+                    or not record.get("tokenProof", {}).get("deniedAt") or obj or enroll.CRED in facts["present"]):
+                raise Stop("unexpected BYOH agent enablement before verified bootstrap cleanup")
+        if not record.get("staged"):
+            if (facts.get("active") == "active" or {enroll.PERMANENT, enroll.TMPKEY} & facts["present"]
+                    or enroll.csrs_for_host() or (not obj and enroll.CRED in facts["present"])):
+                raise Stop("unexpected identity or agent activity before staging")
+            if authorized is not None and not obj and (record.get("creatingRequest") or record.get("requestUID")):
+                raise Stop("the original bootstrap create is unresolved; no replacement request will be issued")
+            if authorized is None:
+                run(deployment.remote, "host-tools-explicit", name, identity["address"], identity["machineID"])
+            else:
+                authorized()
+                run(deployment.remote, "host-tools-day0", deployment.lab, name, identity["address"],
+                    identity["machineID"], authorization_digest)
+                authorized()
+            enroll.stage_files(resume=True, **({"authorized": authorized} if authorized is not None else {}))
             checked_scope()
             deployment.byoh_provider()
-            if authorized is not None:
-                authorized()
-            if enroll.start(**({"authorized": authorized} if authorized else {})):
-                raise Stop("agent start did not yield a verified CSR")
-        print(f"== {name}: wait for the original CSR", flush=True)
-        run(*deployment.k, "wait", "--for=create", f"{CSR}/{enroll.csr_name()}", "--timeout=120s")
-        csr = deployment.get(f"{CSR}/{enroll.csr_name()}")
-    if not csr:
-        raise Stop("original enrollment CSR disappeared")
-    scope = checked_scope()
-    if authorized is not None and not record.get("tokenProof"):
-        observe_bootstrap(path, record, obj, scope)
-    approved_csr(deployment, path, record, obj, csr, host_exists=bool(host), authorized=authorized, scope_check=scope_check)
+            if stage_only:
+                return
+
+            def record_request(uid):
+                if uid is None:
+                    record["creatingRequest"] = True
+                elif record.get("requestUID") not in (None, uid):
+                    raise Stop("the original bootstrap request UID changed")
+                else:
+                    record["requestUID"] = uid
+                save_record(path, record)
+
+            staging = {"authorized": authorized, "record_request": record_request} if authorized is not None else {}
+            enroll.stage_credential(enrollment=record["nonce"], obj=obj, **staging)
+            obj = enroll.bkc()
+            if not obj:
+                raise Stop("staged bootstrap request missing")
+            check_request(record, obj)
+            record.update(staged=True, requestUID=obj["metadata"]["uid"])
+            save_record(path, record)
+        elif not obj and not record.get("hostUID"):
+            raise Stop("original bootstrap request disappeared before verified enrollment")
+
+        csr = deployment.get(f"{CSR}/{enroll.csr_name()}", missing=True)
+        if not csr and not record.get("approval"):
+            if not record.get("starting") and facts.get("active") == "active":
+                raise Stop("unexpected running agent before start")
+            record["starting"] = True
+            save_record(path, record)
+            if facts.get("active") != "active":
+                checked_scope()
+                deployment.byoh_provider()
+                if authorized is not None:
+                    authorized()
+                if enroll.start(**({"authorized": authorized} if authorized else {})):
+                    raise Stop("agent start did not yield a verified CSR")
+            print(f"== {name}: wait for the original CSR", flush=True)
+            run(*deployment.k, "wait", "--for=create", f"{CSR}/{enroll.csr_name()}", "--timeout=120s")
+            csr = deployment.get(f"{CSR}/{enroll.csr_name()}")
+        if not csr:
+            raise Stop("original enrollment CSR disappeared")
+        scope = checked_scope()
+        if authorized is not None and not record.get("tokenProof"):
+            observe_bootstrap(path, record, obj, scope)
+        approved_csr(deployment, path, record, obj, csr, host_exists=bool(host), authorized=authorized, scope_check=scope_check)
 
     print(f"== {name}: wait for BYOH registration", flush=True)
     run(*deployment.k, "-n", deployment.lab, "wait", "--for=create", resource, "--timeout=180s")

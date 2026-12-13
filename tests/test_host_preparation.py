@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
 
@@ -120,6 +121,23 @@ class HostPreparation(unittest.TestCase):
         self.assertEqual(self.reboots, [])
         self.assertIn("already exist", self.run_target(True))
         self.confirm.assert_called_once()
+
+    def test_read_only_probes_overlap_across_hosts(self):
+        self.fixture(2)
+        residue, readiness = Barrier(2, timeout=3), Barrier(2, timeout=3)
+
+        def ssh(peer, known, script, **kwargs):
+            if "# BEGIN registration residue" in script:
+                residue.wait()
+            elif "boot_id=" in script:
+                readiness.wait()
+            return self.ssh(peer, known, script, **kwargs)
+
+        self.flow.admin_ssh.side_effect = ssh
+        self.assertIn("Draft authority SHA256", self.run_target(False))
+        self.confirm.assert_not_called()
+        self.assertEqual(self.reboots, [])
+        self.assertFalse((self.home / "authority.json").exists())
 
     def test_selected_reboots_are_sequential_and_verified(self):
         self.fixture(3)

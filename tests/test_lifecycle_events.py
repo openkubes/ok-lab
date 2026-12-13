@@ -83,6 +83,30 @@ class LifecycleRun(unittest.TestCase):
         self.assertEqual(proof["plan_id"], events_read[2]["details"]["plan_id"])
         self.assertEqual((proof["role"], proof["method"]), ("management-administrator", "interactive"))
 
+    def test_development_plan_is_authorized_without_reading_stdin(self):
+        session = "sha256:" + "d" * 64
+        plan = {"target": "workload", "role": "workload-operator",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()}
+        with (patch.dict(os.environ, {"OK_INSTALLER_HANDOFF": "ok-installer-development/v1"}),
+              patch("day0_confirm.verified_runtime", return_value=Runtime(
+                  self.home, "index", "commit", "tree", "manifest", session)),
+              patch("day0_confirm.os.read", side_effect=AssertionError("interactive read"))):
+            self.assertEqual(events.run_entry("up", lambda: 0 if d.okay(plan) else 1), 0)
+        rows = self.rows()
+        self.assertEqual([row["code"] for row in rows], [
+            "LIFECYCLE_STARTED", "LIFECYCLE_PLAN", "PLAN_AUTHORIZED", "LIFECYCLE_RESULT"])
+        proof = json.loads((self.path / "authorization.json").read_text())
+        self.assertEqual(proof["method"], "development-session")
+        self.assertEqual(proof["development_session"], session)
+        self.assertEqual(proof, rows[2]["details"]["authorization"])
+
+    def test_development_refuses_a_missing_session_without_accepting_operator_input(self):
+        with (patch.dict(os.environ, {"OK_INSTALLER_HANDOFF": "ok-installer-development/v1"}),
+              patch("day0_confirm.verified_runtime", side_effect=d.Stop("lab session unavailable")),
+              patch("day0_confirm.os.read", side_effect=AssertionError("interactive read"))):
+            self.assertEqual(events.run_entry("commission", lambda: 0 if d.okay("Commission.") else 1), 1)
+        self.assertNotIn("PLAN_AUTHORIZED", [row["code"] for row in self.rows()])
+
     def test_init_scaffold_does_not_claim_the_outer_run(self):
         with patch("workspace_tools.subprocess.run") as child:
             scaffold(self.home, sys.executable)

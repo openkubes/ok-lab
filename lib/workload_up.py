@@ -16,7 +16,7 @@ import tempfile
 
 import day0 as d
 import lifecycle_events
-from release_runtime import verified_runtime
+from release_runtime import authorization_matches, verified_runtime
 import workload_completion as completed
 from workload_completion import RECEIPTS, verify_completed
 import workload_reprovision as reprovision
@@ -440,7 +440,7 @@ def original_run(deployment, run_id):
             or result["run_id"] != run_id or result["outcome"] not in ("failed", "stopped", "interrupted")
             or result["exit_status"] == 0
             or any(record["plan_id"] != plan_id for record in (plan, auth, result))
-            or auth["run_id"] != run_id or auth["method"] != "interactive"
+            or auth["run_id"] != run_id or not authorization_matches(runtime, auth)
             or auth["role"] != "workload-operator" or auth["expires_at"] != plan["expires_at"]
             or not auth["approved_at"] < auth["expires_at"]
             or plan["runtime"] != runtime_identity(runtime)
@@ -590,7 +590,7 @@ def verify_child(step, scope_path, *, repair_checkpoint=None):
         with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=run.fd)) as stream:
             record = json.load(stream)
         if record["plan_id"] != payload["plan_id"]:
-            raise d.Stop("the original interactive authorization is unavailable")
+            raise d.Stop("the original plan authorization is unavailable")
         if name == "plan.json":
             original = {key: value for key, value in record.items() if key != "plan_id"}
             if (record["plan_id"] != "sha256:" + d.plan_digest(original)
@@ -598,6 +598,6 @@ def verify_child(step, scope_path, *, repair_checkpoint=None):
                     or record["runtime"] != payload["runtime"] or record["role"] != "workload-operator"
                     or record["inputs_digest"] != "sha256:" + d.plan_digest(payload["inputs"])):
                 raise d.Stop("the child is outside the authorized workload plan")
-        elif record["method"] != "interactive" or record["run_id"] != run.id:
-            raise d.Stop("the child has no personal authorization for this invocation")
+        elif not authorization_matches(runtime, record) or record["run_id"] != run.id:
+            raise d.Stop("the child has no matching authorization for this invocation")
     return payload["inputs"].get("workspace_release")

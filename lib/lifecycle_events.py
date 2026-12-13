@@ -150,12 +150,16 @@ class Run:
                   details={"plan": plan})
         return plan_id
 
-    def authorize(self, plan_id, plan):
+    def authorize(self, plan_id, plan, *, development_session=None):
         proof = {"schema_version": "1", "run_id": self.id, "plan_id": plan_id,
                  "role": plan["role"], "method": "interactive", "approved_at": timestamp(),
                  "expires_at": plan["expires_at"]}
+        message = "Operator authorized the bound plan."
+        if development_session is not None:
+            proof.update(method="development-session", development_session=development_session)
+            message = "The isolated development session authorized the bound plan."
         self.project("authorization.json", proof)
-        self.emit("INFO", "PLAN_AUTHORIZED", "Operator authorized the bound plan.", step="authorization",
+        self.emit("INFO", "PLAN_AUTHORIZED", message, step="authorization",
                   details={"authorization": proof})
 
     def finish(self, status):

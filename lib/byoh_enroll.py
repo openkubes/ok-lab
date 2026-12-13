@@ -36,6 +36,7 @@ valid for at least 5 more minutes.
 import argparse
 import base64
 import calendar
+from contextvars import ContextVar
 import hashlib
 import ipaddress
 import json
@@ -75,10 +76,17 @@ def read(path):
 
 
 A = None   # parsed arguments
+host_arguments = ContextVar("enrollment_host", default=None)
+
+
+def arguments():
+    """Parallel fleet staging uses its own host binding; standalone CLI uses parsed arguments."""
+    return host_arguments.get() or A
+
 
 
 def kubectl_run(*args, data=None):
-    return subprocess.run([os.environ.get("OK_LAB_KUBECTL", "kubectl"), "--kubeconfig", A.kubeconfig, "--context", A.context, *args],
+    return subprocess.run([os.environ.get("OK_LAB_KUBECTL", "kubectl"), "--kubeconfig", arguments().kubeconfig, "--context", arguments().context, *args],
                           input=data, capture_output=True, text=True)
 
 
@@ -109,9 +117,9 @@ def kjson(*args):
 
 def ssh(script, data=None, binary=False):
     cmd = [os.environ.get("OK_LAB_SSH", "ssh")]
-    pinned_host = ["-o", f"UserKnownHostsFile={A.known_hosts}", "-o", "StrictHostKeyChecking=yes"]
-    day0 = getattr(A, "day0", False)
-    if getattr(A, "action", None) == "verify-registered" and data is None and not day0:
+    pinned_host = ["-o", f"UserKnownHostsFile={arguments().known_hosts}", "-o", "StrictHostKeyChecking=yes"]
+    day0 = getattr(arguments(), "day0", False)
+    if getattr(arguments(), "action", None) == "verify-registered" and data is None and not day0:
         # Handoff uses the same override as host-reuse's read-only SSH calls.
         cmd += ["-n", *pinned_host, "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
                 "-o", "ControlMaster=no", "-o", "ControlPath=none"]
@@ -121,24 +129,24 @@ def ssh(script, data=None, binary=False):
         cmd += ["-F", "/dev/null", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "HostKeyAlgorithms=ssh-ed25519",
                 "-o", "UpdateHostKeys=no", "-o", "ControlMaster=no", "-o", "ControlPath=none",
                 "-o", "KnownHostsCommand=none", "-o", "VerifyHostKeyDNS=no"]
-    cmd += [f"root@{A.address}", script]
+    cmd += [f"root@{arguments().address}", script]
     r = subprocess.run(cmd, input=data if data is not None else (b"" if binary else ""), capture_output=True, text=not binary)
     out, err = (r.stdout.decode(), r.stderr.decode()) if binary else (r.stdout, r.stderr)
     if r.returncode != 0:
-        raise Stop(f"on {A.host}: {(err.strip().splitlines() or ['ssh failed'])[-1][:200]}")
+        raise Stop(f"on {arguments().host}: {(err.strip().splitlines() or ['ssh failed'])[-1][:200]}")
     return out
 
 
 def bkc_name():
-    return f"ok-lab-enroll-{A.host}"
+    return f"ok-lab-enroll-{arguments().host}"
 
 
 def csr_name():
-    return f"byoh-csr-{A.namespace}.{A.host}"
+    return f"byoh-csr-{arguments().namespace}.{arguments().host}"
 
 
 def identity():
-    return f"byoh:host:{A.namespace}:{A.host}"
+    return f"byoh:host:{arguments().namespace}:{arguments().host}"
 
 
 def token_id(uid):   # controllers/infrastructure/bootstrap_token_secret.go
@@ -151,10 +159,10 @@ def ts(s):
 
 def mgmt_ca():
     cfg = json.loads(kubectl("config", "view", "--raw", "-o", "json"))
-    ctx = [c["context"] for c in cfg.get("contexts") or [] if c.get("name") == A.context]
+    ctx = [c["context"] for c in cfg.get("contexts") or [] if c.get("name") == arguments().context]
     cl = [c["cluster"] for c in cfg.get("clusters") or [] if ctx and c.get("name") == ctx[0].get("cluster")]
-    if len(ctx) != 1 or len(cl) != 1 or cl[0].get("server") != A.api or not cl[0].get("certificate-authority-data"):
-        raise Stop(f"context {A.context} is not the management API {A.api} with an embedded CA")
+    if len(ctx) != 1 or len(cl) != 1 or cl[0].get("server") != arguments().api or not cl[0].get("certificate-authority-data"):
+        raise Stop(f"context {arguments().context} is not the management API {arguments().api} with an embedded CA")
     return cl[0]["certificate-authority-data"]
 
 
@@ -168,22 +176,22 @@ def check_management(fails, registered=False):
              if any(s.get("kind") == "Group" and s.get("name") == GROUP for s in b.get("subjects") or []) or b["metadata"]["name"] in BROAD}
     if names:
         fails.append(f"bindings for the group {GROUP} exist: {', '.join(sorted(names))}")
-    for q in (["get", "secrets", "-n", A.namespace], ["get", "secrets", "-n", "kube-system"], ["list", f"byohosts.{INFRA}", "-n", A.namespace]):
+    for q in (["get", "secrets", "-n", arguments().namespace], ["get", "secrets", "-n", "kube-system"], ["list", f"byohosts.{INFRA}", "-n", arguments().namespace]):
         if can_i(*q):
             fails.append(f"{identity()} may {' '.join(q)}")
-    for q in (["get", f"byohosts.{INFRA}/{A.host}"], ["patch", f"byohosts.{INFRA}/{A.host}", "--subresource=status"], ["create", f"byohosts.{INFRA}"]):
-        if not can_i(*q, "-n", A.namespace):
-            fails.append(f"{identity()} lacks {' '.join(q)} (run byoh-grants {A.namespace} apply/harden)")
+    for q in (["get", f"byohosts.{INFRA}/{arguments().host}"], ["patch", f"byohosts.{INFRA}/{arguments().host}", "--subresource=status"], ["create", f"byohosts.{INFRA}"]):
+        if not can_i(*q, "-n", arguments().namespace):
+            fails.append(f"{identity()} lacks {' '.join(q)} (run byoh-grants {arguments().namespace} apply/harden)")
     dep = kjson("get", "deployment", "byoh-controller-manager", "-n", "byoh-system")
     pod = ((dep.get("spec") or {}).get("template") or {}).get("spec") or {}
     env = {e.get("name"): e.get("value") for c in pod.get("containers") or [] for e in c.get("env") or []}
     if env.get("MANUAL_CSR_APPROVAL") != "enable":
         fails.append("the BYOH controller does not run with MANUAL_CSR_APPROVAL=enable")
-    if kubectl("get", "namespace", A.namespace, "--ignore-not-found", "-o", "name").strip() != f"namespace/{A.namespace}":
-        fails.append(f"namespace {A.namespace} does not exist")
-    exists = bool(kubectl("get", f"byohosts.{INFRA}", A.host, "-n", A.namespace, "--ignore-not-found", "-o", "name").strip())
+    if kubectl("get", "namespace", arguments().namespace, "--ignore-not-found", "-o", "name").strip() != f"namespace/{arguments().namespace}":
+        fails.append(f"namespace {arguments().namespace} does not exist")
+    exists = bool(kubectl("get", f"byohosts.{INFRA}", arguments().host, "-n", arguments().namespace, "--ignore-not-found", "-o", "name").strip())
     if exists != registered:
-        fails.append(f"ByoHost {A.namespace}/{A.host} {'already exists' if exists else 'is not registered'}")
+        fails.append(f"ByoHost {arguments().namespace}/{arguments().host} {'already exists' if exists else 'is not registered'}")
 
 
 HOST_CSR = re.compile(r"byoh-csr-([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)\.([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)")
@@ -248,13 +256,13 @@ def host_facts(connect=None, extra=""):
             k, v = line.split("=", 1)
             f[k] = v
     if out.splitlines()[-1:] != ["end"]:
-        raise Stop("incomplete host facts" if connect else f"incomplete facts from {A.host}")
+        raise Stop("incomplete host facts" if connect else f"incomplete facts from {arguments().host}")
     return f
 
 
 def pinned_fingerprint(address=None, known_hosts=None):
-    address = A.address if address is None else address
-    known_hosts = A.known_hosts if known_hosts is None else known_hosts
+    address = arguments().address if address is None else address
+    known_hosts = arguments().known_hosts if known_hosts is None else known_hosts
     r = subprocess.run(["ssh-keygen", "-F", address, "-f", known_hosts, "-l"], capture_output=True, text=True)
     fps = [x.split()[2] for x in r.stdout.splitlines() if not x.startswith("#") and "ED25519" in x]
     if r.returncode != 0 or len(fps) != 1:
@@ -264,7 +272,7 @@ def pinned_fingerprint(address=None, known_hosts=None):
 
 def check_host(f, fails, target=None):
     if target is None:
-        target, pinned = A, pinned_fingerprint()
+        target, pinned = arguments(), pinned_fingerprint()
     else:
         pinned = pinned_fingerprint(target.address, target.known_hosts)
     expected = getattr(target, "machine_id", None)
@@ -277,23 +285,23 @@ def check_host(f, fails, target=None):
 
 
 def default_file():
-    return (f"# ok-scaleway-lab enrollment (remote.sh byoh-enroll): host {A.host}, namespace {A.namespace}, BYOH installer\n"
-            f"BYOH_HOSTAGENT_ARGS=\"--namespace={A.namespace} --metricsbindaddress=0\"\n")
+    return (f"# ok-scaleway-lab enrollment (remote.sh byoh-enroll): host {arguments().host}, namespace {arguments().namespace}, BYOH installer\n"
+            f"BYOH_HOSTAGENT_ARGS=\"--namespace={arguments().namespace} --metricsbindaddress=0\"\n")
 
 
 def legacy_default_file():   # what Gate B10.4 staged on ha1-cp-1; only 'reconfigure' accepts it
-    return (f"# ok-scaleway-lab enrollment (remote.sh byoh-enroll): host {A.host}, namespace {A.namespace}\n"
-            f"BYOH_HOSTAGENT_ARGS=\"--namespace={A.namespace} --skip-installation --metricsbindaddress=0\"\n")
+    return (f"# ok-scaleway-lab enrollment (remote.sh byoh-enroll): host {arguments().host}, namespace {arguments().namespace}\n"
+            f"BYOH_HOSTAGENT_ARGS=\"--namespace={arguments().namespace} --skip-installation --metricsbindaddress=0\"\n")
 
 
 def expected_files():
-    return {BIN: A.agent_sha256, UNIT: A.unit_sha256, DEFAULT: hashlib.sha256(default_file().encode()).hexdigest()}
+    return {BIN: arguments().agent_sha256, UNIT: arguments().unit_sha256, DEFAULT: hashlib.sha256(default_file().encode()).hexdigest()}
 
 
 # ---- credential -------------------------------------------------------------------------------------------------
 
 def bkc(ok=False):
-    out = kubectl("get", f"bootstrapkubeconfigs.{INFRA}", bkc_name(), "-n", A.namespace, "--ignore-not-found", "-o", "json")
+    out = kubectl("get", f"bootstrapkubeconfigs.{INFRA}", bkc_name(), "-n", arguments().namespace, "--ignore-not-found", "-o", "json")
     return json.loads(out) if out.strip() else None
 
 
@@ -348,7 +356,7 @@ def credential(obj, ca):
     if len(cl) != 1 or len(us) != 1 or len(cx) != 1:
         raise Stop("the bootstrap kubeconfig must hold exactly one cluster, user and context")
     c, u = cl[0]["cluster"], us[0]["user"]
-    if set(c) != {"server", "certificate-authority-data"} or c["server"] != A.api or c["certificate-authority-data"] != ca:
+    if set(c) != {"server", "certificate-authority-data"} or c["server"] != arguments().api or c["certificate-authority-data"] != ca:
         raise Stop("the bootstrap kubeconfig does not name exactly the management API and CA")
     if set(u) != {"token"} or not re.fullmatch(tid + r"\.[a-z0-9]{16}", u["token"]):
         raise Stop(f"the bootstrap kubeconfig must hold only the token {tid}.<secret> of {bkc_name()}")
@@ -363,16 +371,16 @@ def plan():
     f = host_facts()
     check_host(f, fails)
     if f["present"]:
-        fails.append(f"{A.host} is not clean for enrollment: {', '.join(sorted(f['present']))}")
+        fails.append(f"{arguments().host} is not clean for enrollment: {', '.join(sorted(f['present']))}")
     if f.get("active") == "active":
-        fails.append(f"{SERVICE} is running on {A.host}")
+        fails.append(f"{SERVICE} is running on {arguments().host}")
     if csrs_for_host():
         fails.append("bootstrap or host CSRs exist: " + ", ".join(c["metadata"]["name"] for c in csrs_for_host()))
     if bkc():
-        fails.append(f"BootstrapKubeconfig {A.namespace}/{bkc_name()} already exists (use revoke after a review)")
+        fails.append(f"BootstrapKubeconfig {arguments().namespace}/{bkc_name()} already exists (use revoke after a review)")
     for x in fails:
         print(f"PLAN FAIL {x}")
-    print(f"PLAN {'PASS' if not fails else 'FAILED'}: {A.host} ({A.address}) -> {identity()} via {A.api}, agent {A.agent_sha256[:16]}")
+    print(f"PLAN {'PASS' if not fails else 'FAILED'}: {arguments().host} ({arguments().address}) -> {identity()} via {arguments().api}, agent {arguments().agent_sha256[:16]}")
     return fails
 
 
@@ -400,12 +408,12 @@ def put(path, data, want, mode, *, authorized=None):
                   f"echo '{want}  '$t/f | sha256sum -c --quiet -; install -D -o root -g root -m {mode} $t/f {path}; rm -rf $t; sha256sum {path}")
     got = ssh(script, data, binary=True).split()[0]
     if got != want:
-        raise Stop(f"{path} on {A.host} has sha256 {got[:16]}, not {want[:16]}")
+        raise Stop(f"{path} on {arguments().host} has sha256 {got[:16]}, not {want[:16]}")
 
 
 def stage_files(*, resume=False, authorized=None):
-    agent = read(os.path.join(A.agent_dir, "byoh-hostagent-linux-amd64"))
-    unit = read(os.path.join(A.agent_dir, "packaging/byoh-hostagent/byoh-hostagent.service"))
+    agent = read(os.path.join(arguments().agent_dir, "byoh-hostagent-linux-amd64"))
+    unit = read(os.path.join(arguments().agent_dir, "packaging/byoh-hostagent/byoh-hostagent.service"))
     want = expected_files()
     if hashlib.sha256(agent).hexdigest() != want[BIN] or hashlib.sha256(unit).hexdigest() != want[UNIT]:
         raise Stop("the agent bundle does not match the lock (substituted or unverified binary): nothing staged")
@@ -418,7 +426,7 @@ def stage_files(*, resume=False, authorized=None):
     guard, check = mutation_fence(authorized)
     command = f"systemctl daemon-reload && test \"$(systemctl is-enabled {SERVICE} 2>/dev/null)\" = disabled"
     ssh(f"set -eu\n{guard}{check}{command}" if guard else command)
-    print(f"agent {want[BIN][:16]} and the upstream unit installed on {A.host} (unit disabled, not started)")
+    print(f"agent {want[BIN][:16]} and the upstream unit installed on {arguments().host} (unit disabled, not started)")
 
 
 def stage():
@@ -430,8 +438,8 @@ def stage():
 
 def enrollment_request(ca, enrollment=None):
     req = {"apiVersion": f"{INFRA}/v1beta1", "kind": "BootstrapKubeconfig",
-           "metadata": {"name": bkc_name(), "namespace": A.namespace, "labels": dict(MANAGED, **{"ok-lab.kubernauts.io/byoh-host": A.host})},
-           "spec": {"apiserver": A.api, "certificate-authority-data": ca}}
+           "metadata": {"name": bkc_name(), "namespace": arguments().namespace, "labels": dict(MANAGED, **{"ok-lab.kubernauts.io/byoh-host": arguments().host})},
+           "spec": {"apiserver": arguments().api, "certificate-authority-data": ca}}
     if enrollment:
         req["metadata"]["annotations"] = {"ok-lab.kubernauts.io/day0-enrollment": enrollment}
     return req
@@ -473,7 +481,7 @@ def stage_credential(*, enrollment=None, obj=None, authorized=None, record_reque
         put(CRED, data, digest, "600", **({"authorized": authorized} if authorized is not None else {}))
     elif facts["sha256"].get(CRED) != digest:
         raise Stop("host bootstrap credential differs from the recorded request")
-    print(f"bootstrap credential {tid} (valid {int(left // 60)} min, group {TOKEN_GROUP}) placed at {CRED} on {A.host}; "
+    print(f"bootstrap credential {tid} (valid {int(left // 60)} min, group {TOKEN_GROUP}) placed at {CRED} on {arguments().host}; "
           f"start within {MAX_AGE // 60} min of creation")
 
 
@@ -500,7 +508,7 @@ def check_ready(now=None):
     want = expected_files()
     obj = bkc()
     if not obj:
-        raise Stop(f"no BootstrapKubeconfig {A.namespace}/{bkc_name()}: run stage")
+        raise Stop(f"no BootstrapKubeconfig {arguments().namespace}/{bkc_name()}: run stage")
     age = now - ts(obj["metadata"]["creationTimestamp"])
     if age > MAX_AGE:
         fails.append(f"{bkc_name()} is {int(age // 60)} min old (limit {MAX_AGE // 60}): revoke and stage again")
@@ -510,13 +518,13 @@ def check_ready(now=None):
     want[CRED] = hashlib.sha256(credential(obj, mgmt_ca())).hexdigest()
     for p, h in want.items():
         if f["sha256"].get(p) != h:
-            fails.append(f"{p} on {A.host} is {'missing' if p not in f['sha256'] else 'changed'}")
+            fails.append(f"{p} on {arguments().host} is {'missing' if p not in f['sha256'] else 'changed'}")
     for p in (PERMANENT, TMPKEY):
         if p in f["present"]:
-            fails.append(f"{p} exists on {A.host}: not a fresh enrollment")
+            fails.append(f"{p} exists on {arguments().host}: not a fresh enrollment")
     if f.get("active") == "active":
-        fails.append(f"{SERVICE} already runs on {A.host} (no second start)")
-    if getattr(A, "day0", False) and f.get("enabled") != "disabled":
+        fails.append(f"{SERVICE} already runs on {arguments().host} (no second start)")
+    if getattr(arguments(), "day0", False) and f.get("enabled") != "disabled":
         fails.append(f"{SERVICE} must be disabled during bootstrap")
     if csrs_for_host():
         fails.append("CSRs exist already: " + ", ".join(c["metadata"]["name"] for c in csrs_for_host()))
@@ -532,7 +540,7 @@ def start(*, authorized=None):
     guard, check = mutation_fence(authorized)
     command = f"systemctl start {SERVICE}"
     ssh(f"set -eu\n{guard}{check}{command}" if guard else command)
-    print(f"{SERVICE} started on {A.host} (not enabled); waiting up to {WAIT_CSR}s for {csr_name()}")
+    print(f"{SERVICE} started on {arguments().host} (not enabled); waiting up to {WAIT_CSR}s for {csr_name()}")
     deadline = time.time() + WAIT_CSR
     while not kubectl("get", "certificatesigningrequests", csr_name(), "--ignore-not-found", "-o", "name").strip():
         if time.time() > deadline:
@@ -563,7 +571,7 @@ def csr_checks(c, tid, csr_pub, host_pub):
     if not c.get("signature_ok"):
         fails.append("the request's self-signature does not verify")
     if not csr_pub or csr_pub != host_pub:
-        fails.append(f"the request's public key ({(csr_pub or '-')[:16]}) is not the key in {TMPKEY} on {A.host} ({(host_pub or '-')[:16]})")
+        fails.append(f"the request's public key ({(csr_pub or '-')[:16]}) is not the key in {TMPKEY} on {arguments().host} ({(host_pub or '-')[:16]})")
     return fails
 
 
@@ -588,7 +596,7 @@ def parse_request(pem):
 def verified_csr():
     obj = bkc()
     if not obj:
-        raise Stop(f"no BootstrapKubeconfig {A.namespace}/{bkc_name()}: cannot tie a requester to this host")
+        raise Stop(f"no BootstrapKubeconfig {arguments().namespace}/{bkc_name()}: cannot tie a requester to this host")
     tid = token_id(obj["metadata"]["uid"])
     items = csrs_for_host()
     others = [c["metadata"]["name"] for c in items if c["metadata"]["name"] != csr_name()]
@@ -606,11 +614,11 @@ def verified_csr():
         f"  requester {c['spec'].get('username')} groups={','.join(c['spec'].get('groups') or [])}",
         f"  subject CN={','.join(attrs.get('CN', []))} O={','.join(attrs.get('O', []))} signer={c['spec'].get('signerName')} "
         f"usages={','.join(c['spec'].get('usages') or [])} expirationSeconds={c['spec'].get('expirationSeconds')}",
-        f"  bootstrap credential: token {tid} of {A.namespace}/{bkc_name()} (UID {obj['metadata']['uid']})",
-        f"  key proof: request public key sha256 {(pub or '-')[:16]}… = {TMPKEY} on {A.host} (pinned SSH host key)",
+        f"  bootstrap credential: token {tid} of {arguments().namespace}/{bkc_name()} (UID {obj['metadata']['uid']})",
+        f"  key proof: request public key sha256 {(pub or '-')[:16]}… = {TMPKEY} on {arguments().host} (pinned SSH host key)",
         *(f"CSR FAIL {reason}" for reason in fails),
     ]
-    audit = getattr(A, "csr_audit", None)
+    audit = getattr(arguments(), "csr_audit", None)
     if audit:
         with os.fdopen(os.open(audit, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
                                0o600), "a") as log:
@@ -618,7 +626,7 @@ def verified_csr():
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
                 raise Stop("CSR audit log must be an owner-only regular file")
             print("\n".join(details), "verdict=" + ("rejected" if fails else "verified-pending"), sep="\n", file=log)
-        print(f"CSR {A.host}: " + ("rejected; see scoped audit log" if fails else "verified; automatic approval gates pending"))
+        print(f"CSR {arguments().host}: " + ("rejected; see scoped audit log" if fails else "verified; automatic approval gates pending"))
     else:
         print("\n".join(details))
         print(f"CSR {'PENDING_AS_EXPECTED: awaiting manual operator approval (never approved here)' if not fails else 'REJECTED: do not approve'}")
@@ -638,23 +646,23 @@ def bootstrap_file(action, identity=None, expiry=None):
 def revoke(*, request_uid=None, remove_credential=None):
     f = host_facts()
     if f.get("active") == "active" and PERMANENT not in f["present"]:
-        raise Stop(f"{SERVICE} is enrolling on {A.host} (no {PERMANENT} yet): stop it or finish the approval first")
+        raise Stop(f"{SERVICE} is enrolling on {arguments().host} (no {PERMANENT} yet): stop it or finish the approval first")
     obj = bkc()
     uid = obj["metadata"]["uid"] if obj else request_uid
     if obj:
         if request_uid:
             if obj["metadata"]["uid"] != request_uid:
                 raise Stop("bootstrap request UID changed before revocation")
-            uri = f"/apis/{INFRA}/v1beta1/namespaces/{A.namespace}/bootstrapkubeconfigs/{bkc_name()}"
+            uri = f"/apis/{INFRA}/v1beta1/namespaces/{arguments().namespace}/bootstrapkubeconfigs/{bkc_name()}"
             kubectl("delete", "--raw", uri, "-f", "-", data=json.dumps({
                 "apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {
                     "uid": request_uid, "resourceVersion": obj["metadata"]["resourceVersion"],
                 },
             }))
             kubectl("wait", "--for=delete", f"bootstrapkubeconfigs.{INFRA}/{bkc_name()}",
-                    "-n", A.namespace, "--timeout=60s")
+                    "-n", arguments().namespace, "--timeout=60s")
         else:
-            kubectl("delete", f"bootstrapkubeconfigs.{INFRA}", bkc_name(), "-n", A.namespace, "--wait=true", "--timeout=60s")
+            kubectl("delete", f"bootstrapkubeconfigs.{INFRA}", bkc_name(), "-n", arguments().namespace, "--wait=true", "--timeout=60s")
     if uid and token_meta(token_id(uid)):
         raise Stop(f"the recorded bootstrap token {token_id(uid)} still exists after revoking {bkc_name()}")
     if obj:
@@ -663,7 +671,7 @@ def revoke(*, request_uid=None, remove_credential=None):
         remove_credential()
     else:
         ssh(f"rm -f {CRED}")
-    print(f"{CRED} removed on {A.host}")
+    print(f"{CRED} removed on {arguments().host}")
 
 
 AGENT_STATE = r'''set -u
@@ -680,7 +688,7 @@ echo end
 def agent_state():
     out = ssh(AGENT_STATE % (SERVICE, SERVICE, SERVICE, PERMANENT))
     if out.splitlines()[-1:] != ["end"]:
-        raise Stop(f"incomplete agent state from {A.host}")
+        raise Stop(f"incomplete agent state from {arguments().host}")
     st = {}
     for line in out.splitlines():
         for part in (line.split(" ") if line.startswith("active=") else [line]):
@@ -712,7 +720,7 @@ fi
 def verify_boot_link():
     ssh(f"""set -eu
 {registered_unit_checks()}
-echo '{A.unit_sha256}  {UNIT}' | sha256sum -c - >/dev/null
+echo '{arguments().unit_sha256}  {UNIT}' | sha256sum -c - >/dev/null
 {boot_link_checks()}
 """)
 
@@ -728,8 +736,8 @@ def registered_service(action, cert_hash, *, authorized):
     ssh(f"""set -eu
 {guard}
 hostname=$(hostname)
-[ "$hostname" = {A.host} ]
-[ "$(cat /etc/machine-id)" = {A.machine_id} ]
+[ "$hostname" = {arguments().host} ]
+[ "$(cat /etc/machine-id)" = {arguments().machine_id} ]
 {registered_unit_checks()}
 [ ! -e {CRED} ] && [ ! -L {CRED} ] || exit 1
 sha256sum -c - >/dev/null <<'HASHES'
@@ -756,9 +764,9 @@ def verify_registered(*, recover_certificate=None, authorized=None):
     facts = host_facts()
     check_host(facts, fails)
     if any(facts["sha256"].get(path) != want for path, want in expected_files().items()):
-        fails.append(f"{A.host} agent files differ from the locked installer-enabled configuration")
+        fails.append(f"{arguments().host} agent files differ from the locked installer-enabled configuration")
     if PERMANENT not in facts["present"] or CRED in facts["present"] or bkc():
-        fails.append(f"{A.host} needs an enrolled identity with its bootstrap credential revoked")
+        fails.append(f"{arguments().host} needs an enrolled identity with its bootstrap credential revoked")
     if fails:
         raise Stop("; ".join(fails))
     # Compare only the server and CA fingerprint. Never copy the host's private key or kubeconfig.
@@ -767,16 +775,16 @@ def verify_registered(*, recover_certificate=None, authorized=None):
         f"set -eu; awk '$1 == \"server:\" {{print $2}}' {PERMANENT}; "
         f"awk '$1 == \"certificate-authority-data:\" {{print $2}}' {PERMANENT} | base64 -d | sha256sum"
     ).split()
-    if actual != [A.api, expected_ca, "-"]:
-        raise Stop(f"{A.host} registered agent does not target the pinned management API and CA")
+    if actual != [arguments().api, expected_ca, "-"]:
+        raise Stop(f"{arguments().host} registered agent does not target the pinned management API and CA")
     if recover_certificate is not None and facts.get("active") == "inactive":
         registered_service("start", recover_certificate, authorized=authorized)
     state = agent_state()
     args = state.get("cmdline", "").split()
-    if (state.get("active") != "active" or state.get("exe") != A.agent_sha256
-            or f"--namespace={A.namespace}" not in args or "--skip-installation" in args):
-        raise Stop(f"{A.host} does not run the locked installer-enabled agent for {A.namespace}")
-    print(f"VERIFY PASS: registered host {A.host}, pinned SSH and machine identity, installer-enabled agent")
+    if (state.get("active") != "active" or state.get("exe") != arguments().agent_sha256
+            or f"--namespace={arguments().namespace}" not in args or "--skip-installation" in args):
+        raise Stop(f"{arguments().host} does not run the locked installer-enabled agent for {arguments().namespace}")
+    print(f"VERIFY PASS: registered host {arguments().host}, pinned SSH and machine identity, installer-enabled agent")
 
 
 def reconfigure():
@@ -786,25 +794,25 @@ def reconfigure():
     check_management(fails, registered=True)
     f = host_facts()
     check_host(f, fails)
-    for p, h in ((BIN, A.agent_sha256), (UNIT, A.unit_sha256)):
+    for p, h in ((BIN, arguments().agent_sha256), (UNIT, arguments().unit_sha256)):
         if f["sha256"].get(p) != h:
-            fails.append(f"{p} on {A.host} is not the locked one")
+            fails.append(f"{p} on {arguments().host} is not the locked one")
     if PERMANENT not in f["present"]:
-        fails.append(f"{A.host} is not enrolled ({PERMANENT} missing)")
+        fails.append(f"{arguments().host} is not enrolled ({PERMANENT} missing)")
     if CRED in f["present"] or bkc():
-        fails.append(f"the bootstrap credential of {A.host} still exists: run revoke first")
+        fails.append(f"the bootstrap credential of {arguments().host} still exists: run revoke first")
     if f.get("active") != "active":
-        fails.append(f"{SERVICE} is not running on {A.host}")
-    out = kubectl("get", f"byohosts.{INFRA}", A.host, "-n", A.namespace, "--ignore-not-found", "-o", "json")
+        fails.append(f"{SERVICE} is not running on {arguments().host}")
+    out = kubectl("get", f"byohosts.{INFRA}", arguments().host, "-n", arguments().namespace, "--ignore-not-found", "-o", "json")
     bh = json.loads(out) if out.strip() else {"metadata": {}}
     if (bh.get("spec") or {}).get("byoMachineRef"):
-        fails.append(f"ByoHost {A.namespace}/{A.host} is attached to a ByoMachine: a host in use is never reconfigured")
+        fails.append(f"ByoHost {arguments().namespace}/{arguments().host} is attached to a ByoMachine: a host in use is never reconfigured")
     current = f["sha256"].get(DEFAULT)
     if current == sha(new) and not fails:
-        print(f"{DEFAULT} on {A.host} already enables the installer: nothing to do")
+        print(f"{DEFAULT} on {arguments().host} already enables the installer: nothing to do")
         return 0
     if current != sha(old):
-        fails.append(f"{DEFAULT} on {A.host} is neither the B10.4 file (--skip-installation) nor the installer one")
+        fails.append(f"{DEFAULT} on {arguments().host} is neither the B10.4 file (--skip-installation) nor the installer one")
     before = agent_state() if not fails else {}
     if any(not (c.get("status") or {}).get("conditions") for c in csrs_for_host()):
         fails.append("a pending bootstrap or host CSR exists")
@@ -818,7 +826,7 @@ def reconfigure():
     ssh(f"set -eu; umask 022; test \"$(sha256sum {DEFAULT} | cut -d' ' -f1)\" = {sha(old)}; t=$(mktemp {DEFAULT}.XXXXXX); "
         f"cat > $t; echo '{sha(new)}  '$t | sha256sum -c --quiet -; chmod 644 $t; mv $t {DEFAULT}; systemctl restart {SERVICE}",
         new.encode(), binary=True)
-    print(f"{DEFAULT} on {A.host} now enables the installer; {SERVICE} restarted once")
+    print(f"{DEFAULT} on {arguments().host} now enables the installer; {SERVICE} restarted once")
     deadline, after = time.time() + WAIT_CSR, {}
     while time.time() < deadline:
         after = agent_state()
@@ -826,10 +834,10 @@ def reconfigure():
             break
         time.sleep(3)
     checks = [(after.get("active") == "active", f"{SERVICE} active (pid {before.get('pid')} -> {after.get('pid')})"),
-              ("--skip-installation" not in after.get("cmdline", "x--skip-installation") and f"--namespace={A.namespace}" in after.get("cmdline", ""),
+              ("--skip-installation" not in after.get("cmdline", "x--skip-installation") and f"--namespace={arguments().namespace}" in after.get("cmdline", ""),
                "the running agent has --namespace and no --skip-installation"),
               (after.get("permanent") == before.get("permanent"), f"{PERMANENT} unchanged (same client identity)"),
-              (kjson("get", f"byohosts.{INFRA}", A.host, "-n", A.namespace)["metadata"]["uid"] == uid, f"ByoHost {A.namespace}/{A.host} unchanged (UID {uid})"),
+              (kjson("get", f"byohosts.{INFRA}", arguments().host, "-n", arguments().namespace)["metadata"]["uid"] == uid, f"ByoHost {arguments().namespace}/{arguments().host} unchanged (UID {uid})"),
               (sorted(c["metadata"]["name"] for c in kjson("get", "certificatesigningrequests")["items"]) == csrs, "no new CSR (no re-enrollment)")]
     for ok, what in checks:
         print(f"{'PASS' if ok else 'FAIL'} {what}")
@@ -840,46 +848,46 @@ def reconfigure():
 
 def update_agent():
     fails = []
-    if A.from_agent_sha256 == A.agent_sha256:
+    if arguments().from_agent_sha256 == arguments().agent_sha256:
         raise Stop("--from-agent-sha256 is the locked agent: nothing to update")
     check_management(fails, registered=True)
     f = host_facts()
     check_host(f, fails)
     current = f["sha256"].get(BIN)
-    if current == A.agent_sha256 and not fails:
-        print(f"{BIN} on {A.host} already is the locked agent {A.agent_sha256[:16]}: nothing to do")
+    if current == arguments().agent_sha256 and not fails:
+        print(f"{BIN} on {arguments().host} already is the locked agent {arguments().agent_sha256[:16]}: nothing to do")
         return 0
-    if current != A.from_agent_sha256:
-        fails.append(f"{BIN} on {A.host} is neither the previous agent {A.from_agent_sha256[:16]} nor the locked one")
-    if f["sha256"].get(UNIT) != A.unit_sha256:
-        fails.append(f"{UNIT} on {A.host} is not the locked unit (a unit change is not an agent update)")
+    if current != arguments().from_agent_sha256:
+        fails.append(f"{BIN} on {arguments().host} is neither the previous agent {arguments().from_agent_sha256[:16]} nor the locked one")
+    if f["sha256"].get(UNIT) != arguments().unit_sha256:
+        fails.append(f"{UNIT} on {arguments().host} is not the locked unit (a unit change is not an agent update)")
     if f["sha256"].get(DEFAULT) != hashlib.sha256(default_file().encode()).hexdigest():
-        fails.append(f"{DEFAULT} on {A.host} is not the installer one")
+        fails.append(f"{DEFAULT} on {arguments().host} is not the installer one")
     if PERMANENT not in f["present"]:
-        fails.append(f"{A.host} is not enrolled ({PERMANENT} missing)")
+        fails.append(f"{arguments().host} is not enrolled ({PERMANENT} missing)")
     if CRED in f["present"] or bkc():
-        fails.append(f"the bootstrap credential of {A.host} still exists: run revoke first")
+        fails.append(f"the bootstrap credential of {arguments().host} still exists: run revoke first")
     if f.get("active") != "active":
-        fails.append(f"{SERVICE} is not running on {A.host}")
-    out = kubectl("get", f"byohosts.{INFRA}", A.host, "-n", A.namespace, "--ignore-not-found", "-o", "json")
+        fails.append(f"{SERVICE} is not running on {arguments().host}")
+    out = kubectl("get", f"byohosts.{INFRA}", arguments().host, "-n", arguments().namespace, "--ignore-not-found", "-o", "json")
     bh = json.loads(out) if out.strip() else {"metadata": {}}
     spec, status = bh.get("spec") or {}, bh.get("status") or {}
     if spec.get("resetRequested"):
-        fails.append(f"ByoHost {A.namespace}/{A.host} is being reset")
+        fails.append(f"ByoHost {arguments().namespace}/{arguments().host} is being reset")
     upgrade, report = spec.get("inPlaceUpgrade"), status.get("inPlaceUpgrade") or {}
     if upgrade and not (report.get("id") == upgrade.get("id") and report.get("attempt", 0) == upgrade.get("attempt", 0)
                         and report.get("phase") in ("Succeeded", "Failed")):
-        fails.append(f"ByoHost {A.namespace}/{A.host} has an unfinished in-place upgrade")
+        fails.append(f"ByoHost {arguments().namespace}/{arguments().host} has an unfinished in-place upgrade")
     bootstrapped = any(c.get("type") == "K8sNodeBootstrapSucceeded" and c.get("status") == "True" for c in status.get("conditions") or [])
     if spec.get("byoMachineRef") and not bootstrapped:
-        fails.append(f"ByoHost {A.namespace}/{A.host} is attached but its node is not bootstrapped")
+        fails.append(f"ByoHost {arguments().namespace}/{arguments().host} is attached but its node is not bootstrapped")
     if any(not (c.get("status") or {}).get("conditions") for c in csrs_for_host()):
         fails.append("a pending bootstrap or host CSR exists")
-    agent = read(os.path.join(A.agent_dir, "byoh-hostagent-linux-amd64"))
-    if hashlib.sha256(agent).hexdigest() != A.agent_sha256:
+    agent = read(os.path.join(arguments().agent_dir, "byoh-hostagent-linux-amd64"))
+    if hashlib.sha256(agent).hexdigest() != arguments().agent_sha256:
         fails.append("the agent bundle does not match the lock (substituted or unverified binary)")
     before = agent_state() if not fails else {}
-    if before and before.get("exe") != A.from_agent_sha256:
+    if before and before.get("exe") != arguments().from_agent_sha256:
         fails.append(f"the running agent executable is {before.get('exe', '')[:16]}, not the previous agent")
     for x in fails:
         print(f"UPDATE-AGENT FAIL {x}")
@@ -887,26 +895,26 @@ def update_agent():
         raise Stop("nothing changed")
     uid, ref = bh["metadata"]["uid"], spec.get("byoMachineRef")
     csrs = sorted(c["metadata"]["name"] for c in kjson("get", "certificatesigningrequests")["items"])
-    prev = f"{STATE}/byoh-hostagent.prev-{A.from_agent_sha256[:16]}"
+    prev = f"{STATE}/byoh-hostagent.prev-{arguments().from_agent_sha256[:16]}"
     # the host swaps the binary only if it still is the previous one and the new one has the locked sha256
     # ... and only while no in-place upgrade command runs in its transient unit (the restart must not interrupt it)
-    ssh(f"set -eu; umask 022; cur=$(sha256sum {BIN} | cut -d' ' -f1); test \"$cur\" = {A.from_agent_sha256}; "
+    ssh(f"set -eu; umask 022; cur=$(sha256sum {BIN} | cut -d' ' -f1); test \"$cur\" = {arguments().from_agent_sha256}; "
         f"test -z \"$(systemctl list-units --plain --no-legend --state=active,activating,deactivating 'okx-inplace-*')\"; "
-        f"t=$(mktemp {BIN}.XXXXXX); cat > $t; echo '{A.agent_sha256}  '$t | sha256sum -c --quiet -; chmod 755 $t; "
+        f"t=$(mktemp {BIN}.XXXXXX); cat > $t; echo '{arguments().agent_sha256}  '$t | sha256sum -c --quiet -; chmod 755 $t; "
         f"cp -p {BIN} {prev}; mv $t {BIN}; systemctl restart {SERVICE}", agent, binary=True)
-    print(f"{BIN} on {A.host} replaced ({A.from_agent_sha256[:16]} -> {A.agent_sha256[:16]}, previous kept at {prev}); {SERVICE} restarted once")
+    print(f"{BIN} on {arguments().host} replaced ({arguments().from_agent_sha256[:16]} -> {arguments().agent_sha256[:16]}, previous kept at {prev}); {SERVICE} restarted once")
     deadline, after = time.time() + WAIT_CSR, {}
     while time.time() < deadline:
         after = agent_state()
         if after.get("active") == "active" and after.get("pid") not in ("", "0", before.get("pid")):
             break
         time.sleep(3)
-    now = kjson("get", f"byohosts.{INFRA}", A.host, "-n", A.namespace)
+    now = kjson("get", f"byohosts.{INFRA}", arguments().host, "-n", arguments().namespace)
     checks = [(after.get("active") == "active", f"{SERVICE} active (pid {before.get('pid')} -> {after.get('pid')})"),
-              (after.get("exe") == A.agent_sha256, f"the running executable is the locked agent {A.agent_sha256[:16]}"),
+              (after.get("exe") == arguments().agent_sha256, f"the running executable is the locked agent {arguments().agent_sha256[:16]}"),
               (after.get("cmdline") == before.get("cmdline"), "the running agent has the same flags"),
               (after.get("permanent") == before.get("permanent"), f"{PERMANENT} unchanged (same client identity)"),
-              (now["metadata"]["uid"] == uid, f"ByoHost {A.namespace}/{A.host} unchanged (UID {uid})"),
+              (now["metadata"]["uid"] == uid, f"ByoHost {arguments().namespace}/{arguments().host} unchanged (UID {uid})"),
               ((now.get("spec") or {}).get("byoMachineRef") == ref, "the attachment of the ByoHost is unchanged"),
               (sorted(c["metadata"]["name"] for c in kjson("get", "certificatesigningrequests")["items"]) == csrs, "no new CSR (no re-enrollment)"),
               (not ref or after.get("kubelet") == "active", "the kubelet still runs")]

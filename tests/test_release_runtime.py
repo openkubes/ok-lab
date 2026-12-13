@@ -79,6 +79,28 @@ class ReleaseRuntime(unittest.TestCase):
         with self.assertRaisesRegex(release.Stop, "authenticate"):
             self.verify(reject=True)
 
+    def test_development_requires_both_session_and_unsigned_tree_identity(self):
+        env = {**self.env, "OK_INSTALLER_HANDOFF": release.DEVELOPMENT_HANDOFF,
+               "OK_INSTALLER_RELEASE_DIGEST": self.record["tree_sha256"], "OK_INSTALLER_VERSION": "development"}
+        session = "sha256:" + "e" * 64
+        record = {"directory": str(self.bundle_directory), "tree_digest": self.record["tree_sha256"],
+                  "manifest_digest": self.record["manifest_digest"], "oklab_commit": self.commit,
+                  "platform": self.record["platform"]}
+        with patch.object(release, "installed_cli", side_effect=[session, record]) as cli:
+            runtime = release.verified_runtime(self.root, env)
+        self.assertEqual([call.args[2] for call in cli.call_args_list],
+                         ["development-session", "verify-development"])
+        self.assertIsNotNone(runtime.development_session)
+        self.assertTrue(release.authorization_matches(
+            runtime, {"method": "development-session", "development_session": session}))
+        self.assertFalse(release.authorization_matches(runtime, {"method": "interactive"}))
+        self.assertFalse(release.authorization_matches(runtime, {"method": "development-session",
+                                                                "development_session": self.digest}))
+        with patch.object(release, "installed_cli", return_value="unverified") as cli:
+            with self.assertRaisesRegex(release.Stop, "session is unverified"):
+                release.verified_runtime(self.root, env)
+        self.assertEqual(cli.call_count, 1)
+
     def test_locator_only_alternate_verifier_and_wrong_tree_are_refused(self):
         with self.assertRaisesRegex(release.Stop, "digest-pinned launch"):
             self.verify({"OK_INSTALLER_RELEASE": str(self.bundle_directory)})
