@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -466,6 +467,56 @@ esac''')
             transition.transition_release(releases[1].digest)
             self.flow.bootstrap()
             self.asked.assert_not_called()
+            d.release_transition_ready(self.home)
+
+    def test_successive_release_transition_resumes_after_process_exit_with_staging_left_on_disk(self):
+        with self.transition_series() as (_, releases, _), redirect_stdout(io.StringIO()):
+            self.use_hop(*releases[:2])
+            transition.transition_release(releases[0].digest)
+            root = self.directory / "release-transition"
+            original = (root / "receipt.json").read_bytes()
+            bootstrap = self.receipt.read_bytes()
+            self.use_hop(*releases[1:3])
+            actual_move = transition.move
+            actual_save = d.save_record
+
+            for entry in ("target-venv", "day0.yaml", "receipt.json"):
+                with self.subTest(interruption=entry):
+                    child = os.fork()
+                    if child == 0:
+                        signal.alarm(20)
+
+                        def interrupted_move(source, target):
+                            actual_move(source, target)
+                            if target.name == entry:
+                                os._exit(73)
+
+                        def interrupted_save(path, value, *, durable=False):
+                            if path.name == entry and value.get("phase") == "complete":
+                                # Leave an unpublished completion record, as in a hard exit during an atomic save.
+                                actual_save(path.with_name("unpublished-receipt.json"), value, durable=durable)
+                                os._exit(73)
+                            actual_save(path, value, durable=durable)
+
+                        try:
+                            with patch.object(transition, "move", side_effect=interrupted_move), patch.object(
+                                    d, "save_record", side_effect=interrupted_save):
+                                transition.transition_release(releases[1].digest)
+                        except BaseException:
+                            os._exit(74)
+                        os._exit(75)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 73)
+                    self.assertEqual(d.read_record(root / "000002/receipt.json")["phase"], "approved")
+                    self.asked.reset_mock(side_effect=True)
+                    self.asked.side_effect = AssertionError("an approved plan must not ask again")
+
+            transition.transition_release(releases[1].digest)
+            self.flow.bootstrap()
+            self.asked.assert_not_called()
+            self.assertEqual((root / "receipt.json").read_bytes(), original)
+            self.assertEqual(self.receipt.read_bytes(), bootstrap)
+            self.assertEqual(len(list(self.directory.glob(".release-transition-*"))), 3)
             d.release_transition_ready(self.home)
 
     def test_exact_run5_shape_reproduces_old_stop_then_verifies_resume_and_joins_collector(self):

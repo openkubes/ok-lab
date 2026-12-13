@@ -191,22 +191,21 @@ def move(source, target):
         sync_directory(source.parent)
 
 
-def publish_binding(home, directory, previous, current, original, updated, phase, recheck):
+def publish_binding(home, directory, scratch, previous, current, original, updated, phase, recheck):
     staged = directory / "target-venv"
     if phase in ("original", "moved"):
         if not os.path.lexists(staged):
-            with tempfile.TemporaryDirectory(dir=directory) as path:
-                base = (current.directory / "bin/python3").resolve(strict=True)
-                built = stage_venv(home, Path(path), base=str(base), wheels=current.artifacts / "python/wheels")
-                verify_venv(home, built, expected_base=base)
-                for parent, _, names in os.walk(built, topdown=False):
-                    for name in names:
-                        file = Path(parent) / name
-                        if not file.is_symlink():
-                            with file.open("rb") as stream:
-                                os.fsync(stream.fileno())
-                    sync_directory(parent)
-                move(built, staged)
+            base = (current.directory / "bin/python3").resolve(strict=True)
+            built = stage_venv(home, scratch, base=str(base), wheels=current.artifacts / "python/wheels")
+            verify_venv(home, built, expected_base=base)
+            for parent, _, names in os.walk(built, topdown=False):
+                for name in names:
+                    file = Path(parent) / name
+                    if not file.is_symlink():
+                        with file.open("rb") as stream:
+                            os.fsync(stream.fileno())
+                sync_directory(parent)
+            move(built, staged)
         verify_venv(home, staged, expected_base=current.directory / "bin/python3")
         recheck()
         if workspace_phase(home, directory, previous, current, original, updated) != phase:
@@ -216,16 +215,14 @@ def publish_binding(home, directory, previous, current, original, updated, phase
         move(staged, home / ".venv")
         phase = "venv"
     if phase == "venv":
-        with tempfile.TemporaryDirectory(dir=directory) as path:
-            replacement = Path(path) / "day0.yaml"
-            day0.publish_file(replacement, updated)
-            move(replacement, home / "day0.yaml")
+        replacement = scratch / "day0.yaml"
+        day0.publish_file(replacement, updated)
+        move(replacement, home / "day0.yaml")
         phase = "updated"
     if phase == "updated":
-        with tempfile.TemporaryDirectory(dir=directory) as path:
-            replacement = Path(path) / "Makefile"
-            replacement.symlink_to(current.directory / "oklab/Makefile")
-            move(replacement, home / "Makefile")
+        replacement = scratch / "Makefile"
+        replacement.symlink_to(current.directory / "oklab/Makefile")
+        move(replacement, home / "Makefile")
     if workspace_phase(home, directory, previous, current, original, updated) != "bound":
         raise day0.Stop("the signed management release binding did not verify after publication")
 
@@ -302,13 +299,17 @@ def transition_release(original_index):
 
         recheck()
         journal = directory / "receipt.json"
-        if not os.path.lexists(directory):
-            with tempfile.TemporaryDirectory(prefix=".release-transition-", dir=root.parent) as temp:
-                staged = Path(temp) / "journal"
+        # A terminated process can leave staging behind. Keep unpublished files outside the receipt chain.
+        with tempfile.TemporaryDirectory(prefix=".release-transition-", dir=root.parent) as temp:
+            scratch = Path(temp)
+            if not os.path.lexists(directory):
+                staged = scratch / "journal"
                 staged.mkdir(mode=0o700)
                 day0.save_record(staged / journal.name, saved, durable=True)
                 move(staged, directory)
-            history = [*history, (directory, saved)]
-        publish_binding(home, directory, previous, current, original, updated, phase, recheck)
-        day0.save_record(journal, {**saved, "phase": "complete"}, durable=True)
+                history = [*history, (directory, saved)]
+            publish_binding(home, directory, scratch, previous, current, original, updated, phase, recheck)
+            completion = scratch / journal.name
+            day0.save_record(completion, {**saved, "phase": "complete"}, durable=True)
+            move(completion, journal)
         print(f"RELEASE TRANSITION COMPLETE: {current.digest}")
