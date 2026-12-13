@@ -146,6 +146,8 @@ step "shellcheck"
 if command -v shellcheck >/dev/null; then
   (cd "$R" && shellcheck -x bin/lab scripts/*.sh scripts/*/*.sh tests/*.sh); res $? "shellcheck"
 else echo "shellcheck not installed"; res 1 "shellcheck"; fi
+step "errexit conditions (L8 class)"
+python3 "$R/tests/check_errexit_conditions.py"; res $? "errexit conditions"
 
 step "negative secret check"
 run_test secret_negative bash "$R/tests/test_secrets.sh"

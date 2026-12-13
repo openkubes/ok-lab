@@ -346,14 +346,16 @@ byoh_check() {   # the pushed BYOH lock is the one TOOLS_ENV pins; REPRODUCED; t
 BYOH_BROAD="byoh-secret-reader-clusterrole-binding byoh-byohost-editor-clusterrole-binding"
 filter_broad() {   # filter_broad IN OUT: the manifest without the two broad byoh:hosts ClusterRoleBindings; prints the count
   local doc="" line n=0 b hit
-  : > "$2"
+  # Runs in a command substitution under a condition (errexit is suppressed): a failed write returns non-zero
+  # and prints no count, so the caller stops before anything is applied.
+  [ -r "$1" ] && : > "$2" || return 1
   while IFS= read -r line || [ -n "$line" ]; do
     if [ "$line" = --- ]; then
       hit=0
       if [[ $'\n'"$doc" == *$'\nkind: ClusterRoleBinding\n'* ]]; then
         for b in $BYOH_BROAD; do [[ $'\n'"$doc" == *$'\n  name: '"$b"$'\n'* ]] && hit=1; done
       fi
-      if [ "$hit" = 1 ]; then n=$((n + 1)); elif [ -n "$doc" ]; then printf '%s---\n' "$doc" >> "$2"; fi
+      if [ "$hit" = 1 ]; then n=$((n + 1)); elif [ -n "$doc" ]; then printf '%s---\n' "$doc" >> "$2" || return 1; fi
       doc=""
     else doc+="$line"$'\n'; fi
   done < <(cat "$1"; echo; echo ---)
