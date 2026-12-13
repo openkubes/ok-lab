@@ -740,6 +740,13 @@ targets and credentials.
 Every changing operation shows its scope for approval. Before the initial approval Make may pin a host key whose
 fingerprint is in YAML when the plan needs that host.
 
+A repeated standalone workload `ok up` checks the completed `bootstrap`, `reserve`, `enroll`, `provision`,
+`register-guard` and `protect` steps against their original receipts and live identities. It verifies the recorded
+topology, audit observers and effective denial of temporary host Secret access. Protection stays in place. The Guard
+proof uses a server-side dry run. Missing or divergent completion evidence on a protected workload stops execution.
+If provisioning is complete and only the collector join is pending on an unprotected workload, continue the collector
+join under its existing authorization step.
+
 **Coordinated workload destroy.** Run `make destroy` from the target workload workspace using the same management
 authority used for Guard registration. For a commissioned workload, review the target, host fleet, reservations and
 backup disposition and enter `ok` once for the bound plan. The lifecycle claim covers the target Guard withdrawal,
@@ -755,6 +762,26 @@ continues the recorded steps while the original approval is valid. The approval 
 up to 30 minutes. After expiry the engine stops before a new destructive step. Keep the original workspace and
 checkpoints for reconciliation. Already recorded closure is verified without extending approval. Earlier
 checkpoints with step-by-step approval retain their original confirmation requirements.
+
+### Continue a destroy with missing local retirement evidence
+
+Use the qualified signed Installer release from the original workload workspace. Obtain the original release digest
+and the SHA-256 of the original `destroy.json` from the retained evidence. Verify both releases with the installed
+Installer. Use the same private state and data roots as the original run.
+
+```bash
+continuation_tree=$(ok installer verify "$CONTINUATION_RELEASE" --json | jq -er .directory)
+ok installer run "$CONTINUATION_RELEASE" make -f "$continuation_tree/oklab/Makefile" resume-destroy \
+  ORIGINAL_RELEASE="$ORIGINAL_RELEASE" ORIGINAL_JOURNAL_SHA256="$ORIGINAL_JOURNAL_SHA256"
+```
+
+The continuation verifies the original signed runtime, unchanged configuration and inputs, exact active lifecycle
+slot, completed reset and original host identity. It reads the remote retirement seal and binds the readback to a
+new scoped plan. Enter `ok` personally for that plan. The recorded reset and proven retirement are skipped. The
+engine verifies the remaining host retirement, removes the original enrollment and reservation records, closes
+the target audit observer and verifies slot closure. Both workspace release bindings and the historical evidence
+remain in place. The separate `destroy-continuation.json` records authorization and readback. A verified finished
+continuation returns without a new plan.
 
 **Scale-out.** `cluster.yaml` and `inventory.yaml` stay the only description of the topology and the hosts. Add
 one worker to `inventory.yaml` with its `machine_id`, `ssh_fingerprint` and the physical `asset_id`, and raise the

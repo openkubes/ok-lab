@@ -843,7 +843,7 @@ class Deployment:
     management_uid = None
     runtime = None
 
-    def __init__(self, *, host_cleanup_release=None):
+    def __init__(self, *, host_cleanup_release=None, destroy_resume_release=None):
         if host_cleanup_release is None:
             release_transition_ready(Path(os.environ["OKLAB_WORKSPACE"]))
         config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment",
@@ -852,11 +852,14 @@ class Deployment:
             raise Stop("reservation, administrator, retirement, reset, upgrade and networkCheck settings belong to workspaces "
                        "created by make init")
         self.runtime = verified_runtime(ROOT)
+        self.destroy_resume_release = destroy_resume_release
         if host_cleanup_release is not None and (
                 self.runtime is None or config.get("kind") != "management" or not management_only(config)
                 or not direct_management(config["management"])):
             raise Stop("cross-release host cleanup requires an authenticated direct management workspace")
-        self.artifacts = artifact_selection(config, host_cleanup_release or self.runtime)
+        if destroy_resume_release is not None and (self.runtime is None or config.get("kind") != "workload"):
+            raise Stop("destroy continuation requires an authenticated workload workspace")
+        self.artifacts = artifact_selection(config, host_cleanup_release or destroy_resume_release or self.runtime)
         if self.runtime is not None and config.get("kind") not in ("management", "workload"):
             raise Stop("release execution requires a standalone management or workload workspace")
         self.network = config.get("networkCheck", {})
@@ -921,7 +924,8 @@ class Deployment:
         else:
             if config.get("kind") == "workload":
                 # Pins handed over by `make init MANAGEMENT=...` stay bound to the original receipt.
-                pins, _, artifacts = management_pins(self.management["workspace"])
+                source_root = destroy_resume_release.directory / "oklab" if destroy_resume_release else ROOT
+                pins, _, artifacts = management_pins(self.management["workspace"], source_root=source_root)
                 if self.management != pins:
                     raise Stop("management pins differ from the management workspace receipt")
                 if config.get("artifacts") != artifacts:
@@ -944,7 +948,7 @@ class Deployment:
                     or gateway_api.path or gateway_api.query or gateway_api.fragment):
                 raise Stop("gateway contract needs an exact kind API host:port")
             os.environ["OK_LAB_MGMT_CONTRACT"] = str(contract)
-        if host_cleanup_release is None:
+        if host_cleanup_release is None and destroy_resume_release is None:
             self.require_workspace_venv()
         self.k = [os.environ.get("OK_LAB_KUBECTL", "kubectl"), "--kubeconfig", self.kubeconfig,
                   "--context", self.context, "--request-timeout=30s"]
@@ -1445,7 +1449,7 @@ class Deployment:
             raise Stop("management, namespace or inventory differs from the completed bootstrap")
         return original
 
-    def demo_admin_binding(self):
+    def demo_admin_binding(self, *, seal=True):
         if not os.environ.get("WP917_ADMIN_BINDING") or not os.environ.get("WP917_ADMIN_BINDING_SHA256"):
             raise Stop("no administrator binding: set administrator.sha256 in day0.yaml to the digest of the "
                        "binding that the management administrator issued for this workload")
@@ -1459,7 +1463,8 @@ class Deployment:
         if (digest(self.inventory.read_bytes()) != workload["inventorySHA256"]
                 or digest(Path(os.environ["OKC_CLUSTER"]).read_bytes()) != workload["intentSHA256"]):
             raise Stop("administrator handoff differs from its approved inventory or Cluster intent")
-        self.seal_baseline(workload)
+        if seal:
+            self.seal_baseline(workload)
         return binding
 
     def seal_baseline(self, workload):
@@ -1529,14 +1534,14 @@ class Deployment:
             raise Stop("audited control-plane hosts need short host names for their collector sources")
         return sources
 
-    def install_audit_collector(self, *, resume=None, verify_only=False):
+    def install_audit_collector(self, *, resume=None, verify_only=False, check_only=False):
         """Join this workspace's API servers to the off-host collector (D8). Host keys come only from the pinned
         known_hosts; each audited host gets a read-only forced-command key; one confirmation for the whole step."""
         collector = self.audit_collector()
         if collector is None:
             if verify_only:
                 raise Stop("the management audit collector is not configured")
-            return
+            return True
         if not self.api_audit_sha256:
             raise Stop("off-host API audit collection requires apiAudit: true in this workspace")
         sources, known = self.audit_sources(), str(self.known)
@@ -1550,29 +1555,48 @@ class Deployment:
         host, fingerprint = collector["sshHost"], collector["sshFingerprint"]
         # Read-only until Okay (OK-241 WP-7-R1): an existing pin must already match; a new one is written after Okay.
         self.trust_host(host, fingerprint, "audit.collector.sshFingerprint", pin=False)
-        lines = []
+        source_lines = {}
         for source, (address_, _) in sources.items():
             try:
                 found = run("ssh-keygen", "-F", address_, "-f", known, capture=True)
             except subprocess.CalledProcessError:
                 raise Stop(f"audited host {source} has no pinned host key") from None
-            lines += [line for line in found.splitlines() if " ssh-ed25519 " in line and not line.startswith("#")]
+            source_lines[source] = [line for line in found.splitlines()
+                                    if " ssh-ed25519 " in line and not line.startswith("#")]
+        lines = [line for source in sources for line in source_lines[source]]
         readback = None
-        verify_installed = self.management_only and getattr(self, "runtime", None) is not None
+        verify_installed = getattr(self, "kind", None) == "workload" or (
+            self.management_only and getattr(self, "runtime", None) is not None)
+
+        def verify_sources():
+            if self.management_only:
+                return {"management": self.management_collector_status(collector, sources, management_uid, lines)}
+            return {source: self.collector_source_status(collector, source, sources[source], management_uid,
+                                                         source_lines[source], cluster_uid=cluster_uid)
+                    for source in sources}
+
         if verify_installed and subprocess.run(
                 ["ssh-keygen", "-F", host, "-f", known], capture_output=True).returncode == 0:
-            readback = self.management_collector_status(collector, sources, management_uid, lines)
-            if readback["phase"] == "done":
-                print("AUDIT COLLECTOR VERIFIED: existing management observer")
+            readback = verify_sources()
+            if all(result["phase"] == "done" for result in readback.values()):
+                label = "management observer" if self.management_only else "workload observers"
+                print(f"AUDIT COLLECTOR VERIFIED: existing {label}")
                 self.print_audit_coverage()
-                return
+                return True
+        if check_only:
+            return False
         if verify_only:
-            raise Stop("the management audit collector join is not verified")
+            raise Stop("the audit collector join is not verified")
+        pending = {source: value for source, value in sources.items()
+                   if readback is None or readback[source]["phase"] != "done"}
         summary = (f"Install the off-host API audit collector on {host} (host key {fingerprint}) for "
                    f"{', '.join(sources)}. Each audited host gets a read-only forced-command key; the collector keeps "
                    f"the logs and rotated segments under {collector['path']}.")
         if resume is None:
-            confirm(summary)
+            if getattr(self, "up", None) is None:
+                confirm(summary)
+            else:
+                self.up.require("audit-collector")
         else:
             release, plan, verify = resume
             confirm_administrator(self, "resume-management-bootstrap", "management",
@@ -1588,28 +1612,33 @@ class Deployment:
             verify()
             if self.identity() != management_uid or self.audit_collector() != collector or self.audit_sources() != sources:
                 raise Stop("management or collector scope changed during authorization")
-        if readback is not None and self.management_collector_status(collector, sources, management_uid, lines) != readback:
+        if readback is not None and verify_sources() != readback:
             raise Stop("collector installation state changed during authorization")
         self.trust_host(host, fingerprint, "audit.collector.sshFingerprint")
-        addresses = {source: address_ for source, (address_, _) in sources.items()}
+        addresses = {source: address_ for source, (address_, _) in pending.items()}
         owner = {"management_uid": management_uid, "cluster_uid": cluster_uid}
         self.admin_ssh(host, known, "sh -s", input=audit_collector.collector_install(
             collector["path"], addresses, [], "check", **owner))
         public = self.admin_ssh(host, known, "sh -s", input=audit_collector.collector_install(
             collector["path"], {}, [], "key")).strip().splitlines()[-1]
-        for source, (address_, logs) in sources.items():
+        for source, (address_, logs) in pending.items():
             self.admin_ssh(address_, known, "sh -s", input=audit_collector.source_install(logs, public))
         self.admin_ssh(host, known, "sh -s", input=audit_collector.collector_install(
-            collector["path"], addresses, lines, "observers", **owner))
-        if verify_installed and self.management_collector_status(collector, sources, management_uid, lines)["phase"] != "done":
-            raise Stop("installed management observer is not yet verified")
-        print(f"AUDIT COLLECTOR INSTALLED: {', '.join(sources)} -> {host}:{collector['path']}")
+            collector["path"], addresses, [line for source in pending for line in source_lines[source]],
+            "observers", **owner))
+        if verify_installed and any(result["phase"] != "done" for result in verify_sources().values()):
+            raise Stop("installed audit observer is not yet verified")
+        print(f"AUDIT COLLECTOR INSTALLED: {', '.join(pending)} -> {host}:{collector['path']}")
         self.print_audit_coverage()
+        return True
 
     def management_collector_status(self, collector, sources, uid, lines):
-        address_, logs = sources["management"]
+        return self.collector_source_status(collector, "management", sources["management"], uid, lines)
+
+    def collector_source_status(self, collector, source, target, uid, lines, *, cluster_uid=None):
+        address_, logs = target
         archive = collector["path"]
-        request = {"archive": archive, "sources": {"management": audit_collector.source_env(address_, uid)},
+        request = {"archive": archive, "sources": {source: audit_collector.source_env(address_, uid, cluster_uid)},
                    "units": {name: digest(body.encode()) for name, body in audit_collector.UNITS.items()},
                    "pull": digest(audit_collector.pull_script(archive).encode()),
                    "source_host": address_, "known_lines": lines}
@@ -1617,7 +1646,7 @@ class Deployment:
         if result.get("phase") == "pending":
             return result
         if result.get("phase") != "done":
-            raise Stop("collector management observer readback is invalid")
+            raise Stop("collector observer readback is invalid")
         self.admin_ssh(address_, self.known, "sh -s", input=audit_collector.source_install(logs, result["key"], verify=True))
         return result
 
@@ -1737,6 +1766,12 @@ class Deployment:
                                           for name, host in eligible.items()}, "endpoint": endpoint}
             summary = (f"Management administrator: authorize workload {lab} with {len(eligible)} hosts, inventory "
                        f"sha256 {current['inventorySHA256']} and Cluster intent sha256 {current['intentSHA256']}.")
+        up_guard = None
+        if getattr(self, "runtime", None) is not None and not scale_state and (previous is None or not sealed.get("scaleAddition")):
+            from workload_up import guard_delegation
+            up_guard = guard_delegation(self)
+            entry["upGuard"] = up_guard
+            summary += " Permit unified up to register only the Cluster created for this workload with this Guard."
         host, _ = self.direct_management
         known = self.home / "known_hosts"
         if self.identity() != pins["managementUID"]:
@@ -1764,7 +1799,8 @@ class Deployment:
         confirm_administrator(self, "authorize", lab, summary, scope=scope,
                               inputs={"configuration": observed_config, "binding": binding},
                               state={"previous": previous, "catalog": catalog, "slot": slot, "scale": scale_state},
-                              changes=["seal-administrator-binding"], protections=["preserve-live-workloads"])
+                              changes=["seal-administrator-binding"] + (["authorize-workload-guard-registration"] if up_guard else []),
+                              protections=["preserve-live-workloads"])
         if (digest(config_path.read_bytes()) != observed_config
                 or digest(cluster_path.read_bytes()) != current["intentSHA256"]
                 or digest(present[0].read_bytes()) != current["inventorySHA256"]
@@ -1772,7 +1808,8 @@ class Deployment:
                 or any(read_record(state / name) != recorded for name, recorded in scale_state.items())
                 or read_record(target) != previous or self.identity() != pins["managementUID"]
                 or self.get("configmap/reservation-authority", "-n", system) != catalog
-                or self.get("configmap/lifecycle-operation", "-n", system) != slot):
+                or self.get("configmap/lifecycle-operation", "-n", system) != slot
+                or up_guard is not None and guard_delegation(self) != up_guard):
             raise Stop("administrator binding inputs or lifecycle scope changed during confirmation")
         admin = self.home / "admin"
         if not admin.is_dir():
@@ -2019,11 +2056,15 @@ class Deployment:
         save_record(path, journal, durable=True)
         print(f"DESTROYED: {lab}. Management, namespace receipts and infrastructure are retained.")
 
-    def retire_enrollments(self, selection):
-        run("bash", ROOT / "scripts/host-reuse/retire-enrollments.sh", selection, self.lab,
-            env={**os.environ, "OKC_DAY0_RETIRE": "1", "OKC_PYTHON": sys.executable,
-                 "OKC_DAY0_DESTROY_RUN": (getattr(self, "demo", None) or {}).get("data", {}).get("runID", ""),
-                 "OKC_DAY0_RETIRE_EVIDENCE": str(self.directory / "retirement")})
+    def retire_enrollments(self, selection, *, inspect=False):
+        env = {**os.environ, "OKC_DAY0_RETIRE": "1", "OKC_PYTHON": sys.executable,
+               "OKC_DAY0_DESTROY_RUN": (getattr(self, "demo", None) or {}).get("data", {}).get("runID", ""),
+               "OKC_DAY0_RETIRE_EVIDENCE": str(self.directory / "retirement")}
+        env.pop("OKC_DESTROY_RESUME_SOURCE", None)
+        if getattr(self, "destroy_resume_release", None) is not None:
+            env["OKC_DESTROY_RESUME_SOURCE"] = self.destroy_resume_release.digest
+        return run("bash", ROOT / "scripts/host-reuse/retire-enrollments.sh", selection, self.lab,
+                   *(("inspect",) if inspect else ()), env=env, capture=inspect)
 
     def recorded_reservations(self):
         saved = read_record(self.directory / "reservation-operation.json")
@@ -2059,9 +2100,9 @@ class Deployment:
                  "trust": Path(self.known), "topology": self.work / "host-reuse/topology-state.json"}
         if not all(owner_controlled(path, stat.S_ISREG, mask=0o022) for path in files.values()):
             raise Stop("destroy inputs must be original owner-controlled regular files")
-        if self.runtime is not None:
-            runtime = {"index_digest": self.runtime.digest, "tree_digest": self.runtime.tree,
-                       "engine_commit": self.runtime.commit}
+        bound = getattr(self, "destroy_resume_release", None) or self.runtime
+        if bound is not None:
+            runtime = {"index_digest": bound.digest, "tree_digest": bound.tree, "engine_commit": bound.commit}
         else:
             runtime = {"engine_commit": run("git", "-C", ROOT, "rev-parse", "HEAD", capture=True).strip()}
         return {"workspace": str(self.home), "runtime": runtime,
@@ -2195,6 +2236,13 @@ class Deployment:
                 self.destroy_deadline(coordination["plan"])
                 if self.prepare_destroy(provision, active["runID"], coordination["plan"]["approval"]) != coordination:
                     raise Stop("destroy inputs changed before acquiring the original slot")
+            cluster_uid = coordination["plan"]["clusterUID"]
+            if not re.fullmatch(r"[a-zA-Z0-9-]+", cluster_uid):
+                raise Stop("invalid destroy Cluster UID for the retirement evidence")
+            evidence = self.directory / "retirement" / cluster_uid
+            private_dir(evidence)
+            for directory in (evidence, evidence.parent, self.directory):
+                sync_directory(directory)
             slot = self.reservation_slot("okx-lifecycle-system", "configmap/lifecycle-operation", slot, active)
         if journal["phase"] == "closing":
             return
@@ -2222,6 +2270,9 @@ class Deployment:
         return plan
 
     def destroy_deadline(self, plan):
+        if getattr(self, "destroy_resume_release", None) is not None:
+            from destroy_resume import authorized_expiry
+            return authorized_expiry(self)
         approval = plan["approval"]
         if (set(approval) != {"role", "issued", "expires"} or approval["role"] != "workload-operator"
                 or type(approval["issued"]) is not int or type(approval["expires"]) is not int
@@ -2420,6 +2471,8 @@ class Deployment:
         idle = {**{key: active[key] for key in ("managementUID", "epoch")}, "phase": "idle"}
         if slot["data"] == active:
             self.verify_destroy_closure(journal)
+            if getattr(self, "destroy_resume_release", None) is not None:
+                self.destroy_deadline(journal["coordination"]["plan"])
             if self.destroy_slot(journal) != slot:
                 raise Stop("destroy authority changed during closure")
             self.reservation_slot("okx-lifecycle-system", "configmap/lifecycle-operation", slot, idle)
@@ -2775,8 +2828,11 @@ class Deployment:
         if guard_inputs is not None and not (record and record.get("bootstrapGuard")):
             self.require_guard_absent()
         if fresh_intent is None:
-            confirm(f"Prepare namespace {self.lab} and its scoped BYOH grants."
-                    + (" Install the No-Replacement Guard with an empty registry." if guard_inputs else ""))
+            if getattr(self, "up", None) is None:
+                confirm(f"Prepare namespace {self.lab} and its scoped BYOH grants."
+                        + (" Install the No-Replacement Guard with an empty registry." if guard_inputs else ""))
+            else:
+                self.up.require("bootstrap")
         elif namespace or marker or bootstrap_inputs(guard_bundle_sha) != fresh_intent:
             raise Stop("fresh bootstrap scope changed after confirmation")
         if self.identity() != management_uid:
@@ -2794,6 +2850,8 @@ class Deployment:
                 if read_record(intent):
                     raise Stop("original administrator namespace creation was already attempted")
                 authority = {"uid": meta["uid"], "rv": meta["resourceVersion"], "data": data}
+                if getattr(self, "up", None) is not None:
+                    self.up.require("bootstrap", slot=slot)
                 save_record(intent, {"phase": "submitting", "slot": authority}, durable=True)
                 created_uid = self.demo_admin_request("namespace", {"namespace": self.lab}, authority)["uid"]
                 save_record(intent, {"phase": "done", "slot": authority, "namespaceUID": created_uid}, durable=True)
@@ -3909,10 +3967,10 @@ class Deployment:
                 raise Stop("coordination object failed exact commissioning readback")
         print("COMMISSIONED: reservation authority and lifecycle slot")
 
-    def demo_plan_digest(self, operation, scope, reservation):
+    def demo_plan_digest(self, operation, scope, reservation, *, trust=None):
         return plan_digest({"operation": operation, "scope": scope,
                             "intent": doc(Path(os.environ["OKC_CLUSTER"]), "Cluster"),
-                            "reservation": reservation, "trust": digest(Path(self.known).read_bytes())})
+                            "reservation": reservation, "trust": trust or digest(Path(self.known).read_bytes())})
 
     @contextmanager
     def demo_operation(self, operation):
@@ -3936,6 +3994,8 @@ class Deployment:
         resume = operation == "provision" and previous is not None
         if not resume and data != idle:
             raise Stop("the lifecycle slot is unavailable; preserve the operation for reconciliation")
+        if getattr(self, "up", None) is not None:
+            self.up.require(operation, slot=before)
         if not resume and previous is not None:
             raise Stop("this operation was already attempted; preserve the operation for reconciliation")
         if operation == "enroll":
@@ -4110,7 +4170,10 @@ class Deployment:
                 check_empty()
                 if data != {"managementUID": scope["managementUID"], "epoch": data["epoch"], "phase": "idle"}:
                     raise Stop("another lifecycle operation holds the slot; resolve it explicitly")
-                confirm(f"Reserve {len(hosts)} physical assets and one API listener for {lab} under the verified authority.")
+                if getattr(self, "up", None) is None:
+                    confirm(f"Reserve {len(hosts)} physical assets and one API listener for {lab} under the verified authority.")
+                else:
+                    self.up.require("reserve", slot=live)
                 recheck()
                 next_epoch = str(int(data["epoch"]) + 1)
                 if len(next_epoch) > 16:
@@ -4179,7 +4242,7 @@ class Deployment:
                           "authoritySHA256": expected, "assets": hosts, "endpoint": endpoint,
                           "observedReservations": status}, sort_keys=True))
 
-    def register_guard(self, lab):
+    def register_guard(self, lab, *, verify_only=False):
         """Verify the administrator's exact target before planning registration."""
         if lab != self.lab:
             raise Stop("Guard registration differs from the Day-0 workspace")
@@ -4214,6 +4277,9 @@ class Deployment:
             raise Stop("Guard registration scope changed during verification")
         path = self.directory / "guard-registration-plan.json"
         pending = read_record(path)
+        if verify_only and ((pending or {}).get("submission", {}).get("phase") != "done"
+                            or pending["deployment"]["uid"] != deployment["metadata"]["uid"]):
+            raise Stop("Guard registration does not have the original completed deployment binding")
         plan = {"managementUID": scope["managementUID"], "namespaceUID": scope["namespaceUID"],
                 "clusterUID": meta["uid"], "deployment": {key: deployment["metadata"][key]
                                                            for key in ("uid", "resourceVersion")},
@@ -4304,13 +4370,16 @@ class Deployment:
         patch = guard_pointer_patch(deployment["spec"], plan, name)
         summary = (f"Register {lab} with the installed Guard. Preserve {len(entries)} existing registrations. "
                    "Workload protection is a separate operation.")
-        confirm_administrator(self, "register-guard", lab, summary,
-                              scope={"management_uid": plan["managementUID"], "namespace_uid": plan["namespaceUID"],
-                                     "cluster_uid": plan["clusterUID"]},
-                              inputs={"body": body, "patch": patch}, state={"plan": plan, "slot": before,
-                                                                           "siblings": siblings},
-                              changes=["register-workload-with-guard"],
-                              protections=["preserve-sibling-registrations", "preserve-management"])
+        if getattr(self, "up", None) is None:
+            confirm_administrator(self, "register-guard", lab, summary,
+                                  scope={"management_uid": plan["managementUID"], "namespace_uid": plan["namespaceUID"],
+                                         "cluster_uid": plan["clusterUID"]},
+                                  inputs={"body": body, "patch": patch}, state={"plan": plan, "slot": before,
+                                                                               "siblings": siblings},
+                                  changes=["register-workload-with-guard"],
+                                  protections=["preserve-sibling-registrations", "preserve-management"])
+        else:
+            self.up.require("register-guard", slot=before)
         guard_scope()
         if self.guard_ready(deployment_snapshot=True, verify_serving=True) != (deployment, record):
             raise Stop("Guard deployment or registry changed during confirmation")
@@ -4340,19 +4409,24 @@ class Deployment:
             if (cluster["uid"] != entry["clusterUID"] or cluster.get("deletionTimestamp")
                     or (cluster.get("namespace"), cluster.get("name")) != (namespace, entry["clusterName"])):
                 raise Stop("a protected sibling no longer matches its Guard registration")
-            machines = self.get("machines.cluster.x-k8s.io", "-n", namespace, "-l",
-                                f'cluster.x-k8s.io/cluster-name={entry["clusterName"]}')["items"]
-            candidates = sorted(m["metadata"]["name"] for m in machines if not m["metadata"].get("deletionTimestamp"))
-            if not candidates:
-                raise Stop("no live Machine can prove sibling Guard protection")
-            try:
-                run(*self.k, "-n", namespace, "delete", "machines.cluster.x-k8s.io", candidates[0],
-                    "--dry-run=server", capture=True, stderr=subprocess.PIPE)
-            except subprocess.CalledProcessError as exc:
-                if 'admission webhook "vmachine.no-replacement.openkubes.org" denied the request' in (exc.stderr or ""):
-                    continue
-            raise Stop("the Guard did not prove denial of a protected sibling's Machine deletion")
+            self.verify_guard_denial(namespace, entry["clusterName"])
         return observed
+
+    def verify_guard_denial(self, namespace, cluster, *, expected_uids=None):
+        machines = self.get("machines.cluster.x-k8s.io", "-n", namespace, "-l",
+                            f"cluster.x-k8s.io/cluster-name={cluster}")["items"]
+        live = [m["metadata"] for m in machines if not m["metadata"].get("deletionTimestamp")]
+        if not live or (expected_uids is not None and (
+                len(live) != len(machines) or len(live) != len(expected_uids)
+                or {m["uid"] for m in live} != set(expected_uids))):
+            raise Stop("no verified original Machine can prove Guard protection")
+        try:
+            run(*self.k, "-n", namespace, "delete", "machines.cluster.x-k8s.io", min(m["name"] for m in live),
+                "--dry-run=server", capture=True, stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as exc:
+            if 'admission webhook "vmachine.no-replacement.openkubes.org" denied the request' in (exc.stderr or ""):
+                return
+        raise Stop("the Guard did not prove denial of Machine deletion")
 
     def submit_guard_registration(self, lab, path, pending, plan, deployment, record, guard_scope):
         """Resume only the original slot, create-only stage and pointer CAS."""
@@ -4629,10 +4703,13 @@ class Deployment:
             pending |= not (record and record.get("complete"))
         if current_plan() != plan:
             raise Stop("enrollment plan changed during verification")
-        authorization = authorize_fleet(path, plan) if pending else None
+        up = getattr(self, "up", None)
+        authorization = authorize_fleet(path, plan, up=up) if pending else None
         authorization_digest = plan_digest(authorization) if pending else None
 
         def authorized():
+            if up is not None:
+                up.require("enroll")
             if getattr(self, "demo", None):
                 self.check_demo_slot()
             failures = []
@@ -4872,12 +4949,13 @@ class Deployment:
             if operation == "kubeconfig":
                 final = self.home / f"{lab}.kubeconfig"
                 workload_access.publish(path, final)
+                lifecycle_events.kubeconfig_result(final)
                 command = shlex.join((self.k[0], "--kubeconfig", str(final), "--context", context, "get", "nodes"))
                 print(f"WORKLOAD KUBECONFIG VERIFIED: {lab}\n{final}\n{command}")
             else:
                 workload_access.qualify(self, kube, scratch, destination, confirm, current_scope, save_record)
 
-    def retirement_plan(self, lab, selection):
+    def retirement_plan(self, lab, selection, *, inspect=False):
         if lab != self.lab:
             raise Stop("retirement selection is outside the verified Day-0 inventory")
         journal = read_record(self.directory / "destroy.json") or {}
@@ -4944,7 +5022,8 @@ class Deployment:
                     recovery["backupSHA256"], recovery["upgradeSealSHA256"],
                     approved_destroy["hosts"], approved_destroy["hostIdentities"]):
                 raise Stop("retirement backup or fleet differs from the original destroy plan")
-            plan["authorizationExpires"] = self.destroy_deadline(approved_destroy)
+            if not inspect:
+                plan["authorizationExpires"] = self.destroy_deadline(approved_destroy)
         return plan
 
     def retirement_recovery(self, reset, scope):
@@ -5102,9 +5181,19 @@ class Deployment:
                                         "registryName": plan["registryName"], "specSHA256": plan["guardSpecSHA256"]}
                 if "approval" in plan and operation == "hard-reset":
                     data["destroyRecovery"] = plan["recovery"]
+        up = getattr(self, "up", None)
+        if up is not None:
+            data["unifiedUp"] = up.run.plan_id
         save_record(contract, data)
-        run(engine, *args, env={**os.environ, **inputs, "OKC_DAY0_SCOPE": str(contract),
-                                 "OKC_DAY0_SCOPE_SHA256": digest(contract.read_bytes())})
+        env = {**os.environ, **inputs, "OKC_DAY0_SCOPE": str(contract),
+               "OKC_DAY0_SCOPE_SHA256": digest(contract.read_bytes())}
+        env.pop("OKC_INTERNAL_UP_FD", None)
+        if up is None:
+            run(engine, *args, env=env)
+        else:
+            with up.child(operation, contract) as fd:
+                env["OKC_INTERNAL_UP_FD"] = str(fd)
+                run(engine, *args, env=env, pass_fds=(fd,))
 
 
 def check_host(record, identity):
@@ -5131,7 +5220,7 @@ def require_token(obj):
     return checked + remaining
 
 
-def authorize_fleet(path, plan):
+def authorize_fleet(path, plan, *, up=None):
     previous = read_record(path)
     if previous and (not sealed_enrollment_authorization(previous, plan) or time() < previous["issued"]):
         raise Stop("enrollment plan changed or its authorization record is invalid")
@@ -5140,9 +5229,12 @@ def authorize_fleet(path, plan):
         return previous
     hosts = ", ".join(f"{name} ({'/'.join(host['roles'])})"
                       for name, host in sorted(plan["scope"]["hosts"].items()))
-    confirm(f"Enroll {hosts} in {plan['lab']} via {plan['scope']['api']}. "
-            "Install missing pinned tools, validate and approve each host CSR, and revoke its bootstrap credential.")
-    issued = int(time())
+    if up is None:
+        confirm(f"Enroll {hosts} in {plan['lab']} via {plan['scope']['api']}. "
+                "Install missing pinned tools, validate and approve each host CSR, and revoke its bootstrap credential.")
+    else:
+        up.require("enroll")
+    issued = int(time()) if up is None else up.expires - ENROLLMENT_VALIDITY
     authorization = {"plan": plan, "digest": plan_digest(plan), "issued": issued,
                      "expires": issued + ENROLLMENT_VALIDITY}
     save_record(path, authorization)
@@ -5427,6 +5519,19 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
     save_record(path, record)
 
 
+def collector_pin_prefix(known, data, collector):
+    """Return the pre-join bytes only for one independently verified appended collector pin."""
+    lines = data.splitlines(keepends=True)
+    suffix = lines[-1].split() if lines else []
+    if not collector or len(suffix) != 3 or suffix[:2] != [collector["sshHost"].encode(), b"ssh-ed25519"]:
+        return None
+    try:
+        pin = enroll.pinned_fingerprint(collector["sshHost"], known)
+    except Stop:
+        return None
+    return b"".join(lines[:-1]) if pin == collector["sshFingerprint"] and known.read_bytes() == data else None
+
+
 def approved_management_bootstrap_inputs(home, record, *, source_root, original_config=None):
     """Verify the saved completed plan without constructing a new installation plan."""
     known, config_path = home / "known_hosts", home / "day0.yaml"
@@ -5461,13 +5566,8 @@ def approved_management_bootstrap_inputs(home, record, *, source_root, original_
     known_sha, known_bytes = files[str(known)], known.read_bytes()
     if digest(known_bytes) != known_sha:
         # The original bootstrap adds the independently authorized audit collector pin after its ready receipt.
-        collector = audit_collector.collector_config(config)
-        lines = known_bytes.splitlines(keepends=True)
-        suffix = lines[-1].split() if lines else []
-        if (not collector or digest(b"".join(lines[:-1])) != known_sha or len(suffix) != 3
-                or suffix[:2] != [collector["sshHost"].encode(), b"ssh-ed25519"]
-                or enroll.pinned_fingerprint(collector["sshHost"], known) != collector["sshFingerprint"]
-                or known.read_bytes() != known_bytes):
+        prefix = collector_pin_prefix(known, known_bytes, audit_collector.collector_config(config))
+        if prefix is None or digest(prefix) != known_sha:
             raise Stop("the original known_hosts changed beyond its authorized audit collector pin")
     return inputs
 
@@ -5575,6 +5675,18 @@ def main():
                 raise Stop("resume-management-bootstrap requires ORIGINAL_RELEASE=<digest>")
             resume_management_bootstrap(sys.argv[2])
             return 0
+        if sys.argv[1:2] == ["resume-destroy"]:
+            from destroy_resume import resume
+            resume(*sys.argv[2:])
+            return 0
+        if sys.argv[1:2] == ["check-destroy-resume-retirement"]:
+            from destroy_resume import retirement_scope
+            print(json.dumps(retirement_scope(*sys.argv[2:]), sort_keys=True))
+            return 0
+        if sys.argv[1:2] == ["check-up-step"]:
+            from workload_up import verify_child
+            verify_child(*sys.argv[2:])
+            return 0
         if sys.argv[1:2] == ["transition-release"]:
             if len(sys.argv) != 3:
                 raise Stop("transition-release requires ORIGINAL_RELEASE=<digest>")
@@ -5659,7 +5771,7 @@ def main():
             workspace_inputs(configured, home, sys.argv[3] if operation == "upgrade" and len(sys.argv) > 3 else None)
             if operation == "scale-out" and configured["kind"] == "workload":
                 scale_out_inputs(home, configured)
-        elif operation in ("commission", "authorize", "scale-out", "destroy", "recover", *WORKLOAD_ACCESS_OPERATIONS):
+        elif operation in ("commission", "authorize", "scale-out", "destroy", "recover", "up", *WORKLOAD_ACCESS_OPERATIONS):
             raise Stop("this target belongs to workspaces created by make init")
         if operation in HOST_PREPARATION_OPERATIONS:
             if not standalone or configured.get("kind") != "management":
@@ -5683,7 +5795,7 @@ def main():
             os.environ.pop("OKC_INVENTORY", None)
         elif not os.environ.get("OKC_INVENTORY"):
             raise Stop("the deployment directory has no inventory.yaml")
-        if (operation in ("provision", "provision-plan", "reservation-plan", "reserve", "scale", "handoff-check",
+        if (operation in ("up", "provision", "provision-plan", "reservation-plan", "reserve", "scale", "handoff-check",
                          *WORKLOAD_ACCESS_OPERATIONS) and not os.environ.get("OKC_CLUSTER")):
             raise Stop("the deployment directory has no cluster.yaml")
         if (Path.cwd() == home.resolve() and config.exists() and selected_config.resolve() != config.resolve()
@@ -5754,6 +5866,13 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             started = monotonic()
             try:
+                if operation in ("bootstrap", "reserve", "enroll", "provision", "register-guard", "protect") and (
+                        deployment.kind == "workload"):
+                    from workload_completion import verify_completed
+                    if operation in ("reserve", "register-guard", "protect"):
+                        resolved_lab(sys.argv[2], deployment.lab)
+                    if verify_completed(deployment, operation):
+                        return 0
                 if not deployment.management_only and operation in (
                         "bootstrap", "reservation-plan", "reserve", "enroll", "provision", "scale", "scale-out"):
                     deployment.trust_inventory()
@@ -5766,7 +5885,14 @@ def main():
                         print("ARTIFACTS " + (f"DEVELOPMENT {BYOH_SOURCE_URL}@{deployment.artifacts['commit']}"
                                               " (source cache; not GA evidence)" if deployment.artifacts
                                               else "UNMANAGED: OK_LAB_BYOH_REPO"), flush=True)
-                if operation in RESET_OPERATIONS:
+                if operation == "up":
+                    from workload_up import execute
+                    try:
+                        execute(deployment)
+                    except (Stop, ValueError, OSError, subprocess.SubprocessError):
+                        lifecycle_events.result_reason("The workload lifecycle stopped before all steps verified. See the private technical log.")
+                        raise
+                elif operation in RESET_OPERATIONS:
                     lab, *host = sys.argv[2:]
                     deployment.reset(operation, resolved_lab(lab, deployment.lab), *host)
                 elif operation in ("scale", "handoff-check"):
@@ -5857,6 +5983,7 @@ def main():
 
 if __name__ == "__main__":
     operation = sys.argv[1] if len(sys.argv) > 1 else "day0"
-    if operation in (*INTERNAL_OPERATIONS, "check-bootstrap-inputs", "check-host-tools-authorization"):
+    if operation in (*INTERNAL_OPERATIONS, "check-bootstrap-inputs", "check-host-tools-authorization",
+                     "check-destroy-resume-retirement", "check-up-step"):
         sys.exit(main())
     sys.exit(lifecycle_events.run_entry(operation, main))

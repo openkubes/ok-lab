@@ -1536,7 +1536,12 @@ day0_protect() {
 		stop "have the management administrator register this exact Cluster UID in the guard first"
 	fi
 	say "Protect the active Cluster in $LAB against Machine replacement. Future scale-outs are not qualified while protected."
-	confirm "PROTECT $LAB"
+	if jq -e 'has("unifiedUp")' "$DAY0_RESET_SCOPE" >/dev/null; then
+		python_source "$ROOT/lib/day0.py" check-up-step protect "$DAY0_RESET_SCOPE" ||
+			stop "unified up authorization does not cover this protection step"
+	else
+		confirm "PROTECT $LAB"
+	fi
 	day0_reset_scope >/dev/null
 	cluster_state "$uid"
 	if ! demo_authority; then shared_workload_gate protect; fi
@@ -2100,7 +2105,10 @@ cmd_provision() {
 	shasum -a 256 "$ROOT/scripts/mgmt/$(tools_value BYOH_LOCK)" "$ROOT/scripts/mgmt/cilium-1.20.5.lock" "$ROOT/lib/provision_inputs.py" "$ROOT/lib/byoh_enroll.py"
 	python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print("Scope:", p["scope"]); print("Eligible capacity:", p["capacity"]); print("Eligible hosts:", ", ".join(sorted(p["eligible"])))' "$TMPD/plan.json"
 	say "review authorized intent and host eligibility in $LOGD"
-	if [ -n "${DAY0_SCOPE:-}" ]; then
+	if [ -n "${DAY0_SCOPE:-}" ] && jq -e 'has("unifiedUp")' "$DAY0_SCOPE" >/dev/null; then
+		python_source "$ROOT/lib/day0.py" check-up-step provision "$DAY0_SCOPE" ||
+			stop "unified up authorization does not cover this provisioning step"
+	elif [ -n "${DAY0_SCOPE:-}" ]; then
 		python_source "$ROOT/lib/day0_confirm.py" "Provision $LAB/$CLUSTER_NAME using the verified topology and host eligibility shown above." ||
 			stop "not confirmed; nothing further was changed"
 	else

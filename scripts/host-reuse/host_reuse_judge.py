@@ -1375,7 +1375,7 @@ def cmd_topology_kubeconfig(plan_file, objects_file, uid, secret_path, output):
     Path(output).write_bytes(raw)
 
 
-def topology_machines(items, cluster_name, total, state_file):
+def topology_machines(items, cluster_name, total, state_file, *, read_only=False):
     machines = [item for item in items if item["kind"] == "Machine"]
     seen = {md(item)["uid"] for item in machines}
     prior = set(load(state_file).get("seenMachines", []))
@@ -1384,7 +1384,11 @@ def topology_machines(items, cluster_name, total, state_file):
         for item in machines
     ):
         raise ValueError("unexpected Machine creation, deletion or replacement")
-    cmd_state(["set", state_file, "seenMachines:=" + json.dumps(sorted(seen | prior))])
+    if read_only:
+        if seen != prior:
+            raise ValueError("live Machine UIDs differ from the completed provisioning record")
+    else:
+        cmd_state(["set", state_file, "seenMachines:=" + json.dumps(sorted(seen | prior))])
     return machines
 
 
@@ -1396,13 +1400,13 @@ def cmd_topology_observe(plan_file, objects_file, uid, state_file):
     topology_machines(items, scope["name"], total, state_file)
 
 
-def cmd_topology_ready(plan_file, objects_file, hosts_file, uid, nodes_file, cni_file, state_file):
+def cmd_topology_ready(plan_file, objects_file, hosts_file, uid, nodes_file, cni_file, state_file, *, read_only=False):
     plan, items, hosts = load(plan_file), load(objects_file)["items"], load(hosts_file)
     cluster, cp = topology_objects(plan, items, uid)
     scope = plan["scope"]
     wanted = {name: item["replicas"] for name, item in scope["machineDeployments"].items()}
     total = scope["controlPlaneReplicas"] + sum(wanted.values())
-    machines = topology_machines(items, scope["name"], total, state_file)
+    machines = topology_machines(items, scope["name"], total, state_file, read_only=read_only)
     groups = {}
     for item in (x for x in items if x["kind"] == "MachineDeployment"):
         group = labels(item).get(TOPOLOGY_GROUP_LABEL)
@@ -1517,8 +1521,11 @@ def cmd_topology_ready(plan_file, objects_file, hosts_file, uid, nodes_file, cni
                 or (kind == "Deployment" and (status.get("availableReplicas", 0) < 1
                                               or status["availableReplicas"] != obj["spec"]["replicas"]))):
             raise SystemExit(2)
-    print(json.dumps({"clusterUID": uid, "claims": claims, "etcdHealthy": True,
-                      "ciliumReady": True, "kubeProxyReady": True, "coreDNSReady": True}, indent=2, sort_keys=True))
+    outcome = {"clusterUID": uid, "claims": claims, "etcdHealthy": True,
+               "ciliumReady": True, "kubeProxyReady": True, "coreDNSReady": True}
+    if read_only:
+        return outcome
+    print(json.dumps(outcome, indent=2, sort_keys=True))
 
 
 def scale_replicas(topology):

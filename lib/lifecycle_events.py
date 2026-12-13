@@ -82,6 +82,7 @@ class Run:
         self.target = None
         self.plan_id = None
         self.metadata = {}
+        self.reason = None
         self.failure = None
         self.started = monotonic()
 
@@ -169,6 +170,8 @@ class Run:
         }["success" if status == 0 else "interrupted" if status == 130 else self.failure or "failed"]
         result = {"schema_version": "1", "run_id": self.id, "outcome": outcome, "exit_status": status,
                   "evidence_ref": f"{self.id}/result.json", **(self.metadata if status == 0 else {})}
+        if status != 0 and self.reason:
+            result["reason"] = self.reason
         if self.plan_id:
             result["plan_id"] = self.plan_id
         self.project("result.json", result)
@@ -262,6 +265,15 @@ def binding_result(workload, sha256, day0_path):
     if _active is not None:
         _active.metadata["administrator_binding"] = {"workload": workload, "sha256": sha256,
                                                      "day0_path": str(day0_path)}
+
+def kubeconfig_result(path):
+    if _active is not None:
+        _active.metadata["kubeconfig"] = {"path": str(path)}
+
+
+def result_reason(message):
+    if _active is not None:
+        _active.reason = message
 
 
 def failure(outcome):

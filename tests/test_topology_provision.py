@@ -1401,6 +1401,23 @@ k() {
         self.assertEqual(outcome["claims"]["worker-4"]["nodeUID"], "node-worker-4")
         self.assertTrue(outcome["kubeProxyReady"])
 
+    def test_completed_readiness_keeps_the_machine_checkpoint_and_refuses_replacement(self):
+        items, nodes, addons = self.snapshot()
+        args = self.ready_args(items, nodes, addons)
+        state = Path(args[-1])
+        checkpoint = json.loads(state.read_bytes())
+        checkpoint["seenMachines"] = sorted(o["metadata"]["uid"] for o in items if o["kind"] == "Machine")
+        state.write_text(json.dumps(checkpoint))
+        before = state.read_bytes()
+        result = judge["cmd_topology_ready"](*args, read_only=True)
+        self.assertEqual(len(result["claims"]), 3)
+        self.assertEqual(state.read_bytes(), before)
+        next(o for o in items if o["kind"] == "Machine")["metadata"]["uid"] = "replaced-machine"
+        Path(args[1]).write_text(json.dumps({"items": items}))
+        with self.assertRaises(ValueError):
+            judge["cmd_topology_ready"](*args, read_only=True)
+        self.assertEqual(state.read_bytes(), before)
+
     def test_readiness_rejects_unsafe_claims_and_addons(self):
         items, nodes, addons = self.snapshot()
         with self.assertRaises(SystemExit) as pending:

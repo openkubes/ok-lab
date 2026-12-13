@@ -49,7 +49,9 @@ lifecycle cleanup separate.
 
 | Command | Effect |
 | --- | --- |
+| `ok up` | Shows one bound plan for the pending workload stages. The operator enters `ok` once. The original verified management setup and a prior administrator grant for Guard registration are required. A verified repeat needs no input. |
 | `make bootstrap`, `make reserve`, `make enroll`, `make provision`, `make register-guard`, `make protect` | The Day-0 sequence, in this order. Workload bootstrap prepares the namespace and scoped grants on the existing management cluster. Provision joins the control-plane API servers to the audit collector. |
+| Repeat the Day-0 sequence | Verify completed receipts against the live workload and report each verified step without another authorization. Keep the existing Guard protection. A discrepancy stops before re-entering the completed operation. |
 | `make provision` after an interruption | Resumes the original applied Cluster when its lifecycle slot, placement receipts, reservations, and evidence still agree. Review and confirm the resume plan. |
 | `make lifecycle-status` | Read-only: lifecycle state and audit coverage. |
 | `make kubeconfig` | Verify workload TLS and export a private kubeconfig. Prints its path and an explicit kubectl command. |
@@ -58,6 +60,7 @@ lifecycle cleanup separate.
 | `make upgrade` | Workload Upgrade to `upgrade.kubernetesVersion`. Not available yet (GA blocker B-1): it stops before any change. |
 | `make reset` | Native reset, hard clean and clean-host verification. |
 | `make destroy` | Removes the workload: reset, retirement of its enrollments, release of its reservations. Management, the namespace receipts and the infrastructure stay. |
+| `make resume-destroy` | [Continue a verified partial teardown](day0-deployment.md#continue-a-destroy-with-missing-local-retirement-evidence) through the compatible signed Installer release. Keeps the original release binding and skips verified retirement. |
 | `make recover` | Continues only the recorded interrupted step. |
 | `make scale-in` | Not available in this release. |
 

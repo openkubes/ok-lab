@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Uses the existing RAW enrollment retirement checks and exact removal scope.
 set -euo pipefail
-mode=${8:?check, retired or retire}
+mode=${8:?check, retired, readback or retire}
 expires=${9:-0}
 service=byoh-hostagent.service
 bin=/usr/bin/byoh-hostagent
@@ -86,6 +86,17 @@ remove_registration_residue() {   # removes only the empty retirement residue, t
 }
 # END registration residue
 if [ "$mode" = retired ]; then retired; exit; fi
+if [ "$mode" = readback ]; then
+  # Capture the existing seal. This is readback evidence, never a retirement success message.
+  retired
+  [ -n "$(find "$seal" -maxdepth 0 -type d -user root ! -perm -020 ! -perm -002)" ]
+  for file in kept.before kept.after record.log; do
+    [ -n "$(find "$seal/$file" -maxdepth 0 -type f -user root ! -perm -020 ! -perm -002 ! -empty)" ]
+  done
+  cd "$seal"
+  sha256sum kept.before kept.after record.log | sha256sum | cut -d ' ' -f 1
+  exit
+fi
 [[ "$mode" = check || "$mode" = retire ]]
 /usr/local/bin/okx-host-hard-clean verify
 for file in "$bin" "$unit" "$cfg" "$default"; do [[ -f "$file" && ! -L "$file" ]]; done

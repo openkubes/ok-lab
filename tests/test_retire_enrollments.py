@@ -55,9 +55,9 @@ RAW_LAB=mock-raw
         self.write("mock-ssh", f"""#!{sys.executable}
 import os,sys
 from pathlib import Path
-root=Path(os.environ["TRANSITION"])
-host=sys.argv[5]
-mode=sys.argv[12]
+root=Path(os.environ.get("TRANSITION") or os.environ["OKLAB_WORKSPACE"])
+host=sys.argv[-9]
+mode=sys.argv[-2]
 sys.stdin.read()
 with (root/"calls").open("a") as stream: print(mode,host,file=stream)
 if (root/("replaced-"+host)).exists(): sys.exit(1)
@@ -66,6 +66,9 @@ if mode=="check":
     if done.exists() or os.environ.get("INTERRUPT_BEFORE")==host and (root/"retired-node-3").exists(): sys.exit(1)
 elif mode=="retired":
     if not done.exists(): sys.exit(1)
+elif mode=="readback":
+    if not done.exists(): sys.exit(1)
+    print(os.environ.get("OBSERVED_SEAL", "a" * 64))
 elif mode=="retire":
     if done.exists(): sys.exit(1)
     done.touch()
@@ -79,9 +82,60 @@ else: sys.exit(1)
         self.script = self.root / "scripts/host-reuse/retire-enrollments.sh"
         self.script.parent.mkdir()
         self.script.write_text((ROOT / self.script.name).read_text().replace(
-            "ssh_command=/usr/bin/ssh", 'ssh_command="$TRANSITION/mock-ssh"'))
+            "ssh_command=/usr/bin/ssh", 'ssh_command="$OKLAB_WORKSPACE/mock-ssh"'))
         shutil.copyfile(ROOT / "retire-enrollment-host.sh", self.script.with_name("retire-enrollment-host.sh"))
         shutil.copytree(ROOT.parents[1] / "lib", self.root / "lib", ignore=shutil.ignore_patterns("__pycache__"))
+
+    def coordinated(self, *, inspect=False, readbacks=None, **extra):
+        run = "run-for-tests"
+        known = "".join(f"192.0.2.{i} ssh-ed25519 fixture\n" for i in range(1, 6))
+        self.write("known_hosts", known)
+        scope = json.loads((self.root / "raw-scope.private.json").read_text())
+        scope.update(lab="mock-raw", knownHosts=str(self.root / "known_hosts"), trustSHA256=self.sha("known_hosts"),
+                     agentSHA256="a" * 64, unitSHA256="b" * 64, authorizationExpires=int(time.time()) + 600,
+                     fleet=[dict(zip(("name", "address", "role", "machineID"), row.split()))
+                            for row in self.rows.values()])
+        if readbacks is not None:
+            scope["retirementReadbacks"] = readbacks
+        self.write("lib/day0.py", f"print({json.dumps(json.dumps(scope))})\n")
+        dest = self.root / "retirement"
+        env = {**os.environ, "OKLAB_WORKSPACE": str(self.root), "OKC_PYTHON": sys.executable,
+               "OK_LAB_SSH": str(self.root / "mock-ssh"), "OKC_DAY0_RETIRE": "1",
+               "OKC_DAY0_RETIRE_EVIDENCE": str(dest), **extra}
+        if inspect or readbacks is not None:
+            env["OKC_DESTROY_RESUME_SOURCE"] = "sha256:" + "d" * 64
+        result = subprocess.run(["bash", str(self.script), "", "mock-raw", *(("inspect",) if inspect else ())],
+                                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        return result, dest / run
+
+    def test_coordinated_retirement_creates_and_verifies_evidence_without_second_confirmation(self):
+        result, evidence = self.coordinated()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Type ", result.stdout)
+        self.assertEqual(self.retire_calls(), [f"retire {host}" for host in self.hosts])
+        for host in self.hosts:
+            self.assertTrue((evidence / f"retire-{host}" / "complete.SHA256SUMS").is_file())
+
+    def test_failed_local_evidence_preparation_stops_before_retirement(self):
+        self.write("retirement", "existing unrelated file")
+        result, _ = self.coordinated()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.retire_calls(), [])
+        self.assertEqual((self.root / "retirement").read_text(), "existing unrelated file")
+
+    def test_resume_uses_real_retired_readback_and_never_recreates_missing_historical_log(self):
+        self.write("retired-node-1", "")
+        result, evidence = self.coordinated(inspect=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"RETIREMENT_READBACK node-1 {'a' * 64}", result.stdout)
+        self.assertFalse(evidence.exists())
+        result, evidence = self.coordinated(readbacks={"node-1": "a" * 64}, OBSERVED_SEAL="f" * 64)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.retire_calls(), [])
+        result, evidence = self.coordinated(readbacks={"node-1": "a" * 64})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.retire_calls(), [f"retire {host}" for host in self.hosts[1:]])
+        self.assertFalse((evidence / "retire-node-1").exists())
 
     def write(self, filename, data, mode=0o600):
         path = self.root / filename

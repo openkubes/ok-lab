@@ -2749,6 +2749,14 @@ day0_scope -
         with self.assertRaisesRegex(d.Stop, "Guard rollout must retain"):
             flow.register_guard(LAB)
         journal = self.path / "guard-registration-plan.json"
+        self.assertFalse(journal.exists())
+        # A legacy preparation can already exist when a later invocation finds an unsafe rollout.
+        d.save_record(journal, {
+            "managementUID": "fixture", "namespaceUID": "namespace", "clusterUID": uid,
+            "deployment": deployment["metadata"], "registry": existing["metadata"],
+            "originalRegistry": {"registrations": [sibling]}, "desiredRegistry": {"registrations": [sibling, target]},
+            "deploymentSpecSHA256": d.plan_digest(deployment["spec"]),
+        })
         original = journal.read_bytes()
         plan = d.read_record(journal)
         self.assertEqual(plan["desiredRegistry"]["registrations"], [sibling, target])
@@ -2796,7 +2804,12 @@ day0_scope -
         with self.assertRaisesRegex(d.Stop, "Guard rollout must retain"):
             flow.register_guard(LAB)
         path = self.path / "guard-registration-plan.json"
-        frozen = d.read_record(path)
+        self.assertFalse(path.exists())
+        frozen = {**scope, "clusterUID": uid,
+                  "deployment": {key: dep["metadata"][key] for key in ("uid", "resourceVersion")},
+                  "registry": {key: old["metadata"][key] for key in ("name", "uid", "resourceVersion")},
+                  "originalRegistry": {"registrations": [sibling]}, "desiredRegistry": {"registrations": [sibling, target]},
+                  "deploymentSpecSHA256": d.plan_digest(dep["spec"])}
         pointer = "/spec/template/spec/volumes/0/configMap/name"
         patch_body = [{"op": "test", "path": "/metadata/uid", "value": "guard-uid"},
                       {"op": "test", "path": "/metadata/resourceVersion", "value": "8"},
@@ -6708,6 +6721,12 @@ class WorkloadAccess(unittest.TestCase):
                 self.assertCountEqual(evidence["egressNodes"], names)
                 self.assertEqual(evidence["cleanup"], "verified")
                 self.assertEqual(evidence["result"], "PASS")
+
+
+def load_tests(loader, tests, _pattern):
+    for module in ("test_destroy_resume", "test_retire_enrollments", "test_workload_completion", "test_workload_up"):
+        tests.addTests(loader.loadTestsFromName(module))
+    return tests
 
 
 if __name__ == "__main__":

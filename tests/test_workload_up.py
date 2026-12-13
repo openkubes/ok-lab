@@ -1,0 +1,153 @@
+"""Exercise the unified approval transport and fail-closed stage boundaries."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import day0 as d
+import day0_confirm
+import lifecycle_events as events
+import workload_up as up
+
+
+class UnifiedUp(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.run_dir = self.home / "ok/runs/up-test"
+        self.run_dir.mkdir(mode=0o700, parents=True)
+        self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.home),
+                                                 events.RUN_ID: self.run_dir.name, events.RUN_DIR: str(self.run_dir)}))
+        self.deployment = Mock()
+        self.deployment.kind, self.deployment.lab = "workload", "example"
+        self.deployment.home = self.deployment.directory = self.home
+        self.deployment.runtime = SimpleNamespace(digest="sha256:" + "a" * 64, tree="sha256:" + "b" * 64, commit="c" * 40)
+
+    def rows(self):
+        return [json.loads(line) for line in (self.run_dir / events.STREAM).read_text().splitlines()]
+
+    def enter(self):
+        def action():
+            up.execute(self.deployment)
+            return 0
+        return events.run_entry("up", action)
+
+    def test_verified_repeat_needs_no_authorization_or_engine_write(self):
+        with patch.object(up, "remaining", return_value=[]), patch.object(d, "confirm") as confirm:
+            self.assertEqual(self.enter(), 0)
+        self.assertEqual([row["code"] for row in self.rows()],
+                         ["LIFECYCLE_STARTED", "WORKLOAD_VERIFIED_NOOP", "LIFECYCLE_RESULT"])
+        confirm.assert_not_called()
+        self.deployment.artifact_source.assert_not_called()
+        self.deployment.bootstrap.assert_not_called()
+
+    def test_combined_pending_steps_emit_one_authorization_and_matching_progress(self):
+        steps = ["bootstrap", "reserve"]
+        approval = Mock()
+        approval.management = "management"
+        approval.slot = {"data": {"managementUID": "management", "phase": "idle", "epoch": "0"}}
+        approval.plan = {"target": "example", "role": "workload-operator", "changes": steps,
+                         "expires_at": "2099-12-13T00:00:00Z"}
+
+        def authorized(*_args):
+            approval.run = events.active()
+            return approval
+
+        with tempfile.TemporaryFile() as terminal:
+            terminal.write(b"ok\n")
+            terminal.seek(0)
+            with patch.object(up, "remaining", return_value=steps), patch.object(up, "Approval", side_effect=authorized), \
+                    patch.object(day0_confirm.sys, "stdin", terminal):
+                self.assertEqual(self.enter(), 0)
+        self.assertEqual(sum(row["code"] == "AUTHORIZATION_REQUIRED" for row in self.rows()), 1)
+        self.assertEqual([(row["step"], row["level"]) for row in self.rows() if row["step"] in steps],
+                         [("bootstrap", "WAIT"), ("bootstrap", "OK"), ("reserve", "WAIT"), ("reserve", "OK")])
+        self.deployment.bootstrap.assert_called_once_with()
+        self.deployment.reservation_plan.assert_called_once_with("example", acquire=True)
+
+    def test_unresolved_stage_is_not_replayed(self):
+        (self.home / "reservation-operation.json").write_text('{"phase":"acquiring"}')
+        with patch.object(up, "verify_completed", side_effect=[True, False]):
+            with self.assertRaisesRegex(d.Stop, "reserve has an unresolved receipt"):
+                up.remaining(self.deployment)
+        self.deployment.reservation_plan.assert_not_called()
+
+    def test_planner_requires_prior_guard_delegation_and_fences_workspace_drift(self):
+        workload = self.deployment
+        workload.pool = "pool"
+        workload.hosts = {"cp": {"role": "control-plane", "address": "192.0.2.11"}}
+        workload.management = {"workspace": str(self.home)}
+        workload.kubeconfig = str(self.home / "management.kubeconfig")
+        workload.known = str(self.home / "known_hosts")
+        workload.inventory = self.home / "inventory.yaml"
+        guard = {"uid": "guard", "registry": {}}
+        management = "management"
+        auth = {"managementUID": management, "slotUID": "slot", "catalog": {"uid": "catalog", "sha256": "authority"},
+                "workloads": {"example": {"hosts": {"cp": {"asset": "asset", "role": "control-plane"}},
+                                          "endpoint": "listener"}}}
+        workload.demo_admin_binding.return_value = auth
+        workload.identity.return_value = management
+        workload.reservation_authority.return_value = ({}, "authority")
+        slot = {"metadata": {"namespace": up.SYSTEM, "name": "lifecycle-operation", "uid": "slot", "resourceVersion": "1"},
+                "data": {"managementUID": management, "phase": "idle", "epoch": "0"}}
+        catalog = {"immutable": True, "metadata": {"uid": "catalog"},
+                   "data": {"authoritySHA256": "authority", "managementUID": management}}
+        resources = {up.SLOT: slot, "configmap/reservation-authority": catalog}
+        workload.get.side_effect = lambda name, *args, **kw: resources.get(name)
+        paths = {name: self.home / name for name in ("day0.yaml", "cluster.yaml", "inventory.yaml",
+                                                    "management.kubeconfig", "handoff.json", "authority.json")}
+        for path in paths.values():
+            path.write_text("{}\n")
+        target = {"namespace": "example", "name": "example", "hostPool": "pool",
+                  "apiEndpoint": {"host": "192.0.2.11", "port": 6443}}
+        env = {"WP917_ADMIN_BINDING": str(paths["handoff.json"]), "OKX_RESERVATION_AUTHORITY": str(paths["authority.json"]),
+               "OKC_CLUSTER": str(paths["cluster.yaml"])}
+        with patch.dict(os.environ, env), patch.object(up, "guard_delegation", return_value=guard), \
+                patch.object(events, "active", return_value=SimpleNamespace(plan_id="original-plan")), \
+                patch.object(up.Approval, "prepared_trust", return_value=(b"pin", b"pin")), \
+                patch.object(d, "provision_plan", return_value={"scope": target}), \
+                patch.object(d, "reservation_keys", return_value=({"cp": "asset"}, "listener")):
+            with self.assertRaisesRegex(d.Stop, "administrator must authorize"):
+                up.Approval(workload, ["register-guard"], self.home)
+            auth["workloads"]["example"]["upGuard"] = guard
+            approval = up.Approval(workload, ["register-guard"], self.home)
+            approval.step = "register-guard"
+            approval.require("register-guard")
+            paths["day0.yaml"].write_text('{"foreign":true}')
+            with self.assertRaisesRegex(d.Stop, "diverged"):
+                approval.require("register-guard")
+
+    def test_child_requires_exact_scope_and_personal_run_authorization(self):
+        def action():
+            inputs = {"files": {}}
+            plan = {"target": "example", "role": "workload-operator", "operation": "up", "changes": ["provision"],
+                    "runtime": up.runtime_identity(self.deployment.runtime), "expires_at": "2099-12-13T00:00:00Z",
+                    "inputs_digest": "sha256:" + d.plan_digest(inputs)}
+            run = events.active()
+            identifier = run.display_plan(plan)
+            run.authorize(identifier, plan)
+            path = self.home / "scope.json"
+            scope = {"operation": "provision", "unifiedUp": identifier, "demoAuthority": {"data": {"operation": "provision"}}}
+            d.save_record(path, scope)
+            approval = object.__new__(up.Approval)
+            approval.run, approval.plan, approval.scratch = run, plan, self.home
+            approval.step, approval.expires, approval.bound_inputs = "provision", int(d.time()) + 600, inputs
+            with approval.child("provision", path) as fd, patch.dict(os.environ, {up.FD_ENV: str(fd)}), \
+                    patch.object(up, "verified_runtime", return_value=self.deployment.runtime), \
+                    patch.object(d, "day0_contract", return_value=(scope, {})):
+                up.verify_child("provision", str(path))
+                with self.assertRaisesRegex(d.Stop, "differs from"):
+                    up.verify_child("protect", str(path))
+                d.save_record(path, {**scope, "foreign": "edited"})
+                with self.assertRaisesRegex(d.Stop, "differs from"):
+                    up.verify_child("provision", str(path))
+            return 0
+        self.assertEqual(events.run_entry("up", action), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -43,6 +43,12 @@ resume-management-bootstrap: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
 resume-management-bootstrap:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) resume-management-bootstrap "$$OKC_ORIGINAL_RELEASE"
 
+# Resume only the recorded workload destroy, without changing its original release binding.
+.PHONY: resume-destroy
+resume-destroy: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
+resume-destroy: export OKC_ORIGINAL_JOURNAL_SHA256 = $(ORIGINAL_JOURNAL_SHA256)
+resume-destroy:
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) resume-destroy "$$OKC_ORIGINAL_RELEASE" "$$OKC_ORIGINAL_JOURNAL_SHA256"
 # Run through the verified destination release. The source remains bound until authorized.
 .PHONY: transition-release
 transition-release: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
@@ -92,11 +98,13 @@ help:
 	@echo '  make destroy                            verify management is empty, confirm teardown and archive its state'
 	@echo '  make reset-partial-management           recover an audited pre-Guard bootstrap from an older signed release'
 	@echo 'Workload workspace (Workload Operator):'
+	@echo '  ok up                                    review one bound workload plan or verify completed steps'
 	@echo '  make bootstrap reserve enroll provision register-guard protect    the Day-0 sequence, in this order'
 	@echo '  make lifecycle-status                   read-only: lifecycle state and audit coverage'
 	@echo '  make kubeconfig                         verify and export private workload access'
 	@echo '  make network-check                      confirm temporary fixtures, then verify workload networking'
 	@echo '  make scale-out | upgrade | reset | destroy | recover'
+	@echo '  make resume-destroy                     resume the verified partial teardown through a compatible signed release'
 	@echo '  make scale-in                           not available in this release'
 	@echo 'Recovery and diagnostics: make help-recovery.  Contract: docs/operator-ux-contract.md'
 
@@ -112,7 +120,7 @@ help-recovery:
 scale-in:
 	@echo 'STOP: scale-in is not available in this release (OK-241: post-GA)' >&2; exit 1
 
-day0_targets := kubeconfig network-check hosts-plan hosts-prepare commission authorize scale-out destroy recover bootstrap enroll provision-plan protected-scale-plan demo-commission reservation-plan reserve provision scale register-guard protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
+day0_targets := kubeconfig network-check hosts-plan hosts-prepare commission authorize scale-out destroy recover up bootstrap enroll provision-plan protected-scale-plan demo-commission reservation-plan reserve provision scale register-guard protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
 day0_upgrades := upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover
 .PHONY: $(day0_targets) $(day0_upgrades)
 # Operator-facing settings that a management or workload workspace refuses (OK-241 WP-5): Day-0 learns which of them

@@ -140,15 +140,16 @@ def verify_stopped(source):
 
 def management_join_status(request):
     """Verify the generation receipt and the installed collector without writing anything."""
-    source = "management"
-    expected = request["sources"][source]
-    current = ETC / "sources/management.env"
+    [(source, expected)] = request["sources"].items()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", source):
+        raise ValueError("invalid observer source")
+    current = ETC / "sources" / f"{source}.env"
     staged = current.with_suffix(".env.new")
     for path in (current, staged):
         if os.path.lexists(path):
             trusted(path, stat.S_ISREG)
     if staged.exists() and staged.read_text() != expected:
-        raise ValueError("the staged management observer belongs to another installation")
+        raise ValueError(f"the staged observer {source} belongs to another installation")
     follow, timer, segments = units(source)
     states = {}
     for unit in (follow, timer):
@@ -159,20 +160,20 @@ def management_join_status(request):
         states[unit] = "absent" if state.returncode == 4 else value
     if not current.exists() or current.read_text() != expected:
         if "active" in states.values():
-            raise ValueError("active management observer belongs to another installation")
+            raise ValueError(f"active observer {source} belongs to another installation")
         return {"phase": "pending", "states": states}
     scope(request, check_archive=False)
     if any(state != "active" for state in states.values()):
         return {"phase": "pending", "states": states}
     if [activation(unit) for unit in (follow, timer, segments)] != ["enabled", "enabled", "static"]:
-        raise ValueError("installed management observer enablement differs")
+        raise ValueError(f"installed observer {source} enablement differs")
     known = ETC / "known_hosts"
     trusted(known, stat.S_ISREG)
     host = request["source_host"]
     query = subprocess.run(["ssh-keygen", "-F", host, "-f", str(known)], check=True,
                            capture_output=True, text=True, timeout=30)
     if [line for line in query.stdout.splitlines() if not line.startswith("#")] != request["known_lines"]:
-        raise ValueError("installed collector host pin differs from the authorized management pin")
+        raise ValueError("installed collector host pin differs from the authorized source pin")
     key = ETC / "id_ed25519"
     public = key.with_suffix(".pub")
     if trusted(key, stat.S_ISREG).st_mode & 0o077:

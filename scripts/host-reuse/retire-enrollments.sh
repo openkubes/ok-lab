@@ -22,6 +22,8 @@ fi
 snapshot=$(mktemp -d)
 trap 'rm -rf -- "$snapshot"' EXIT
 day0=${OKC_DAY0_RETIRE:-}
+inspect=${3:-}
+[[ -z "$inspect" || ( "$inspect" = inspect && -n "$day0" && -n "${OKC_DESTROY_RESUME_SOURCE:-}" ) ]]
 if [ -z "$day0" ] && [ -n "${OKX_RETIRE_WITHOUT_BACKUP:-}" ]; then
   echo 'STOP: RETIRE_WITHOUT_BACKUP requires a completed Day-0 native reset' >&2
   exit 1
@@ -31,7 +33,11 @@ ssh_command=/usr/bin/ssh
 if [ -n "$day0" ]; then
   ssh_command=${OK_LAB_SSH:-$ssh_command}
   day0_plan() {
-    python_source "$repo/lib/day0.py" check-retirement-scope "${retirement_lab:?}" "$selection"
+    if [ -n "${OKC_DESTROY_RESUME_SOURCE:-}" ]; then
+      python_source "$repo/lib/day0.py" check-destroy-resume-retirement "$OKC_DESTROY_RESUME_SOURCE" "${retirement_lab:?}" "$selection" "$inspect"
+    else
+      python_source "$repo/lib/day0.py" check-retirement-scope "${retirement_lab:?}" "$selection"
+    fi
   }
   retirement_lab=${2:?}
   scope="$snapshot/day0-retirement.json"
@@ -66,11 +72,6 @@ if [ -n "$day0" ]; then
       ssh-keygen -F "$addr" -f "$known" >/dev/null
   }
   fleet_prerequisites() { check_fleet_inputs; }
-  timed() {
-    local name=$1 start=$SECONDS; shift
-    "$@" || return 1
-    printf 'TIMING step=%s elapsedSeconds=%s\n' "$name" "$((SECONDS-start))"
-  }
   jq -er '.fleet[] | [.name,.address,.role,.machineID] | @tsv' "$scope" > "$snapshot/fleet.private.tsv"
 else
 sealed_root=$(cd "${TRANSITION:?set the sealed transition directory}" && pwd -P)
@@ -118,6 +119,40 @@ check_fleet_inputs() { revalidate_inputs; }
 host_pin() { "$sealed_root/raw-ssh.sh" --check "root@$addr" >/dev/null; }
 fleet_prerequisites() { raw_pin && raw_released && verify_workload_backup; }
 fi
+timed() {
+  local name=$1 start=$SECONDS; shift
+  # A conditional here would suppress errexit inside the operation.
+  "$@"
+  printf 'TIMING step=%s elapsedSeconds=%s\n' "$name" "$((SECONDS-start))"
+}
+
+local_evidence() {
+  python_source -c '
+from pathlib import Path
+import os
+import stat
+import sys
+sys.path.insert(0, sys.argv[1])
+from workspace_tools import owner_controlled, owner_only_dir, private_dir
+
+directory = Path(sys.argv[2])
+if len(sys.argv) == 3:
+    private_dir(directory)
+    paths = (directory, directory.parent)
+else:
+    owner_only_dir(directory)
+    paths = tuple(directory / name for name in sys.argv[3:]) + (directory,)
+for path in paths:
+    if path != directory and path != directory.parent and not owner_controlled(path, stat.S_ISREG):
+        sys.exit(f"STOP: unsafe retirement evidence: {path}")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+' "$repo/lib" "$@"
+}
+
 cp "$host_helper" "$snapshot/host-helper.sh"
 helper_sha=$(shasum -a 256 "$snapshot/host-helper.sh" | cut -d ' ' -f 1)
 run=$(jq -er '.runId | select(test("^[a-zA-Z0-9-]+$"))' "$scope")
@@ -172,7 +207,21 @@ remote_host() {
 }
 reconcile_host() {
   journal="$evidence/retire-$host"
+  seal_sha=
+  local expected
+  expected=$(jq -er --arg host "$host" '.retirementReadbacks[$host] // ""' "$scope")
+  if [[ -n "$expected" && -n "$day0" && -n "${OKC_DESTROY_RESUME_SOURCE:-}" ]]; then
+    [[ ! -e "$journal" && ! -L "$journal" ]]
+    seal_sha=$(remote_host readback) || return 1
+    [[ "$seal_sha" == "$expected" ]] || { echo "STOP: retirement seal changed for $host" >&2; return 1; }
+    host_state=verified-readback
+    return
+  fi
   if [[ ! -e "$journal" && ! -L "$journal" ]]; then
+    if [[ "$inspect" == inspect ]] && seal_sha=$(remote_host readback) && [[ "$seal_sha" =~ ^[a-f0-9]{64}$ ]]; then
+      host_state=verified-readback
+      return
+    fi
     remote_host check || { echo "STOP: pre-retirement state could not be verified for $host" >&2; exit 1; }
     host_state=pending
     return
@@ -209,8 +258,12 @@ for index in "${selected[@]}"; do
   select_host "$index"
   reconcile_host
   printf '  %s: %s\n' "$host" "$host_state"
+  if [[ "$inspect" == inspect && "$host_state" == verified-readback ]]; then
+    printf 'RETIREMENT_READBACK %s %s\n' "$host" "$seal_sha"
+  fi
   if [[ "$host_state" == pending ]]; then pending=$((pending + 1)); fi
 done
+if [[ "$inspect" == inspect ]]; then check_fleet_inputs; exit 0; fi
 if [[ "$pending" == 0 ]]; then
   check_fleet_inputs
   echo 'RETIREMENT VERIFIED: all selected hosts already completed'
@@ -255,34 +308,40 @@ if [[ "$approved" == no ]]; then
   check_fleet_inputs
   [ "$(scope_digest)" = "$digest" ] || { echo 'STOP: retirement authorization scope changed' >&2; exit 1; }
   now=$(date +%s)
-  mkdir -p "$evidence"
+  local_evidence "$evidence"
   receipt=$(mktemp "$evidence/.retirement-authorization.XXXXXX")
   jq -nc --arg digest "$digest" --arg run "$run" --argjson issued "$now" \
     '{digest:$digest,run:$run,issued:$issued,expires:($issued+1800)}' > "$receipt"
   mv -f "$receipt" "$authorization"
 fi
 expires=${destroy_expiry:-$(jq -er .expires "$authorization")}
+local_evidence "$evidence"
 
 retire_host() {
   check_fleet_inputs
   fleet_prerequisites
   [ "$(scope_digest)" = "$digest" ] || { echo 'STOP: retirement authorization scope changed' >&2; return 1; }
   [ "$(date +%s)" -lt "$expires" ] || { echo 'STOP: retirement authorization expired' >&2; return 1; }
-  mkdir "$journal"
+  mkdir "$journal" || return 1
   jq -nc --arg host "$host" --arg uid "$uid" --arg run "$run" --arg row "$host $addr $role $mid" \
-    '{host:$host,uid:$uid,run:$run,row:$row}' > "$journal/original.json"
-  (cd "$journal" && shasum -a 256 original.json > original.SHA256SUMS)
-  date -u +%FT%TZ > "$journal/submitting"
-  remote_host retire "$expires" | tee "$journal/remote.log"
-  grep -Fxq "RETIRE PASS $host, prior hard-clean evidence preserved under /var/lib/okx-hard-reset/host-reuse.sealed-$run" "$journal/remote.log"
+    '{host:$host,uid:$uid,run:$run,row:$row}' > "$journal/original.json" || return 1
+  (cd "$journal" && shasum -a 256 original.json > original.SHA256SUMS) || return 1
+  date -u +%FT%TZ > "$journal/submitting" || return 1
+  : > "$journal/remote.log" || return 1
+  local_evidence "$journal" original.json original.SHA256SUMS submitting remote.log || return 1
+  local_evidence "$evidence" || return 1
+  remote_host retire "$expires" > "$journal/remote.log" || return 1
+  cat "$journal/remote.log" || return 1
+  grep -Fxq "RETIRE PASS $host, prior hard-clean evidence preserved under /var/lib/okx-hard-reset/host-reuse.sealed-$run" "$journal/remote.log" || return 1
   (cd "$journal" && shasum -a 256 original.json remote.log > complete.SHA256SUMS)
+  local_evidence "$journal" remote.log complete.SHA256SUMS
 }
 
 processed=0
 for index in "${selected[@]}"; do
   select_host "$index"
   reconcile_host
-  if [[ "$host_state" != complete ]]; then timed "retire-$host" retire_host; fi
+  if [[ "$host_state" == pending ]]; then timed "retire-$host" retire_host; fi
   processed=$((processed + 1))
 done
 check_fleet_inputs
