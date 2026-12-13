@@ -148,6 +148,9 @@ if command -v shellcheck >/dev/null; then
 else echo "shellcheck not installed"; res 1 "shellcheck"; fi
 step "errexit conditions (L8 class)"
 python3 "$R/tests/check_errexit_conditions.py"; res $? "errexit conditions"
+for suite in errexit_conditions evidence_write_safety; do
+  run_test "$suite" python3 -W error::ResourceWarning "$R/tests/test_$suite.py"
+done
 
 step "negative secret check"
 run_test secret_negative bash "$R/tests/test_secrets.sh"

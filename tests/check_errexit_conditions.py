@@ -35,7 +35,7 @@ REVIEWED = {
     "scripts/host-reuse/host-reuse.sh": {
         "bound_destroy", "close_reprovision_grants", "coordinated_destroy", "day0_reset_scope", "day0_scope",
         "delete_denied", "demo_authority", "facts_cmd", "facts_expected", "field", "first_machine", "grants",
-        "guard_registration", "handoff_seal", "host_ready", "kjson_workload", "node", "pget", "recover_protection",
+        "guard_registration", "handoff_seal", "host_ready", "kjson_workload", "node", "pget",
         "reset_check", "reset_namespace_uid", "revoke_secret_access", "rget", "run", "secrets_denied", "stop_watch",
         "targets", "tools_value", "topology_api_audit", "topology_early", "topology_ready", "topology_secret", "wk"},
     "scripts/host-reuse/retire-enrollments.sh": {
@@ -65,13 +65,13 @@ def callees(path):
     return found
 
 
-def main():
+def main(root=ROOT):
     if shutil.which("shellcheck") is None:
         print("shellcheck not installed")
         return 2
     bad = []
     for relative, reviewed in REVIEWED.items():
-        for name, line in sorted(callees(ROOT / relative)):
+        for name, line in sorted(callees(root / relative)):
             if name not in reviewed and name not in COMMANDS:
                 bad.append(f"{relative}:{line}: {name} runs with errexit suppressed and is not reviewed")
     for message in bad:

@@ -51,6 +51,21 @@ class ReviewedCallees(unittest.TestCase):
     def test_every_suppressed_callee_in_the_lifecycle_scripts_is_reviewed(self):
         self.assertEqual(gate.main(), 0)
 
+    def test_the_former_recovery_condition_form_is_rejected_by_the_gate(self):
+        # Reintroduce the pre-E1 form `(recover_protection) || ...` in a disposable copy: the gate must fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for relative in gate.REVIEWED:
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / relative, root / relative)
+            path = root / "scripts/host-reuse/host-reuse.sh"
+            text = path.read_text()
+            fixed = "(set -e; recover_protection); recovered=$?"
+            self.assertEqual(text.count(fixed), 1)
+            path.write_text(text.replace(fixed, "(recover_protection) || recovered=1"))
+            self.assertEqual(gate.main(root), 1)
+            self.assertIn("recover_protection", {name for name, _ in gate.callees(path)})
+
     def test_a_new_unreviewed_callee_is_reported(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "s.sh"

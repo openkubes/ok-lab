@@ -425,8 +425,17 @@ start_log() {
 	LOG_STARTED=$(date +%s)
 	install -d -m 700 "$HRDIR"
 	LOGD=$(mktemp -d "$HRDIR/$(date -u +%Y%m%dT%H%M%SZ)-$CMD.XXXXXX")
+	# The technical log is evidence: it must be writable before anything else runs, and it must receive the
+	# header line. tee runs asynchronously, so both are checked here, synchronously, before any mutation.
+	install -m 600 /dev/null "$LOGD/log" && [ -f "$LOGD/log" ] && [ ! -L "$LOGD/log" ] && [ -w "$LOGD/log" ] ||
+		stop "the technical log $LOGD/log cannot be written; nothing was changed"
 	exec > >(tee -a "$LOGD/log") 2>&1
 	echo "UTC=$(date -u +%FT%TZ) LAB=$LAB COMMAND=$CMD ${ARG:+HOST=$ARG}"
+	local waited=0
+	until grep -q '^UTC=' "$LOGD/log" 2> /dev/null; do
+		[ "$waited" -lt 50 ] || stop "the technical log $LOGD/log does not record this run; nothing was changed"
+		sleep 0.1; waited=$((waited + 1))
+	done
 	if [ -f "$ROOT/.oklab-commit" ] || [ -n "${OK_INSTALLER_RELEASE:-}" ]; then
 		local source
 		source=$(python_source "$ROOT/lib/release_runtime.py" sources lib/day0.py) || stop "host reuse release authentication failed"
