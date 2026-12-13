@@ -4599,7 +4599,9 @@ class Deployment:
         if self.guard_sibling_protection(registry_entries(original["data"]["registry.json"]), lab) != siblings:
             raise Stop("sibling protection changed during the Guard switch")
         guard_scope()
-        if (self.guard_ready(deployment_snapshot=True, verify_serving=True) != (deployment, record) or read_slot() != slot):
+        _, current_registry = self.guard_ready(
+            deployment_snapshot=True, verify_serving=True, expected_deployment=deployment)
+        if current_registry != record or read_slot() != slot:
             raise Stop("Guard or lifecycle authority changed before closure")
         persist("closing")
         if slot["data"] == active:

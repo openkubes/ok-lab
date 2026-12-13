@@ -2719,9 +2719,21 @@ day0_scope -
                    "configmap/registry": {"metadata": {}, "data": {"registry.json": '{"registrations":[]}'}}}
         flow.get = Mock(side_effect=lambda resource, *unused, **kwargs: objects[resource])
         self.assertEqual(flow.guard_ready(verify_serving=True), objects["configmap/registry"])
+        expected = copy.deepcopy(deployment)
+        deployment["metadata"]["resourceVersion"] = "2"
+        deployment["status"]["terminatingReplicas"] = 0
+        self.assertEqual(flow.guard_ready(verify_serving=True, expected_deployment=expected),
+                         objects["configmap/registry"])
+        for field, value in (("uid", "replacement"), ("generation", 3)):
+            with self.subTest(field=field), patch.dict(deployment["metadata"], {field: value}):
+                with self.assertRaisesRegex(d.Stop, "deployment or registry pointer changed"):
+                    flow.guard_ready(verify_serving=True, expected_deployment=expected)
+        with patch.dict(deployment["spec"], {"replicas": 2}):
+            with self.assertRaisesRegex(d.Stop, "deployment or registry pointer changed"):
+                flow.guard_ready(verify_serving=True, expected_deployment=expected)
         endpoint["targetRef"]["uid"] = "stale-pod"
         with self.assertRaisesRegex(d.Stop, "unverified or terminating"):
-            flow.guard_ready(verify_serving=True)
+            flow.guard_ready(verify_serving=True, expected_deployment=expected)
         endpoint["conditions"] = {"ready": False, "serving": False}
         with self.assertRaisesRegex(d.Stop, "do not cover"):
             flow.guard_ready(verify_serving=True)
@@ -2926,6 +2938,7 @@ day0_scope -
     def test_guard_registration_submission_and_bounded_recovery(self):
         for fault in ("none", "claim-response", "stage-response", "patch-response", "delayed-patch",
                       "interrupted-rollout", "terminating-pod", "terminating-timeout",
+                      "closing-status-update", "closing-registry-drift", "closing-slot-drift",
                       "closure-response", "declined", "slot-occupied", "stage-replaced", "scope-drift", "sibling-drift"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory(dir=self.path) as directory:
                 self.confirm.reset_mock(side_effect=True)
@@ -2978,15 +2991,26 @@ day0_scope -
 
                 rollout = True
                 terminating = 0
+                serving_reads = 0
 
                 def guard_ready(**unused):
-                    nonlocal terminating
+                    nonlocal terminating, serving_reads
                     if terminating:
                         if fault != "terminating-timeout":
                             terminating -= 1
                         raise d.GuardRolloutPending("an old Guard pod is terminating")
                     if not rollout:
                         raise d.Stop("the pinned No-Replacement Guard deployment is not ready")
+                    if mounted()["name"] == new_name:
+                        serving_reads += 1
+                    if serving_reads == 2:
+                        if fault == "closing-status-update":
+                            guard["metadata"]["resourceVersion"] = "3"
+                            guard["status"] = {"terminatingReplicas": 0}
+                        elif fault == "closing-registry-drift":
+                            objects[f"configmap/{new_name}"]["metadata"]["uid"] = "replacement"
+                        elif fault == "closing-slot-drift":
+                            objects["configmap/lifecycle-operation"]["data"]["runID"] = "replacement"
                     return copy.deepcopy((guard, objects[f'configmap/{mounted()["name"]}']))
 
                 flow.guard_ready = Mock(side_effect=guard_ready)
@@ -3080,6 +3104,12 @@ day0_scope -
                     continue
                 if fault == "sibling-drift":
                     with self.assertRaisesRegex(d.Stop, "sibling protection changed"):
+                        flow.register_guard(LAB)
+                    self.assertEqual(writes, ["active", "create", "switch"])
+                    self.assertEqual(d.read_record(journal)["submission"]["phase"], "submitting")
+                    continue
+                if fault in ("closing-registry-drift", "closing-slot-drift"):
+                    with self.assertRaisesRegex(d.Stop, "Guard or lifecycle authority changed before closure"):
                         flow.register_guard(LAB)
                     self.assertEqual(writes, ["active", "create", "switch"])
                     self.assertEqual(d.read_record(journal)["submission"]["phase"], "submitting")
