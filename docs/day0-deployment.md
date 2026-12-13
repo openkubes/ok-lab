@@ -458,33 +458,37 @@ the original audit seal. The engine verifies the old seal, binds the two
 transfer files to the stopped observer, and preserves them in the private
 retired generation archive. Unexpected paths or changed contents stop the plan.
 
-### Continue an interrupted unified reprovisioning
+### Continue an interrupted provisioning
 
-Use this recovery from the same authorized workload workspace when the original
-unified run verified retirement, bootstrap, reservation and enrollment and
-then stopped with an applied provisioning checkpoint. Keep the original run
-directory and both signed releases installed. The initial approval is retained
-as evidence. A new bound continuation covers provisioning, audit collector
-registration, Guard registration and protection.
+Run the regular `ok up` (`make up`) again in the same workload workspace. When
+provisioning stopped on this workspace's active claim, for example after Ctrl-C,
+a lost connection or the end of the execution deadline, the engine shows a
+continuation plan for the verified rest: provisioning, audit collector
+registration, Guard registration and protection. Authorize it once with `ok`.
 
-Set `ORIGINAL_RELEASE` to the bound release, `ORIGINAL_RUN` to the failed
-unified run ID, and `RECOVERY_RELEASE` to the compatible signed successor.
-From the existing workload workspace, run:
+Before the plan, the engine verifies read-only that the earlier run was
+personally authorized for this workspace and release and stopped at
+provisioning. It also checks that the completed steps before it are intact,
+and that the active slot, Cluster UID, topology checkpoint, host identities,
+reservations and Secret fence are unchanged. Completed steps are neither
+repeated nor authorized again. Pending native placement completes under the
+original administrator binding. An ambiguous placement submission, a changed
+identity or a missing run record stops for reconciliation and writes nothing.
+A repeated `ok up` after completion is a verified no-op.
 
-```bash
-ok installer verify "$ORIGINAL_RELEASE"
-RECOVERY_TREE=$(ok installer verify "$RECOVERY_RELEASE" --json | jq -er .directory)
-ok installer run "$RECOVERY_RELEASE" make -f "$RECOVERY_TREE/oklab/Makefile" resume-up \
-  ORIGINAL_RELEASE="$ORIGINAL_RELEASE" ORIGINAL_RUN="$ORIGINAL_RUN"
-```
+The unified run is named in `workload-<lab>/unified-up-run.json` before its
+first mutation; the original run directory under `$XDG_STATE_HOME/ok/runs`
+must stay in place.
 
-Review the original run ID, the active slot and the existing Cluster UID in
-the continuation plan. Authorize once with `ok`. The engine verifies the
-original approval, artifacts, host identities, reservations and Secret fence
-before continuing. It completes pending native placement under the original
-administrator binding. An ambiguous placement submission stops for
-reconciliation. The existing namespace, Cluster UID, evidence and both
-workspace bindings are retained.
+**Deadlines.** A unified plan keeps three separate limits:
+- The **authorization window** is the plan's `expires_at`, 30 minutes from the
+  plan output. A late `ok` is refused and needs a new plan.
+- The **execution deadline** is 30 minutes from the personal `ok`. No new
+  mutating step starts after it. The rest continues as above, with a new plan
+  and one `ok`.
+- **Short-lived grants**, such as the enrollment authorization and temporary
+  Secret access, keep their own narrower validity and revocation checks. They
+  never outlive the execution deadline.
 
 ### Tear down and reinstall standalone management
 

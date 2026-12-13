@@ -5005,6 +5005,7 @@ python_source() { "$PYTHON" -I -B -X pycache_prefix=/dev/null "$DRIVER" "$@"; }
                 approval.run = d.lifecycle_events.active()
                 approval.step = "provision"
                 approval.expires = int(d.time()) + 600
+                approval.deadline = int(d.time()) + 600
                 approval.bound_inputs = {"files": {str(home / "cluster.yaml"): d.digest((home / "cluster.yaml").read_bytes())}}
                 approval.plan = {"operation": "up", "role": "workload-operator", "target": flow.lab,
                     "changes": ["provision"], "runtime": runtime,

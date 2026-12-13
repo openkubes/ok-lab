@@ -5262,7 +5262,8 @@ def authorize_fleet(path, plan, *, up=None):
                 "Install missing pinned tools, validate and approve each host CSR, and revoke its bootstrap credential.")
     else:
         up.require("enroll")
-    issued = int(time()) if up is None else up.expires - ENROLLMENT_VALIDITY
+    # Inside unified up the enrollment grant ends at the run's execution deadline, never later.
+    issued = int(time()) if up is None else up.deadline - ENROLLMENT_VALIDITY
     authorization = {"plan": plan, "digest": plan_digest(plan), "issued": issued,
                      "expires": issued + ENROLLMENT_VALIDITY}
     save_record(path, authorization)
@@ -5718,12 +5719,6 @@ def main():
             from workload_up import execute_compatible
             execute_compatible(*sys.argv[2:])
             return 0
-        if sys.argv[1:2] == ["resume-up"]:
-            if len(sys.argv) != 4:
-                raise Stop("resume-up requires ORIGINAL_RELEASE=<digest> and ORIGINAL_RUN=<run ID>")
-            from workload_resume import resume
-            resume(*sys.argv[2:])
-            return 0
         if sys.argv[1:2] == ["check-destroy-resume-retirement"]:
             from destroy_resume import retirement_scope
             print(json.dumps(retirement_scope(*sys.argv[2:]), sort_keys=True))
@@ -6049,7 +6044,7 @@ if __name__ == "__main__":
     if operation in (*INTERNAL_OPERATIONS, "check-bootstrap-inputs", "check-host-tools-authorization",
                      "check-destroy-resume-retirement", "check-up-step"):
         sys.exit(main())
-    if operation in ("reprovision-up", "resume-up"):
+    if operation == "reprovision-up":
         sys.exit(lifecycle_events.recovery_entry("up", main))
     if operation in ("recover", "reset-recover", "resume-destroy", "resume-management-bootstrap",
                      "hosts-prepare-retired", "transition-release"):
