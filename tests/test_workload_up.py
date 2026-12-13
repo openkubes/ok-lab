@@ -97,7 +97,7 @@ class UnifiedUp(unittest.TestCase):
         workload.kubeconfig = str(self.home / "management.kubeconfig")
         workload.known = str(self.home / "known_hosts")
         workload.inventory = self.home / "inventory.yaml"
-        guard = {"uid": "guard", "registry": {}}
+        guard = {"uid": "guard", "registry": {}, "registryUID": "guard-registry", "registryName": "registry"}
         management = "management"
         auth = {"managementUID": management, "slotUID": "slot", "catalog": {"uid": "catalog", "sha256": "authority"},
                 "workloads": {"example": {"hosts": {"cp": {"asset": "asset", "role": "control-plane"}},
@@ -127,6 +127,11 @@ class UnifiedUp(unittest.TestCase):
             with self.assertRaisesRegex(d.Stop, "administrator must authorize"):
                 up.Approval(workload, ["register-guard"], self.home)
             auth["workloads"]["example"]["upGuard"] = guard
+            Path(workload.known).write_bytes(b"pin")
+            enrollment = {"slot": slot, "receipt": {"data": {"runID": "original-enrollment"}}}
+            resumed = up.Approval(workload, ["enroll"], self.home, enrollment=enrollment)
+            self.assertIn("verified-original-enrollment-claim", resumed.plan["prerequisites"])
+            self.assertNotIn("verified-original-approval-and-active-provisioning-slot", resumed.plan["prerequisites"])
             approval = up.Approval(workload, ["register-guard"], self.home)
             approval.authorized()
             approval.step = "register-guard"

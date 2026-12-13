@@ -187,12 +187,14 @@ class Approval:
             self.plan["inputs_digest"] = "sha256:" + d.plan_digest(self.bound_inputs)
             self.plan["scope"]["original_run"] = continuation["run_id"]
             self.plan["summary"] = f"Continue the recorded workload {deployment.lab} from provisioning."
-        if enrollment is not None:
-            self.plan["scope"]["original_slot_run"] = enrollment["receipt"]["data"]["runID"]
-            self.plan["summary"] = f"Continue the recorded workload {deployment.lab} from enrollment."
             self.plan["warnings"] += ["The completed steps before provisioning have been verified and will be skipped."]
             self.plan["prerequisites"] += ["verified-original-approval-and-active-provisioning-slot",
                                            "verified-previous-secret-revocation"]
+        if enrollment is not None:
+            self.plan["scope"]["original_slot_run"] = enrollment["receipt"]["data"]["runID"]
+            self.plan["summary"] = f"Continue the recorded workload {deployment.lab} from enrollment."
+            self.plan["warnings"] += ["Verified bootstrap and reservation will be skipped."]
+            self.plan["prerequisites"] += ["verified-original-enrollment-claim"]
         if previous is not None:
             self.plan["scope"]["previous_cluster_uid"] = previous["source"]["cluster_uid"]
             self.plan["warnings"] += ["Retire only these sealed artifacts: " +
