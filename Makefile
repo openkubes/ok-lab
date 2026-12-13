@@ -50,6 +50,13 @@ resume-destroy: export OKC_ORIGINAL_JOURNAL_SHA256 = $(ORIGINAL_JOURNAL_SHA256)
 resume-destroy:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) resume-destroy "$$OKC_ORIGINAL_RELEASE" "$$OKC_ORIGINAL_JOURNAL_SHA256"
 
+# Resume the original interrupted unified workload plan through a compatible authenticated release.
+.PHONY: resume-up
+resume-up: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
+resume-up: export OKC_ORIGINAL_RUN = $(ORIGINAL_RUN)
+resume-up:
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) resume-up "$$OKC_ORIGINAL_RELEASE" "$$OKC_ORIGINAL_RUN"
+
 # Explicit compatible successor launch. Retain the workload and management release bindings.
 .PHONY: reprovision-up
 reprovision-up: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
@@ -113,6 +120,7 @@ help:
 	@echo '  make kubeconfig                         verify and export private workload access'
 	@echo '  make network-check                      confirm temporary fixtures, then verify workload networking'
 	@echo '  make scale-out | upgrade | reset | destroy | recover'
+	@echo '  make resume-up                          resume a verified unified provisioning checkpoint through a compatible signed release'
 	@echo '  make resume-destroy                     resume the verified partial teardown through a compatible signed release'
 	@echo '  make scale-in                           not available in this release'
 	@echo 'Recovery and diagnostics: make help-recovery.  Contract: docs/operator-ux-contract.md'

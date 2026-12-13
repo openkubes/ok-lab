@@ -458,6 +458,34 @@ the original audit seal. The engine verifies the old seal, binds the two
 transfer files to the stopped observer, and preserves them in the private
 retired generation archive. Unexpected paths or changed contents stop the plan.
 
+### Continue an interrupted unified reprovisioning
+
+Use this recovery from the same authorized workload workspace when the original
+unified run verified retirement, bootstrap, reservation and enrollment and
+then stopped with an applied provisioning checkpoint. Keep the original run
+directory and both signed releases installed. The initial approval is retained
+as evidence. A new bound continuation covers provisioning, audit collector
+registration, Guard registration and protection.
+
+Set `ORIGINAL_RELEASE` to the bound release, `ORIGINAL_RUN` to the failed
+unified run ID, and `RECOVERY_RELEASE` to the compatible signed successor.
+From the existing workload workspace, run:
+
+```bash
+ok installer verify "$ORIGINAL_RELEASE"
+RECOVERY_TREE=$(ok installer verify "$RECOVERY_RELEASE" --json | jq -er .directory)
+ok installer run "$RECOVERY_RELEASE" make -f "$RECOVERY_TREE/oklab/Makefile" resume-up \
+  ORIGINAL_RELEASE="$ORIGINAL_RELEASE" ORIGINAL_RUN="$ORIGINAL_RUN"
+```
+
+Review the original run ID, the active slot and the existing Cluster UID in
+the continuation plan. Authorize once with `ok`. The engine verifies the
+original approval, artifacts, host identities, reservations and Secret fence
+before continuing. It completes pending native placement under the original
+administrator binding. An ambiguous placement submission stops for
+reconciliation. The existing namespace, Cluster UID, evidence and both
+workspace bindings are retained.
+
 ### Tear down and reinstall standalone management
 
 Finish workload teardown in each workload workspace first. A management teardown

@@ -2597,6 +2597,20 @@ day0_scope -
             with self.assertRaisesRegex(d.Stop, "completed host placement"):
                 flow.check_provision_resume("plan", "state")
         flow.demo_admin_request.assert_not_called()
+        path.unlink()
+
+        def restore(*args):
+            self.assertEqual(args, ("plan", "state", HOST))
+            d.save_record(path, good)
+
+        with patch.object(d, "reservation_keys", return_value=({HOST: "asset"}, "endpoint")), \
+                patch.object(d, "provider_placement_patch", side_effect=[[{"op": "add"}], []]), \
+                patch("workload_up.verify_child") as verify, patch.dict(os.environ, {"OKC_DAY0_SCOPE": "scope"}), \
+                patch.object(flow, "demo_authorize_host", side_effect=restore) as apply:
+            flow.check_provision_resume("plan", "state", "complete-placement")
+            verify.assert_called_once_with("provision", "scope", repair_checkpoint="state")
+            apply.assert_called_once_with("plan", "state", HOST)
+        self.assertEqual(d.read_record(path), good)
 
     def test_shared_enrollment_has_reservation_and_host_effect_gates_before_mutation(self):
         flow = object.__new__(d.Deployment)
@@ -4908,6 +4922,106 @@ class WorkspaceKinds(unittest.TestCase):
                    str(plan), str(checkpoint), "fixture-host"]
         return home, sealed, handover, command
 
+    def test_unified_provision_reenters_day0_with_the_sealed_ssh_snapshot(self):
+        """Real provision and contract/FD handoff through the native placement loop and isolated Day-0."""
+        import workload_up as up
+        from host_reuse_judge import day0_contract
+
+        env = self.handed_over()
+        home = self.workload
+        (home / "known_hosts").write_text("fixture host trust\n")
+        state = self.path / "state"
+        run_path = state / "ok/runs/native-provision"
+        run_path.mkdir(parents=True, mode=0o700)
+        selected = {**env, "OKLAB_WORKSPACE": str(home), "OKC_DAY0_CONFIG": str(home / "day0.yaml"),
+                    "OKC_INVENTORY": str(home / "inventory.yaml"), "OKC_CLUSTER": str(home / "cluster.yaml"),
+                    "XDG_STATE_HOME": str(state), "OKC_RUN_ID": run_path.name, "OKC_RUN_DIR": str(run_path)}
+        runtime = {"index_digest": "sha256:" + "1" * 64, "tree_digest": "sha256:" + "2" * 64,
+                   "engine_commit": "3" * 40}
+        shell = (PINNED / "scripts/host-reuse/host-reuse.sh").read_text()
+        applied = shell.index('phase=applied "clusterUID=$CL_UID"', shell.index("cmd_provision() {"))
+        start = shell.index('\tif demo_authority; then', applied)
+        end = shell.index('\tprovision_finish', start)
+        native = shell[start:end]
+        driver = self.path / "reentry.py"
+        driver.write_text(f"""import sys
+from types import SimpleNamespace
+sys.path.insert(0, {str(PINNED / 'lib')!r})
+import day0
+import workload_up
+workload_up.verified_runtime = lambda: SimpleNamespace(digest={runtime['index_digest']!r},
+    tree={runtime['tree_digest']!r}, commit={runtime['engine_commit']!r})
+sys.argv = sys.argv[1:]
+sys.exit(day0.main())
+""")
+        harness = r"""
+set -eu
+demo_authority() { return 0; }
+day0_scope() { :; }
+stop() { echo "$*" >&2; exit 1; }
+python_source() { "$PYTHON" -I -B -X pycache_prefix=/dev/null "$DRIVER" "$@"; }
+""" + native
+        with patch.dict(os.environ, selected, clear=True), patch.object(sys, "prefix", str(home / ".venv")):
+            flow = d.Deployment()
+            flow.demo = {"uid": "fixture-slot", "data": {"phase": "active", "operation": "provision"}}
+            d.save_record(flow.directory / "demo-provision.json", {"phase": "active", **flow.demo})
+            hr = flow.work / "host-reuse"
+            hr.mkdir(mode=0o700)
+            d.save_record(hr / "topology-state.json", {"phase": "applied"})
+            d.save_record(hr / "plan.json", {})
+            scope = {"managementUID": flow.management_uid, "namespaceUID": "fixture-ns", "api": flow.api,
+                     "caSHA256": flow.ca, "hosts": flow.hosts}
+
+            def shell_boundary(path, operation, *, env, pass_fds):
+                self.assertEqual((Path(path), operation), (PINNED / "scripts/host-reuse/host-reuse.sh", "provision"))
+                launch = {"env": env, "pass_fds": pass_fds}
+                d.lifecycle_events.child_process(launch)
+                env, pass_fds = launch["env"], launch["pass_fds"]
+                with patch.dict(os.environ, env, clear=True):
+                    sealed, _ = day0_contract(env["OKC_DAY0_SCOPE"])
+                self.assertEqual(sealed["unifiedUp"], d.lifecycle_events.active().plan_id)
+                with self.subTest("original snapshot"):
+                    result = ORIGINAL_SUBPROCESS(["bash", "-c", harness], cwd=home, capture_output=True,
+                        text=True, timeout=15, pass_fds=pass_fds, env={**env, "ROOT": str(PINNED),
+                            "TMPD": str(hr), "PSTATE": str(hr / "topology-state.json"), "HOSTS": HOST,
+                            "PYTHON": str(home / ".venv/bin/python"), "DRIVER": str(driver)})
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn("kubectl failed", result.stderr)
+                    self.assertIn("native host authorization is unresolved", result.stderr)
+                    self.assertEqual(self.calls.read_text(), "kubectl\n")
+                with self.subTest("replaced snapshot"):
+                    self.calls.unlink(missing_ok=True)
+                    result = ORIGINAL_SUBPROCESS(["bash", "-c", harness], cwd=home, capture_output=True, text=True,
+                        timeout=15, pass_fds=pass_fds, env={**env, "ROOT": str(PINNED),
+                            "TMPD": str(hr), "PSTATE": str(hr / "topology-state.json"), "HOSTS": HOST,
+                            "PYTHON": str(home / ".venv/bin/python"), "DRIVER": str(driver),
+                            "OKC_KNOWN_HOSTS": str(home / "known_hosts")})
+                    self.assertIn("pins differ from the contract", result.stderr)
+                    self.assertFalse(self.calls.exists())
+
+            def action():
+                approval = object.__new__(up.Approval)
+                approval.scratch = flow.directory
+                approval.run = d.lifecycle_events.active()
+                approval.step = "provision"
+                approval.expires = int(d.time()) + 600
+                approval.bound_inputs = {"files": {str(home / "cluster.yaml"): d.digest((home / "cluster.yaml").read_bytes())}}
+                approval.plan = {"operation": "up", "role": "workload-operator", "target": flow.lab,
+                    "changes": ["provision"], "runtime": runtime,
+                    "inputs_digest": "sha256:" + d.plan_digest(approval.bound_inputs), "expires_at": "2099-01-01T00:00:00Z"}
+                d.confirm(approval.plan)
+                flow.up = approval
+                flow.provision()
+                return 0
+
+            with patch.object(flow, "checked_scope", return_value=scope), patch.object(flow, "verify_placement_provider"), \
+                    patch.object(flow, "enrolled_host_uids", return_value={name: "fixture-uid" for name in flow.hosts}), \
+                    patch.object(flow, "check_demo_slot"), patch.object(d, "run", side_effect=shell_boundary), \
+                    tempfile.TemporaryFile() as terminal, patch.object(sys, "stdin", terminal), redirect_stdout(io.StringIO()):
+                terminal.write(b"ok\n")
+                terminal.seek(0)
+                self.assertEqual(d.lifecycle_events.run_entry("up", action, workspace=home), 0)
+
     def test_the_sealed_placement_handover_re_enters_day0_and_drift_fails_closed(self):
         """Codex WP-5-R2 acceptance finding 1: the native placement re-entry must pass its sealed engine contract,
         which binds the engine's known_hosts copy, and then compare the workspace files with the authorized hashes.
@@ -6724,7 +6838,7 @@ class WorkloadAccess(unittest.TestCase):
 
 
 def load_tests(loader, tests, _pattern):
-    for module in ("test_destroy_resume", "test_retire_enrollments", "test_workload_completion", "test_workload_up"):
+    for module in ("test_destroy_resume", "test_retire_enrollments", "test_workload_completion", "test_workload_resume", "test_workload_up"):
         tests.addTests(loader.loadTestsFromName(module))
     return tests
 

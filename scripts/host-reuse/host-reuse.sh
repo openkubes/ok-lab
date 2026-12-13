@@ -1993,6 +1993,10 @@ provision_resume() {
 	case "$stage" in applied | done) ;; *) stop "the recorded preparation has no confirmed Cluster UID; review $PSTATE before retrying" ;; esac
 	CL_UID=$(pget clusterUID)
 	dir=$(pget log)
+	local unified_resume=no
+	if [ -n "${DAY0_SCOPE:-}" ] && jq -e 'has("unifiedUp")' "$DAY0_SCOPE" >/dev/null; then
+		unified_resume=yes
+	fi
 	[ -n "$CL_UID" ] && [ "${dir%/*}" = "$HRDIR" ] && [ -d "$dir" ] && [ ! -L "$dir" ] ||
 		stop "the recorded provisioning evidence directory is unavailable"
 	provision_resume_evidence "$dir"
@@ -2008,7 +2012,10 @@ provision_resume() {
 		echo "PROVISION ALREADY COMPLETE: $LAB/$CLUSTER_NAME UID $CL_UID. Evidence: $dir"
 		return
 	fi
-	if [ -n "${DAY0_SCOPE:-}" ]; then
+	if [ "$unified_resume" = yes ]; then
+		python_source "$ROOT/lib/day0.py" check-up-step provision "$DAY0_SCOPE" ||
+			stop "unified up authorization does not cover this provisioning continuation"
+	elif [ -n "${DAY0_SCOPE:-}" ]; then
 		python_source "$ROOT/lib/day0_confirm.py" "Resume the recorded provisioning of $LAB/$CLUSTER_NAME." ||
 			stop "not confirmed; nothing further was changed"
 	else
@@ -2032,10 +2039,16 @@ provision_resume() {
 		kjson "$TMPD/artifacts.json" -n "$LAB" get -f "$TMPD/profile.json" -f "$TMPD/cni.json"
 		judge topology-resume-records "$PSTATE" "$TMPD/objects.json" "$TMPD/artifacts.json" ||
 			stop "provisioning artifact or observed Machine identity changed"
-		python_source "$ROOT/lib/day0.py" check-provision-resume "$TMPD/plan.json" "$PSTATE" ||
-			stop "the original provisioning authority or host placement changed"
+		if [ "$unified_resume" = no ]; then
+			python_source "$ROOT/lib/day0.py" check-provision-resume "$TMPD/plan.json" "$PSTATE" ||
+				stop "the original provisioning authority or host placement changed"
+		fi
 		judge topology-observe "$TMPD/plan.json" "$TMPD/objects.json" "$CL_UID" "$PSTATE" ||
 			stop "observed Machine inventory or Cluster identity changed"
+		if [ "$unified_resume" = yes ]; then
+			python_source "$ROOT/lib/day0.py" check-provision-resume "$TMPD/plan.json" "$PSTATE" complete-placement ||
+				stop "the bound provisioning placement could not be completed"
+		fi
 		close_reprovision_grants || stop "could not verify a fresh revocation fence for the earlier run"
 		day0_scope
 	fi

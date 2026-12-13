@@ -48,7 +48,7 @@ class UnifiedUp(unittest.TestCase):
 
     def test_combined_pending_steps_emit_one_authorization_and_matching_progress(self):
         steps = ["bootstrap", "reserve"]
-        approval = Mock()
+        approval = Mock(d=self.deployment, steps=steps)
         approval.management = "management"
         approval.slot = {"data": {"managementUID": "management", "phase": "idle", "epoch": "0"}}
         approval.plan = {"target": "example", "role": "workload-operator", "changes": steps,

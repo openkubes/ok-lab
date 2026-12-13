@@ -988,7 +988,14 @@ judge() {
 python_source() {
     case "$1" in
         */day0_confirm.py) echo confirm ;;
-        */day0.py) echo authority; [ "$FAULT" != authority ] ;;
+        */day0.py)
+            case "$2" in
+                check-up-step) echo bound ;;
+                check-provision-resume)
+                    if [ "${5:-}" = complete-placement ]; then echo placement; else echo authority; fi
+                    [ "$FAULT" != authority ] ;;
+                *) return 1 ;;
+            esac ;;
         *) return 1 ;;
     esac
 }
@@ -1009,8 +1016,11 @@ provision_resume
             (scratch / name).write_bytes(content)
             sums.append(f"{hashlib.sha256(content).hexdigest()}  {name}\n")
         (old / "SHA256SUMS").write_text("".join(sums))
+        ordinary = self.save("ordinary", {})
+        unified = self.save("unified", {"unifiedUp": "fixture-plan"})
         env = {**os.environ, "ROOT": str(ROOT), "HRDIR": str(self.temp), "OLD": str(old), "TMPD": str(scratch),
-               "LOGD": str(log), "PSTATE": str(self.temp / "state"), "DAY0_SCOPE": "fixture", "LAB": NS, "CLUSTER_NAME": NAME}
+               "LOGD": str(log), "PSTATE": str(self.temp / "state"), "DAY0_SCOPE": str(ordinary),
+               "LAB": NS, "CLUSTER_NAME": NAME}
         for fault in ("none", "denied", "records", "authority", "fence"):
             with self.subTest(fault=fault):
                 result = subprocess.run(["bash", "-c", functions + harness], env={**env, "FAULT": fault},
@@ -1023,6 +1033,18 @@ provision_resume
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(fault, steps)
                     self.assertNotIn("watch", steps)
+
+        result = subprocess.run(["bash", "-c", functions + harness], env={**env, "FAULT": "none",
+                                "DAY0_SCOPE": str(unified)}, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line for line in result.stdout.splitlines() if not line.endswith(": OK")],
+                         ["bound", "denied", "records", "machines", "placement", "fence", "watch", "finish"])
+        result = subprocess.run(["bash", "-c", functions + harness], env={**env, "FAULT": "authority",
+                                "DAY0_SCOPE": str(unified)}, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("placement", result.stdout.splitlines())
+        self.assertNotIn("watch", result.stdout.splitlines())
+
 
     def test_native_reset_quarantines_effective_labels_and_binds_recovery_to_uid(self):
         items, _, _ = self.snapshot()

@@ -81,8 +81,9 @@ def remaining(deployment):
 
 
 class Approval:
-    def __init__(self, deployment, steps, scratch, previous=None):
+    def __init__(self, deployment, steps, scratch, previous=None, *, continuation=None):
         self.d, self.steps, self.scratch = deployment, steps, scratch
+        self.continuation = continuation
         self.run = lifecycle_events.active()
         if self.run is None:
             raise d.Stop("run the unified workload plan through ok up")
@@ -105,7 +106,7 @@ class Approval:
         delegated = workload.get("upGuard")
         # A completed destroy may replace the immutable registry object while restoring the exact delegated
         # entries. Bind the newly observed registry in this plan and retain the original serving Guard identity.
-        if previous is not None and delegated:
+        if (previous is not None or continuation is not None) and delegated:
             delegated = {**delegated, "registryUID": self.guard["registryUID"], "registryName": self.guard["registryName"]}
         if "register-guard" in steps and (delegated != self.guard
                                           or self.d.lab in self.guard["registry"]):
@@ -156,6 +157,17 @@ class Approval:
                      "prerequisites": ["verified-administrator-handoff", "verified-management-and-reservation-authority"],
                      "expires_at": datetime.fromtimestamp(self.expires, timezone.utc).isoformat(timespec="seconds")
                          .replace("+00:00", "Z")}
+        if continuation is not None:
+            if (self.slot != continuation["slot"] or self.cluster != continuation["cluster_uid"]
+                    or self.host_pins != self.original_pins):
+                raise d.Stop("the original active provisioning slot, cluster or SSH pins changed")
+            self.bound_inputs["resume_provision"] = continuation
+            self.plan["inputs_digest"] = "sha256:" + d.plan_digest(self.bound_inputs)
+            self.plan["scope"]["original_run"] = continuation["run_id"]
+            self.plan["summary"] = f"Continue the recorded workload {deployment.lab} from provisioning."
+            self.plan["warnings"] += ["Retirement, bootstrap, reservation and enrollment have been verified and will be skipped."]
+            self.plan["prerequisites"] += ["verified-original-approval-and-active-provisioning-slot",
+                                           "verified-previous-secret-revocation"]
         if previous is not None:
             self.plan["scope"]["previous_cluster_uid"] = previous["source"]["cluster_uid"]
             self.plan["warnings"] += ["Retire only these sealed artifacts: " +
@@ -261,7 +273,8 @@ class Approval:
 
     def finish_step(self, step):
         live = self.read_slot()
-        epoch = str(int(self.slot["data"]["epoch"]) + (step in EPOCH_STAGES))
+        advance = step in EPOCH_STAGES and not (self.continuation is not None and step == "provision")
+        epoch = str(int(self.slot["data"]["epoch"]) + advance)
         if (live["data"] != {"epoch": epoch, "managementUID": self.management, "phase": "idle"}
                 or step not in EPOCH_STAGES and live != self.slot):
             raise d.Stop("the lifecycle slot advanced outside the authorized step")
@@ -325,33 +338,38 @@ def execute(deployment, previous_workspace=None):
             raise d.Stop("workload completion changed during authorization")
         if previous is None:
             approval.publish_pins(approval.host_pins)
-        deployment.artifact_source()
-        for step in steps:
-            approval.step = step
-            approval.require(step)
-            approval.run.emit("WAIT", "WORKLOAD_STEP_RUNNING", LABELS[step], step=step)
-            if step == reprovision.STEP:
-                previous.adopt(approval, snapshot, pending)
-                approval.publish_pins(approval.host_pins)
-            elif step == "bootstrap":
-                deployment.bootstrap()
-            elif step == "reserve":
-                deployment.reservation_plan(deployment.lab, acquire=True)
-            elif step == "audit-collector":
-                approval.publish_pins(approval.audit_pins)
-                deployment.install_audit_collector()
-            elif step == "register-guard":
-                deployment.register_guard(deployment.lab)
-            else:
-                with deployment.demo_operation(step):
-                    if step == "enroll":
-                        deployment.enroll_hosts()
-                    elif step == "provision":
-                        deployment.provision()
-                    else:
-                        deployment.lifecycle("protect", deployment.lab)
-            approval.finish_step(step)
-            approval.run.emit("OK", "WORKLOAD_STEP_VERIFIED", f"Verified {step.replace('-', ' ')}.", step=step)
+        perform(approval, previous, snapshot, pending)
+
+
+def perform(approval, previous=None, snapshot=None, pending=None):
+    deployment = approval.d
+    deployment.artifact_source()
+    for step in approval.steps:
+        approval.step = step
+        approval.require(step)
+        approval.run.emit("WAIT", "WORKLOAD_STEP_RUNNING", LABELS[step], step=step)
+        if step == reprovision.STEP:
+            previous.adopt(approval, snapshot, pending)
+            approval.publish_pins(approval.host_pins)
+        elif step == "bootstrap":
+            deployment.bootstrap()
+        elif step == "reserve":
+            deployment.reservation_plan(deployment.lab, acquire=True)
+        elif step == "audit-collector":
+            approval.publish_pins(approval.audit_pins)
+            deployment.install_audit_collector()
+        elif step == "register-guard":
+            deployment.register_guard(deployment.lab)
+        else:
+            with deployment.demo_operation(step):
+                if step == "enroll":
+                    deployment.enroll_hosts()
+                elif step == "provision":
+                    deployment.provision()
+                else:
+                    deployment.lifecycle("protect", deployment.lab)
+        approval.finish_step(step)
+        approval.run.emit("OK", "WORKLOAD_STEP_VERIFIED", f"Verified {step.replace('-', ' ')}.", step=step)
 
 
 def execute_compatible(original, previous_workspace):
@@ -371,7 +389,7 @@ def execute_compatible(original, previous_workspace):
         execute(deployment, previous_workspace or None)
 
 
-def verify_child(step, scope_path):
+def verify_child(step, scope_path, *, repair_checkpoint=None):
     fd = int(os.environ.get(FD_ENV, "-1"))
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink or info.st_mode & 0o077:
@@ -387,6 +405,16 @@ def verify_child(step, scope_path):
             or d.digest(Path(scope_path).read_bytes()) != payload["scope_sha256"]
             or any(d.digest(private_bytes(Path(path))) != signed for path, signed in payload["inputs"]["files"].items())):
         raise d.Stop("the workload engine child differs from its original authorized step")
+    if repair_checkpoint is not None:
+        from workload_resume import topology_identity
+        recovery = payload["inputs"].get("resume_provision")
+        checkpoint = (Path(os.environ["OKLAB_WORKSPACE"]) /
+                      f"workload-{d.dns_label(scope['namespace'], 'lab')}/host-reuse/topology-state.json")
+        if (step != "provision" or not recovery or Path(repair_checkpoint) != checkpoint
+                or checkpoint.resolve(strict=True) != checkpoint or scope["demoAuthority"] !=
+                {"uid": recovery["slot"]["metadata"]["uid"], "data": recovery["slot"]["data"]}
+                or topology_identity(d.read_record(checkpoint) or {}) != recovery["topology_identity"]):
+            raise d.Stop("host placement repair is outside the original provisioning slot or topology")
     for name in ("plan.json", "authorization.json"):
         with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=run.fd)) as stream:
             record = json.load(stream)

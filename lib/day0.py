@@ -2680,7 +2680,9 @@ class Deployment:
         self.check_demo_slot()
         save_record(path, {"phase": "done", "scope": request, "slot": authority}, durable=True)
 
-    def check_provision_resume(self, plan_path, checkpoint_path):
+    def check_provision_resume(self, plan_path, checkpoint_path, repair=None):
+        if repair not in (None, "complete-placement"):
+            raise Stop("unknown provisioning placement recovery")
         scope, plan, checkpoint, reservation = self.demo_provision_handoff(plan_path, checkpoint_path)
         _, reservation_uids = reservation
         current = self.checked_scope()
@@ -2695,9 +2697,14 @@ class Deployment:
             raise Stop("the original host and listener reservation set changed")
         namespace = self.get(f"namespace/{self.lab}")
         cluster = self.get(f"clusters.cluster.x-k8s.io/{self.lab}", "-n", self.lab)
+        pending = []
         for name, uid in scope["hostUIDs"].items():
             host = self.get(f"{BYOHOST}/{name}", "-n", self.lab)
-            receipt = read_record(self.directory / f"demo-placement-{name}.json") or {}
+            receipt = read_record(self.directory / f"demo-placement-{name}.json")
+            if repair and receipt is None and provider_placement_patch(plan, checkpoint, namespace, cluster, host):
+                pending.append(name)
+                continue
+            receipt = receipt or {}
             request = receipt.get("scope") or {}
             [role] = self.hosts[name]["roles"]
             if (receipt.get("phase") != "done" or receipt.get("slot") != self.demo
@@ -2708,6 +2715,13 @@ class Deployment:
                                    "asset": assets[name], "reservationUIDs": reservation_uids}
                     or provider_placement_patch(plan, checkpoint, namespace, cluster, host) != []):
                 raise Stop(f"{name} lacks the original completed host placement authorization")
+        if pending:
+            from workload_up import verify_child
+            for name in pending:
+                verify_child("provision", os.environ["OKC_DAY0_SCOPE"], repair_checkpoint=checkpoint_path)
+                self.demo_authorize_host(plan_path, checkpoint_path, name)
+            self.check_provision_resume(plan_path, checkpoint_path)
+
         self.check_demo_slot()
 
     def bootstrap(self):
@@ -5704,6 +5718,12 @@ def main():
             from workload_up import execute_compatible
             execute_compatible(*sys.argv[2:])
             return 0
+        if sys.argv[1:2] == ["resume-up"]:
+            if len(sys.argv) != 4:
+                raise Stop("resume-up requires ORIGINAL_RELEASE=<digest> and ORIGINAL_RUN=<run ID>")
+            from workload_resume import resume
+            resume(*sys.argv[2:])
+            return 0
         if sys.argv[1:2] == ["check-destroy-resume-retirement"]:
             from destroy_resume import retirement_scope
             print(json.dumps(retirement_scope(*sys.argv[2:]), sort_keys=True))
@@ -5843,9 +5863,20 @@ def main():
         guard_check = operation in ("check-reset-guard-scope", "check-bootstrap-guard-scope")
         requested_target = os.environ.get("OKC_DAY0_MANAGEMENT_HOST"), os.environ.get("OKC_DAY0_MANAGEMENT_API")
         original_up = None
+        repair = operation == "check-provision-resume" and len(sys.argv) > 4
+        if repair and not os.environ.get("OKC_INTERNAL_UP_FD"):
+            raise Stop("placement recovery requires the bound workload continuation plan")
         if operation in ("demo-authorize-host", "check-provision-resume") and os.environ.get("OKC_INTERNAL_UP_FD"):
             from workload_up import verify_child
-            original_up = verify_child("provision", os.environ["OKC_DAY0_SCOPE"])
+            if not sealed_trust:
+                raise Stop("the sealed provisioning SSH snapshot is missing")
+            # The native contract needs the snapshot, while Deployment still reads only canonical workspace files.
+            os.environ["OKC_KNOWN_HOSTS"] = sealed_trust
+            try:
+                original_up = verify_child("provision", os.environ["OKC_DAY0_SCOPE"],
+                                           repair_checkpoint=sys.argv[3] if repair else None)
+            finally:
+                os.environ.pop("OKC_KNOWN_HOSTS", None)
             if original_up:
                 from destroy_resume import workload_predecessor
                 _, _, original_up = workload_predecessor(original_up)
@@ -6018,7 +6049,7 @@ if __name__ == "__main__":
     if operation in (*INTERNAL_OPERATIONS, "check-bootstrap-inputs", "check-host-tools-authorization",
                      "check-destroy-resume-retirement", "check-up-step"):
         sys.exit(main())
-    if operation == "reprovision-up":
+    if operation in ("reprovision-up", "resume-up"):
         sys.exit(lifecycle_events.recovery_entry("up", main))
     if operation in ("recover", "reset-recover", "resume-destroy", "resume-management-bootstrap",
                      "hosts-prepare-retired", "transition-release"):

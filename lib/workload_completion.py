@@ -25,18 +25,22 @@ def protection_state(deployment, namespace):
     return label == "true"
 
 
-def require_idle_slot(deployment, scope, uid, active, operation):
+def require_idle_slot(deployment, scope, uid, active, operation, *, continuation=None):
     namespace = "okx-lifecycle-system"
     slot = deployment.get("configmap/lifecycle-operation", "-n", namespace)
     meta, data = slot["metadata"], slot["data"]
     old_epoch, epoch = active.get("epoch", ""), data.get("epoch", "")
+    idle = data == {"managementUID": scope["managementUID"], "phase": "idle", "epoch": epoch}
+    resuming = (continuation is not None and operation in ("reserve", "enroll")
+                and data == continuation["data"] and meta.get("uid") == continuation["uid"]
+                and data["operation"] == "provision" and data["phase"] == "active" and epoch != old_epoch)
     if (not uid or (meta.get("namespace"), meta.get("name"), meta.get("uid")) != (namespace, "lifecycle-operation", uid)
             or meta.get("deletionTimestamp") or slot.get("immutable")
             or not re.fullmatch(r"[1-9][0-9]{0,15}", old_epoch) or not re.fullmatch(r"[1-9][0-9]{0,15}", epoch)
             or int(old_epoch) > int(epoch) or active.get("operation") != operation or active.get("phase") != "active"
             or active.get("managementUID") != scope["managementUID"]
             or not re.fullmatch(r"[a-f0-9]{32}", active.get("runID", ""))
-            or data != {"managementUID": scope["managementUID"], "phase": "idle", "epoch": epoch}):
+            or not (idle or resuming)):
         raise d.Stop("the completed operation does not match the original idle lifecycle authority")
 
 
@@ -52,8 +56,8 @@ def trust_digests(deployment):
     return hashes
 
 
-def completed_claim(deployment, operation, receipt, scope, reservation):
-    require_idle_slot(deployment, scope, receipt["uid"], receipt["data"], operation)
+def completed_claim(deployment, operation, receipt, scope, reservation, *, continuation=None):
+    require_idle_slot(deployment, scope, receipt["uid"], receipt["data"], operation, continuation=continuation)
     if (receipt["evidence"]["reservations"] != reservation[1]
             or receipt["data"]["planSHA256"] not in (
                 deployment.demo_plan_digest(operation, scope, reservation, trust=trust)
@@ -80,13 +84,15 @@ def verify_enrollment(deployment, receipt):
             raise d.Stop(f"{name} no longer proves its original persistent enrollment and revoked bootstrap credential")
 
 
-def provisioning_evidence(deployment, state):
+def provisioning_evidence(deployment, state, *, applied=False):
     root = deployment.work / "host-reuse"
     log = Path(state["log"])
     if log.parent != root or log.resolve(strict=True) != log:
         raise d.Stop("completed provisioning evidence is outside the workload workspace")
     d.owner_only_dir(log)
-    names = {"plan.json", "intent.json", "profile.json", "cni.json", "hostmap.json", "outcome.json"}
+    names = {"plan.json", "intent.json", "profile.json", "cni.json", "hostmap.json"}
+    if not applied:
+        names.add("outcome.json")
     manifest = log / "SHA256SUMS"
     if not d.owner_controlled(manifest, stat.S_ISREG, mask=0o022):
         raise d.Stop("completed provisioning has no trusted evidence manifest")
@@ -100,6 +106,18 @@ def provisioning_evidence(deployment, state):
     if d.digest((log / "intent.json").read_bytes()) != state["intentSHA256"]:
         raise d.Stop("provisioning intent does not match its original checkpoint")
     return log
+
+
+def provisioning_objects(deployment, state):
+    # Alias-free reads of the existing cohort and published CNI/profile artifacts.
+    kinds = ("clusters.cluster.x-k8s.io,machines.cluster.x-k8s.io,machinesets.cluster.x-k8s.io,"
+             f"byomachines.{d.enroll.INFRA},{d.BYOHOST},machinehealthchecks.cluster.x-k8s.io,"
+             "machinedeployments.cluster.x-k8s.io,kubeadmcontrolplanes.controlplane.cluster.x-k8s.io,"
+             "clusterresourcesets.addons.cluster.x-k8s.io,clusterresourcesetbindings.addons.cluster.x-k8s.io")
+    objects = deployment.get(kinds, "-n", deployment.lab)
+    artifacts = {"items": [deployment.get(f'{ARTIFACTS[obj["kind"]]}/{obj["name"]}', "-n", deployment.lab)
+                           for obj in state["artifacts"]]}
+    return objects, artifacts
 
 
 def verify_provisioning(deployment, receipt, scope):
@@ -116,14 +134,7 @@ def verify_provisioning(deployment, receipt, scope):
     if (plan["runId"] != state["runId"] or {name: obj["uid"] for name, obj in hostmap.items()} != hosts
             or plan.get("apiAuditSHA256") != scope.get("apiAuditSHA256")):
         raise d.Stop("the approved provisioning plan differs from its topology and host receipts")
-    # Alias-free reads of the existing cohort and published CNI/profile artifacts.
-    kinds = ("clusters.cluster.x-k8s.io,machines.cluster.x-k8s.io,machinesets.cluster.x-k8s.io,"
-             f"byomachines.{d.enroll.INFRA},{d.BYOHOST},machinehealthchecks.cluster.x-k8s.io,"
-             "machinedeployments.cluster.x-k8s.io,kubeadmcontrolplanes.controlplane.cluster.x-k8s.io,"
-             "clusterresourcesets.addons.cluster.x-k8s.io,clusterresourcesetbindings.addons.cluster.x-k8s.io")
-    objects = deployment.get(kinds, "-n", deployment.lab)
-    artifacts = {"items": [deployment.get(f'{ARTIFACTS[obj["kind"]]}/{obj["name"]}', "-n", deployment.lab)
-                           for obj in state["artifacts"]]}
+    objects, artifacts = provisioning_objects(deployment, state)
     raw, context = d.workload_access.verified_credential(deployment, plan["scope"], uid)
     with tempfile.TemporaryDirectory(prefix="completed-provision-", dir=deployment.directory) as directory:
         scratch = Path(directory)
@@ -166,7 +177,7 @@ def verify_guard_registration(deployment, receipt, scope, uid):
     deployment.register_guard(deployment.lab, verify_only=True)
 
 
-def verify_completed(deployment, operation, *, include_audit=True):
+def verify_completed(deployment, operation, *, include_audit=True, continuation=None):
     """Return False only for a step that can use its existing fresh or interrupted-operation path."""
     if deployment.kind != "workload" or (operation != "bootstrap" and operation not in RECEIPTS):
         return False
@@ -207,14 +218,15 @@ def verify_completed(deployment, operation, *, include_audit=True):
             raise d.Stop("the completed workload namespace identity changed")
         reservation = deployment.reservation_plan(deployment.lab, require_bound=True)
         if operation == "reserve":
-            require_idle_slot(deployment, scope, receipt["before"]["metadata"]["uid"], receipt["active"], operation)
+            require_idle_slot(deployment, scope, receipt["before"]["metadata"]["uid"], receipt["active"], operation,
+                              continuation=continuation)
             if receipt["active"]["planSHA256"] != reservation[0]:
                 raise d.Stop("the completed slot claim does not bind the original reservation intent")
         elif operation == "register-guard":
             topology = d.read_record(deployment.work / "host-reuse/topology-state.json") or {}
             verify_guard_registration(deployment, receipt, scope, topology.get("clusterUID"))
         else:
-            completed_claim(deployment, operation, receipt, scope, reservation)
+            completed_claim(deployment, operation, receipt, scope, reservation, continuation=continuation)
             if operation == "enroll":
                 deployment.verify_placement_provider(scope)
                 verify_enrollment(deployment, receipt)
