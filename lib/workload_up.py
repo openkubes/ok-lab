@@ -12,9 +12,11 @@ import day0 as d
 import lifecycle_events
 from release_runtime import verified_runtime
 from workload_completion import RECEIPTS, verify_completed
+import workload_reprovision as reprovision
 
 STAGES = ("bootstrap", "reserve", "enroll", "provision", "audit-collector", "register-guard", "protect")
 LABELS = {
+    reprovision.STEP: "Verify the completed destroy and retire its sealed provisioning artifacts.",
     "bootstrap": "Prepare the workload namespace and scoped permissions.",
     "reserve": "Reserve the authorized hosts and API listener.",
     "enroll": "Enroll the pinned BYOH host identities.",
@@ -53,7 +55,8 @@ def private_bytes(path, *, missing=False):
 def remaining(deployment):
     bootstrap = verify_completed(deployment, "bootstrap")
     if not bootstrap:
-        if (deployment.get(f"namespace/{deployment.lab}", missing=True)
+        if not reprovision.adopted_namespace(deployment) and (
+                deployment.get(f"namespace/{deployment.lab}", missing=True)
                 or any(os.path.lexists(deployment.directory / name) for name in (
                     "management.json", "demo-namespace.json", "destroy.json", "reservation-release.json",
                     *(f"{value}.json" for value in RECEIPTS.values())))):
@@ -78,7 +81,7 @@ def remaining(deployment):
 
 
 class Approval:
-    def __init__(self, deployment, steps, scratch):
+    def __init__(self, deployment, steps, scratch, previous=None):
         self.d, self.steps, self.scratch = deployment, steps, scratch
         self.run = lifecycle_events.active()
         if self.run is None:
@@ -99,7 +102,12 @@ class Approval:
         self.cluster = self.cluster_uid()
         self.guard = guard_delegation(self.d)
         workload = self.admin["workloads"][self.d.lab]
-        if "register-guard" in steps and (workload.get("upGuard") != self.guard
+        delegated = workload.get("upGuard")
+        # A completed destroy may replace the immutable registry object while restoring the exact delegated
+        # entries. Bind the newly observed registry in this plan and retain the original serving Guard identity.
+        if previous is not None and delegated:
+            delegated = {**delegated, "registryUID": self.guard["registryUID"], "registryName": self.guard["registryName"]}
+        if "register-guard" in steps and (delegated != self.guard
                                           or self.d.lab in self.guard["registry"]):
             raise d.Stop("management administrator must authorize this workload's registration with the current Guard")
         self.host_pins, self.audit_pins = self.prepared_trust()
@@ -124,6 +132,13 @@ class Approval:
         self.expected_pins = self.original_pins
         self.bound_inputs = {"files": self.inputs, "topology": target, "host_pins": d.digest(self.host_pins),
                              "audit_pins": d.digest(self.audit_pins), "administrator": d.plan_digest(self.admin)}
+        bound_release = getattr(self.d, "destroy_resume_release", None)
+        if bound_release is not None:
+            self.bound_inputs["workspace_release"] = bound_release.digest
+        if previous is not None:
+            if previous["slot"] != self.slot:
+                raise d.Stop("the lifecycle slot changed during reprovisioning discovery")
+            self.bound_inputs["previous_generation"] = previous
         self.plan = {"schema_version": "1", "operation": "up", "workspace": self.d.home.name, "workspace_kind": "workload",
                      "topology": "byoh", "target": self.d.lab, "role": "workload-operator",
                      "summary": f"Bring workload {self.d.lab} up on {len(self.d.hosts)} authorized hosts and verify protection.",
@@ -141,6 +156,11 @@ class Approval:
                      "prerequisites": ["verified-administrator-handoff", "verified-management-and-reservation-authority"],
                      "expires_at": datetime.fromtimestamp(self.expires, timezone.utc).isoformat(timespec="seconds")
                          .replace("+00:00", "Z")}
+        if previous is not None:
+            self.plan["scope"]["previous_cluster_uid"] = previous["source"]["cluster_uid"]
+            self.plan["warnings"] += ["Retire only these sealed artifacts: " +
+                                      ", ".join(sorted(previous["artifacts"]))]
+            self.plan["prerequisites"] += ["verified-previous-destroy"]
 
     def current_inputs(self):
         if not os.environ.get("WP917_ADMIN_BINDING") or not os.environ.get("OKX_RESERVATION_AUTHORITY"):
@@ -246,6 +266,9 @@ class Approval:
             self.namespace = self.namespace_uid()
         if step == "provision":
             self.cluster = self.cluster_uid()
+            previous = self.bound_inputs.get("previous_generation")
+            if previous and self.cluster == previous["source"]["cluster_uid"]:
+                raise d.Stop("provisioning returned the retired Cluster UID")
         if step == "reserve":
             self.reservation_state = self.live_reservations()
         if step == "register-guard":
@@ -258,14 +281,18 @@ class Approval:
         self.require(step)
         if step == "audit-collector":
             self.d.install_audit_collector(verify_only=True)
-        elif not verify_completed(self.d, step, include_audit=False):
+        elif step != reprovision.STEP and not verify_completed(self.d, step, include_audit=False):
             raise d.Stop(f"{step} did not reach its verified terminal state")
 
 
-def execute(deployment):
+def execute(deployment, previous_workspace=None):
     if deployment.kind != "workload" or deployment.runtime is None:
         raise d.Stop("unified up requires the verified release of a workload workspace")
-    steps = remaining(deployment)
+    previous, pending = reprovision.candidate(deployment, previous_workspace)
+    snapshot = previous.snapshot(pending) if previous else None
+    steps = ([reprovision.STEP, *[step for step in STAGES
+                                 if step != "audit-collector" or deployment.audit_collector() is not None]]
+             if previous else remaining(deployment))
     if not steps:
         print(f"WORKLOAD VERIFIED NO-OP: {deployment.lab}", flush=True)
         run = lifecycle_events.active()
@@ -276,23 +303,33 @@ def execute(deployment):
             f"namespace/{deployment.lab}")["metadata"].get("labels", {}).get("safety.openkubes.org/in-place-only"):
         raise d.Stop("the protected workload has unfinished steps; preserve Guard protection")
     with tempfile.TemporaryDirectory(prefix="workload-up-", dir=deployment.directory) as directory:
-        approval = Approval(deployment, steps, Path(directory))
-        if approval.slot["data"] != {"managementUID": approval.management, "phase": "idle",
-                                     "epoch": approval.slot["data"]["epoch"]}:
+        approval = (Approval(deployment, steps, Path(directory), snapshot) if previous else
+                    Approval(deployment, steps, Path(directory)))
+        if (approval.slot["data"] != {"managementUID": approval.management, "phase": "idle",
+                                      "epoch": approval.slot["data"]["epoch"]}
+                and (not pending or approval.slot["data"] != pending["active"])):
             raise d.Stop("another operation holds the original lifecycle slot; use its recovery path")
         d.confirm(approval.plan)
         deployment.up = approval
         approval.step = steps[0]
         approval.require(approval.step)
-        if remaining(deployment) != steps:
+        if previous:
+            rechecked, continuation = reprovision.candidate(deployment, previous_workspace)
+            if continuation != pending or rechecked is None or rechecked.snapshot(pending) != snapshot:
+                raise d.Stop("the previous generation changed during authorization")
+        elif remaining(deployment) != steps:
             raise d.Stop("workload completion changed during authorization")
-        approval.publish_pins(approval.host_pins)
+        if previous is None:
+            approval.publish_pins(approval.host_pins)
         deployment.artifact_source()
         for step in steps:
             approval.step = step
             approval.require(step)
             approval.run.emit("WAIT", "WORKLOAD_STEP_RUNNING", LABELS[step], step=step)
-            if step == "bootstrap":
+            if step == reprovision.STEP:
+                previous.adopt(approval, snapshot, pending)
+                approval.publish_pins(approval.host_pins)
+            elif step == "bootstrap":
                 deployment.bootstrap()
             elif step == "reserve":
                 deployment.reservation_plan(deployment.lab, acquire=True)
@@ -311,6 +348,23 @@ def execute(deployment):
                         deployment.lifecycle("protect", deployment.lab)
             approval.finish_step(step)
             approval.run.emit("OK", "WORKLOAD_STEP_VERIFIED", f"Verified {step.replace('-', ' ')}.", step=step)
+
+
+def execute_compatible(original, previous_workspace):
+    """Run only this workload operation from an explicitly selected compatible signed successor."""
+    import fcntl
+    from destroy_resume import deployment_for
+
+    deployment = deployment_for(original)
+    if not (previous_workspace or os.path.lexists(deployment.directory / "destroy.json")
+            or os.path.lexists(deployment.work / reprovision.CHECKPOINT)):
+        raise d.Stop("a compatible successor up requires the completed previous workload")
+    lock = deployment.directory / "operator.lock"
+    with os.fdopen(os.open(lock, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "w") as stream:
+        if not d.owner_controlled(lock, stat.S_ISREG):
+            raise d.Stop("the original workload operator lock is unsafe")
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        execute(deployment, previous_workspace or None)
 
 
 def verify_child(step, scope_path):
@@ -343,3 +397,4 @@ def verify_child(step, scope_path):
                 raise d.Stop("the child is outside the authorized workload plan")
         elif record["method"] != "interactive" or record["run_id"] != run.id:
             raise d.Stop("the child has no personal authorization for this invocation")
+    return payload["inputs"].get("workspace_release")

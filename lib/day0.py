@@ -1414,11 +1414,11 @@ class Deployment:
                     raise Stop(f"{resource} differs from the pinned running image")
         return controllers
 
-    def grant(self, action, *, scoped=True, capture=False, hosts=None):
-        run(*PYTHON, ROOT / "lib/byoh_grants.py", action,
+    def grant(self, action, *, scoped=True, capture=False, hosts=None, secret_names=False):
+        return run(*PYTHON, ROOT / "lib/byoh_grants.py", action,
             "--kubeconfig", self.kubeconfig, "--context", self.context, "--namespace", self.lab,
             "--cluster", self.lab, "--hosts", ",".join(sorted(self.hosts if hosts is None else hosts)), *(("--only-hosts",) if scoped else ()),
-            capture=capture)
+            *(("--print-secret-names",) if secret_names else ()), capture=capture)
 
     def scope(self, ns=None, *, allow_protected=False):
         management_uid = self.identity()
@@ -1667,14 +1667,15 @@ class Deployment:
             raise Stop("collector readback differs from the original audit observers")
         return planned
 
-    def audit_stop(self, plan, action):
+    def audit_stop(self, plan, action, *, known=None):
+        known = self.known if known is None else known
         host, pin = (plan["collector"][key] for key in ("sshHost", "sshFingerprint"))
-        if self.audit_collector() != plan["collector"] or enroll.pinned_fingerprint(host, self.known) != pin:
+        if self.audit_collector() != plan["collector"] or enroll.pinned_fingerprint(host, known) != pin:
             raise Stop("original collector configuration or SSH identity changed")
         relative = "lib/audit_observer_stop.py"
         script = self.runtime.source(relative).decode() if self.runtime else (ROOT / relative).read_text()
         argv = ["env", "-i", "PATH=/usr/bin:/bin", "python3", "-I", "-B", "-c", script, action]
-        result = json.loads(self.admin_ssh(host, self.known, shlex.join(argv), input=json.dumps(plan["request"]), timeout=240))
+        result = json.loads(self.admin_ssh(host, known, shlex.join(argv), input=json.dumps(plan["request"]), timeout=240))
         if action == "stop" and (result.get("stopped") != sorted(plan["request"]["sources"])
                 or set(result.get("archives", {})) != plan["request"]["sources"].keys()):
             raise Stop("collector shutdown or retained archives could not be verified")
@@ -2863,6 +2864,13 @@ class Deployment:
         if (scope_before and scope_before != scope) or scope["managementUID"] != management_uid:
             raise Stop("bootstrap scope changed before writes")
         checkpoint = {"scope": scope, "ready": False}
+        completed = {"scope": scope, "ready": True}
+        original = read_record(self.directory / "demo-namespace.json") or {}
+        if "previous_generation" in original:
+            from workload_reprovision import adopted_namespace
+            if getattr(self, "up", None) is None or not adopted_namespace(self):
+                raise Stop("reprovisioned namespace bootstrap requires its bound ok up plan")
+            checkpoint["previous_generation"] = completed["previous_generation"] = original["previous_generation"]
         if guard_inputs is not None:
             if bootstrap_inputs(guard_bundle_sha) != guard_inputs:
                 raise Stop("bootstrap guard inputs changed during approval")
@@ -2887,7 +2895,6 @@ class Deployment:
             plan = self.bootstrap_guard_plan(self.lab)
             Deployment.install_bootstrap_guard(self, self.lab, plan)
             self.guard_ready()
-        completed = {"scope": scope, "ready": True}
         if guard_bundle_sha is not None:
             completed["guardBundleSHA256"] = guard_bundle_sha
         save_record(self.receipt, completed, durable=bool(self.direct_management))
@@ -5678,6 +5685,10 @@ def main():
             from destroy_resume import resume
             resume(*sys.argv[2:])
             return 0
+        if sys.argv[1:2] == ["reprovision-up"]:
+            from workload_up import execute_compatible
+            execute_compatible(*sys.argv[2:])
+            return 0
         if sys.argv[1:2] == ["check-destroy-resume-retirement"]:
             from destroy_resume import retirement_scope
             print(json.dumps(retirement_scope(*sys.argv[2:]), sort_keys=True))
@@ -5816,7 +5827,14 @@ def main():
             return 0
         guard_check = operation in ("check-reset-guard-scope", "check-bootstrap-guard-scope")
         requested_target = os.environ.get("OKC_DAY0_MANAGEMENT_HOST"), os.environ.get("OKC_DAY0_MANAGEMENT_API")
-        deployment = Deployment()   # reads <workspace>/known_hosts: Day-0 never reads the engine's copy
+        original_up = None
+        if operation in ("demo-authorize-host", "check-provision-resume") and os.environ.get("OKC_INTERNAL_UP_FD"):
+            from workload_up import verify_child
+            original_up = verify_child("provision", os.environ["OKC_DAY0_SCOPE"])
+            if original_up:
+                from destroy_resume import workload_predecessor
+                _, _, original_up = workload_predecessor(original_up)
+        deployment = Deployment(destroy_resume_release=original_up)
         if sealed_trust:
             # Only the sealed engine contract compares its bound trust pin with this value (OK-241 WP-5-R3).
             os.environ["OKC_KNOWN_HOSTS"] = sealed_trust
@@ -5887,7 +5905,7 @@ def main():
                 if operation == "up":
                     from workload_up import execute
                     try:
-                        execute(deployment)
+                        execute(deployment, sys.argv[3] or None if len(sys.argv) > 3 else None)
                     except (Stop, ValueError, OSError, subprocess.SubprocessError):
                         lifecycle_events.result_reason("The workload lifecycle stopped before all steps verified. See the private technical log.")
                         raise
@@ -5985,6 +6003,8 @@ if __name__ == "__main__":
     if operation in (*INTERNAL_OPERATIONS, "check-bootstrap-inputs", "check-host-tools-authorization",
                      "check-destroy-resume-retirement", "check-up-step"):
         sys.exit(main())
+    if operation == "reprovision-up":
+        sys.exit(lifecycle_events.recovery_entry("up", main))
     if operation in ("recover", "reset-recover", "resume-destroy", "resume-management-bootstrap",
                      "hosts-prepare-retired", "transition-release"):
         sys.exit(lifecycle_events.recovery_entry(operation, main))

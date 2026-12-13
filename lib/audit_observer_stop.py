@@ -375,10 +375,57 @@ def legacy_reconcile(request, *, apply):
     return {"phase": "done", **finished}
 
 
+def archive_retired_workload(request, *, apply=False):
+    """Keep the original stop receipt verifiable when a new generation reuses its source name."""
+    generation, stopped = request["retired_cluster_uid"], request["stop_receipt"]
+    if not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", generation):
+        raise ValueError("invalid retired workload audit generation")
+    sources = request["sources"]
+    expected = stopped["archives"]
+    if (stopped["stopped"] != sorted(sources) or expected.keys() != sources.keys()
+            or any(source == "management" or f"CLUSTER_UID={generation}\n" not in value
+                   for source, value in sources.items())):
+        raise ValueError("the retired workload audit seal differs from the original sources")
+    archive = scope(request, check_archive=False)
+    retired = archive / (".retired-" + generation)
+    if os.path.lexists(retired):
+        if trusted(retired, stat.S_ISDIR).st_mode & 0o077:
+            raise ValueError("the retired workload audit directory is not private")
+        if any(path.name not in sources for path in retired.iterdir()):
+            raise ValueError("the retired workload archive contains unrelated sources")
+    pending = []
+    for source, files in sorted(expected.items()):
+        verify_stopped(source)
+        original, dest = archive / source, retired / source
+        candidates = [path for path in (original, dest) if os.path.lexists(path)]
+        if len(candidates) != 1:
+            raise ValueError(f"the audited generation has no unique archive: {source}")
+        [path] = candidates
+        trusted(path, stat.S_ISDIR)
+        if archive_files(path, stopped=True) != files:
+            raise ValueError(f"the retired workload audit archive changed: {source}")
+        if path == original:
+            pending.append(source)
+    readback = {"archive": str(retired), "archives": expected, "pending_sources": pending}
+    if apply:
+        if request["readback"] != readback:
+            raise ValueError("the retired workload audit scope changed after authorization")
+        retired.mkdir(mode=0o700, exist_ok=True)
+        sync_dir(archive)
+        for source in pending:
+            verify_stopped(source)
+            (archive / source).rename(retired / source)
+            sync_dir(retired)
+            sync_dir(archive)
+        readback["pending_sources"] = []
+    return readback
+
+
 def main():
     action, = sys.argv[1:]
     request = json.load(sys.stdin)
-    if action not in ("plan", "stop", "legacy-plan", "legacy-apply", "management-join-status"):
+    if action not in ("plan", "stop", "legacy-plan", "legacy-apply", "management-join-status",
+                      "archive-retired-workload-plan", "archive-retired-workload"):
         raise ValueError("unsupported audit observer action")
     if action == "management-join-status" and not os.path.lexists(LOCK):
         result = management_join_status(request)
@@ -396,6 +443,8 @@ def main():
             print(json.dumps(stop_observers(request), sort_keys=True))
         elif action == "management-join-status":
             print(json.dumps(management_join_status(request), sort_keys=True))
+        elif action.startswith("archive-retired-workload"):
+            print(json.dumps(archive_retired_workload(request, apply=action == "archive-retired-workload"), sort_keys=True))
         else:
             print(json.dumps(legacy_reconcile(request, apply=action == "legacy-apply"), sort_keys=True))
 

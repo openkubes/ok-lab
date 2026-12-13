@@ -49,6 +49,13 @@ resume-destroy: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
 resume-destroy: export OKC_ORIGINAL_JOURNAL_SHA256 = $(ORIGINAL_JOURNAL_SHA256)
 resume-destroy:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) resume-destroy "$$OKC_ORIGINAL_RELEASE" "$$OKC_ORIGINAL_JOURNAL_SHA256"
+
+# Explicit compatible successor launch. Retain the workload and management release bindings.
+.PHONY: reprovision-up
+reprovision-up: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
+reprovision-up: export OKC_UP_PREVIOUS = $(REPROVISION_FROM)
+reprovision-up:
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) reprovision-up "$$OKC_ORIGINAL_RELEASE" "$$OKC_UP_PREVIOUS"
 # Run through the verified destination release. The source remains bound until authorized.
 .PHONY: transition-release
 transition-release: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
@@ -144,6 +151,7 @@ $(day0_targets) $(day0_upgrades): export OKC_KNOWN_HOSTS = $(KNOWN_HOSTS)
 $(day0_targets) $(day0_upgrades): export OKC_AGENT_DIR = $(AGENT_DIR)
 # The one argument of an administrator target, like WORKSPACE of make init: the workload workspace to authorize.
 authorize: export OKC_AUTHORIZE_WORKLOAD = $(WORKLOAD)
+up: export OKC_UP_PREVIOUS = $(if $(filter command line,$(origin REPROVISION_FROM)),$(REPROVISION_FROM))
 reset native-reset hard-reset: export OKX_VERIFY_RESET_BACKUP = $(VERIFY_RESET_BACKUP)
 $(day0_upgrades): export OKX_NETCHECK_CONCURRENCY = $(or $(NETCHECK_CONCURRENCY),1)
 upgrade-run: export OKX_APPROVAL_MODE = $(APPROVAL_MODE)
@@ -184,7 +192,7 @@ protected-scale-plan reserve scale: export OKX_SCALE_ADDITION_SHA256 = $(SCALE_A
 protected-scale-plan reserve scale: export OKX_SCALE_CLUSTER = $(SCALE_CLUSTER)
 protected-scale-plan: export OKX_CHECK_SCALE_CLOSURE = $(CHECK_SCALE_CLOSURE)
 $(day0_targets):
-	$(call day0_run,$(patsubst status,lifecycle-status,$(patsubst reset,hard-reset,$@)) "$$OKX_EXPLICIT_LAB" $(if $(filter verify-clean retire-enrollments,$@),"$${HOST:-}"))
+	$(call day0_run,$(patsubst status,lifecycle-status,$(patsubst reset,hard-reset,$@)) "$$OKX_EXPLICIT_LAB" $(if $(filter verify-clean retire-enrollments,$@),"$${HOST:-}") $(if $(filter up,$@),"$$OKC_UP_PREVIOUS"))
 
 $(filter-out upgrade upgrade-run,$(day0_upgrades)):
 	$(call day0_run,upgrade "$$OKX_EXPLICIT_LAB" $(patsubst upgrade-%,%,$@))

@@ -64,6 +64,13 @@ lifecycle cleanup separate.
 | `make recover` | Continues only the recorded interrupted step. |
 | `make scale-in` | Not available in this release. |
 
+After a completed coordinated destroy, `ok up` can start another generation of the same workload. The
+plan binds the original Namespace UID and the sealed provisioning artifacts that remain from the destroy.
+It retires those artifacts under the original lifecycle slot and records the former generation in the
+bootstrap receipt. The administrator binding can be reused while its authorized scope remains valid.
+If the completed destroy is recorded in another workspace, select that workspace explicitly as the
+previous workload. The engine verifies the evidence at that location and preserves it there.
+
 `make help` lists these commands; `make help-recovery` lists the granular targets that a recovery step may ask for.
 
 ## YAML

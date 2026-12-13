@@ -18,11 +18,11 @@ OPERATION = "resume-destroy"
 PHASES = ("reset", "retiring", "retired", "closing", "done")
 
 
-def deployment_for(original):
+def workload_predecessor(original):
     current = verified_runtime()
     if (current is None or os.geteuid() == 0
             or Path(sys.executable).resolve() != (current.directory / "bin/python3").resolve(strict=True)):
-        raise Stop("run resume-destroy as the workspace owner through the verified installer")
+        raise Stop("run cross-release workload recovery as the workspace owner through the verified installer")
     previous = verified_original_runtime(original, current)
     release_transition.compatible(previous, current)
     home = workspace_tools.reject_infrastructure_path(Path.cwd().resolve())
@@ -41,6 +41,12 @@ def deployment_for(original):
     for path in (home / f"workload-{lab}", home / f"workload-{lab}/day0"):
         workspace_tools.owner_only_dir(path)
     workspace_tools.verify_venv(home, expected_base=previous.directory / "bin/python3")
+    return home, settings, previous
+
+
+def deployment_for(original):
+    home, settings, previous = workload_predecessor(original)
+    config = home / "day0.yaml"
     tools = workspace_tools.verify_tools(home)
     for key in list(os.environ):
         if key.startswith(("OKC_", "OKX_", "OK_LAB_", "WP917_")) and key not in (
@@ -48,6 +54,7 @@ def deployment_for(original):
             os.environ.pop(key)
     os.environ.update(OKLAB_WORKSPACE=str(home), OKC_DAY0_CONFIG=str(config),
                       OKC_INVENTORY=str(home / "inventory.yaml"), OKC_CLUSTER=str(home / "cluster.yaml"),
+                      OKC_PYTHON=sys.executable,
                       OK_LAB_KUBECTL=str(tools["kubectl"]), OK_LAB_KUSTOMIZE=str(tools["kustomize"]))
     day0.workspace_inputs(settings, home)
     return day0.Deployment(destroy_resume_release=previous)

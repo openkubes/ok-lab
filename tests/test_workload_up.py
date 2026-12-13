@@ -23,6 +23,7 @@ class UnifiedUp(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.home),
                                                  events.RUN_ID: self.run_dir.name, events.RUN_DIR: str(self.run_dir)}))
         self.deployment = Mock()
+        self.deployment.destroy_resume_release = None
         self.deployment.kind, self.deployment.lab = "workload", "example"
         self.deployment.home = self.deployment.directory = self.home
         self.deployment.runtime = SimpleNamespace(digest="sha256:" + "a" * 64, tree="sha256:" + "b" * 64, commit="c" * 40)

@@ -184,6 +184,7 @@ def verify_completed(deployment, operation, *, include_audit=True):
         protection_state(deployment, namespace)
         original = d.read_record(deployment.directory / "demo-namespace.json") or {}
         if (original.get("phase") != "done" or original.get("namespaceUID") != scope["namespaceUID"]
+                or original.get("previous_generation") != receipt.get("previous_generation")
                 or namespace.get("uid") != scope["namespaceUID"] or namespace.get("deletionTimestamp")):
             raise d.Stop("bootstrap differs from the original administrator-approved namespace")
         deployment.providers(require_gates=True)
