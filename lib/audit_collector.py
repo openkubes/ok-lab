@@ -26,8 +26,14 @@ class CollectorError(ValueError):
     pass
 
 
-def collector_config(config):
-    """The collector of a management day0.yaml, or None. GA profiles (a release lock) require it and apiAudit."""
+def collector_config(config, *, development=False):
+    """Read the off-host collector. Development retains API audit for local snapshots."""
+    if development:
+        if config.get("apiAudit") is not True:
+            raise CollectorError("development audit snapshots require apiAudit: true")
+        if "audit" in config:
+            raise CollectorError("development audit uses local snapshots; remove the off-host audit collector configuration")
+        return None
     audit = config.get("audit")
     release = "release" in (config.get("artifacts") or {})
     if audit is None:

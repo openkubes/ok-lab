@@ -329,6 +329,16 @@ class Configuration(unittest.TestCase):
                 with self.assertRaisesRegex(ac.CollectorError, reason):
                     ac.collector_config(config)
 
+    def test_development_snapshots_preserve_kubernetes_audit_without_an_external_collector(self):
+        config = {"artifacts": {"release": {}}, "apiAudit": True}
+        self.assertIsNone(ac.collector_config(config, development=True))
+        with self.assertRaisesRegex(ac.CollectorError, "release deployment requires"):
+            ac.collector_config(config)
+        with self.assertRaisesRegex(ac.CollectorError, "require apiAudit: true"):
+            ac.collector_config({**config, "apiAudit": False}, development=True)
+        with self.assertRaisesRegex(ac.CollectorError, "local snapshots"):
+            ac.collector_config(management(), development=True)
+
     def test_the_collector_key_is_restricted_to_the_read_only_command(self):
         self.assertEqual(ac.authorized_key(PUBLIC),
                          f'restrict,command="{ac.EXPORT}" {" ".join(PUBLIC.split()[:2])} okx-audit-collector')

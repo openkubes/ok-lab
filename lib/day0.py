@@ -46,7 +46,7 @@ from inplace_bundle import SCALE_ACTORS, SYSTEM_NS, Stop as BundleStop, register
 from management_teardown import sync_directory
 import workspace_tools
 import workload_access
-from release_runtime import development_session, verified_original_runtime, verified_runtime
+from release_runtime import DEVELOPMENT_HANDOFF, development_session, verified_original_runtime, verified_runtime
 from workspace_tools import owner_controlled, owner_only_dir, private_dir, reject_infrastructure_path, trusted_ancestors
 from provision_inputs import (address, cluster_scope, dns_label, host_inventory, object_at,
                               PROFILE, UniqueKeyLoader, placement_hosts, protected_scale_plan, provision_plan, read_documents, reservation_keys, single_object)
@@ -888,7 +888,10 @@ class Deployment:
         if "audit" in config and not self.management_only:
             raise Stop("audit.collector belongs to the management workspace; its workloads join that collector")
         # The off-host collector (OK-241 WP-7): required with apiAudit for a release, validated before anything else.
-        self.collector = audit_collector.collector_config(config) if self.management_only else None
+        development = getattr(self.runtime, "development_session", None) is not None
+        self.collector = audit_collector.collector_config(config, development=development) if self.management_only else None
+        if development and not self.api_audit_sha256:
+            raise Stop("development requires API audit on management and workloads")
         self.management = object_at(config.get("management"), "management", "mode", "kubeconfig", "context",
                                     "api", "caSHA256", "gatewayContract", "sshHost", "sshFingerprint", "workspace",
                                     "managementUID")
@@ -1548,7 +1551,8 @@ class Deployment:
             return self.collector
         if self.kind != "workload":
             return None   # legacy deployments keep their existing, operator-run collection (D7)
-        return audit_collector.collector_config(doc(Path(self.management["workspace"]) / "day0.yaml", "deployment"))
+        config = doc(Path(self.management["workspace"]) / "day0.yaml", "deployment")
+        return audit_collector.collector_config(config, development=getattr(self.runtime, "development_session", None) is not None)
 
     def audit_sources(self):
         """The audited API servers of this workspace: the management host, or the workload's control-plane hosts."""
@@ -5860,18 +5864,27 @@ def main():
                 if option != "--confirm" or guard or not re.fullmatch(r"fresh|resume:[a-f0-9-]{36}:[a-f0-9]{64}", discovery):
                     raise Stop("invalid bootstrap authorization scope")
                 collector = inputs.get("auditCollector")
-                if collector is None:
+                development = os.environ.get("OK_INSTALLER_HANDOFF") == DEVELOPMENT_HANDOFF
+                if collector is None and not development:
                     confirm(summary)
                 else:
-                    summary += (f" Join the management API to the off-host audit collector {collector['sshHost']} "
-                                f"({collector['sshFingerprint']}) and retain audit logs at {collector['path']}.")
+                    scope = {"management": inputs["target"]}
+                    changes = ["bootstrap-management"]
+                    protections = ["retain-audit-archives"]
+                    prerequisites = ["verified-management-ssh-pin"]
+                    if collector is not None:
+                        summary += (f" Join the management API to the off-host audit collector {collector['sshHost']} "
+                                    f"({collector['sshFingerprint']}) and retain audit logs at {collector['path']}.")
+                        scope["collector"] = collector
+                        changes.append("join-management-audit-collector")
+                        protections.insert(0, "restrict-collector-to-read-only-audit")
+                        prerequisites.append("configured-collector-ssh-fingerprint")
+                    else:
+                        summary += " Enable API auditing for local development snapshots."
                     confirm_administrator(SimpleNamespace(runtime=verified_runtime(ROOT), home=home, kind="management"),
-                                          "bootstrap", "management", summary,
-                                          scope={"management": inputs["target"], "collector": collector},
-                                          inputs=inputs, state={"management_discovery": discovery},
-                                          changes=["bootstrap-management", "join-management-audit-collector"],
-                                          protections=["restrict-collector-to-read-only-audit", "retain-audit-archives"],
-                                          prerequisites=["verified-management-ssh-pin", "configured-collector-ssh-fingerprint"])
+                                          "bootstrap", "management", summary, scope=scope, inputs=inputs,
+                                          state={"management_discovery": discovery}, changes=changes,
+                                          protections=protections, prerequisites=prerequisites)
             return 0
         if len(sys.argv) == 7 and sys.argv[1] == "check-host-tools-authorization":
             check_host_tools_authorization(*sys.argv[2:])
