@@ -2009,6 +2009,11 @@ class Deployment:
         path = self.directory / "destroy.json"
         journal = read_record(path)
         provision = read_record(self.directory / "demo-provision.json")
+        if journal is None and provision and provision.get("phase") != "done":
+            # v1.1.0 does not abort an unfinished provisioning: nothing is changed here. The supported way is the
+            # regular continuation (ok up), then the regular coordinated destroy.
+            raise Stop(f"the provisioning of {lab} is not complete, so it is not torn down; nothing was changed. "
+                       "Finish it with ok up (it continues from the first open step), then run ok down")
         if journal is None and provision:
             journal = self.authorize_destroy(provision)
             save_record(path, journal, durable=True)

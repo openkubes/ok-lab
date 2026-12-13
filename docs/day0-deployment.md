@@ -480,6 +480,15 @@ The unified run is named in `workload-<lab>/unified-up-run.json` before its
 first mutation; the original run directory under `$XDG_STATE_HOME/ok/runs`
 must stay in place.
 
+**Limitation in v1.1.0: no abort of an unfinished provisioning.** `ok down` (`make destroy`) does not tear down a
+workload whose provisioning has not completed. It stops before any change and names the supported way:
+1. Finish the provisioning with `ok up`, which continues as described above.
+2. Then remove the workload with the regular `ok down`.
+
+The regular destroy needs a reachable workload API and claimed hosts that report their reset; an unfinished
+provisioning has neither. A provisioning that stopped before its Cluster was applied (no topology checkpoint
+`applied`) cannot be continued either. It stops for reconciliation and writes nothing.
+
 **Deadlines.** A unified plan keeps three separate limits:
 - The **authorization window** is the plan's `expires_at`, 30 minutes from the
   plan output. A late `ok` is refused and needs a new plan.
