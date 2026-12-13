@@ -436,13 +436,12 @@ existing retired or unused workload workspace. Keep the workload administrator
 binding, inventory, intent, management UID and original destroy evidence.
 Finish any interrupted workload operation before changing releases.
 
-Use the same signed destination invocation as for management. If the completed
-destroy is recorded in another workspace, pass its canonical absolute path once
-as `REPROVISION_FROM=/absolute/previous-workload` to `transition-release`.
-This path locates evidence. The engine verifies the old signed release, exact
-destroy scope, retirement seal, idle slot and retained audit records before
-binding the path into the transition plan. If the destroy is recorded in the
-current workspace, the engine finds it directly.
+Use the same signed destination invocation as for management. The completed
+destroy must be recorded in the current workspace; the engine finds it directly
+and verifies the old signed release, exact destroy scope, retirement seal, idle
+slot and retained audit records. v1.1.0 has no locator for a destroy recorded
+in another workspace. Release transitions are qualified separately from the
+v1.1.0 lifecycle acceptance.
 
 Review the plan as the workload operator and enter `ok` once. If interrupted,
 continue with the same signed invocation. A repeated completed transition

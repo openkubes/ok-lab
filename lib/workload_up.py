@@ -561,23 +561,6 @@ def continue_provisioning(deployment):
         perform(approval)
 
 
-def execute_compatible(original, previous_workspace):
-    """Run only this workload operation from an explicitly selected compatible signed successor."""
-    import fcntl
-    from destroy_resume import deployment_for
-
-    deployment = deployment_for(original)
-    if not (previous_workspace or os.path.lexists(deployment.directory / "destroy.json")
-            or os.path.lexists(deployment.work / reprovision.CHECKPOINT)):
-        raise d.Stop("a compatible successor up requires the completed previous workload")
-    lock = deployment.directory / "operator.lock"
-    with os.fdopen(os.open(lock, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "w") as stream:
-        if not d.owner_controlled(lock, stat.S_ISREG):
-            raise d.Stop("the original workload operator lock is unsafe")
-        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        execute(deployment, previous_workspace or None)
-
-
 def verify_child(step, scope_path, *, repair_checkpoint=None):
     fd = int(os.environ.get(FD_ENV, "-1"))
     info = os.fstat(fd)

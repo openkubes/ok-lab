@@ -50,20 +50,11 @@ resume-destroy: export OKC_ORIGINAL_JOURNAL_SHA256 = $(ORIGINAL_JOURNAL_SHA256)
 resume-destroy:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) resume-destroy "$$OKC_ORIGINAL_RELEASE" "$$OKC_ORIGINAL_JOURNAL_SHA256"
 
-# Resume the original interrupted unified workload plan through a compatible authenticated release.
-
-# Explicit compatible successor launch. Retain the workload and management release bindings.
-.PHONY: reprovision-up
-reprovision-up: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
-reprovision-up: export OKC_UP_PREVIOUS = $(REPROVISION_FROM)
-reprovision-up:
-	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) reprovision-up "$$OKC_ORIGINAL_RELEASE" "$$OKC_UP_PREVIOUS"
 # Run through the verified destination release. The source remains bound until authorized.
 .PHONY: transition-release
 transition-release: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
-transition-release: export OKC_UP_PREVIOUS = $(REPROVISION_FROM)
 transition-release:
-	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) transition-release "$$OKC_ORIGINAL_RELEASE" "$$OKC_UP_PREVIOUS"
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) transition-release "$$OKC_ORIGINAL_RELEASE"
 
 # Keep the original management release binding. Only this authenticated recovery target spans releases.
 .PHONY: hosts-prepare-retired
@@ -99,7 +90,6 @@ help:
 	@echo '  make bootstrap                          install and verify the management cluster, then join the audit collector'
 	@echo '  make hosts-plan                         verify hosts.yaml identities and report maintenance before commissioning'
 	@echo '  make hosts-prepare                      confirm selected reboots and generate inventory and authority drafts'
-	@echo '  make hosts-prepare-retired              confirm residue cleanup for a workspace bound to an earlier signed release'
 	@echo '  make transition-release                 verify and confirm a compatible signed management release transition'
 	@echo '  make commission                         once: the reservation authority and the lifecycle slot'
 	@echo '  make authorize WORKLOAD=/abs/workload   seal the administrator binding of one workload; prints its digest'
@@ -108,14 +98,12 @@ help:
 	@echo '  make destroy                            verify management is empty, confirm teardown and archive its state'
 	@echo '  make reset-partial-management           recover an audited pre-Guard bootstrap from an older signed release'
 	@echo 'Workload workspace (Workload Operator):'
-	@echo '  make transition-release                 adopt the already transitioned management release while the workload is retired'
 	@echo '  ok up                                    review one bound workload plan or verify completed steps'
 	@echo '  make bootstrap reserve enroll provision register-guard protect    the Day-0 sequence, in this order'
 	@echo '  make lifecycle-status                   read-only: lifecycle state and audit coverage'
 	@echo '  make kubeconfig                         verify and export private workload access'
 	@echo '  make network-check                      confirm temporary fixtures, then verify workload networking'
 	@echo '  make scale-out | upgrade | reset | destroy | recover'
-	@echo '  make resume-destroy                     resume the verified partial teardown through a compatible signed release'
 	@echo '  make scale-in                           not available in this release'
 	@echo 'Recovery and diagnostics: make help-recovery.  Contract: docs/operator-ux-contract.md'
 
@@ -155,7 +143,6 @@ $(day0_targets) $(day0_upgrades): export OKC_KNOWN_HOSTS = $(KNOWN_HOSTS)
 $(day0_targets) $(day0_upgrades): export OKC_AGENT_DIR = $(AGENT_DIR)
 # The one argument of an administrator target, like WORKSPACE of make init: the workload workspace to authorize.
 authorize: export OKC_AUTHORIZE_WORKLOAD = $(WORKLOAD)
-up: export OKC_UP_PREVIOUS = $(if $(filter command line,$(origin REPROVISION_FROM)),$(REPROVISION_FROM))
 reset native-reset hard-reset: export OKX_VERIFY_RESET_BACKUP = $(VERIFY_RESET_BACKUP)
 $(day0_upgrades): export OKX_NETCHECK_CONCURRENCY = $(or $(NETCHECK_CONCURRENCY),1)
 upgrade-run: export OKX_APPROVAL_MODE = $(APPROVAL_MODE)
@@ -196,7 +183,7 @@ protected-scale-plan reserve scale: export OKX_SCALE_ADDITION_SHA256 = $(SCALE_A
 protected-scale-plan reserve scale: export OKX_SCALE_CLUSTER = $(SCALE_CLUSTER)
 protected-scale-plan: export OKX_CHECK_SCALE_CLOSURE = $(CHECK_SCALE_CLOSURE)
 $(day0_targets):
-	$(call day0_run,$(patsubst status,lifecycle-status,$(patsubst reset,hard-reset,$@)) "$$OKX_EXPLICIT_LAB" $(if $(filter verify-clean retire-enrollments,$@),"$${HOST:-}") $(if $(filter up,$@),"$$OKC_UP_PREVIOUS"))
+	$(call day0_run,$(patsubst status,lifecycle-status,$(patsubst reset,hard-reset,$@)) "$$OKX_EXPLICIT_LAB" $(if $(filter verify-clean retire-enrollments,$@),"$${HOST:-}"))
 
 $(filter-out upgrade upgrade-run,$(day0_upgrades)):
 	$(call day0_run,upgrade "$$OKX_EXPLICIT_LAB" $(patsubst upgrade-%,%,$@))

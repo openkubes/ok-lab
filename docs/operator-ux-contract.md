@@ -34,9 +34,6 @@ lifecycle cleanup separate.
 | `make bootstrap` | Installs and verifies the management cluster, then joins it to the audit collector. |
 | `make hosts-plan` | Reads `hosts.yaml`, verifies the declared hosts over independently pinned SSH, and reports pending reboots before commissioning. |
 | `make hosts-prepare` | Confirms the selected reboots, verifies each host after restart, and generates the inventory and authority drafts for review. |
-| `make hosts-prepare-retired ORIGINAL_RELEASE=sha256:…` | [Confirm and clean empty retirement residue](day0-deployment.md#prepare-existing-byoh-hosts) from the fixed signed release while preserving the original management workspace binding. |
-| `make reconcile-legacy-audit` | [Confirm legacy collector recovery](day0-deployment.md#recover-a-collector-blocked-by-legacy-observers) through the signed recovery release with the original management workspace binding. |
-| `make resume-management-bootstrap ORIGINAL_RELEASE=sha256:…` | [Verify the completed management bootstrap and confirm its collector join](day0-deployment.md#recover-a-collector-blocked-by-legacy-observers) from the fixed signed release while preserving the original workspace binding. |
 | `make transition-release ORIGINAL_RELEASE=sha256:…` | [Adopt a compatible authenticated release](day0-deployment.md#protected-management-release-transition) with one management administrator approval. Keeps the completed bootstrap and its historical provenance. |
 | `make commission` | Once per management: the reservation authority and the lifecycle slot. They are never recreated. |
 | `make authorize WORKLOAD=/absolute/workload` | Seals the administrator binding of one workload and prints its digest. Run it again to authorize a scale-out plan and, after the scale-out, its new baseline. |
@@ -49,7 +46,6 @@ lifecycle cleanup separate.
 
 | Command | Effect |
 | --- | --- |
-| `make transition-release ORIGINAL_RELEASE=sha256:…` | [Adopt the same authenticated release as management](day0-deployment.md#protected-workload-release-transition) with one workload operator approval for a retired or unused workload. Use `REPROVISION_FROM=/absolute/previous-workload` here when the previous generation was destroyed in another workspace. |
 | `ok up` | Shows one bound plan for the pending workload stages. The operator enters `ok` once. The original verified management setup and a prior administrator grant for Guard registration are required. A verified repeat needs no input. |
 | `make bootstrap`, `make reserve`, `make enroll`, `make provision`, `make register-guard`, `make protect` | The Day-0 sequence, in this order. Workload bootstrap prepares the namespace and scoped grants on the existing management cluster. Provision joins the control-plane API servers to the audit collector. |
 | Repeat the Day-0 sequence | Verify completed receipts against the live workload and report each verified step without another authorization. Keep the existing Guard protection. A discrepancy stops before re-entering the completed operation. |
@@ -61,9 +57,17 @@ lifecycle cleanup separate.
 | `make upgrade` | Workload Upgrade to `upgrade.kubernetesVersion`. Not available yet (GA blocker B-1): it stops before any change. |
 | `make reset` | Native reset, hard clean and clean-host verification. |
 | `make destroy` | Removes the workload: reset, retirement of its enrollments, release of its reservations. Management, the namespace receipts and the infrastructure stay. |
-| `make resume-destroy` | [Continue a verified partial teardown](day0-deployment.md#continue-a-destroy-with-missing-local-retirement-evidence) through the compatible signed Installer release. Keeps the original release binding and skips verified retirement. |
 | `make recover` | Continues only the recorded interrupted step. |
 | `make scale-in` | Not available in this release. |
+
+**Frozen recovery commands (not part of the v1.1.0 workflow; kept until the Run 5 workspaces are verified decommissioned)**
+
+| Command | Effect |
+| --- | --- |
+| `make hosts-prepare-retired ORIGINAL_RELEASE=sha256:…` | [Confirm and clean empty retirement residue](day0-deployment.md#prepare-existing-byoh-hosts) from the fixed signed release while preserving the original management workspace binding. |
+| `make reconcile-legacy-audit` | [Confirm legacy collector recovery](day0-deployment.md#recover-a-collector-blocked-by-legacy-observers) through the signed recovery release with the original management workspace binding. |
+| `make resume-management-bootstrap ORIGINAL_RELEASE=sha256:…` | [Verify the completed management bootstrap and confirm its collector join](day0-deployment.md#recover-a-collector-blocked-by-legacy-observers) from the fixed signed release while preserving the original workspace binding. |
+| `make resume-destroy` | [Continue a verified partial teardown](day0-deployment.md#continue-a-destroy-with-missing-local-retirement-evidence) through the compatible signed Installer release. Keeps the original release binding and skips verified retirement. |
 
 After a completed coordinated destroy, `ok up` can start another generation of the same workload. The
 plan binds the original Namespace UID and the sealed provisioning artifacts that remain from the destroy.

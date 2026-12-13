@@ -236,13 +236,12 @@ def publish_binding(home, directory, scratch, previous, current, original, updat
         raise day0.Stop("the signed workspace release binding did not verify after publication")
 
 
-def transition_release(original_index, previous_workspace=""):
+def transition_release(original_index):
     home = day0.reject_infrastructure_path(Path.cwd().resolve())
     config = home / "day0.yaml"
     if owner_controlled(config, stat.S_ISREG, mask=0o022) and day0.doc(config, "deployment").get("kind") == "workload":
-        return transition_workload(home, original_index, previous_workspace or None)
-    if previous_workspace:
-        raise day0.Stop("a previous workload is only valid for a workload release transition")
+        # v1.1.0: only the same-workspace generation; no external previous-workspace locator.
+        return transition_workload(home, original_index)
     return transition_management(original_index)
 
 

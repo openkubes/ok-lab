@@ -5720,10 +5720,6 @@ def main():
             from destroy_resume import resume
             resume(*sys.argv[2:])
             return 0
-        if sys.argv[1:2] == ["reprovision-up"]:
-            from workload_up import execute_compatible
-            execute_compatible(*sys.argv[2:])
-            return 0
         if sys.argv[1:2] == ["check-destroy-resume-retirement"]:
             from destroy_resume import retirement_scope
             print(json.dumps(retirement_scope(*sys.argv[2:]), sort_keys=True))
@@ -5733,10 +5729,10 @@ def main():
             verify_child(*sys.argv[2:])
             return 0
         if sys.argv[1:2] == ["transition-release"]:
-            if len(sys.argv) not in (3, 4):
+            if len(sys.argv) != 3:
                 raise Stop("transition-release requires ORIGINAL_RELEASE=<digest>")
             from release_transition import transition_release
-            transition_release(sys.argv[2], *(sys.argv[3:]))
+            transition_release(sys.argv[2])
             return 0
         if not os.environ.get("OKLAB_WORKSPACE"):
             raise Stop("run Day-0 targets from a deployment workspace")
@@ -5951,7 +5947,7 @@ def main():
                 if operation == "up":
                     from workload_up import execute
                     try:
-                        execute(deployment, sys.argv[3] or None if len(sys.argv) > 3 else None)
+                        execute(deployment)
                     except (Stop, ValueError, OSError, subprocess.SubprocessError):
                         lifecycle_events.result_reason("The workload lifecycle stopped before all steps verified. See the private technical log.")
                         raise
@@ -6049,8 +6045,6 @@ if __name__ == "__main__":
     if operation in (*INTERNAL_OPERATIONS, "check-bootstrap-inputs", "check-host-tools-authorization",
                      "check-destroy-resume-retirement", "check-up-step"):
         sys.exit(main())
-    if operation == "reprovision-up":
-        sys.exit(lifecycle_events.recovery_entry("up", main))
     if operation in ("recover", "reset-recover", "resume-destroy", "resume-management-bootstrap",
                      "hosts-prepare-retired", "transition-release"):
         sys.exit(lifecycle_events.recovery_entry(operation, main))
