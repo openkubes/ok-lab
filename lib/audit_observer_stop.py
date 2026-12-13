@@ -189,10 +189,68 @@ def management_join_status(request):
     return {"phase": "done", "key": public.read_text().strip()}
 
 
+def source_pin_records(request, *, allow_retired=False):
+    pins = request["source_pins"]
+    if pins.keys() != request["sources"].keys():
+        raise ValueError("collector pins differ from the original observer scope")
+    known = ETC / "known_hosts"
+    trusted(known, stat.S_ISREG)
+    observed = set()
+    for source, lines in pins.items():
+        host = request["sources"][source].splitlines()[0].removeprefix("HOST=")
+        if (not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host) or len(lines) != 1
+                or not re.fullmatch(re.escape(host) + r" ssh-ed25519 [A-Za-z0-9+/=]+", lines[0])):
+            raise ValueError(f"collector source {source} needs one exact pinned host key")
+        actual = subprocess.run(["ssh-keygen", "-F", host, "-f", str(known)],
+                                capture_output=True, text=True, timeout=30)
+        if allow_retired and (actual.returncode, actual.stdout, actual.stderr) == (1, "", ""):
+            verify_stopped(source)
+            continue
+        records = [line for line in actual.stdout.splitlines() if not line.startswith("#")]
+        if actual.returncode or actual.stderr or records != lines:
+            raise ValueError(f"collector source {source} no longer has the original host pin")
+        for peer in (ETC / "sources").glob("*.env"):
+            if peer.stem in pins:
+                continue
+            trusted(peer, stat.S_ISREG)
+            if f"HOST={host}" in peer.read_text().splitlines() and observer_status(peer.stem) != stopped_status(peer.stem):
+                raise ValueError(f"collector host pin for {source} is still used by observer {peer.stem}")
+        observed.add(lines[0].encode())
+    return observed
+
+
+def retire_source_pins(request):
+    known = ETC / "known_hosts"
+    info = trusted(known, stat.S_ISREG)
+    original = known.read_bytes()
+    pins = source_pin_records(request, allow_retired=True)
+    if not pins:
+        return
+    keep = [line for line in original.splitlines(keepends=True) if line.rstrip(b"\r\n") not in pins]
+    with tempfile.NamedTemporaryFile(prefix=".known-hosts-", dir=known.parent, delete=False) as staged:
+        pending = Path(staged.name)
+        try:
+            os.fchown(staged.fileno(), info.st_uid, info.st_gid)
+            os.fchmod(staged.fileno(), stat.S_IMODE(info.st_mode))
+            staged.write(b"".join(keep))
+            staged.flush()
+            os.fsync(staged.fileno())
+            if known.read_bytes() != original:
+                raise ValueError("collector host pins changed during teardown")
+            os.replace(pending, known)
+            sync_dir(known.parent)
+        finally:
+            pending.unlink(missing_ok=True)
+    if source_pin_records(request, allow_retired=True):
+        raise ValueError("the retired collector host pins are still active")
+
+
 def stop_observers(request, *, legacy=False, already_stopped=()):
     archive = scope(request)
     sources = sorted(request["sources"])
     before = {source: archive_files(archive / source) for source in sources}
+    if "source_pins" in request:
+        source_pin_records(request, allow_retired=True)
     for source in sources:
         follow, timer, segments = units(source)
         options = ("--no-reload",) if legacy else ()
@@ -209,7 +267,11 @@ def stop_observers(request, *, legacy=False, already_stopped=()):
         for name, (size, sha) in files.items():
             if checksum(archive / source / name, size) != [size, sha] or name not in after[source]:
                 raise ValueError(f"collector evidence changed: {source}/{name}")
-    return {"stopped": sources, "archives": after}
+    result = {"stopped": sources, "archives": after}
+    if "source_pins" in request:
+        retire_source_pins(request)
+        result["retired_pins"] = request["source_pins"]
+    return result
 
 
 def sync_dir(path):
@@ -446,6 +508,8 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if action == "plan":
             scope(request)
+            if "source_pins" in request:
+                source_pin_records(request)
             print(json.dumps(request["sources"], sort_keys=True))
         elif action == "stop":
             print(json.dumps(stop_observers(request), sort_keys=True))

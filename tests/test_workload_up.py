@@ -116,6 +116,7 @@ class UnifiedUp(unittest.TestCase):
                 up.Approval(workload, ["register-guard"], self.home)
             auth["workloads"]["example"]["upGuard"] = guard
             approval = up.Approval(workload, ["register-guard"], self.home)
+            approval.authorized()
             approval.step = "register-guard"
             approval.require("register-guard")
             paths["day0.yaml"].write_text('{"foreign":true}')
@@ -137,6 +138,7 @@ class UnifiedUp(unittest.TestCase):
             approval = object.__new__(up.Approval)
             approval.run, approval.plan, approval.scratch = run, plan, self.home
             approval.step, approval.expires, approval.bound_inputs = "provision", int(d.time()) + 600, inputs
+            approval.authorized()
             with approval.child("provision", path) as fd, patch.dict(os.environ, {up.FD_ENV: str(fd)}), \
                     patch.object(up, "verified_runtime", return_value=self.deployment.runtime), \
                     patch.object(d, "day0_contract", return_value=(scope, {})):

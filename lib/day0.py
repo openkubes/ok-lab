@@ -838,6 +838,17 @@ def topology_patch(deployment):
     ]
 
 
+def audit_source_pins(sources, known):
+    pins = {}
+    for source, (address, _) in sources.items():
+        try:
+            found = run("ssh-keygen", "-F", address, "-f", known, capture=True)
+        except subprocess.CalledProcessError:
+            raise Stop(f"audited host {source} has no pinned host key") from None
+        pins[source] = [line for line in found.splitlines()
+                        if " ssh-ed25519 " in line and not line.startswith("#")]
+    return pins
+
 class Deployment:
     api_audit_sha256 = None
     direct_management = None
@@ -1562,14 +1573,7 @@ class Deployment:
         host, fingerprint = collector["sshHost"], collector["sshFingerprint"]
         # Read-only until Okay (OK-241 WP-7-R1): an existing pin must already match; a new one is written after Okay.
         self.trust_host(host, fingerprint, "audit.collector.sshFingerprint", pin=False)
-        source_lines = {}
-        for source, (address_, _) in sources.items():
-            try:
-                found = run("ssh-keygen", "-F", address_, "-f", known, capture=True)
-            except subprocess.CalledProcessError:
-                raise Stop(f"audited host {source} has no pinned host key") from None
-            source_lines[source] = [line for line in found.splitlines()
-                                    if " ssh-ed25519 " in line and not line.startswith("#")]
+        source_lines = audit_source_pins(sources, known)
         lines = [line for source in sources for line in source_lines[source]]
         readback = None
         verify_installed = getattr(self, "kind", None) == "workload" or (
@@ -1665,9 +1669,11 @@ class Deployment:
         if enroll.pinned_fingerprint(host, self.known) != pin:
             raise Stop("the original collector SSH fingerprint is not pinned")
         # A workload stop requires the exact installed generation, not all the units on the collector host.
-        sources = {source: audit_collector.source_env(address_, management_uid, cluster_uid)
-                   for source, (address_, _) in self.audit_sources().items()}
+        targets = self.audit_sources()
+        sources = {source: audit_collector.source_env(address, management_uid, cluster_uid)
+                   for source, (address, _) in targets.items()}
         planned = {"collector": collector, "request": {"archive": archive, "sources": sources,
+                   "source_pins": audit_source_pins(targets, self.known),
                    "units": {name: digest(body.encode()) for name, body in audit_collector.UNITS.items()},
                    "pull": digest(audit_collector.pull_script(archive).encode())}}
         if self.audit_stop(planned, "plan") != sources:
@@ -1684,8 +1690,9 @@ class Deployment:
         argv = ["env", "-i", "PATH=/usr/bin:/bin", "python3", "-I", "-B", "-c", script, action]
         result = json.loads(self.admin_ssh(host, known, shlex.join(argv), input=json.dumps(plan["request"]), timeout=240))
         if action == "stop" and (result.get("stopped") != sorted(plan["request"]["sources"])
-                or set(result.get("archives", {})) != plan["request"]["sources"].keys()):
-            raise Stop("collector shutdown or retained archives could not be verified")
+                or set(result.get("archives", {})) != plan["request"]["sources"].keys()
+                or result.get("retired_pins") != plan["request"].get("source_pins")):
+            raise Stop("collector shutdown, retired pins or retained archives could not be verified")
         return result
 
     def print_audit_coverage(self):
@@ -2009,6 +2016,11 @@ class Deployment:
         path = self.directory / "destroy.json"
         journal = read_record(path)
         provision = read_record(self.directory / "demo-provision.json")
+        if journal is None and provision and provision.get("phase") != "done":
+            # v1.1.0 does not abort an unfinished provisioning: nothing is changed here. The supported way is the
+            # regular continuation (ok up), then the regular coordinated destroy.
+            raise Stop(f"the provisioning of {lab} is not complete, so it is not torn down; nothing was changed. "
+                       "Finish it with ok up (it continues from the first open step), then run ok down")
         if journal is None and provision:
             journal = self.authorize_destroy(provision)
             save_record(path, journal, durable=True)
@@ -5262,7 +5274,8 @@ def authorize_fleet(path, plan, *, up=None):
                 "Install missing pinned tools, validate and approve each host CSR, and revoke its bootstrap credential.")
     else:
         up.require("enroll")
-    issued = int(time()) if up is None else up.expires - ENROLLMENT_VALIDITY
+    # Inside unified up the enrollment grant ends at the run's execution deadline, never later.
+    issued = int(time()) if up is None else up.deadline - ENROLLMENT_VALIDITY
     authorization = {"plan": plan, "digest": plan_digest(plan), "issued": issued,
                      "expires": issued + ENROLLMENT_VALIDITY}
     save_record(path, authorization)
@@ -5702,26 +5715,16 @@ def main():
             return 0
         if sys.argv[1:2] == ["hosts-prepare-retired"]:
             if len(sys.argv) != 3:
-                raise Stop("hosts-prepare-retired requires ORIGINAL_RELEASE=<digest>")
+                raise Stop("hosts-prepare-retired requires the digest of the original release")
             prepare_retired_hosts(sys.argv[2])
             return 0
         if sys.argv[1:2] == ["resume-management-bootstrap"]:
             if len(sys.argv) != 3:
-                raise Stop("resume-management-bootstrap requires ORIGINAL_RELEASE=<digest>")
+                raise Stop("resume-management-bootstrap requires the digest of the original release")
             resume_management_bootstrap(sys.argv[2])
             return 0
         if sys.argv[1:2] == ["resume-destroy"]:
             from destroy_resume import resume
-            resume(*sys.argv[2:])
-            return 0
-        if sys.argv[1:2] == ["reprovision-up"]:
-            from workload_up import execute_compatible
-            execute_compatible(*sys.argv[2:])
-            return 0
-        if sys.argv[1:2] == ["resume-up"]:
-            if len(sys.argv) != 4:
-                raise Stop("resume-up requires ORIGINAL_RELEASE=<digest> and ORIGINAL_RUN=<run ID>")
-            from workload_resume import resume
             resume(*sys.argv[2:])
             return 0
         if sys.argv[1:2] == ["check-destroy-resume-retirement"]:
@@ -5733,10 +5736,10 @@ def main():
             verify_child(*sys.argv[2:])
             return 0
         if sys.argv[1:2] == ["transition-release"]:
-            if len(sys.argv) not in (3, 4):
-                raise Stop("transition-release requires ORIGINAL_RELEASE=<digest>")
+            if len(sys.argv) != 3:
+                raise Stop("transition-release requires the digest of the original release")
             from release_transition import transition_release
-            transition_release(sys.argv[2], *(sys.argv[3:]))
+            transition_release(sys.argv[2])
             return 0
         if not os.environ.get("OKLAB_WORKSPACE"):
             raise Stop("run Day-0 targets from a deployment workspace")
@@ -5951,7 +5954,7 @@ def main():
                 if operation == "up":
                     from workload_up import execute
                     try:
-                        execute(deployment, sys.argv[3] or None if len(sys.argv) > 3 else None)
+                        execute(deployment)
                     except (Stop, ValueError, OSError, subprocess.SubprocessError):
                         lifecycle_events.result_reason("The workload lifecycle stopped before all steps verified. See the private technical log.")
                         raise
@@ -6049,8 +6052,6 @@ if __name__ == "__main__":
     if operation in (*INTERNAL_OPERATIONS, "check-bootstrap-inputs", "check-host-tools-authorization",
                      "check-destroy-resume-retirement", "check-up-step"):
         sys.exit(main())
-    if operation in ("reprovision-up", "resume-up"):
-        sys.exit(lifecycle_events.recovery_entry("up", main))
     if operation in ("recover", "reset-recover", "resume-destroy", "resume-management-bootstrap",
                      "hosts-prepare-retired", "transition-release"):
         sys.exit(lifecycle_events.recovery_entry(operation, main))

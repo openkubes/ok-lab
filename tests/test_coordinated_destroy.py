@@ -247,6 +247,22 @@ class CoordinatedDestroy(unittest.TestCase):
         self.assertEqual(d.read_record(self.lab.destroy_path), {"phase": "authorized"})
         self.assertEqual(self.lab.events, [])
 
+    def test_unfinished_provisioning_is_not_torn_down_and_nothing_changes(self):
+        # v1.1.0 limitation: no abort of an unfinished provisioning. The supported way is ok up, then ok down.
+        self.lab.destroy_path.unlink()
+        provision = self.path / "demo-provision.json"
+        for phase in ("acquiring", "active", "verified"):
+            with self.subTest(phase=phase):
+                d.save_record(provision, {"phase": phase, "uid": "slot", "data": {"operation": "provision"}})
+                files = {p.name: p.read_bytes() for p in self.path.iterdir() if p.is_file()}
+                slot = deepcopy(self.lab.slot)
+                with self.assertRaisesRegex(d.Stop, "not complete, so it is not torn down; nothing was changed"):
+                    self.lab.destroy(A)
+                self.assertEqual(self.lab.events, [])
+                self.assertEqual(self.lab.slot, slot)
+                self.assertFalse(self.lab.destroy_path.exists())
+                self.assertEqual({p.name: p.read_bytes() for p in self.path.iterdir() if p.is_file()}, files)
+
     def test_sibling_drift_keeps_claim(self):
         self.lab.fault = "after-delete"
         with self.assertRaises(Interrupted):

@@ -87,6 +87,39 @@ class ObserverShutdown(unittest.TestCase):
         self.assertEqual(self.source.read_text(), self.payload)
         self.assertEqual(self.log.read_bytes(), b"audit\n")
 
+    def pinned_sources(self):
+        target = "192.0.2.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        peer = target.replace("192.0.2.10", "192.0.2.11")
+        known = stop.ETC / "known_hosts"
+        known.write_text(f"# collector pins\n{target}\n{peer}\n")
+        self.request["source_pins"] = {"workload": [target]}
+        return known, peer
+
+    def test_teardown_retires_only_its_collector_pin_and_retries_safely(self):
+        known, peer = self.pinned_sources()
+        self.active.update(stop.units("workload")[:2])
+        result = stop.stop_observers(self.request)
+        self.assertEqual(result["retired_pins"], self.request["source_pins"])
+        self.assertEqual(known.read_text(), f"# collector pins\n{peer}\n")
+        self.assertEqual(stop.stop_observers(self.request), result)
+        self.assertEqual(self.log.read_bytes(), b"audit\n")
+        self.assertEqual(self.peer.read_bytes(), b"peer\n")
+
+    def test_changed_pin_or_live_peer_fails_before_stopping_any_unit(self):
+        known, _ = self.pinned_sources()
+        pins = known.read_text()
+        known.write_text(pins.replace("192.0.2.10", "192.0.2.15"))
+        self.active.update(stop.units("workload")[:2])
+        with self.assertRaisesRegex(ValueError, "did not reach the stopped state"):
+            stop.stop_observers(self.request)
+        known.write_text(pins)
+        (stop.ETC / "sources/peer.env").write_text(self.payload)
+        self.active.update(stop.units("peer")[:2])
+        with self.assertRaisesRegex(ValueError, "still used by observer peer"):
+            stop.stop_observers(self.request)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(known.read_text(), pins)
+
     def test_replaced_observer_or_symlink_stops_before_unit_changes(self):
         self.source.write_text(self.payload.replace("666666666666", "777777777777"))
         with self.assertRaisesRegex(ValueError, "original generation"):

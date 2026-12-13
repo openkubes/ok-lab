@@ -118,7 +118,7 @@ PYFIXTURE
     cp "$R/lib/provision_inputs.py" "$d/lib/"
     cp "$source/Makefile" "$R/.gitignore" "$d/"
   fi
-  cp "$source/lib/workspace_tools.py" "$source/lib/byoh_enroll.py" "$d/lib/"
+  cp "$source/lib/"{workspace_tools,release_runtime,byoh_enroll}.py "$d/lib/"
   pins "$d"
   printf '#!/usr/bin/env bash\nexec python3 "%s" remote "$@"\n' "$FAKE" > "$d/scripts/mgmt/remote.sh"
   printf '#!/usr/bin/env bash\nexec python3 "%s" lab "$@"\n' "$FAKE" > "$d/bin/lab"
@@ -246,8 +246,12 @@ h1_resolver_checks() {
 
 # Direct management (OK-241 WP-6): no gateway contract. Read-only commands run on the sealed scope; a changing
 # command stops before any write because the pinned host step requires the gateway's HAProxy check.
+# Each fixture initializes its scope in a separate subshell.
+# shellcheck disable=SC2030
 h1_day0_direct() (
   local command=$1 r=$T/root-day0-direct-$1 contract=$T/day0-direct-$1
+  local OKC_DAY0_SCOPE OKC_DAY0_SCOPE_SHA256 OKC_MGMT_KUBECONFIG OKC_MGMT_CONTEXT OKC_KNOWN_HOSTS
+  local OKC_MGMT_API OKC_MGMT_CA_SHA256
   mkroot "$r"
   printf 'print("VERIFY PASS: scoped fixture grants")\n' > "$r/lib/byoh_grants.py"
   "${GIT[@]}" -C "$r" commit -qam 'record scoped grants fixture' || return
@@ -284,8 +288,12 @@ PYFIXTURE
   UPROOT=$r up "$command" K8S_VERSION=$V "OK_LAB_BIN=$T/failing-resolver"
 )
 
+# Each fixture initializes its scope in a separate subshell.
+# shellcheck disable=SC2031
 h1_day0_status() (
   local r=$T/root-day0 contract=$T/day0
+  local OKC_DAY0_SCOPE OKC_DAY0_SCOPE_SHA256 OKC_MGMT_KUBECONFIG OKC_MGMT_CONTEXT OKC_KNOWN_HOSTS
+  local OKC_MGMT_API OKC_MGMT_CA_SHA256
   mkroot "$r"
   # Only the grants transport is mocked. upgrade.sh validates the real sealed scope.
   printf 'print("VERIFY PASS: scoped fixture grants")\n' > "$r/lib/byoh_grants.py"

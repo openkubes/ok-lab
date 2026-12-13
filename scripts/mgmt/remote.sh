@@ -409,10 +409,12 @@ day0_discover() {
     [[ "$direct" =~ ^[a-f0-9]{64}$ ]] || stop "direct management discovery requires the bound bootstrap plan"
     python_source "$ROOT/lib/day0.py" check-bootstrap-inputs ${audit:+"$audit"} ||
       stop "Day-0 bootstrap plan changed before discovery"
+    # Called as a condition (errexit is suppressed): every step reports its own failure.
     standalone=$(python3 -c 'import json, os; print("management-only" if
-        json.loads(os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"]).get("managementOnly") is True else "")')
-    cp "$runner" "$TMPD/discovery.sh"; runner=$TMPD/discovery.sh
-    cp "$tools" "$TMPD/discovery-tools.env"; tools=$TMPD/discovery-tools.env
+        json.loads(os.environ["OKC_DAY0_BOOTSTRAP_INPUTS"]).get("managementOnly") is True else "")') ||
+      stop "cannot read the bound Day-0 bootstrap inputs"
+    cp "$runner" "$TMPD/discovery.sh" || stop "cannot stage the discovery runner"; runner=$TMPD/discovery.sh
+    cp "$tools" "$TMPD/discovery-tools.env" || stop "cannot stage the discovery tools"; tools=$TMPD/discovery-tools.env
     check_management_file scripts/mgmt/kind-up.sh "$runner"
     check_management_file scripts/mgmt/tools.env "$tools"
     audit=${audit:-disabled}

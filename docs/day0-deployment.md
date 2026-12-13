@@ -436,13 +436,12 @@ existing retired or unused workload workspace. Keep the workload administrator
 binding, inventory, intent, management UID and original destroy evidence.
 Finish any interrupted workload operation before changing releases.
 
-Use the same signed destination invocation as for management. If the completed
-destroy is recorded in another workspace, pass its canonical absolute path once
-as `REPROVISION_FROM=/absolute/previous-workload` to `transition-release`.
-This path locates evidence. The engine verifies the old signed release, exact
-destroy scope, retirement seal, idle slot and retained audit records before
-binding the path into the transition plan. If the destroy is recorded in the
-current workspace, the engine finds it directly.
+Use the same signed destination invocation as for management. The completed
+destroy must be recorded in the current workspace; the engine finds it directly
+and verifies the old signed release, exact destroy scope, retirement seal, idle
+slot and retained audit records. v1.1.0 has no locator for a destroy recorded
+in another workspace. Release transitions are qualified separately from the
+v1.1.0 lifecycle acceptance.
 
 Review the plan as the workload operator and enter `ok` once. If interrupted,
 continue with the same signed invocation. A repeated completed transition
@@ -458,33 +457,46 @@ the original audit seal. The engine verifies the old seal, binds the two
 transfer files to the stopped observer, and preserves them in the private
 retired generation archive. Unexpected paths or changed contents stop the plan.
 
-### Continue an interrupted unified reprovisioning
+### Continue an interrupted provisioning
 
-Use this recovery from the same authorized workload workspace when the original
-unified run verified retirement, bootstrap, reservation and enrollment and
-then stopped with an applied provisioning checkpoint. Keep the original run
-directory and both signed releases installed. The initial approval is retained
-as evidence. A new bound continuation covers provisioning, audit collector
-registration, Guard registration and protection.
+Run the regular `ok up` (`make up`) again in the same workload workspace. When
+provisioning stopped on this workspace's active claim, for example after Ctrl-C,
+a lost connection or the end of the execution deadline, the engine shows a
+continuation plan for the verified rest: provisioning, audit collector
+registration, Guard registration and protection. Authorize it once with `ok`.
 
-Set `ORIGINAL_RELEASE` to the bound release, `ORIGINAL_RUN` to the failed
-unified run ID, and `RECOVERY_RELEASE` to the compatible signed successor.
-From the existing workload workspace, run:
+Before the plan, the engine verifies read-only that the earlier run was
+personally authorized for this workspace and release and stopped at
+provisioning. It also checks that the completed steps before it are intact,
+and that the active slot, Cluster UID, topology checkpoint, host identities,
+reservations and Secret fence are unchanged. Completed steps are neither
+repeated nor authorized again. Pending native placement completes under the
+original administrator binding. An ambiguous placement submission, a changed
+identity or a missing run record stops for reconciliation and writes nothing.
+A repeated `ok up` after completion is a verified no-op.
 
-```bash
-ok installer verify "$ORIGINAL_RELEASE"
-RECOVERY_TREE=$(ok installer verify "$RECOVERY_RELEASE" --json | jq -er .directory)
-ok installer run "$RECOVERY_RELEASE" make -f "$RECOVERY_TREE/oklab/Makefile" resume-up \
-  ORIGINAL_RELEASE="$ORIGINAL_RELEASE" ORIGINAL_RUN="$ORIGINAL_RUN"
-```
+The unified run is named in `workload-<lab>/unified-up-run.json` before its
+first mutation; the original run directory under `$XDG_STATE_HOME/ok/runs`
+must stay in place.
 
-Review the original run ID, the active slot and the existing Cluster UID in
-the continuation plan. Authorize once with `ok`. The engine verifies the
-original approval, artifacts, host identities, reservations and Secret fence
-before continuing. It completes pending native placement under the original
-administrator binding. An ambiguous placement submission stops for
-reconciliation. The existing namespace, Cluster UID, evidence and both
-workspace bindings are retained.
+**Limitation in v1.1.0: no abort of an unfinished provisioning.** `ok down` (`make destroy`) does not tear down a
+workload whose provisioning has not completed. It stops before any change and names the supported way:
+1. Finish the provisioning with `ok up`, which continues as described above.
+2. Then remove the workload with the regular `ok down`.
+
+The regular destroy needs a reachable workload API and claimed hosts that report their reset; an unfinished
+provisioning has neither. A provisioning that stopped before its Cluster was applied (no topology checkpoint
+`applied`) cannot be continued either. It stops for reconciliation and writes nothing.
+
+**Deadlines.** A unified plan keeps three separate limits:
+- The **authorization window** is the plan's `expires_at`, 30 minutes from the
+  plan output. A late `ok` is refused and needs a new plan.
+- The **execution deadline** is 30 minutes from the personal `ok`. No new
+  mutating step starts after it. The rest continues as above, with a new plan
+  and one `ok`.
+- **Short-lived grants**, such as the enrollment authorization and temporary
+  Secret access, keep their own narrower validity and revocation checks. They
+  never outlive the execution deadline.
 
 ### Tear down and reinstall standalone management
 
@@ -977,7 +989,8 @@ The collector binds each observer to the management UID and, for workloads, the
 workload Cluster UID. A coordinated workload destroy stops only that workload's
 observers after its teardown has been verified. Management destroy then stops
 the management observer. Both verify the exact units and original source
-binding and record retained archive checksums. A source from an earlier release
+binding, retire the scoped host pins from active collector trust and record
+those pins with the retained archive checksums. A source from an earlier release
 that lacks a generation binding requires reconciliation before it can be
 stopped automatically. Routing, firewall state, VPN, and other observers are
 outside the shutdown scope.

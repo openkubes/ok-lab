@@ -116,9 +116,10 @@ SOURCE_ONLY = ("-B", "-X", "pycache_prefix=/dev/null")   # lib/workspace_tools.p
 
 def trusted_runtime(tree, base, directory):
     """The code that may run between steps, fixed before the first step: a private copy of Day-0 (lib and
-    scripts/host-reuse) taken from the reviewed tree's Git objects, never from the checkout's files, and the base
-    interpreter that Make itself uses (python3 on PATH, a bound executable). Without it nothing is exempted."""
-    archive = subprocess.run(["git", "-C", str(ROOT), "archive", "--format=tar", tree, "lib", "scripts/host-reuse"],
+    its source dependencies) taken from the reviewed tree's Git objects, and the base interpreter that Make uses.
+    Without it nothing is exempted."""
+    archive = subprocess.run(["git", "-C", str(ROOT), "archive", "--format=tar", tree, "lib", "scripts/host-reuse",
+                              "scripts/upgrade/upgrade_judge.py", "scripts/mgmt/api-audit-policy.yaml"],
                              capture_output=True, env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"],
                                                        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
     if archive.returncode != 0 or base is None:

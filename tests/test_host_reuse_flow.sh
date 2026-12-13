@@ -292,13 +292,15 @@ PYDESTROY
       "$OKC_DAY0_SCOPE" > "$T/updated"
     cat "$T/updated" > "$OKC_DAY0_SCOPE"; sha_scope
     FAKE_DENY_DESTROY_STEP=reset hr hard-reset </dev/null
-    [ "$?" != 0 ] && grep -q 'reset lacks valid authorization' "$T/o" && [ "$(calls 'delete --raw')" = 0 ] &&
+    reset_rc=$?
+    [ "$reset_rc" != 0 ] && grep -q 'reset lacks valid authorization' "$T/o" && [ "$(calls 'delete --raw')" = 0 ] &&
       [ "$(st hosts)" = "$before" ] &&
       ok "a rejected bound reset step cannot withdraw protection or send Cluster DELETE" ||
       { ko "rejected bound reset"; cat "$T/o"; }
     python3 "$FAKE" set knobs.destroy_lost_switch false
     hr hard-reset </dev/null
-    [ "$?" = 0 ] && [ "$(rphase)" = released ] && [ "$(st cluster)" = null ] &&
+    reset_rc=$?
+    [ "$reset_rc" = 0 ] && [ "$(rphase)" = released ] && [ "$(st cluster)" = null ] &&
       ! grep -q 'Type ok to continue' "$T/o" && grep -q 'RESET PASS: ha1' "$T/o" &&
       ok "verified bound reset and host cleanup need no second operator answer" ||
       { ko "bound reset prompted or failed"; cat "$T/o"; }
@@ -332,7 +334,8 @@ PYDESTROY
     python3 "$FAKE" set knobs.destroy_legacy_rollout_failure false
     jq '.operation = "reset-recover"' "$OKC_DAY0_SCOPE" > "$T/updated"; cat "$T/updated" > "$OKC_DAY0_SCOPE"; sha_scope
     hr reset-recover <<< ok
-    [ "$?" = 0 ] && [ "$(rphase)" = recovered ] && [ "$(st guard.cm)" = "$OLDCM" ] &&
+    reset_rc=$?
+    [ "$reset_rc" = 0 ] && [ "$(rphase)" = recovered ] && [ "$(st guard.cm)" = "$OLDCM" ] &&
       [ "$(st ns_label)" = true ] && [ "$(st destroy_slot)" = "$original_slot" ] &&
       grep -q 'a Machine delete is denied by the guard' "$T/o" &&
       ok "recovery from the interrupted restore verifies protection without releasing the original claim" ||
@@ -341,7 +344,8 @@ PYDESTROY
     python3 "$FAKE" set knobs.destroy_lost_switch true
   fi
   hr hard-reset <<< ok
-  [ "$?" != 0 ] && [ "$(rphase)" = opened ] && [ "$(calls 'delete --raw')" = 0 ] &&
+  reset_rc=$?
+  [ "$reset_rc" != 0 ] && [ "$(rphase)" = opened ] && [ "$(calls 'delete --raw')" = 0 ] &&
     grep -q 'the Guard switch landed but its reply was lost' "$T/o" &&
     ok "coordinated reset retains its exact pointer intent after a lost response" || { ko "Guard switch loss"; cat "$T/o"; }
   jq '.operation = "reset-recover"' "$OKC_DAY0_SCOPE" > "$T/updated"; cat "$T/updated" > "$OKC_DAY0_SCOPE"; sha_scope
@@ -356,13 +360,15 @@ PYDESTROY
   python3 "$FAKE" set knobs.destroy_lost_switch false
   python3 "$FAKE" set knobs.delete_error_no_effect true
   printf 'ok\nok\n' | hr hard-reset
-  [ "$?" != 0 ] && [ "$(rphase)" = recovered ] && grep -q 'reset-delete-fence' "$T/o" &&
+  reset_rc=$?
+  [ "$reset_rc" != 0 ] && [ "$(rphase)" = recovered ] && grep -q 'reset-delete-fence' "$T/o" &&
     ok "coordinated recovery fences the unresolved UID-and-version-bound delete before restoring protection" ||
     { ko "coordinated Cluster delete fence"; cat "$T/o"; }
   python3 "$FAKE" set knobs.delete_error_no_effect false
   python3 "$FAKE" set knobs.delete_error_after_effect true
   printf 'ok\nok\nok\n' | hr hard-reset
-  [ "$?" = 0 ] && [ "$(rphase)" = released ] && [ "$(st cluster)" = null ] &&
+  reset_rc=$?
+  [ "$reset_rc" = 0 ] && [ "$(rphase)" = released ] && [ "$(st cluster)" = null ] &&
     [ "$(st guard.registry | jq -Sc '.registrations')" = "$(st destroy_peer | jq -Sc '[. | select(. != null)]')" ] &&
     grep -q 'the delete took effect' "$T/o" && grep -q 'RESET PASS: ha1' "$T/o" &&
     ok "coordinated reset observes an already-landed delete, then cleans and verifies only the original cohort" ||

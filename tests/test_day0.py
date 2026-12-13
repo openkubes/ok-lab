@@ -4864,7 +4864,8 @@ class WorkspaceKinds(unittest.TestCase):
                                 ("check-bootstrap-guard-scope", [config["lab"]])):
             selected = {}
 
-            def recording_deployment():
+            def recording_deployment(*, destroy_resume_release):
+                self.assertIsNone(destroy_resume_release)
                 selected.update({key: os.environ.get(key) for key in d.WORKSPACE_FILES})
                 raise d.Stop("recorded")
 
@@ -5005,6 +5006,7 @@ python_source() { "$PYTHON" -I -B -X pycache_prefix=/dev/null "$DRIVER" "$@"; }
                 approval.run = d.lifecycle_events.active()
                 approval.step = "provision"
                 approval.expires = int(d.time()) + 600
+                approval.deadline = int(d.time()) + 600
                 approval.bound_inputs = {"files": {str(home / "cluster.yaml"): d.digest((home / "cluster.yaml").read_bytes())}}
                 approval.plan = {"operation": "up", "role": "workload-operator", "target": flow.lab,
                     "changes": ["provision"], "runtime": runtime,
@@ -5936,7 +5938,7 @@ python_source() { "$PYTHON" -I -B -X pycache_prefix=/dev/null "$DRIVER" "$@"; }
         directory.mkdir(parents=True, mode=0o700)
 
         class Recording:
-            def __init__(self):
+            def __init__(self, *, destroy_resume_release):
                 self.lab, self.management_only, self.artifacts = "cluster-a", False, None
                 self.directory = directory
 
@@ -6182,7 +6184,7 @@ python_source() { "$PYTHON" -I -B -X pycache_prefix=/dev/null "$DRIVER" "$@"; }
             with self.subTest(label=label), patch.object(d.os, "lstat", foreign), \
                     patch.object(d, "read_record", read), patch.object(d, "doc", read):
                 with self.assertRaisesRegex(d.Stop, f"{re.escape(str(directory))} must be an owner-only directory"):
-                    d.management_pins(str(self.mgmt))
+                    d.management_pins(str(self.mgmt), source_root=PINNED)
                 read.assert_not_called()
             environment = {"OKC_DAY0_CONFIG": str(self.workload / "day0.yaml"), "OKLAB_WORKSPACE": str(self.workload),
                            "OKC_INVENTORY": str(self.workload / "inventory.yaml")}
@@ -6191,7 +6193,7 @@ python_source() { "$PYTHON" -I -B -X pycache_prefix=/dev/null "$DRIVER" "$@"; }
                 with self.assertRaisesRegex(d.Stop, f"{re.escape(str(directory))} must be an owner-only directory"):
                     d.Deployment()
                 run.assert_not_called()
-        self.assertEqual(d.management_pins(str(self.mgmt))[0]["workspace"], str(self.mgmt))
+        self.assertEqual(d.management_pins(str(self.mgmt), source_root=PINNED)[0]["workspace"], str(self.mgmt))
 
     def test_owner_only_directory_check_keeps_rejecting_non_directories(self):
         private = self.path / "private"
@@ -6349,24 +6351,24 @@ python_source() { "$PYTHON" -I -B -X pycache_prefix=/dev/null "$DRIVER" "$@"; }
                     self.clear_acl(path)
         if self.native_acl(self.mgmt, grant=False):
             try:
-                accepted = d.management_pins(str(self.mgmt))
+                accepted = d.management_pins(str(self.mgmt), source_root=PINNED)
                 self.assertEqual(accepted[0]["workspace"], str(self.mgmt))
             finally:
                 self.clear_acl(self.mgmt)
 
     def test_ancestors_and_configuration_must_not_let_other_users_replace_trusted_paths(self):
         self.management()
-        self.assertEqual(d.management_pins(str(self.mgmt))[0]["workspace"], str(self.mgmt))
+        self.assertEqual(d.management_pins(str(self.mgmt), source_root=PINNED)[0]["workspace"], str(self.mgmt))
         original = self.path.stat().st_mode & 0o7777
         try:
             for mode, accepted in ((0o770, False), (0o707, False), (0o1777, True), (0o755, True)):
                 with self.subTest(ancestor_mode=oct(mode)):
                     self.path.chmod(mode)
                     if accepted:
-                        d.management_pins(str(self.mgmt))
+                        d.management_pins(str(self.mgmt), source_root=PINNED)
                     else:
                         with self.assertRaisesRegex(d.Stop, f"{re.escape(str(self.path))} lets other users replace"):
-                            d.management_pins(str(self.mgmt))
+                            d.management_pins(str(self.mgmt), source_root=PINNED)
         finally:
             self.path.chmod(original)
         real_lstat = os.lstat
@@ -6382,16 +6384,16 @@ python_source() { "$PYTHON" -I -B -X pycache_prefix=/dev/null "$DRIVER" "$@"; }
         read = Mock(side_effect=AssertionError("contents were read before the ancestor check"))
         with patch.object(d.os, "lstat", foreign), patch.object(d, "read_record", read), patch.object(d, "doc", read), \
                 self.assertRaisesRegex(d.Stop, "lets other users replace"):
-            d.management_pins(str(self.mgmt))
+            d.management_pins(str(self.mgmt), source_root=PINNED)
         config = self.mgmt / "day0.yaml"
         for mode, accepted in ((0o664, False), (0o646, False), (0o644, True), (0o600, True)):
             with self.subTest(day0_mode=oct(mode)):
                 config.chmod(mode)
                 if accepted:
-                    d.management_pins(str(self.mgmt))
+                    d.management_pins(str(self.mgmt), source_root=PINNED)
                 else:
                     with self.assertRaisesRegex(d.Stop, "day0.yaml that only its owner can change"):
-                        d.management_pins(str(self.mgmt))
+                        d.management_pins(str(self.mgmt), source_root=PINNED)
         config.chmod(0o600)
 
     def test_symlink_aliases_must_resolve_through_trusted_directories(self):

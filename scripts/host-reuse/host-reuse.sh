@@ -295,13 +295,18 @@ on_exit() {
 		}
 	fi
 	if [ -n "$ARMED" ] && [ -z "$RESET_LABEL_CONFLICT" ]; then
+		# The recovery mutates the guard registry and the namespace. It runs in a subshell that is not
+		# itself a condition, so errexit stays in force for every step: a failed read never feeds a write.
+		local recovered=0
 		if [ -n "$DAY0_RESET_SCOPE" ]; then
 			echo "== the reset stopped before the delete: checking whether protection of $LAB can be restored"
-			(day0_reset_scope > /dev/null; recover_protection) ||
+			(set -e; day0_reset_scope > /dev/null; recover_protection); recovered=$?
+			[ "$recovered" = 0 ] ||
 				echo "STOP: automatic protection recovery failed; preserve $RSTATE and reconcile the verified Day-0 scope before any further lifecycle action" >&2
 		else
 			echo "== the reset stopped before the delete: the protection of $LAB is put back"
-			(recover_protection) || echo "STOP: the protection of $LAB could NOT be put back automatically: run 'make reset-recover LAB=$LAB' and read its output" >&2
+			(set -e; recover_protection); recovered=$?
+			[ "$recovered" = 0 ] || echo "STOP: the protection of $LAB could NOT be put back automatically: run 'make reset-recover LAB=$LAB' and read its output" >&2
 		fi
 	fi
 	[ -z "$LOCKED" ] || rm -f "$HRDIR/lock"
@@ -420,8 +425,17 @@ start_log() {
 	LOG_STARTED=$(date +%s)
 	install -d -m 700 "$HRDIR"
 	LOGD=$(mktemp -d "$HRDIR/$(date -u +%Y%m%dT%H%M%SZ)-$CMD.XXXXXX")
+	# The technical log is evidence: it must be writable before anything else runs, and it must receive the
+	# header line. tee runs asynchronously, so both are checked here, synchronously, before any mutation.
+	install -m 600 /dev/null "$LOGD/log" && [ -f "$LOGD/log" ] && [ ! -L "$LOGD/log" ] && [ -w "$LOGD/log" ] ||
+		stop "the technical log $LOGD/log cannot be written; nothing was changed"
 	exec > >(tee -a "$LOGD/log") 2>&1
 	echo "UTC=$(date -u +%FT%TZ) LAB=$LAB COMMAND=$CMD ${ARG:+HOST=$ARG}"
+	local waited=0
+	until grep -q '^UTC=' "$LOGD/log" 2> /dev/null; do
+		[ "$waited" -lt 50 ] || stop "the technical log $LOGD/log does not record this run; nothing was changed"
+		sleep 0.1; waited=$((waited + 1))
+	done
 	if [ -f "$ROOT/.oklab-commit" ] || [ -n "${OK_INSTALLER_RELEASE:-}" ]; then
 		local source
 		source=$(python_source "$ROOT/lib/release_runtime.py" sources lib/day0.py) || stop "host reuse release authentication failed"
@@ -986,9 +1000,10 @@ handoff_seal() {
 	evidence=$(judge state get "$topology" log) || return 1
 	[[ "$evidence" == "$HRDIR/"* ]] && (cd "$evidence" && shasum -a 256 -c SHA256SUMS >&2) || return 1
 	directory=$TMPD/old-generation
-	mkdir -p "$directory"
+	# Called as a condition (errexit is suppressed): every step reports its own failure.
+	mkdir -p "$directory" || return 1
 	cp "$evidence/"{plan,profile,cni}.json "$directory/" || return 1
-	kjson "$directory/artifacts.json" -n "$LAB" get -f "$directory/profile.json" -f "$directory/cni.json"
+	kjson "$directory/artifacts.json" -n "$LAB" get -f "$directory/profile.json" -f "$directory/cni.json" || return 1
 	judge handoff-seal "$directory" "$TMPD/objects.json" "$topology" "$TMPD/ns.json"
 }
 watch_reset() {   # read-only; resumable: everything it needs is in the recorded state

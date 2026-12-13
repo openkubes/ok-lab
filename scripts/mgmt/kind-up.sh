@@ -156,6 +156,8 @@ direct_host_packages() {
   os=$(host_pin "$env" MGMT_HOST_OS)
   if [ -L "$release" ]; then
     # Ubuntu links /etc/os-release to the vendor file. Accept only that layout, with no further symlinks.
+    # Refuse the symlink when any check fails.
+    # shellcheck disable=SC2015
     [[ "$release" = */etc/os-release ]] && [ "$(stat -c %u -- "$release")" = 0 ] &&
       readlink -- "$release" | cmp -s - <(printf '%s\n' ../usr/lib/os-release) || stop "cannot identify the management host OS"
     release=${release%/etc/os-release}/usr/lib/os-release
@@ -345,18 +347,22 @@ byoh_check() {   # the pushed BYOH lock is the one TOOLS_ENV pins; REPRODUCED; t
 }
 BYOH_BROAD="byoh-secret-reader-clusterrole-binding byoh-byohost-editor-clusterrole-binding"
 filter_broad() {   # filter_broad IN OUT: the manifest without the two broad byoh:hosts ClusterRoleBindings; prints the count
-  local doc="" line n=0 b hit
-  : > "$2"
+  local doc="" line n=0 b hit manifest
+  # Runs in a command substitution under a condition (errexit is suppressed): a failed read or write returns
+  # non-zero and prints no count, so the caller stops before anything is applied. The whole manifest is read
+  # first and its status checked, so a read error can never pass a truncated manifest on.
+  manifest=$(cat -- "$1") || return 1
+  [ -n "$manifest" ] && : > "$2" || return 1
   while IFS= read -r line || [ -n "$line" ]; do
     if [ "$line" = --- ]; then
       hit=0
       if [[ $'\n'"$doc" == *$'\nkind: ClusterRoleBinding\n'* ]]; then
         for b in $BYOH_BROAD; do [[ $'\n'"$doc" == *$'\n  name: '"$b"$'\n'* ]] && hit=1; done
       fi
-      if [ "$hit" = 1 ]; then n=$((n + 1)); elif [ -n "$doc" ]; then printf '%s---\n' "$doc" >> "$2"; fi
+      if [ "$hit" = 1 ]; then n=$((n + 1)); elif [ -n "$doc" ]; then printf '%s---\n' "$doc" >> "$2" || return 1; fi
       doc=""
     else doc+="$line"$'\n'; fi
-  done < <(cat "$1"; echo; echo ---)
+  done <<< "$manifest"$'\n---'
   echo "$n"
 }
 byoh_install() {   # preload by digest, apply, then verify rollout, certificate, CA bundles and the running image
@@ -899,6 +905,8 @@ direct_destroy() (
       identity=paused   # The helper requires the original durable fence and verifies the same container.
     else
       identity=$(day0_identity "$api" "$name" management-only) || exit 1
+      # Stop when either checkpoint check fails.
+      # shellcheck disable=SC2015
       [ "$identity" = "$(state_get DAY0_IDENTITY)" ] &&
         { [ -n "$partial" ] || [ -n "$(state_get DAY0_GUARD_NAMESPACE_UID)" ]; } ||
         stop "management identity differs from its original standalone bootstrap checkpoint"
