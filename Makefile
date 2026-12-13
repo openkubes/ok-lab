@@ -59,8 +59,9 @@ reprovision-up:
 # Run through the verified destination release. The source remains bound until authorized.
 .PHONY: transition-release
 transition-release: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
+transition-release: export OKC_UP_PREVIOUS = $(REPROVISION_FROM)
 transition-release:
-	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) transition-release "$$OKC_ORIGINAL_RELEASE"
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) transition-release "$$OKC_ORIGINAL_RELEASE" "$$OKC_UP_PREVIOUS"
 
 # Keep the original management release binding. Only this authenticated recovery target spans releases.
 .PHONY: hosts-prepare-retired
@@ -105,6 +106,7 @@ help:
 	@echo '  make destroy                            verify management is empty, confirm teardown and archive its state'
 	@echo '  make reset-partial-management           recover an audited pre-Guard bootstrap from an older signed release'
 	@echo 'Workload workspace (Workload Operator):'
+	@echo '  make transition-release                 adopt the already transitioned management release while the workload is retired'
 	@echo '  ok up                                    review one bound workload plan or verify completed steps'
 	@echo '  make bootstrap reserve enroll provision register-guard protect    the Day-0 sequence, in this order'
 	@echo '  make lifecycle-status                   read-only: lifecycle state and audit coverage'

@@ -18,6 +18,7 @@ import day0 as d
 import day0_confirm
 from host_reuse_judge import artifact_record
 import lifecycle_events as events
+import release_transition as transition
 import workload_reprovision as reprovision
 import workload_up as up
 
@@ -204,7 +205,7 @@ class ReprovisionCycle(unittest.TestCase):
         self.removed.append(key)
         del self.resources[key]
 
-    def destroy(self):
+    def destroy(self, audit_stop=None):
         old = self.cluster["metadata"]["uid"]
         topology = self.hr / "topology-state.json"
         files = {"configuration": self.paths["day0.yaml"], "intent": self.paths["cluster.yaml"],
@@ -213,6 +214,8 @@ class ReprovisionCycle(unittest.TestCase):
                 "inputs": {"workspace": str(self.workspace), "runtime": reprovision.identity(self.runtime),
                            "files": {key: d.digest(path.read_bytes()) for key, path in files.items()}},
                 "reservations": self.reservations.copy(), "approval": {"role": "workload-operator"}, "hosts": {"cp": uid(9)}}
+        if audit_stop:
+            plan["auditStop"] = {"request": audit_stop["request"]}
         before = deepcopy(self.slot)
         active = {**before["data"], "phase": "active", "epoch": str(int(before["data"]["epoch"]) + 1),
                   "operation": "destroy", "runID": UUID(int=self.cluster_number).hex, "planSHA256": d.plan_digest(plan)}
@@ -230,6 +233,8 @@ class ReprovisionCycle(unittest.TestCase):
         path = self.day0 / "destroy.json"
         journal = {"phase": "closing", "coordination": {"plan": plan, "before": before, "active": active},
                    "removedEnrollments": ["cp"]}
+        if audit_stop:
+            journal["auditStopped"] = audit_stop["stopped"]
         d.Deployment.close_destroy(self.engine, path, journal)
         return old, path.read_bytes()
 
@@ -253,6 +258,141 @@ class ReprovisionCycle(unittest.TestCase):
             status, codes, _ = self.run_up(b"")
             self.assertEqual((status, codes), (0, ["LIFECYCLE_STARTED", "WORKLOAD_VERIFIED_NOOP", "LIFECYCLE_RESULT"]))
         self.assertEqual(len(self.removed), 2 * len(reprovision.ARTIFACTS))
+
+    def test_repeated_same_release_cycle_preserves_interrupted_audit_transfers(self):
+        collector = self.home / "collector"
+        collector.mkdir(mode=0o700)
+        source = "example-cp"
+        logs = collector / source
+        config = {"path": str(collector)}
+        audited = {"active": False, "cluster_uid": None}
+        self.engine.audit_collector.return_value = config
+
+        def install(*, check_only=False, verify_only=False):
+            if not (check_only or verify_only):
+                logs.mkdir(mode=0o700)
+                (logs / "api.ndjson").write_text(f"committed generation {self.cluster_number}\n")
+                audited.update(active=True, cluster_uid=self.cluster["metadata"]["uid"])
+            if verify_only:
+                self.assertTrue(audited["active"])
+            return audited["active"]
+
+        def stop(plan, operation, *, known):
+            self.assertFalse(audited["active"])
+            self.assertEqual(known, str(self.known))
+            return observer.archive_retired_workload(plan["request"], apply=operation == "archive-retired-workload")
+
+        self.engine.install_audit_collector.side_effect = install
+        self.engine.audit_stop.side_effect = stop
+        with patch.object(observer, "scope", return_value=collector), patch.object(observer, "verify_stopped"):
+            self.assertEqual(self.run_up()[0], 0)
+            for _ in range(2):
+                previous_uid = audited["cluster_uid"]
+                sealed = observer.archive_files(logs)
+                interrupted = {".segments": b"api-segment.ndjson\n", ".incoming": b"partial-transfer"}
+                for name, content in interrupted.items():
+                    (logs / name).write_bytes(content)
+                transfers = {name: observer.checksum(logs / name) for name in interrupted}
+                self.destroy(audit_stop={
+                    "request": {"archive": str(collector), "sources": {source: f"CLUSTER_UID={previous_uid}\n"}},
+                    "stopped": {"stopped": [source], "archives": {source: sealed}},
+                })
+                audited["active"] = False
+                original = (self.day0 / "destroy.json").read_bytes()
+                status, codes, run = self.run_up()
+                self.assertEqual((status, codes.count("PLAN_AUTHORIZED")), (0, 1))
+                self.assertEqual(codes.count("AUTHORIZATION_REQUIRED"), 1)
+                self.assertTrue(all(any(f"{source}/{name}" in warning for warning in
+                                        d.read_record(run / "plan.json")["warnings"]) for name in interrupted))
+                retired = collector / f".retired-{previous_uid}" / source
+                self.assertEqual(observer.archive_files(retired, stopped=True), sealed | transfers)
+                self.assertEqual(d.read_record(self.day0 / "demo-namespace.json")["audit_transfer_files"],
+                                 {source: transfers})
+                self.assertEqual((self.work / "history" / previous_uid / "day0/destroy.json").read_bytes(), original)
+                status, codes, _ = self.run_up(b"")
+                self.assertEqual((status, codes), (0, ["LIFECYCLE_STARTED", "WORKLOAD_VERIFIED_NOOP", "LIFECYCLE_RESULT"]))
+            self.destroy(audit_stop={
+                "request": {"archive": str(collector), "sources": {source: f"CLUSTER_UID={audited['cluster_uid']}\n"}},
+                "stopped": {"stopped": [source], "archives": {source: observer.archive_files(logs)}},
+            })
+            audited["active"] = False
+            self.assertEqual(d.read_record(self.day0 / "destroy.json")["phase"], "done")
+            self.assertFalse(self.cluster or self.reservations or self.guard["registry"] or audited["active"])
+            self.assertEqual(self.slot["data"]["phase"], "idle")
+
+    def test_transition_reuses_same_workspace_destroy_and_recovers_binding_publication(self):
+        old = self.runtime
+        current = SimpleNamespace(directory=self.home / "successor", digest="sha256:" + "5" * 64,
+                                  tree="sha256:" + "6" * 64, commit="7" * 40, manifest_sha256="8" * 64,
+                                  artifacts=self.home / "successor/artifacts")
+        for runtime in (old, current):
+            (runtime.directory / "bin").mkdir(parents=True)
+            (runtime.directory / "bin/python3").symlink_to(sys.executable)
+            (runtime.directory / "oklab").mkdir(exist_ok=True)
+            (runtime.directory / "oklab/Makefile").touch()
+            (runtime.directory / "ok-runtime.json").write_text(json.dumps({"oklabCommit": runtime.commit}))
+            runtime.source = lambda _path: b"same"
+        path = self.paths["day0.yaml"]
+        path.write_text(json.dumps({"kind": "workload", "lab": "example", "hostPool": "pool",
+                                    "artifacts": {"release": {"lock": "ok-runtime.json", "sha256": old.manifest_sha256}}}))
+        self.assertEqual(self.run_up()[0], 0)
+        retired, original = self.destroy()
+        original_config = path.read_bytes()
+        venv = self.workspace / ".venv"
+        venv.mkdir(mode=0o700)
+        (venv / "base").write_text(str(old.directory / "bin/python3"))
+        self.engine.management.update(managementUID=uid(1))
+        self.engine.runtime = current
+
+        def verify_venv(home, directory=None, *, expected_base):
+            actual = Path((directory or home / ".venv").joinpath("base").read_text())
+            self.assertEqual(actual.resolve(), expected_base.resolve())
+
+        def stage_venv(home, staging, *, base, wheels):
+            staged = staging / "venv"
+            staged.mkdir(mode=0o700)
+            (staged / "base").write_text(base)
+            return staged
+
+        move = transition.move
+        real_destroy_slot = d.Deployment.destroy_slot
+        self.engine.destroy_slot.side_effect = lambda receipt: real_destroy_slot(self.engine, receipt)
+
+        def lose_process_after_binding(source, target):
+            move(source, target)
+            if target == self.workspace / "Makefile":
+                raise OSError("interrupted after publishing the target Makefile")
+
+        with patch.dict(os.environ), patch.multiple(d, Deployment=Mock(return_value=self.engine),
+                confirm=Mock(), management_pins=Mock(return_value=(self.engine.management, None, None)),
+                workspace_info=Mock(), workspace_inputs=Mock()), patch.object(d.workspace_tools, "verify_tools",
+                return_value={"kubectl": "fixture-kubectl", "kustomize": "fixture-kustomize"}), patch.multiple(
+                transition, verified_runtime=Mock(return_value=current), verify_venv=verify_venv, stage_venv=stage_venv,
+                verified_original_runtime=Mock(return_value=old)), patch.object(
+                reprovision, "verified_original_runtime", return_value=old):
+            with patch.object(transition, "move", side_effect=lose_process_after_binding):
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    transition.transition_workload(self.workspace, old.digest)
+            d.confirm.assert_called_once()
+            self.assertEqual(d.confirm.call_args.args[0]["role"], "workload-operator")
+            with self.assertRaisesRegex(d.Stop, "transition is unresolved"):
+                d.workload_transition_ready(self.workspace, "example")
+            transition.transition_workload(self.workspace, old.digest)
+            transition.transition_workload(self.workspace, old.digest)
+            d.confirm.assert_called_once()
+            self.assertEqual((self.day0 / "destroy.json").read_bytes(), original)
+            history = transition.workload_history(self.workspace, "example", current)
+            self.assertEqual(history[0][1]["original_config"].encode(), original_config)
+            self.assertEqual((self.workspace / "Makefile").resolve(), current.directory / "oklab/Makefile")
+            os.environ.update(WP917_ADMIN_BINDING=str(self.paths["handoff.json"]),
+                              OKX_RESERVATION_AUTHORITY=str(self.paths["authority.json"]),
+                              OKC_CLUSTER=str(self.paths["cluster.yaml"]))
+            d.confirm.side_effect = lambda plan: self.assertTrue(day0_confirm.okay(plan))
+            status, codes, _ = self.run_up()
+            self.assertEqual((status, codes.count("PLAN_AUTHORIZED")), (0, 1))
+            self.assertEqual((self.work / "history" / retired / "day0/destroy.json").read_bytes(), original)
+            status, codes, _ = self.run_up(b"")
+            self.assertEqual((status, codes), (0, ["LIFECYCLE_STARTED", "WORKLOAD_VERIFIED_NOOP", "LIFECYCLE_RESULT"]))
 
     def test_unknown_artifact_stops_before_authorization(self):
         self.run_up()
@@ -326,6 +466,29 @@ class ReprovisionCycle(unittest.TestCase):
             status, codes, _ = self.run_up(b"", source=original_workspace)
             self.assertEqual((status, codes), (0, ["LIFECYCLE_STARTED", "WORKLOAD_VERIFIED_NOOP", "LIFECYCLE_RESULT"]))
 
+    def test_regular_up_uses_the_transition_bound_historical_workspace(self):
+        self.run_up()
+        retired, journal = self.destroy()
+        original = self.workspace
+        previous = reprovision.PreviousGeneration(self.engine, original).proof
+        current = self.home / "replacement" / "example"
+        day0 = current / "workload-example/day0"
+        day0.mkdir(mode=0o700, parents=True)
+        for key in ("day0.yaml", "inventory.yaml", "cluster.yaml"):
+            (current / key).write_bytes((original / key).read_bytes())
+        self.engine.home, self.engine.work, self.engine.directory = current, day0.parent, day0
+        (day0.parent / "release-transition").mkdir()
+        history = [(day0.parent / "release-transition", {"binding": {"previous_generation": previous}})]
+        with patch.object(transition, "workload_history", return_value=history) as authenticate:
+            generation, pending = reprovision.candidate(self.engine)
+            self.assertIsNone(pending)
+            self.assertEqual((generation.source, generation.cluster_uid), (original, retired))
+            authenticate.assert_called_once_with(current, "example", self.runtime)
+            self.assertEqual((original / "workload-example/day0/destroy.json").read_bytes(), journal)
+            history[0][1]["binding"]["previous_generation"] = {**previous, "cluster_uid": uid(99)}
+            with self.assertRaisesRegex(d.Stop, "differs from the authorized workload release transition"):
+                reprovision.candidate(self.engine)
+
 
 class RetiredWorkloadAudit(unittest.TestCase):
     def test_retired_audit_bytes_stay_sealed_across_same_source_reuse(self):
@@ -349,6 +512,39 @@ class RetiredWorkloadAudit(unittest.TestCase):
         source.mkdir(mode=0o700)
         file.write_text("different generation\n")
         self.assertEqual(observer.archive_files(Path(final["archive"]) / source.name, stopped=True), observed)
+
+    def test_only_regular_approved_transfer_leftovers_can_move(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        source = root / "example-cp"
+        source.mkdir(mode=0o700)
+        sealed = source / "api.ndjson"
+        sealed.write_bytes(b"finished")
+        transfer = source / ".incoming"
+        transfer.write_bytes(b"interrupted")
+        request = {"retired_cluster_uid": uid(51), "sources": {"example-cp": f"CLUSTER_UID={uid(51)}\n"},
+                   "stop_receipt": {"stopped": ["example-cp"], "archives": {"example-cp": observer.archive_files(source)}}}
+        with patch.object(observer, "scope", return_value=root), patch.object(observer, "verify_stopped"):
+            plan = observer.archive_retired_workload(request)
+            transfer.write_bytes(b"modified")
+            with self.assertRaisesRegex(ValueError, "changed after authorization"):
+                observer.archive_retired_workload(request | {"readback": plan}, apply=True)
+            transfer.unlink()
+            transfer.symlink_to(sealed)
+            with self.assertRaisesRegex(ValueError, "unsafe collector path"):
+                observer.archive_retired_workload(request)
+            transfer.unlink()
+            transfer.mkdir()
+            with self.assertRaisesRegex(ValueError, "unsafe retired workload transfer"):
+                observer.archive_retired_workload(request)
+            transfer.rmdir()
+            unknown = source / ".another"
+            unknown.write_bytes(b"foreign")
+            with self.assertRaisesRegex(ValueError, "archive changed"):
+                observer.archive_retired_workload(request)
+            unknown.unlink()
+            sealed.write_bytes(b"altered")
+            with self.assertRaisesRegex(ValueError, "archive changed"):
+                observer.archive_retired_workload(request)
 
 
 if __name__ == "__main__":

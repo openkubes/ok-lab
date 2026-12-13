@@ -429,6 +429,35 @@ Review the two release indexes, the management UID and the local binding changes
 
 If interrupted, repeat the same invocation from the same workspace to reconcile the durable authorization and binding. A completed transition reports `RELEASE TRANSITION VERIFIED` with no new plan or approval. For each later transition, the currently bound release becomes its source. Each new receipt binds the previous receipt and has its own retained Python environment. Keep every release in the chain installed. The engine verifies each hop against both signed releases and checks the bootstrap against the signed release that actually created it. The regular `ok up` uses the current release and verifies completed management and collector state before skipping these steps.
 
+### Protected workload release transition
+
+After the management transition, adopt the **same** verified release from the
+existing retired or unused workload workspace. Keep the workload administrator
+binding, inventory, intent, management UID and original destroy evidence.
+Finish any interrupted workload operation before changing releases.
+
+Use the same signed destination invocation as for management. If the completed
+destroy is recorded in another workspace, pass its canonical absolute path once
+as `REPROVISION_FROM=/absolute/previous-workload` to `transition-release`.
+This path locates evidence. The engine verifies the old signed release, exact
+destroy scope, retirement seal, idle slot and retained audit records before
+binding the path into the transition plan. If the destroy is recorded in the
+current workspace, the engine finds it directly.
+
+Review the plan as the workload operator and enter `ok` once. If interrupted,
+continue with the same signed invocation. A repeated completed transition
+verifies the existing binding without prompting. Keep prior releases installed
+for historical verification. Run ordinary `ok up` and `ok down` from the
+transitioned workload workspace. Repeated `ok up` verifies the active generation
+without prompting. After a completed destroy, the next `ok up` finds and verifies
+the retired generation automatically.
+
+A failed collector segment transfer can leave `.segments` and `.incoming`.
+The reprovision plan lists their paths, sizes and SHA-256 values separately from
+the original audit seal. The engine verifies the old seal, binds the two
+transfer files to the stopped observer, and preserves them in the private
+retired generation archive. Unexpected paths or changed contents stop the plan.
+
 ### Tear down and reinstall standalone management
 
 Finish workload teardown in each workload workspace first. A management teardown

@@ -160,6 +160,10 @@ class Approval:
             self.plan["scope"]["previous_cluster_uid"] = previous["source"]["cluster_uid"]
             self.plan["warnings"] += ["Retire only these sealed artifacts: " +
                                       ", ".join(sorted(previous["artifacts"]))]
+            transfers = (previous["audit"] or {}).get("transfer_files", {})
+            for source, files in sorted(transfers.items()):
+                for name, (size, sha) in sorted(files.items()):
+                    self.plan["warnings"].append(f"Preserve collector transfer {source}/{name}: {size} bytes, SHA-256 {sha}.")
             self.plan["prerequisites"] += ["verified-previous-destroy"]
 
     def current_inputs(self):

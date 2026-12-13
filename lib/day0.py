@@ -126,7 +126,8 @@ def confirm(plan):
 
 
 def confirm_administrator(deployment, operation, target, summary, *, scope, inputs, state, changes, protections,
-                          prerequisites=("verified-management-identity", "verified-lifecycle-slot")):
+                          prerequisites=("verified-management-identity", "verified-lifecycle-slot"),
+                          role="management-administrator"):
     runtime = getattr(deployment, "runtime", None)
     if runtime is None:
         confirm(summary)
@@ -135,7 +136,7 @@ def confirm_administrator(deployment, operation, target, summary, *, scope, inpu
              "topology": "byoh", "workspace_kind": deployment.kind, "target": target,
              "runtime": {"index_digest": runtime.digest, "tree_digest": runtime.tree, "engine_commit": runtime.commit},
              "scope": scope, "inputs_digest": "sha256:" + plan_digest(inputs),
-             "state_digest": "sha256:" + plan_digest(state), "role": "management-administrator",
+             "state_digest": "sha256:" + plan_digest(state), "role": role,
              "changes": changes, "warnings": [summary], "protections": protections,
              "prerequisites": list(prerequisites),
              "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(timespec="seconds")
@@ -706,6 +707,7 @@ def workspace_info(home=None, runtime=None):
         if pins != config["management"] or artifacts != config["artifacts"]:
             raise Stop("workload workspace differs from its original management binding")
         target = dns_label(config.get("lab"), "lab")
+        workload_transition_ready(home, target)
     result = {"kind": kind, "topology": "byoh", "target": target, "engine_commit": runtime.commit,
               "runtime": {"index_digest": runtime.digest, "tree_digest": runtime.tree}}
     if "managementUID" in pins:
@@ -843,10 +845,11 @@ class Deployment:
     management_uid = None
     runtime = None
 
-    def __init__(self, *, host_cleanup_release=None, destroy_resume_release=None):
+    def __init__(self, *, host_cleanup_release=None, destroy_resume_release=None, transition_config=None):
         if host_cleanup_release is None:
             release_transition_ready(Path(os.environ["OKLAB_WORKSPACE"]))
-        config = object_at(doc(os.environ["OKC_DAY0_CONFIG"], "deployment"), "deployment",
+        supplied = doc(os.environ["OKC_DAY0_CONFIG"], "deployment") if transition_config is None else transition_config
+        config = object_at(supplied, "deployment",
                            "kind", "lab", "hostPool", "management", "apiAudit", "artifacts", "audit", *WORKSPACE_KEYS)
         if config.get("kind") not in ("management", "workload") and set(WORKSPACE_KEYS) & config.keys():
             raise Stop("reservation, administrator, retirement, reset, upgrade and networkCheck settings belong to workspaces "
@@ -860,6 +863,8 @@ class Deployment:
         if destroy_resume_release is not None and (self.runtime is None or config.get("kind") != "workload"):
             raise Stop("destroy continuation requires an authenticated workload workspace")
         self.artifacts = artifact_selection(config, host_cleanup_release or destroy_resume_release or self.runtime)
+        if transition_config is not None and (self.runtime is None or config.get("kind") != "workload"):
+            raise Stop("workload release transition requires an authenticated workload workspace")
         if self.runtime is not None and config.get("kind") not in ("management", "workload"):
             raise Stop("release execution requires a standalone management or workload workspace")
         self.network = config.get("networkCheck", {})
@@ -887,6 +892,8 @@ class Deployment:
             if len(self.lab) > 31 or self.lab.startswith("kube-") or self.lab in {*grants.DENY_NS, "default"}:
                 raise Stop("lab must name a dedicated workload namespace of at most 31 characters")
             self.pool = dns_label(config.get("hostPool"), "hostPool")
+            if transition_config is None:
+                workload_transition_ready(self.home, self.lab)
             self.work = self.home / f"workload-{self.lab}"
             private_dir(self.work)
             self.directory = self.work / "day0"
@@ -948,7 +955,7 @@ class Deployment:
                     or gateway_api.path or gateway_api.query or gateway_api.fragment):
                 raise Stop("gateway contract needs an exact kind API host:port")
             os.environ["OK_LAB_MGMT_CONTRACT"] = str(contract)
-        if host_cleanup_release is None and destroy_resume_release is None:
+        if host_cleanup_release is None and destroy_resume_release is None and transition_config is None:
             self.require_workspace_venv()
         self.k = [os.environ.get("OK_LAB_KUBECTL", "kubectl"), "--kubeconfig", self.kubeconfig,
                   "--context", self.context, "--request-timeout=30s"]
@@ -5602,6 +5609,14 @@ def release_transition_ready(home):
             raise Stop("management release transition is unresolved; continue the same signed transition")
 
 
+def workload_transition_ready(home, lab):
+    directory = home / f"workload-{lab}/release-transition"
+    if os.path.lexists(directory):
+        from release_transition import receipts
+        if receipts(directory)[-1][1]["phase"] != "complete":
+            raise Stop("workload release transition is unresolved; continue the same signed transition")
+
+
 @contextmanager
 def signed_management_recovery(original_index, operation, *, check_venv=True):
     current = verified_runtime(ROOT)
@@ -5698,10 +5713,10 @@ def main():
             verify_child(*sys.argv[2:])
             return 0
         if sys.argv[1:2] == ["transition-release"]:
-            if len(sys.argv) != 3:
+            if len(sys.argv) not in (3, 4):
                 raise Stop("transition-release requires ORIGINAL_RELEASE=<digest>")
             from release_transition import transition_release
-            transition_release(sys.argv[2])
+            transition_release(sys.argv[2], *(sys.argv[3:]))
             return 0
         if not os.environ.get("OKLAB_WORKSPACE"):
             raise Stop("run Day-0 targets from a deployment workspace")

@@ -36,7 +36,7 @@ def identity(runtime):
 
 
 class PreviousGeneration:
-    def __init__(self, deployment, source, archived=None):
+    def __init__(self, deployment, source, archived=None, *, transitioning=False):
         self.d = deployment
         self.source = d.reject_infrastructure_path(Path(source))
         if not self.source.is_absolute() or self.source.resolve(strict=True) != self.source:
@@ -60,15 +60,21 @@ class PreviousGeneration:
                   else verified_original_runtime(source_identity["index_digest"], executing))
         compatible(origin, executing)
         link = self.source / "Makefile"
-        if (not d.owner_controlled(link, stat.S_ISLNK, mask=0)
-                or link.resolve(strict=True) != origin.directory / "oklab/Makefile"
-                or source_identity != identity(origin)):
+        if not d.owner_controlled(link, stat.S_ISLNK, mask=0) or source_identity != identity(origin):
             raise d.Stop("the previous destroy is not bound to its authenticated release")
         self.inputs = {"configuration": self.source / "day0.yaml", "intent": self.source / "cluster.yaml",
                        "inventory": self.source / "inventory.yaml", "trust": self.source / "known_hosts",
                        "topology": self.evidence(self.host_reuse, "topology-state.json")}
-        original = {"workspace": str(self.source), "runtime": source_identity,
-                    "files": {key: file_digest(path) for key, path in self.inputs.items()}}
+        files = {key: file_digest(path) for key, path in self.inputs.items()}
+        if (link.resolve(strict=True) != origin.directory / "oklab/Makefile"
+                or files["configuration"] != self.plan["inputs"]["files"]["configuration"]):
+            if self.source != self.d.home:
+                raise d.Stop("the previous destroy is not bound to its authenticated release")
+            from release_transition import original_workload_config
+            configuration = original_workload_config(self.d, origin, self.plan["inputs"]["files"]["configuration"],
+                                                     pending=transitioning)
+            files["configuration"] = d.digest(configuration)
+        original = {"workspace": str(self.source), "runtime": source_identity, "files": files}
         if original != self.plan["inputs"] or self.plan.get("approval", {}).get("role") != "workload-operator":
             raise d.Stop("the original coordinated destroy inputs changed")
         self.reset = d.read_record(self.evidence(self.host_reuse, "reset-state.json"))
@@ -186,7 +192,13 @@ class PreviousGeneration:
             "kubeconfig", "ca", "etcd", "proxy", "sa", "inplace-drainer")}
         if previous_credentials.intersection(names):
             raise d.Stop("a previous workload credential still exists")
-        return {**observed, "audit": self.audit_archive()}
+        audit = self.audit_archive()
+        if pending:
+            transfers = {source: files for source, files in (audit or {}).get("transfer_files", {}).items() if files}
+            original = {source: files for source, files in (pending.get("audit_transfer_files") or {}).items() if files}
+            if transfers != original:
+                raise d.Stop("the retired workload transfer files differ from the original retirement")
+        return {**observed, "audit": audit}
 
     def retire(self, approval, expected, slot):
         for name, observed in sorted(expected["artifacts"].items(), key=lambda row: (
@@ -240,7 +252,8 @@ class PreviousGeneration:
         else:
             active = {**before["data"], "phase": "active", "epoch": str(int(before["data"]["epoch"]) + 1),
                       "operation": STEP, "runID": uuid.uuid4().hex, "planSHA256": approval.run.plan_id.removeprefix("sha256:")}
-            pending = {"phase": "retiring", "source": self.proof, "active": active}
+            pending = {"phase": "retiring", "source": self.proof, "active": active,
+                       "audit_transfer_files": (expected["audit"] or {}).get("transfer_files")}
             d.save_record(path, pending, durable=True)
         idle = {key: active[key] for key in ("managementUID", "epoch")} | {"phase": "idle"}
         if before["data"] == idle:
@@ -256,10 +269,12 @@ class PreviousGeneration:
             if not self.adopted():
                 self.preserve()
                 original = {"phase": "done", "namespaceUID": self.namespace_uid, "slot": live,
-                            "previous_generation": self.proof, "plan_id": approval.run.plan_id}
+                            "previous_generation": self.proof, "plan_id": approval.run.plan_id,
+                            "audit_transfer_files": pending.get("audit_transfer_files")}
                 d.save_record(self.d.directory / "demo-namespace.json", original, durable=True)
             live = self.d.reservation_slot(namespace, ref, live, idle)
-        d.save_record(path, {"phase": "adopted", "source": self.proof}, durable=True)
+        d.save_record(path, {"phase": "adopted", "source": self.proof,
+                             "audit_transfer_files": pending.get("audit_transfer_files")}, durable=True)
         approval.slot = live
 
     def adopted(self):
@@ -289,7 +304,20 @@ def candidate(deployment, source=None):
             raise d.Stop("the requested previous workload differs from the accepted bootstrap origin")
         return None, None
     if not source and not (deployment.directory / "destroy.json").exists():
-        return None, None
+        if pending or (deployment.directory / "demo-namespace.json").exists():
+            return None, None
+        transition = deployment.directory.parent / "release-transition"
+        if not os.path.lexists(transition):
+            return None, None
+        from release_transition import workload_history
+        history = workload_history(deployment.home, deployment.lab, deployment.runtime)
+        original = history[-1][1]["binding"]["previous_generation"]
+        if original is None:
+            return None, None
+        generation = PreviousGeneration(deployment, original["workspace"])
+        if generation.proof != original:
+            raise d.Stop("the retired generation differs from the authorized workload release transition")
+        return generation, None
     return PreviousGeneration(deployment, source or deployment.home), None
 
 

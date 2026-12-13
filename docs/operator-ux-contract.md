@@ -49,6 +49,7 @@ lifecycle cleanup separate.
 
 | Command | Effect |
 | --- | --- |
+| `make transition-release ORIGINAL_RELEASE=sha256:…` | [Adopt the same authenticated release as management](day0-deployment.md#protected-workload-release-transition) with one workload operator approval for a retired or unused workload. Use `REPROVISION_FROM=/absolute/previous-workload` here when the previous generation was destroyed in another workspace. |
 | `ok up` | Shows one bound plan for the pending workload stages. The operator enters `ok` once. The original verified management setup and a prior administrator grant for Guard registration are required. A verified repeat needs no input. |
 | `make bootstrap`, `make reserve`, `make enroll`, `make provision`, `make register-guard`, `make protect` | The Day-0 sequence, in this order. Workload bootstrap prepares the namespace and scoped grants on the existing management cluster. Provision joins the control-plane API servers to the audit collector. |
 | Repeat the Day-0 sequence | Verify completed receipts against the live workload and report each verified step without another authorization. Keep the existing Guard protection. A discrepancy stops before re-entering the completed operation. |

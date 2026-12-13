@@ -393,7 +393,7 @@ def archive_retired_workload(request, *, apply=False):
             raise ValueError("the retired workload audit directory is not private")
         if any(path.name not in sources for path in retired.iterdir()):
             raise ValueError("the retired workload archive contains unrelated sources")
-    pending = []
+    pending, transfers = [], {}
     for source, files in sorted(expected.items()):
         verify_stopped(source)
         original, dest = archive / source, retired / source
@@ -402,11 +402,15 @@ def archive_retired_workload(request, *, apply=False):
             raise ValueError(f"the audited generation has no unique archive: {source}")
         [path] = candidates
         trusted(path, stat.S_ISDIR)
-        if archive_files(path, stopped=True) != files:
+        actual = archive_files(path, stopped=True)
+        transfers[source] = {name: actual.pop(name) for name in (".segments", ".incoming") if name in actual}
+        if any(name not in transfers[source] and os.path.lexists(path / name) for name in (".segments", ".incoming")):
+            raise ValueError(f"unsafe retired workload transfer path: {source}")
+        if actual != files:
             raise ValueError(f"the retired workload audit archive changed: {source}")
         if path == original:
             pending.append(source)
-    readback = {"archive": str(retired), "archives": expected, "pending_sources": pending}
+    readback = {"archive": str(retired), "archives": expected, "transfer_files": transfers, "pending_sources": pending}
     if apply:
         if request["readback"] != readback:
             raise ValueError("the retired workload audit scope changed after authorization")
@@ -414,7 +418,11 @@ def archive_retired_workload(request, *, apply=False):
         sync_dir(archive)
         for source in pending:
             verify_stopped(source)
-            (archive / source).rename(retired / source)
+            original = archive / source
+            if archive_files(original, stopped=True) != expected[source] | transfers[source]:
+                raise ValueError(f"the retired workload transfer or sealed files changed: {source}")
+            # Move the source intact. The approved transfer hashes stay separate from the original audit seal.
+            original.rename(retired / source)
             sync_dir(retired)
             sync_dir(archive)
         readback["pending_sources"] = []

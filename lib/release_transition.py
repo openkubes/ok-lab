@@ -1,9 +1,11 @@
 """Adopt a compatible authenticated release without changing the management generation."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 
 import yaml
@@ -72,7 +74,8 @@ def binding(home, previous, current, record, original, updated, predecessor=None
 def check_receipt(saved, inputs):
     plan, state = saved["plan"], saved["state"]
     if (saved["phase"] not in ("approved", "complete") or saved["binding"] != inputs
-            or plan["operation"] != OPERATION or plan["role"] != "management-administrator"
+            or plan["operation"] != OPERATION
+            or plan["role"] != ("workload-operator" if "lab" in inputs["scope"] else "management-administrator")
             or plan["scope"] != plan_scope(inputs) or plan["runtime"] != plan_runtime(inputs)
             or plan["inputs_digest"] != "sha256:" + day0.plan_digest(inputs)
             or plan["state_digest"] != "sha256:" + day0.plan_digest(state)
@@ -81,8 +84,12 @@ def check_receipt(saved, inputs):
 
 
 def plan_scope(inputs):
-    return {"management_uid": inputs["scope"]["managementUID"],
-            "source_release": inputs["source"]["index_digest"], "target_release": inputs["target"]["index_digest"]}
+    scope = inputs["scope"]
+    result = {"management_uid": scope["managementUID"],
+              "source_release": inputs["source"]["index_digest"], "target_release": inputs["target"]["index_digest"]}
+    if "lab" in scope:
+        result.update(workload=scope["lab"], namespace_uid=scope["namespaceUID"])
+    return result
 
 
 def plan_runtime(inputs):
@@ -119,7 +126,7 @@ def receipts(directory):
     return history
 
 
-def verify_history(home, current, record, history, *, known=()):
+def verify_history(home, current, record, history, *, known=(), workload=None):
     """Authenticate each release and preserve the original bootstrap anchor across every hop."""
     runtimes = {runtime.digest: runtime for runtime in (*known, current)}
 
@@ -144,7 +151,9 @@ def verify_history(home, current, record, history, *, known=()):
             raise day0.Stop("release transition history is discontinuous or revisits a release")
         compatible(source, target)
         adopted = updated_config(original, source, target)
-        check_receipt(saved, binding(home, source, target, record, original, adopted, predecessor))
+        inputs = (binding(home, source, target, record, original, adopted, predecessor) if workload is None else
+                  workload_binding(home, workload, source, target, original, adopted, saved["binding"], predecessor))
+        check_receipt(saved, inputs)
         verify_venv(home, directory / "original-venv", expected_base=source.directory / "bin/python3")
         predecessor, tip = saved, target
         seen.add(target.digest)
@@ -224,10 +233,20 @@ def publish_binding(home, directory, scratch, previous, current, original, updat
         replacement.symlink_to(current.directory / "oklab/Makefile")
         move(replacement, home / "Makefile")
     if workspace_phase(home, directory, previous, current, original, updated) != "bound":
-        raise day0.Stop("the signed management release binding did not verify after publication")
+        raise day0.Stop("the signed workspace release binding did not verify after publication")
 
 
-def transition_release(original_index):
+def transition_release(original_index, previous_workspace=""):
+    home = day0.reject_infrastructure_path(Path.cwd().resolve())
+    config = home / "day0.yaml"
+    if owner_controlled(config, stat.S_ISREG, mask=0o022) and day0.doc(config, "deployment").get("kind") == "workload":
+        return transition_workload(home, original_index, previous_workspace or None)
+    if previous_workspace:
+        raise day0.Stop("a previous workload is only valid for a workload release transition")
+    return transition_management(original_index)
+
+
+def transition_management(original_index):
     with day0.signed_management_recovery(original_index, OPERATION, check_venv=False) as (home, previous):
         current = verified_runtime()
         compatible(previous, current)
@@ -313,3 +332,214 @@ def transition_release(original_index):
             day0.save_record(completion, {**saved, "phase": "complete"}, durable=True)
             move(completion, journal)
         print(f"RELEASE TRANSITION COMPLETE: {current.digest}")
+
+
+def workload_binding(home, lab, source, target, original, updated, observed, predecessor):
+    scope = observed["scope"]
+    generation = observed["previous_generation"]
+    if (set(scope) != {"lab", "managementUID", "namespaceUID"} or scope["lab"] != lab
+            or (generation is None) != (scope["namespaceUID"] is None)
+            or generation and generation["namespace_uid"] != scope["namespaceUID"]):
+        raise day0.Stop("the workload release transition has a different scope")
+    result = {"workspace": str(home), "source": release_identity(source), "target": release_identity(target),
+              "scope": scope, "previous_generation": generation, "files": observed["files"],
+              "previous_config_sha256": day0.digest(original.encode()), "target_config_sha256": day0.digest(updated.encode())}
+    if predecessor is not None:
+        result["previous_receipt_sha256"] = day0.plan_digest(predecessor)
+    return result
+
+
+def workload_history(home, lab, current, *, pending=False):
+    """Authenticate the chain preserving original signed destroy inputs after a binding change."""
+    root = home / f"workload-{lab}/release-transition"
+    history = receipts(root)
+    if not history:
+        raise day0.Stop("the workload has no recorded release transition")
+    if pending and history[-1][1]["phase"] == "approved":
+        directory, saved = history[-1]
+        source = verified_original_runtime(saved["binding"]["source"]["index_digest"], current)
+        original = saved["original_config"]
+        updated = updated_config(original, source, current)
+        prefix = history[:-1]
+        _, _, tip, adopted, seen = verify_history(home, current, None, prefix, known=(source,), workload=lab)
+        if current.digest in seen or tip is not None and (tip != source or adopted != original):
+            raise day0.Stop("the pending workload transition does not extend its history")
+        check_receipt(saved, workload_binding(home, lab, source, current, original, updated, saved["binding"],
+                                              prefix[-1][1] if prefix else None))
+        workspace_phase(home, directory, source, current, original, updated)
+    else:
+        _, _, tip, updated, _ = verify_history(home, current, None, history, workload=lab)
+        if (tip != current or link_path(home) != current.directory / "oklab/Makefile"
+                or controlled_bytes(home / "day0.yaml", mask=0o022) != updated.encode()):
+            raise day0.Stop("the adopted workload release binding changed")
+    return history
+
+
+def original_workload_config(deployment, origin, checksum, *, pending=False):
+    history = workload_history(deployment.home, deployment.lab, deployment.runtime, pending=pending)
+    for _, saved in history:
+        original = saved["original_config"].encode()
+        if saved["binding"]["source"] == release_identity(origin) and day0.digest(original) == checksum:
+            return original
+    raise day0.Stop("the original destroy configuration is absent from the authenticated release history")
+
+
+def transition_workload(home, original_index, locator=None):
+    """Rebind a retired or unused workload to its already verified management release."""
+    import workload_reprovision as reprovision
+
+    current = verified_runtime()
+    if (current is None or os.geteuid() == 0
+            or Path(sys.executable).resolve() != (current.directory / "bin/python3").resolve(strict=True)):
+        raise day0.Stop("run the workload transition as the owner through the verified target installer")
+    previous = verified_original_runtime(original_index, current)
+    compatible(previous, current)
+    owner_only_dir(home)
+    configuration = controlled_bytes(home / "day0.yaml", mask=0o022)
+    settings = yaml.load(configuration, day0.UniqueKeyLoader)
+    lab = day0.dns_label(settings["lab"], "lab")
+    if len(lab) > 31 or lab.startswith("kube-") or lab in {*day0.grants.DENY_NS, "default"}:
+        raise day0.Stop("release transition requires a dedicated workload namespace")
+    work = home / f"workload-{lab}"
+    state = work / "day0"
+    for path in (work, state):
+        day0.private_dir(path)
+    lock = state / "operator.lock"
+    with os.fdopen(os.open(lock, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "w") as locked:
+        if not owner_controlled(lock, stat.S_ISREG):
+            raise day0.Stop("workload release transition requires its owner-only operator lock")
+        fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _transition_workload(home, lab, work, state, previous, current, locator, reprovision)
+
+
+def _transition_workload(home, lab, work, state, previous, current, locator, reprovision):
+    root = work / "release-transition"
+    history = receipts(root)
+    prefix, saved = history, None
+    directory = root if not history else root / f"{len(history) + 1:06d}"
+    if history:
+        last_directory, last = history[-1]
+        if last["phase"] == "approved" or last["binding"]["target"]["index_digest"] == current.digest:
+            directory, saved = last_directory, last
+            prefix = history[:-1]
+    original = saved["original_config"] if saved else controlled_bytes(home / "day0.yaml", mask=0o022).decode()
+    _, _, tip, adopted, seen = verify_history(home, current, None, prefix, known=(previous,), workload=lab)
+    if tip is not None and (tip != previous or adopted != original) or current.digest in seen:
+        raise day0.Stop("release transition does not extend the authenticated workload history")
+    updated = updated_config(original, previous, current)
+    phase = workspace_phase(home, directory, previous, current, original, updated)
+    predecessor = prefix[-1][1] if prefix else None
+    if saved is not None:
+        inputs = workload_binding(home, lab, previous, current, original, updated, saved["binding"], predecessor)
+        check_receipt(saved, inputs)
+        if saved["phase"] == "complete" and phase != "bound":
+            raise day0.Stop("the completed workload release transition is no longer bound")
+    elif phase != "original":
+        raise day0.Stop("workload binding has no authorized release transition")
+
+    tools = day0.workspace_tools.verify_tools(home)
+    for key in list(os.environ):
+        if key.startswith(("OKC_", "OKX_", "OK_LAB_", "WP917_")) and key not in (
+                day0.lifecycle_events.RUN_ID, day0.lifecycle_events.RUN_DIR):
+            os.environ.pop(key)
+    os.environ.update(OKLAB_WORKSPACE=str(home), OKC_DAY0_CONFIG=str(home / "day0.yaml"),
+                      OKC_INVENTORY=str(home / "inventory.yaml"), OKC_CLUSTER=str(home / "cluster.yaml"),
+                      OK_LAB_KUBECTL=str(tools["kubectl"]), OK_LAB_KUSTOMIZE=str(tools["kustomize"]))
+    config = yaml.load(updated, day0.UniqueKeyLoader)
+    day0.workspace_inputs(config, home)
+    deployment = day0.Deployment(transition_config=config)
+    admin = deployment.demo_admin_binding(seal=False)
+    management = Path(deployment.management["workspace"])
+    if deployment.management["managementUID"] != admin["managementUID"]:
+        raise day0.Stop("the workload administrator binding has a different management UID")
+    original_generation = saved["binding"]["previous_generation"] if saved else None
+    if saved and locator and (original_generation is None or locator != original_generation["workspace"]):
+        raise day0.Stop("the requested previous workload differs from the authorized release transition")
+    if saved and saved["phase"] == "complete":
+        workload_history(home, lab, current)
+        if deployment.identity() != inputs["scope"]["managementUID"]:
+            raise day0.Stop("the workload no longer belongs to the transitioned management")
+        day0.lifecycle_events.workspace_result(day0.workspace_info(home, current))
+        print("RELEASE TRANSITION VERIFIED: existing workload workspace binding")
+        return
+
+    if saved:
+        locator = original_generation["workspace"] if original_generation else None
+    if not locator and (state / "destroy.json").exists():
+        locator = str(home)
+
+    def observe():
+        pins = day0.management_pins(management)[0]
+        if pins != deployment.management or deployment.demo_admin_binding(seal=False) != admin:
+            raise day0.Stop("the transitioned management or administrator binding changed")
+        uid = deployment.identity()
+        if uid != admin["managementUID"]:
+            raise day0.Stop("the workload management identity changed")
+        _, authority = deployment.reservation_authority()
+        catalog = deployment.get("configmap/reservation-authority", "-n", "okx-lifecycle-system")
+        if (catalog.get("immutable") is not True or catalog["metadata"].get("deletionTimestamp")
+                or (catalog["metadata"]["uid"], authority) != (admin["catalog"]["uid"], admin["catalog"]["sha256"])
+                or catalog["data"] != {"managementUID": uid, "authoritySHA256": authority}):
+            raise day0.Stop("the commissioned reservation authority changed")
+        slot = deployment.get("configmap/lifecycle-operation", "-n", "okx-lifecycle-system")
+        if (slot.get("immutable") or slot["metadata"].get("deletionTimestamp")
+                or slot["metadata"]["uid"] != admin["slotUID"]
+                or slot["data"] != {"phase": "idle", "epoch": slot["data"].get("epoch"), "managementUID": uid}
+                or not day0.re.fullmatch(r"0|[1-9][0-9]{0,15}", slot["data"].get("epoch", ""))):
+            raise day0.Stop("workload release transition requires the original idle lifecycle slot")
+        namespace = deployment.get(f"namespace/{lab}", missing=True)
+        if (not (state / "destroy.json").exists()
+                and any(path.name != "operator.lock" for path in state.iterdir())):
+            raise day0.Stop("the workload has unfinished or active lifecycle receipts")
+        if not locator and namespace is not None:
+            raise day0.Stop("this workload name requires its original completed destroy workspace")
+        generation = (reprovision.PreviousGeneration(deployment, locator, transitioning=saved is not None)
+                      if locator else None)
+        prior = generation.snapshot() if generation else None
+        if prior and prior["slot"] != slot:
+            raise day0.Stop("the lifecycle slot changed during workload transition discovery")
+        files = {name: day0.digest(controlled_bytes(home / name, mask=0o022))
+                 for name in ("cluster.yaml", "inventory.yaml")}
+        files["administrator"] = day0.plan_digest(admin)
+        files["reservation_authority"] = authority
+        inputs = workload_binding(home, lab, previous, current, original, updated, {
+            "scope": {"lab": lab, "managementUID": uid, "namespaceUID": namespace["metadata"]["uid"] if namespace else None},
+            "previous_generation": generation.proof if generation else None, "files": files}, predecessor)
+        return inputs, {"slot": slot, "previous_generation": prior}
+
+    inputs, observed = observe()
+    if saved is None:
+        plan = day0.confirm_administrator(deployment, OPERATION, lab,
+            f"Adopt {current.digest} for this workload workspace using the transitioned management.",
+            scope=plan_scope(inputs), inputs=inputs, state=observed, role="workload-operator",
+            changes=["update-workspace-release-binding", "prepare-target-operator-environment"],
+            protections=["preserve-management-identity", "preserve-administrator-binding", "preserve-audit-archives",
+                         "preserve-namespace-and-destroy-receipts"],
+            prerequisites=["verified-signed-source-and-target", "verified-management-and-reservation-authority",
+                           "idle-workload-with-verified-retirement-or-unused-namespace"])
+        saved = {"phase": "approved", "binding": inputs, "state": observed, "original_config": original,
+                 "plan": plan, "plan_id": "sha256:" + day0.plan_digest(plan)}
+
+    def recheck():
+        if (receipts(root) != history or verified_runtime() != current
+                or verified_original_runtime(previous.digest, current) != previous
+                or observe() != (saved["binding"], saved["state"])
+                or workspace_phase(home, directory, previous, current, original, updated) != phase):
+            raise day0.Stop("workload release transition scope changed after authorization")
+
+    recheck()
+    journal = directory / "receipt.json"
+    with tempfile.TemporaryDirectory(prefix=".release-transition-", dir=work) as temp:
+        scratch = Path(temp)
+        if not os.path.lexists(directory):
+            staged = scratch / "journal"
+            staged.mkdir(mode=0o700)
+            day0.save_record(staged / journal.name, saved, durable=True)
+            move(staged, directory)
+            history = [*history, (directory, saved)]
+        publish_binding(home, directory, scratch, previous, current, original, updated, phase, recheck)
+        completion = scratch / journal.name
+        day0.save_record(completion, {**saved, "phase": "complete"}, durable=True)
+        move(completion, journal)
+    day0.lifecycle_events.workspace_result(day0.workspace_info(home, current))
+    print(f"RELEASE TRANSITION COMPLETE: {current.digest}")
