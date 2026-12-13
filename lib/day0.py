@@ -2905,7 +2905,7 @@ class Deployment:
             raise Stop("bootstrap resume requires the original completed standalone management receipt")
         self.lockfile("INPLACE_GUARD_LOCK")
         self.lockfile("INPLACE_EXTENSION_LOCK")
-        if original_release is None and os.path.lexists(self.directory / "release-transition/receipt.json"):
+        if original_release is None and os.path.lexists(self.directory / "release-transition"):
             from release_transition import historical_binding
             original_release, original_config = historical_binding(self, record)
         runtime = original_release or self.runtime
@@ -5590,9 +5590,8 @@ def original_host_preparation_pins(home, previous):
 def release_transition_ready(home):
     directory = home / "mgmt/release-transition"
     if os.path.lexists(directory):
-        owner_only_dir(directory)
-        receipt = read_record(directory / "receipt.json")
-        if receipt is None or receipt.get("phase") != "complete":
+        from release_transition import receipts
+        if receipts(directory)[-1][1]["phase"] != "complete":
             raise Stop("management release transition is unresolved; continue the same signed transition")
 
 
@@ -5986,4 +5985,7 @@ if __name__ == "__main__":
     if operation in (*INTERNAL_OPERATIONS, "check-bootstrap-inputs", "check-host-tools-authorization",
                      "check-destroy-resume-retirement", "check-up-step"):
         sys.exit(main())
+    if operation in ("recover", "reset-recover", "resume-destroy", "resume-management-bootstrap",
+                     "hosts-prepare-retired", "transition-release"):
+        sys.exit(lifecycle_events.recovery_entry(operation, main))
     sys.exit(lifecycle_events.run_entry(operation, main))

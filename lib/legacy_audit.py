@@ -286,4 +286,4 @@ def run():
 
 
 if __name__ == "__main__":
-    sys.exit(lifecycle_events.run_entry(OPERATION, run))
+    sys.exit(lifecycle_events.recovery_entry(OPERATION, run))

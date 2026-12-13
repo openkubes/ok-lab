@@ -345,6 +345,129 @@ esac''')
                 transition.transition_release(self.previous.digest)
             self.asked.assert_not_called()
 
+    @contextmanager
+    def transition_series(self):
+        with self.transition_fixture() as config:
+            releases = [self.previous, self.current]
+            for name, digit in (("third-release", "a"), ("fourth-release", "b")):
+                root = self.root / name
+                (root / "bin").mkdir(parents=True)
+                (root / "bin/python3").touch()
+                (root / "oklab").mkdir()
+                (root / "oklab/Makefile").touch()
+                runtime = SimpleNamespace(directory=root, artifacts=root / "artifacts",
+                                          source=self.previous.source, digest="sha256:" + digit * 64,
+                                          tree="sha256:" + digit * 64, manifest_sha256=digit * 64, commit=digit * 40)
+                (root / "ok-runtime.json").write_text(json.dumps({"oklabCommit": runtime.commit}))
+                releases.append(runtime)
+            authenticated = {release.digest: release for release in releases}
+            with patch.object(transition, "verified_original_runtime",
+                              side_effect=lambda index, _: authenticated[index]) as verify, patch.object(
+                    transition, "verified_runtime", side_effect=lambda: self.current):
+                yield config, releases, verify
+
+    def use_hop(self, previous, current):
+        self.previous, self.current = previous, current
+        self.flow.runtime = current
+
+    def test_release_transition_a_b_c_d_preserves_every_receipt_and_bootstrap_origin(self):
+        with self.transition_series() as (config, releases, authenticated), redirect_stdout(io.StringIO()):
+            history = self.directory / "release-transition"
+            original_receipt = self.receipt.read_bytes()
+            preserved = {}
+            for ordinal, (source, target) in enumerate(zip(releases, releases[1:]), 1):
+                with self.subTest(hop=ordinal):
+                    self.use_hop(source, target)
+                    original_config = config.read_text()
+                    self.asked.reset_mock()
+                    transition.transition_release(source.digest)
+                    self.asked.assert_called_once()
+                    self.assertEqual(config.read_text(), original_config.replace(source.manifest_sha256,
+                                                                                target.manifest_sha256))
+                    directory = history if ordinal == 1 else history / f"{ordinal:06d}"
+                    receipt = directory / "receipt.json"
+                    entry = d.read_record(receipt)
+                    self.assertEqual(entry["binding"]["source"], transition.release_identity(source))
+                    self.assertEqual(entry["binding"]["target"], transition.release_identity(target))
+                    if preserved:
+                        previous = next(reversed(preserved))
+                        self.assertEqual(entry["binding"]["previous_receipt_sha256"],
+                                         d.plan_digest(json.loads(preserved[previous])))
+                    self.assertEqual((directory / "original-venv/interpreter").read_text(),
+                                     str(source.directory / "bin/python3"))
+                    preserved[receipt] = receipt.read_bytes()
+                    self.asked.reset_mock()
+                    transition.transition_release(source.digest)
+                    self.flow.bootstrap()
+                    self.flow.install_audit_collector()
+                    self.asked.assert_not_called()
+                    self.assertEqual((self.home / "Makefile").resolve(), target.directory / "oklab/Makefile")
+                    self.assertEqual(self.receipt.read_bytes(), original_receipt)
+                    for path, before in preserved.items():
+                        self.assertEqual(path.read_bytes(), before)
+            self.assertTrue(set(runtime.digest for runtime in releases[:-1])
+                            <= {call.args[0] for call in authenticated.call_args_list})
+
+    def test_release_transition_rejects_tampered_or_incomplete_adopted_history(self):
+        with self.transition_series() as (_, releases, _), redirect_stdout(io.StringIO()):
+            for source, target in zip(releases, releases[1:]):
+                self.use_hop(source, target)
+                transition.transition_release(source.digest)
+            root = self.directory / "release-transition"
+            first = root / "receipt.json"
+            original = first.read_bytes()
+            changed = d.read_record(first)
+            changed["state"]["edited"] = True
+            changed["plan"]["state_digest"] = "sha256:" + d.plan_digest(changed["state"])
+            changed["plan_id"] = "sha256:" + d.plan_digest(changed["plan"])
+            d.save_record(first, changed)
+            with self.assertRaisesRegex(d.Stop, "receipt or its inputs changed"):
+                self.flow.bootstrap()
+            first.write_bytes(original)
+            for source, destination, pattern in (
+                    (root / "000002", self.root / "missing-middle", "missing entries"),
+                    (root / "000003", self.root / "missing-tail", "adopted management release binding changed"),
+                    (first, self.root / "missing-origin", "history is incomplete")):
+                source.rename(destination)
+                try:
+                    with self.assertRaisesRegex(d.Stop, pattern):
+                        self.flow.bootstrap()
+                finally:
+                    destination.rename(source)
+            self.flow.bootstrap()
+
+    def test_successive_release_transition_resumes_every_binding_rename_on_the_original_plan(self):
+        with self.transition_series() as (_, releases, _), redirect_stdout(io.StringIO()):
+            self.use_hop(*releases[:2])
+            transition.transition_release(releases[0].digest)
+            legacy = self.directory / "release-transition/receipt.json"
+            original = legacy.read_bytes()
+            self.use_hop(*releases[1:3])
+            self.asked.reset_mock()
+            actual_move = transition.move
+            for entry in ("000002", "original-venv", ".venv", "day0.yaml", "Makefile"):
+                with self.subTest(interruption=entry):
+                    def interrupt(source, target):
+                        actual_move(source, target)
+                        if target.name == entry:
+                            raise OSError("interrupted " + entry)
+
+                    with patch.object(transition, "move", side_effect=interrupt), self.assertRaisesRegex(OSError, "interrupted"):
+                        transition.transition_release(releases[1].digest)
+                    with self.assertRaisesRegex(d.Stop, "unresolved"):
+                        d.release_transition_ready(self.home)
+                    self.use_hop(releases[1], releases[3])
+                    with self.assertRaisesRegex(d.Stop, "receipt or its inputs changed"):
+                        transition.transition_release(releases[1].digest)
+                    self.use_hop(*releases[1:3])
+                    self.assertEqual(legacy.read_bytes(), original)
+            self.asked.assert_called_once()
+            self.asked.reset_mock()
+            transition.transition_release(releases[1].digest)
+            self.flow.bootstrap()
+            self.asked.assert_not_called()
+            d.release_transition_ready(self.home)
+
     def test_exact_run5_shape_reproduces_old_stop_then_verifies_resume_and_joins_collector(self):
         raw = d.bootstrap_inputs(GUARD, source_root=self.old / "oklab")
         self.assertNotEqual(d.plan_digest(raw), self.plan)

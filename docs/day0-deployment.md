@@ -416,7 +416,7 @@ Then run `make bootstrap` in that workload workspace before `make reserve`.
 
 Use this before creating workload workspaces against the new release. Management bootstrap and its audit collector must already verify. Any workload or enrollment objects, an outstanding reservation, or an active lifecycle operation stops the transition. A commissioned idle lifecycle slot and authority are retained. The source and destination must be installed, authenticated releases for the same platform with identical runtime components and security pins.
 
-From the canonical management workspace, use the signed **destination** release to run the engine. Set both variables to the exact authenticated indexes approved for the transition.
+From the canonical management workspace, use the signed **destination** release to run the engine. Set `ORIGINAL_RELEASE` to the currently bound release and `TARGET_RELEASE` to the approved successor. Use the exact authenticated indexes.
 
 ```bash
 ok installer verify "$ORIGINAL_RELEASE"
@@ -427,7 +427,7 @@ ok installer run "$TARGET_RELEASE" make -f "$TARGET_TREE/oklab/Makefile" \
 
 Review the two release indexes, the management UID and the local binding changes in the plan. Authorize once with `ok`. The engine prepares the destination's locked Python environment from its packaged wheels and publishes the local workspace binding. The bootstrap receipt, original configuration bytes, and source release identity remain available for provenance verification. The existing pinned tools, hosts, Kubernetes installations, network, and audit archives are kept.
 
-If interrupted, repeat the same invocation from the same workspace to reconcile the durable authorization and binding. A completed transition reports `RELEASE TRANSITION VERIFIED` with no new plan or approval. Keep the original signed runtime installed so later `ok up` can verify the original bootstrap directly. After transition, the regular `ok up` uses the destination release and verifies completed management and collector state before skipping these steps.
+If interrupted, repeat the same invocation from the same workspace to reconcile the durable authorization and binding. A completed transition reports `RELEASE TRANSITION VERIFIED` with no new plan or approval. For each later transition, the currently bound release becomes its source. Each new receipt binds the previous receipt and has its own retained Python environment. Keep every release in the chain installed. The engine verifies each hop against both signed releases and checks the bootstrap against the signed release that actually created it. The regular `ok up` uses the current release and verifies completed management and collector state before skipping these steps.
 
 ### Tear down and reinstall standalone management
 

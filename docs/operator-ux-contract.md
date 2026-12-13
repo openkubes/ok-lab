@@ -114,6 +114,9 @@ provider-neutral `hosts.yaml` and the generated inventory handoff.
 Run `make recover` in the workspace that stopped. It continues only what was recorded; anything else stops with what
 to reconcile. Never delete workspace files or `workload-*/day0` records to retry.
 
+A direct recovery invocation prints its private lifecycle evidence directory. Keep its `events.ndjson` and
+`result.json` with the original operation receipts. The terminal result belongs to that recovery invocation.
+
 ## Errors
 
 | Message (after `STOP:`) | Action |

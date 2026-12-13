@@ -135,6 +135,55 @@ class LifecycleRun(unittest.TestCase):
         self.assertFalse(list(self.path.glob(".lifecycle-*")))
         self.assertNotIn("plan_id", result)
 
+    def test_direct_recovery_projects_a_result_in_a_new_private_run(self):
+        state = self.home / "direct-state"
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}, clear=True):
+            def work():
+                self.assertEqual(os.environ[events.RUN_ID], Path(os.environ[events.RUN_DIR]).name)
+                self.assertIsNotNone(events.active())
+                return 0
+
+            self.assertEqual(events.recovery_entry("resume-destroy", work), 0)
+            self.assertNotIn(events.RUN_ID, os.environ)
+            self.assertNotIn(events.RUN_DIR, os.environ)
+        [directory] = list((state / "ok/runs").iterdir())
+        result = json.loads((directory / "result.json").read_text())
+        rows = [json.loads(line) for line in (directory / events.STREAM).read_text().splitlines()]
+        self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        self.assertEqual([row["code"] for row in rows], ["LIFECYCLE_STARTED", "LIFECYCLE_RESULT"])
+        self.assertEqual(rows[-1]["details"]["result"], result)
+        self.assertEqual((result["outcome"], result["exit_status"]), ("success", 0))
+        self.assertFalse((directory / "authorization.json").exists())
+
+    def test_direct_recovery_preserves_controlled_stop_and_does_not_replace_old_evidence(self):
+        state = self.home / "direct-state"
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}, clear=True):
+            self.assertEqual(events.recovery_entry("resume-destroy", lambda: 0), 0)
+            [previous] = list((state / "ok/runs").iterdir())
+            original = (previous / "result.json").read_bytes()
+
+            def stop():
+                events.failure("stopped")
+                return 1
+
+            self.assertEqual(events.recovery_entry("resume-destroy", stop), 1)
+        [stopped] = [path for path in (state / "ok/runs").iterdir() if path != previous]
+        result = json.loads((stopped / "result.json").read_text())
+        self.assertEqual((result["outcome"], result["exit_status"]), ("stopped", 1))
+        self.assertEqual((previous / "result.json").read_bytes(), original)
+
+    def test_recovery_reuses_caller_run_and_rejects_partial_or_unsafe_bindings(self):
+        self.assertEqual(events.recovery_entry("resume-destroy", lambda: 0), 0)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+        work = lambda: self.fail("recovery ran without a safe evidence directory")
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.home), events.RUN_ID: "only"}, clear=True):
+            self.assertEqual(events.recovery_entry("resume-destroy", work), 1)
+        state = self.home / "untrusted-state"
+        state.symlink_to(self.home, target_is_directory=True)
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}, clear=True):
+            self.assertEqual(events.recovery_entry("resume-destroy", work), 1)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
 
 class WorkspaceInfo(unittest.TestCase):
     def setUp(self):

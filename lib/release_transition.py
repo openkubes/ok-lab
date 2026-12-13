@@ -57,13 +57,16 @@ def controlled_bytes(path, mask=0o077):
     return path.read_bytes()
 
 
-def binding(home, previous, current, record, original, updated):
-    return {"workspace": str(home), "source": release_identity(previous), "target": release_identity(current),
+def binding(home, previous, current, record, original, updated, predecessor=None):
+    inputs = {"workspace": str(home), "source": release_identity(previous), "target": release_identity(current),
             "scope": record["scope"], "bootstrap_sha256": day0.digest(controlled_bytes(home / "mgmt/management.json")),
             "kubeconfig_sha256": day0.digest(controlled_bytes(home / "mgmt/kubeconfig")),
             "known_hosts_sha256": day0.digest(controlled_bytes(home / "known_hosts", mask=0o022)),
             "previous_config_sha256": day0.digest(original.encode()),
             "target_config_sha256": day0.digest(updated.encode())}
+    if predecessor is not None:
+        inputs["previous_receipt_sha256"] = day0.plan_digest(predecessor)
+    return inputs
 
 
 def check_receipt(saved, inputs):
@@ -93,21 +96,70 @@ def link_path(home):
     return Path(os.readlink(link))
 
 
-def historical_binding(deployment, record):
-    """Verify the adopted binding before using the unchanged bootstrap receipt and original YAML bytes."""
-    home, current = deployment.home, deployment.runtime
-    directory = deployment.directory / "release-transition"
+def receipts(directory):
+    """Keep the original single-hop layout. Subsequent hops have their own journal and retired venv."""
+    if not os.path.lexists(directory):
+        return []
     owner_only_dir(directory)
-    saved = day0.read_record(directory / "receipt.json")
-    if current is None or not saved or saved["phase"] != "complete":
+    files = {"receipt.json", "original-venv", "target-venv"}
+    numbered = sorted(path for path in directory.iterdir() if path.name not in files)
+    if any(path.name != f"{index:06d}" for index, path in enumerate(numbered, 2)):
+        raise day0.Stop("release transition history has unexpected or missing entries")
+    history = []
+    for path in (directory, *numbered):
+        owner_only_dir(path)
+        if path != directory and any(item.name not in files for item in path.iterdir()):
+            raise day0.Stop("release transition history has unexpected evidence")
+        saved = day0.read_record(path / "receipt.json")
+        if (saved is None or set(saved) != {"phase", "binding", "state", "original_config", "plan", "plan_id"}
+                or saved["phase"] not in ("approved", "complete")
+                or saved["phase"] == "approved" and path != (numbered[-1] if numbered else directory)):
+            raise day0.Stop("release transition history is incomplete or invalid")
+        history.append((path, saved))
+    return history
+
+
+def verify_history(home, current, record, history, *, known=()):
+    """Authenticate each release and preserve the original bootstrap anchor across every hop."""
+    runtimes = {runtime.digest: runtime for runtime in (*known, current)}
+
+    def authenticated(identity):
+        index = identity["index_digest"]
+        if index not in runtimes:
+            runtimes[index] = verified_original_runtime(index, current)
+        return runtimes[index]
+
+    predecessor = first = initial = tip = adopted = None
+    seen = set()
+    for directory, saved in history:
+        if saved["phase"] != "complete" or os.path.lexists(directory / "target-venv"):
+            raise day0.Stop("the management release transition is unresolved")
+        source = authenticated(saved["binding"]["source"])
+        target = authenticated(saved["binding"]["target"])
+        original = saved["original_config"]
+        if not seen:
+            first, initial = source, original
+            seen.add(source.digest)
+        if target.digest in seen or tip is not None and (source != tip or original != adopted):
+            raise day0.Stop("release transition history is discontinuous or revisits a release")
+        compatible(source, target)
+        adopted = updated_config(original, source, target)
+        check_receipt(saved, binding(home, source, target, record, original, adopted, predecessor))
+        verify_venv(home, directory / "original-venv", expected_base=source.directory / "bin/python3")
+        predecessor, tip = saved, target
+        seen.add(target.digest)
+    return first, initial, tip, adopted, seen
+
+
+def historical_binding(deployment, record):
+    """Return the authenticated bootstrap origin after checking the chain to the live binding."""
+    home, current = deployment.home, deployment.runtime
+    history = receipts(deployment.directory / "release-transition")
+    if current is None or not history:
         raise day0.Stop("the management release transition is unresolved")
-    previous = verified_original_runtime(saved["binding"]["source"]["index_digest"], current)
-    compatible(previous, current)
-    original = saved["original_config"]
-    updated = updated_config(original, previous, current)
-    check_receipt(saved, binding(home, previous, current, record, original, updated))
+    previous, original, tip, updated, _ = verify_history(home, current, record, history)
     if (link_path(home) != current.directory / "oklab/Makefile"
-            or controlled_bytes(home / "day0.yaml", mask=0o022) != updated.encode()):
+            or tip != current or controlled_bytes(home / "day0.yaml", mask=0o022) != updated.encode()):
         raise day0.Stop("the adopted management release binding changed")
     return previous, original.encode()
 
@@ -182,30 +234,37 @@ def transition_release(original_index):
     with day0.signed_management_recovery(original_index, OPERATION, check_venv=False) as (home, previous):
         current = verified_runtime()
         compatible(previous, current)
-        directory = home / "mgmt/release-transition"
-        if os.path.lexists(directory):
-            owner_only_dir(directory)
-        journal = directory / "receipt.json"
-        saved = day0.read_record(journal)
-        if saved is None and directory.exists() and any(directory.iterdir()):
-            raise day0.Stop("unrecognized release transition evidence")
+        root = home / "mgmt/release-transition"
+        history = receipts(root)
+        prefix, saved = history, None
+        directory = root if not history else root / f"{len(history) + 1:06d}"
+        if history:
+            last_directory, last = history[-1]
+            if last["phase"] == "approved" or last["binding"]["target"]["index_digest"] == current.digest:
+                directory, saved = last_directory, last
+                prefix = history[:-1]
         original = (saved["original_config"] if saved else controlled_bytes(home / "day0.yaml", mask=0o022).decode())
-        updated = updated_config(original, previous, current)
-        phase = workspace_phase(home, directory, previous, current, original, updated)
         record = day0.read_record(home / "mgmt/management.json")
         if not record or record.get("ready") is not True:
             raise day0.Stop("release transition requires completed management bootstrap")
-        inputs = binding(home, previous, current, record, original, updated)
+        first, initial, tip, adopted, seen = verify_history(home, current, record, prefix, known=(previous,))
+        if (tip is not None and (tip != previous or adopted != original) or current.digest in seen):
+            raise day0.Stop("release transition does not extend the authenticated workspace history")
+        updated = updated_config(original, previous, current)
+        predecessor = prefix[-1][1] if prefix else None
+        inputs = binding(home, previous, current, record, original, updated, predecessor)
         if saved:
             check_receipt(saved, inputs)
+        phase = workspace_phase(home, directory, previous, current, original, updated)
+        if saved:
             if saved["phase"] == "complete" and phase != "bound":
                 raise day0.Stop("the completed release transition is no longer bound")
         elif phase != "original":
             raise day0.Stop("workspace binding has no authorized release transition")
         effective = current if phase in ("updated", "bound") else previous
         deployment = day0.Deployment(host_cleanup_release=effective)
-        _, verify = deployment.resume_completed_management(record, original_release=previous,
-                                                           original_config=original.encode())
+        _, verify = deployment.resume_completed_management(record, original_release=first or previous,
+                                                           original_config=(initial if first else original).encode())
         deployment.install_audit_collector(verify_only=True)
         if saved and saved["phase"] == "complete":
             print("RELEASE TRANSITION VERIFIED: existing management workspace binding")
@@ -232,17 +291,24 @@ def transition_release(original_index):
                      "plan": plan, "plan_id": "sha256:" + day0.plan_digest(plan)}
         def recheck():
             verify()
-            if (verified_runtime() != current or verified_original_runtime(original_index, current) != previous
-                    or state() != saved["state"] or binding(home, previous, current, record, original, updated) != inputs
+            if (receipts(root) != history or verified_runtime() != current
+                    or verified_original_runtime(original_index, current) != previous
+                    or state() != saved["state"]
+                    or binding(home, previous, current, record, original, updated, predecessor) != inputs
                     or workspace_phase(home, directory, previous, current, original, updated) != phase):
                 raise day0.Stop("release transition scope changed after authorization")
+            verify_history(home, current, record, prefix, known=(previous,))
             deployment.install_audit_collector(verify_only=True)
 
         recheck()
-        day0.private_dir(directory)
-        if day0.read_record(journal) is None:
-            sync_directory(directory.parent)
-            day0.save_record(journal, saved, durable=True)
+        journal = directory / "receipt.json"
+        if not os.path.lexists(directory):
+            with tempfile.TemporaryDirectory(prefix=".release-transition-", dir=root.parent) as temp:
+                staged = Path(temp) / "journal"
+                staged.mkdir(mode=0o700)
+                day0.save_record(staged / journal.name, saved, durable=True)
+                move(staged, directory)
+            history = [*history, (directory, saved)]
         publish_binding(home, directory, previous, current, original, updated, phase, recheck)
         day0.save_record(journal, {**saved, "phase": "complete"}, durable=True)
         print(f"RELEASE TRANSITION COMPLETE: {current.digest}")

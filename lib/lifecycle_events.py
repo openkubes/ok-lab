@@ -10,9 +10,10 @@ import re
 import secrets
 import stat
 import sys
+import tempfile
 from time import monotonic
 
-from workspace_tools import Stop, owner_only_dir
+from workspace_tools import Stop, owner_only_dir, private_dir
 
 RUN_ID = "OKC_RUN_ID"
 RUN_DIR = "OKC_RUN_DIR"
@@ -225,6 +226,31 @@ def run_entry(operation, action, *, workspace=None):
     except (Stop, OSError, ValueError, KeyError) as error:
         print(f"STOP: lifecycle run evidence unavailable: {error}", file=sys.stderr)
         return 1
+
+
+def recovery_entry(operation, action):
+    """Direct recovery gets the same persistent result as a CLI-managed invocation."""
+    if RUN_ID in os.environ or RUN_DIR in os.environ:
+        return run_entry(operation, action)
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    runs = state / "ok/runs"
+    try:
+        if not state.is_absolute() or runs.resolve() != runs:
+            raise Stop("recovery evidence needs the canonical private state directory")
+        private_dir(runs.parent)
+        private_dir(runs)
+        prefix = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{operation}-"
+        path = Path(tempfile.mkdtemp(prefix=prefix, dir=runs))
+    except (Stop, OSError, ValueError) as error:
+        print(f"STOP: lifecycle run evidence unavailable: {error}", file=sys.stderr)
+        return 1
+    print(f"Lifecycle evidence: {path}", file=sys.stderr, flush=True)
+    os.environ.update({RUN_ID: path.name, RUN_DIR: str(path)})
+    try:
+        return run_entry(operation, action)
+    finally:
+        os.environ.pop(RUN_DIR, None)
+        os.environ.pop(RUN_ID, None)
 
 
 def active():

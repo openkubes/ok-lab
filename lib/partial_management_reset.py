@@ -235,4 +235,4 @@ def run():
 if __name__ == "__main__":
     import lifecycle_events
 
-    sys.exit(lifecycle_events.run_entry("reset-partial-management", run))
+    sys.exit(lifecycle_events.recovery_entry("reset-partial-management", run))
