@@ -26,7 +26,7 @@ class UnifiedUp(unittest.TestCase):
         self.deployment.destroy_resume_release = None
         self.deployment.enrollment_continuation.return_value = None
         self.deployment.kind, self.deployment.lab = "workload", "example"
-        self.deployment.home = self.deployment.directory = self.home
+        self.deployment.home = self.deployment.work = self.deployment.directory = self.home
         self.deployment.runtime = SimpleNamespace(digest="sha256:" + "a" * 64, tree="sha256:" + "b" * 64, commit="c" * 40)
 
     def rows(self):

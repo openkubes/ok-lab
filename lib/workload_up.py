@@ -372,7 +372,8 @@ def execute(deployment, previous_workspace=None):
     if "bootstrap" not in steps and deployment.get(
             f"namespace/{deployment.lab}")["metadata"].get("labels", {}).get("safety.openkubes.org/in-place-only"):
         raise d.Stop("the protected workload has unfinished steps; preserve Guard protection")
-    with tempfile.TemporaryDirectory(prefix="workload-up-", dir=deployment.directory) as directory:
+    # Same-name adoption archives day0/ while the new plan is still executing.
+    with tempfile.TemporaryDirectory(prefix="workload-up-", dir=deployment.work) as directory:
         approval = Approval(deployment, steps, Path(directory), snapshot, enrollment=enrollment)
         if (approval.slot["data"] != {"managementUID": approval.management, "phase": "idle",
                                       "epoch": approval.slot["data"]["epoch"]}

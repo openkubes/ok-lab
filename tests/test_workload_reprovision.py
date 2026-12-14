@@ -171,6 +171,9 @@ class ReprovisionCycle(unittest.TestCase):
             self.advance()
 
     def provision(self):
+        # Native provisioning uses this directory to hand the bound plan to its child process.
+        with tempfile.TemporaryFile(dir=self.engine.up.scratch) as handoff:
+            handoff.write(b"bound provisioning plan")
         self.cluster_number += 1
         self.cluster = {"metadata": {"uid": uid(self.cluster_number)}}
         for index, kind in enumerate(reprovision.ARTIFACTS):
