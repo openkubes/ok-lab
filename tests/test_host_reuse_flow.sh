@@ -1049,11 +1049,14 @@ if [[ "$group" =~ ^[1-9][0-9]+$ ]] && [ "$(state_value watchPid)" = "$group" ] &
    [[ "$watch_id" == .watch.* ]] && [ "$(state_value secretAccess)" = unclear ] && [ -s "$FAKE_DIR/grants.json" ] &&
    [ "$(cat "$FAKE_DIR/grants.json")" != "{}" ] && [ "$(st kcp.replicas)" = 3 ] && [ "$(pphase)" = applied ] && kill -KILL "$owner"; then
   wait "$owner" 2> /dev/null || true
-  rm -f "$OKLAB_WORKSPACE/workload-ha1/host-reuse/lock"   # test operator has verified that its known owner was killed
+  # The running watcher inherited the directory lock. Keep the marker until
+  # the writer is gone and the next native run can archive it.
+  cp "$(LOCK)" "$T/interrupted-lock"
   : > "$FAKE_DIR/calls.log"
-  rp; a=$?
+  rp; a=$?; cp "$T/o" "$T/first-resume"
   rp; b=$?
-  [ $a != 0 ] && [ $b != 0 ] && grep -q "recorded grants process group $group still exists" "$T/o" &&
+  [ "$a:$b" = "1:1" ] && grep -Fxq "STOP: another host-reuse run of lab ha1 is active" "$T/first-resume" &&
+    grep -Fxq "STOP: another host-reuse run of lab ha1 is active" "$T/o" && cmp -s "$T/interrupted-lock" "$(LOCK)" &&
     ! grep -q -E 'PASS (the unclear|no host identity|every host Role)|REPROVISION DONE' "$T/o" && [ "$(writes)" = 0 ] &&
     [ "$(calls 'GRANTS watch')" = 0 ] && pgrep -g "$group" > /dev/null && [ "$(state_value watchGroup)" = "$group" ] &&
     ok "SIGKILL during provisioning: repeated resumes refuse the registered orphan without signaling it or granting" || { ko "orphaned watcher"; cat "$T/o"; }
@@ -1066,7 +1069,8 @@ if [[ "$group" =~ ^[1-9][0-9]+$ ]] && [ "$(state_value watchPid)" = "$group" ] &
   # Model a write accepted before the resume fence and completing after its verification.
   printf '{"grants":{"ha1-cp-1":["ha1-ca"]},"seen":"%s"}\n' "$(cat "$FAKE_DIR/epoch")" > "$FAKE_DIR/late.json"
   : > "$FAKE_DIR/calls.log"; rp; rc=$?
-  [ $rc = 0 ] && grep -q "fresh revocation fence verified" "$T/o" && grep -q "REPROVISION DONE" "$T/o" &&
+  [ $rc = 0 ] && grep -q "Archived orphaned host-reuse lock" "$T/o" &&
+    grep -q "fresh revocation fence verified" "$T/o" && grep -q "REPROVISION DONE" "$T/o" &&
     [ "$(state_value watchGroup)" = "" ] && [ "$(state_value secretAccess)" = "" ] &&
     [ "$(python3 "$FAKE" complete-late)" = "rejected: the Roles changed since the write was read (409)" ] &&
     [ "$(cat "$FAKE_DIR/grants.json")" = "{}" ] &&
