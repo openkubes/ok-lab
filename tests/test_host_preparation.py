@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Barrier
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -140,7 +141,7 @@ class HostPreparation(unittest.TestCase):
                 "data": {"managementUID": management, "phase": "idle", "epoch": "3"}}
         catalogs = {d.CATALOG: {"metadata": {"uid": "original", "name": d.CATALOG, "namespace": system},
                                 "immutable": True, "data": {"managementUID": management, "authoritySHA256": origin_sha}}}
-        self.flow.k, self.flow.lab = ["kubectl"], "management"
+        self.flow.k, self.flow.kind = ["kubectl"], "management"
 
         def get(name, *_args, **_kwargs):
             if name == "namespace/" + system:
@@ -177,6 +178,8 @@ class HostPreparation(unittest.TestCase):
             self.flow.append_authority(management)
         writes.assert_not_called()
         slot["data"] = idle
+        self.flow.runtime = SimpleNamespace(digest="sha256:" + "1" * 64, tree="sha256:" + "2" * 64,
+                                            commit="3" * 40)
 
         def create(*args, input=None, capture=None):
             self.assertEqual(args, ("kubectl", "create", "-f", "-"))
@@ -192,6 +195,7 @@ class HostPreparation(unittest.TestCase):
             self.flow.append_authority(management)
             self.flow.append_authority(management)
         writes.assert_called_once()
+        self.assertEqual(self.confirm.call_args.args[0]["target"], "management")
         self.assertEqual(slot["data"], {"managementUID": management, "phase": "idle", "epoch": "4"})
         self.assertEqual(d.commissioned_catalog(get, origin_sha, management)["metadata"]["uid"], "original")
         self.assertEqual(d.commissioned_catalog(get, revision, management)["metadata"]["uid"], "new-revision")

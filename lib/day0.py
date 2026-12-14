@@ -4237,7 +4237,7 @@ class Deployment:
                          for row in authority["listeners"][key]]
             keys = sorted([*("asset-" + digest(key.encode()) for key in additions["assets"]),
                            *("endpoint-" + digest(key.encode()) for key in additions["listeners"])])
-            confirm_administrator(self, "commission", self.lab,
+            confirm_administrator(self, "commission", "management",
                                   f"Append reservation authority {checksum}. New assets: "
                                   f"{', '.join(added_assets) or 'none'}. New listeners: {', '.join(listeners) or 'none'}.",
                                   scope={"management_uid": management, "asset_ids": keys},
