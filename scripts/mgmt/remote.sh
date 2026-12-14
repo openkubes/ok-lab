@@ -587,7 +587,7 @@ mgmt_context() {
     [[ "$KCTX" =~ ^kind-[a-z0-9][a-z0-9-]{0,40}$ ]] || stop "tools.env KIND_CLUSTER_NAME is not a kind cluster name"
   fi
   want=$(management_api)
-  got=$(kubectl --kubeconfig "$kc" config view --raw -o json | python3 -c '
+  got=$("${OK_LAB_KUBECTL:-kubectl}" --kubeconfig "$kc" config view --raw -o json | python3 -c '
 import base64, hashlib, json, sys
 cfg, name = json.load(sys.stdin), sys.argv[1]
 ctx = [c["context"] for c in cfg.get("contexts") or [] if c.get("name") == name]
