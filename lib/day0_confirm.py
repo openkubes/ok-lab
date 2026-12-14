@@ -22,19 +22,22 @@ def okay(plan):
         print(json.dumps(plan, indent=2, sort_keys=True), flush=True)
     else:
         print(plan, flush=True)
+    development_session = None
     if os.environ.get("OK_INSTALLER_HANDOFF") == DEVELOPMENT_HANDOFF:
         runtime = verified_runtime()
         if run is None or runtime is None or runtime.development_session is None:
             raise lifecycle_events.Stop("development authorization requires a verified lab session and lifecycle evidence")
-        if bound:
-            if expires <= datetime.now(timezone.utc):
-                raise lifecycle_events.Stop("lifecycle plan has expired")
-            run.authorize(plan_id, plan, development_session=runtime.development_session)
-        else:
-            run.emit("INFO", "PLAN_AUTHORIZED", "The isolated development session authorized this step.",
-                     step="authorization", details={"text": plan, "method": "development-session",
-                                                    "development_session": runtime.development_session})
-        return True
+        development_session = runtime.development_session
+        if os.environ.get("OKC_INSTALLATION_CONFIRMATION") != "guided-installation/v1":
+            if bound:
+                if expires <= datetime.now(timezone.utc):
+                    raise lifecycle_events.Stop("lifecycle plan has expired")
+                run.authorize(plan_id, plan, development_session=development_session)
+            else:
+                run.emit("INFO", "PLAN_AUTHORIZED", "The isolated development session authorized this step.",
+                         step="authorization", details={"text": plan, "method": "development-session",
+                                                        "development_session": development_session})
+            return True
     print("Type ok to continue: ", end="", flush=True)
     if run is not None:
         run.emit("INFO", "AUTHORIZATION_REQUIRED", "Operator authorization is required.", step="authorization",
@@ -45,7 +48,7 @@ def okay(plan):
         approved = False
     if run is not None:
         if approved and bound:
-            run.authorize(plan_id, plan)
+            run.authorize(plan_id, plan, development_session=development_session)
         else:
             run.emit("INFO" if approved else "STOP", "PLAN_AUTHORIZED" if approved else "AUTHORIZATION_DECLINED",
                      "Operator authorized this step." if approved else "Operator authorization was declined.",

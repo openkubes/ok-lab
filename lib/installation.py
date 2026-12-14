@@ -204,12 +204,14 @@ def operation(name):
 
     receipt = record(home, state / "management.json")
     phase = "configured"
+    management_uid = slot_uid = None
     if record(home, state / "management-teardown.json"):
         phase = "tearing-down"
     elif receipt is not None:
         phase = "bootstrapping"
         if receipt.get("ready") is True:
-            d.management_pins(home)
+            pins, _, _ = d.management_pins(home)
+            management_uid = pins["managementUID"]
             phase = "ready"
     elif os.path.lexists(state / "teardown"):
         tools.owner_only_dir(state / "teardown")
@@ -227,6 +229,7 @@ def operation(name):
         # An authorized remote bootstrap can be interrupted before its local receipt arrives.
         phase = "bootstrapping"
     result = {"management": phase, "workload": "absent", "authority": "reservation" in actual,
+              "confirmation_plan": "guided-installation/v1",
               "preparing": phase == "ready" and os.path.lexists(state / "host-preparation")}
     if phase == "ready" and os.path.lexists(workload / "Makefile"):
         config, cluster, inventory = workload_inputs(data, home, runtime)
@@ -244,10 +247,17 @@ def operation(name):
             result["workload"] = "installing"
         elif binding and admin == {"sha256": d.plan_digest(binding)}:
             result["workload"] = "authorized"
+            if binding["managementUID"] != management_uid:
+                raise d.Stop("the administrator binding differs from the original management identity")
+            slot_uid = binding["slotUID"]
         else:
             result["workload"] = "configured"
     if phase == "removed" and os.path.lexists(workload / "Makefile"):
         result["workload"] = "removed"
+    if management_uid:
+        result["management_uid"] = management_uid
+    if slot_uid:
+        result["slot_uid"] = slot_uid
     lifecycle_events.installation_result(result, data["name"])
 
 

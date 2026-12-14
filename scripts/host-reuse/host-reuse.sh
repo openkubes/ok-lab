@@ -2078,6 +2078,7 @@ handoff_namespace() {
 cmd_provision() {
 	local h rv class run_id approved labels_text entry reset_phase native old placement_uids patch previous="" resume=""
 	local -a host_labels
+	command -v jq >/dev/null || stop "provision requires jq on the operator's PATH"
 	lock; start_log
 	if [ -n "$RAW" ]; then raw_topology_begin "$(pget clusterUID)"; fi
 	require_no_old_watch
