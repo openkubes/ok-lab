@@ -138,6 +138,7 @@ done
 run_test clusterctl_real bash "$R/tests/test_clusterctl_real.sh"
 
 step "lifecycle integration"
+run_test host_reuse_lock python3 -W error::ResourceWarning "$R/tests/test_host_reuse_lock.py"
 for suite in host_reuse host_reuse_flow upgrade; do
   run_test "$suite" bash "$R/tests/test_$suite.sh"
 done

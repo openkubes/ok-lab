@@ -906,12 +906,22 @@ protected() {   # the lab is exactly as before a reset began
 }
 LOCK() { echo "$OKLAB_WORKSPACE/workload-ha1/host-reuse/lock"; }
 
-# ---- H1: the lock is atomic and is never taken over ------------------------------------------------------------------------
-recl; echo 999999 > "$(LOCK)"; cl; a=$?; grep -q "the lock of a run that is gone is left" "$T/o"; a2=$?; a3=1; [ "$(cat "$(LOCK)")" = 999999 ] && a3=0
-recl; : > "$(LOCK)"; cl; b=$?; grep -q "pid 'unreadable'" "$T/o"; b2=$?
-recl; mkdir "$(LOCK)"; cl; c=$?; grep -q "is a directory (a lock of an earlier version)" "$T/o"; c2=$?
-[ $a != 0 ] && [ $b != 0 ] && [ $c != 0 ] && [ "$a2$a3$b2$c2" = 0000 ] && [ "$(calls 'SSH')" = 0 ] &&
-  ok "lock: a lock without a live owner (dead pid, empty file, old directory) is never taken over; the run stops and says how to clear it" || { ko "stale lock"; cat "$T/o"; }
+# ---- H1: untrusted markers stay in place and the kernel lock excludes other runs ------------------------------------------
+refuses_lock() {
+  local marker before
+  marker=$(LOCK)
+  before=$(ls -di "$marker")
+  cl; [ "$?" = 1 ] && grep -Fq "$1" "$T/o" && [ "$(ls -di "$marker")" = "$before" ] && [ "$(calls 'SSH')" = 0 ]
+}
+recl; echo 999999 > "$(LOCK)"
+refuses_lock "legacy PID-only marker" && [ "$(cat "$(LOCK)")" = 999999 ] &&
+  ok "lock: an unattributed PID-only marker stops before SSH and stays in place" || { ko "legacy PID-only lock"; cat "$T/o"; }
+recl; : > "$(LOCK)"
+refuses_lock "invalid or unreadable PID" && [ -f "$(LOCK)" ] && [ ! -s "$(LOCK)" ] &&
+  ok "lock: an empty marker stops before SSH and stays in place" || { ko "empty lock"; cat "$T/o"; }
+recl; mkdir "$(LOCK)"
+refuses_lock "is a directory (a lock of an earlier version)" && [ -d "$(LOCK)" ] &&
+  ok "lock: an old lock directory stops before SSH and stays in place" || { ko "old lock directory"; cat "$T/o"; }
 recl; export FAKE_SSH_DELAY=0.6
 for i in 1 2 3 4 5 6 7 8; do (echo "CLEANUP ha1 ha1-w-2" | bash "$HRS" ha1 cleanup ha1-w-2 > "$T/par.$i" 2>&1) & done; wait; unset FAKE_SSH_DELAY
 [ "$(cat "$T"/par.* | grep -c "another host-reuse run of lab ha1 is active")" = 7 ] && [ "$(cat "$T"/par.* | grep -c "CLEANUP DONE")" = 1 ] && [ "$(calls 'SSH .*hard-clean clean')" = 1 ] && [ ! -e "$(LOCK)" ] &&
