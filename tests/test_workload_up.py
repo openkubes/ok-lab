@@ -99,16 +99,17 @@ class UnifiedUp(unittest.TestCase):
         workload.inventory = self.home / "inventory.yaml"
         guard = {"uid": "guard", "registry": {}, "registryUID": "guard-registry", "registryName": "registry"}
         management = "management"
-        auth = {"managementUID": management, "slotUID": "slot", "catalog": {"uid": "catalog", "sha256": "authority"},
+        authority = "a" * 64
+        auth = {"managementUID": management, "slotUID": "slot", "catalog": {"uid": "catalog", "sha256": authority},
                 "workloads": {"example": {"hosts": {"cp": {"asset": "asset", "role": "control-plane"}},
                                           "endpoint": "listener"}}}
         workload.demo_admin_binding.return_value = auth
         workload.identity.return_value = management
-        workload.reservation_authority.return_value = ({}, "authority")
+        workload.reservation_authority.return_value = ({}, authority)
         slot = {"metadata": {"namespace": up.SYSTEM, "name": "lifecycle-operation", "uid": "slot", "resourceVersion": "1"},
                 "data": {"managementUID": management, "phase": "idle", "epoch": "0"}}
         catalog = {"immutable": True, "metadata": {"uid": "catalog"},
-                   "data": {"authoritySHA256": "authority", "managementUID": management}}
+                   "data": {"authoritySHA256": authority, "managementUID": management}}
         resources = {up.SLOT: slot, "configmap/reservation-authority": catalog}
         workload.get.side_effect = lambda name, *args, **kw: resources.get(name)
         paths = {name: self.home / name for name in ("day0.yaml", "cluster.yaml", "inventory.yaml",

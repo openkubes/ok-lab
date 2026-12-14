@@ -80,14 +80,15 @@ def residue_facts(output):
     return facts["machine_id"], facts["residue"]
 
 
-def read_plan(path):
+def read_plan(path, *, append=False):
     if not owner_controlled(path, stat.S_ISREG, mask=0o022):
         raise enroll.Stop("hosts.yaml must be a regular file that only its owner can change")
     plan = object_at(single_object(read_documents(path), "hosts.yaml"), "hosts.yaml", "hosts", "workloads", "listeners")
-    hosts = object_at(plan.get("hosts"), "hosts.yaml hosts")
-    workloads = object_at(plan.get("workloads"), "hosts.yaml workloads")
-    listeners = object_at(plan.get("listeners"), "hosts.yaml listeners")
-    if not hosts or not workloads or not listeners:
+    hosts = object_at(plan.get("hosts", {}), "hosts.yaml hosts")
+    workloads = object_at(plan.get("workloads", {}), "hosts.yaml workloads")
+    listeners = object_at(plan.get("listeners", {}), "hosts.yaml listeners")
+    plan = {"hosts": hosts, "workloads": workloads, "listeners": listeners}
+    if (not append and not (hosts and workloads and listeners)) or not (hosts or workloads or listeners):
         raise enroll.Stop("hosts.yaml needs hosts, workload assignments and listeners")
     addresses, fingerprints, identities, assets, assigned = set(), set(), set(), set(), set()
     for name, spec in sorted(hosts.items(), key=lambda item: str(item[0])):
@@ -147,14 +148,34 @@ systemctl --no-block reboot
 '''
 
 
-def outputs(plan, facts):
+def authority_additions(previous, authority):
+    reservation_catalog(authority)
+    if any(authority[group].get(key) != row for group in previous for key, row in previous[group].items()):
+        raise enroll.Stop("an authority extension must preserve the original assets and listeners")
+    additions = {group: sorted(authority[group].keys() - previous[group].keys()) for group in authority}
+    old_machines = {row["machineID"] for row in previous["assets"].values()}
+    old_pins = {row["sshFingerprint"] for row in previous["assets"].values()}
+    for key in additions["assets"]:
+        row = authority["assets"][key]
+        if row["machineID"] in old_machines or row["sshFingerprint"] in old_pins:
+            raise enroll.Stop("an added asset reuses an existing machine or SSH identity")
+        old_machines.add(row["machineID"])
+        old_pins.add(row["sshFingerprint"])
+    return additions
+
+
+def outputs(plan, facts, *, previous=None):
     hosts = plan["hosts"]
     if len({item["machine_id"] for item in facts.values()}) != len(hosts):
         raise enroll.Stop("hosts.yaml resolves to duplicate live machine identities")
     assets = {spec.get("asset_id", name): {"machineID": facts[name]["machine_id"],
                                           "sshFingerprint": facts[name]["fingerprint"]} for name, spec in hosts.items()}
     authority = {"assets": assets, "listeners": plan["listeners"]}
-    reservation_catalog(authority)
+    if previous is None:
+        reservation_catalog(authority)
+    else:
+        authority = {group: previous[group] | rows for group, rows in authority.items()}
+        authority_additions(previous, authority)
     inventories = {}
     for lab, members in plan["workloads"].items():
         inventory = {name: {"role": role, "private_ip": address(hosts[name]["private_ip"], "host private_ip"),

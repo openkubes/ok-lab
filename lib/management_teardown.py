@@ -173,6 +173,57 @@ def workload_empty(get, name, *, partial=False):
         raise Stop("management Guard still has workload registrations")
 
 
+CATALOG = "reservation-authority"
+CATALOG_PREFIX = CATALOG + "."
+
+
+def catalog_name(checksum):
+    return f"{CATALOG_PREFIX}{checksum[:32]}.{checksum[32:]}"
+
+
+def valid_catalog(obj, name, uid, checksum):
+    if obj is None or re.fullmatch(r"[a-f0-9]{64}", checksum or "") is None:
+        return False
+    meta = obj["metadata"]
+    if (not meta.get("uid") or meta.get("deletionTimestamp") or obj.get("immutable") is not True
+            or meta.get("name", name) != name or meta.get("namespace", SYSTEM) != SYSTEM):
+        return False
+    expected = {"managementUID": uid, "authoritySHA256": checksum}
+    if name != CATALOG:
+        parent = obj.get("data", {}).get("previousSHA256", "")
+        if (name != catalog_name(checksum) or parent == checksum
+                or not re.fullmatch(r"[a-f0-9]{64}", parent)):
+            return False
+        expected["previousSHA256"] = parent
+    return obj["data"] == expected
+
+
+def catalog_chain(config, uid):
+    """A closed, single chain of immutable catalogs, beginning at the original object."""
+    origin = config.get(CATALOG)
+    if not valid_catalog(origin, CATALOG, uid, (origin or {}).get("data", {}).get("authoritySHA256")):
+        raise Stop("reservation catalog does not belong to management")
+    children = {}
+    for name, obj in config.items():
+        if name == CATALOG or not name.startswith(CATALOG_PREFIX):
+            continue
+        data = obj.get("data", {})
+        if not valid_catalog(obj, name, uid, data.get("authoritySHA256")) or data["previousSHA256"] in children:
+            raise Stop("invalid or competing reservation catalog revision")
+        children[data["previousSHA256"]] = obj
+    chain = [origin]
+    seen = {origin["data"]["authoritySHA256"]}
+    while child := children.pop(chain[-1]["data"]["authoritySHA256"], None):
+        digest = child["data"]["authoritySHA256"]
+        if digest in seen:
+            raise Stop("reservation catalog revision repeats its ancestor")
+        seen.add(digest)
+        chain.append(child)
+    if children:
+        raise Stop("reservation catalog revision has no verified predecessor")
+    return chain
+
+
 def gate_state(get, uid, approved=None):
     ns = get(f"namespace/{SYSTEM}", missing=True)
     if ns is None:
@@ -184,14 +235,13 @@ def gate_state(get, uid, approved=None):
     config.pop("kube-root-ca.crt", None)
     if set(config) == set() and approved and meta.get("annotations", {}).get(FENCE) == approved["token"]:
         return {"owned": True}
-    if set(config) != {SLOT, "reservation-authority"}:
+    if set(config) - {name for name in config if name.startswith(CATALOG_PREFIX)} != {SLOT, CATALOG}:
         raise Stop("management has outstanding reservations or incomplete commissioning")
-    catalog, slot = config["reservation-authority"], config[SLOT]
-    data = catalog["data"]
-    if (catalog.get("immutable") is not True or catalog["metadata"].get("deletionTimestamp")
-            or set(data) != {"managementUID", "authoritySHA256"} or data["managementUID"] != uid
-            or not re.fullmatch(r"[a-f0-9]{64}", data["authoritySHA256"])):
-        raise Stop("reservation catalog does not belong to management")
+    chain = catalog_chain(config, uid)
+    catalogs = [{"uid": obj["metadata"]["uid"], "data": obj["data"]} for obj in chain]
+    if approved and approved["slot"] and approved["slot"].get("catalogs", []) != (catalogs if len(chain) > 1 else []):
+        raise Stop("reservation catalogs changed after management teardown authorization")
+    slot = config[SLOT]
     meta, data = slot["metadata"], slot["data"]
     epoch = data.get("epoch", "")
     if slot.get("immutable") or meta.get("deletionTimestamp") or not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch):
@@ -200,7 +250,8 @@ def gate_state(get, uid, approved=None):
         return {"owned": True}
     if data != {"managementUID": uid, "phase": "idle", "epoch": epoch} or int(epoch) == 10**16 - 1:
         raise Stop("another lifecycle operation holds the slot")
-    return {"uid": meta["uid"], "rv": meta["resourceVersion"], "data": data}
+    return {"uid": meta["uid"], "rv": meta["resourceVersion"], "data": data,
+            **({"catalogs": catalogs} if len(chain) > 1 else {})}
 
 
 def active_slot(plan):

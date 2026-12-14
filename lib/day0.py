@@ -43,13 +43,15 @@ from host_reuse_judge import (TOPOLOGY_GROUP_LABEL, cmd_topology_kubeconfig, cmd
                               day0_contract, endpoint_url, guard_pointer_patch, guard_spec_digest, owned_by, strict_workload_kubeconfig,
                               provider_placement_patch, scoped_byohosts, topology_management)
 from inplace_bundle import SCALE_ACTORS, SYSTEM_NS, Stop as BundleStop, register_in_registry, registry_entries
-from management_teardown import sync_directory
+import management_teardown
+from management_teardown import CATALOG, catalog_name, sync_directory, valid_catalog
 import workspace_tools
 import workload_access
 from release_runtime import DEVELOPMENT_HANDOFF, development_session, verified_original_runtime, verified_runtime
 from workspace_tools import owner_controlled, owner_only_dir, private_dir, reject_infrastructure_path, trusted_ancestors
 from provision_inputs import (address, cluster_scope, dns_label, host_inventory, object_at,
-                              PROFILE, UniqueKeyLoader, placement_hosts, protected_scale_plan, provision_plan, read_documents, reservation_keys, single_object)
+                              PROFILE, UniqueKeyLoader, placement_hosts, protected_scale_plan, provision_plan, read_documents,
+                              reservation_catalog, reservation_keys, single_object)
 
 Stop = enroll.Stop
 BYOHOST = f"byohosts.{enroll.INFRA}"
@@ -161,6 +163,8 @@ def prepared_inventory(pins, lab):
         return None
     owner_only_dir(directory)
     receipt = read_record(directory / "prepared.json")
+    if receipt is None or lab not in receipt["inventories"]:
+        receipt = read_record(directory / lab / "prepared.json")
     if receipt is None:
         return None
     if receipt["managementUID"] != pins["managementUID"]:
@@ -464,8 +468,9 @@ def workspace_inputs(config, home, action=None):
                             "windowHours", "networkCheckConcurrency", "approval")
         inputs["WP917_DEMO"] = "1"   # the shared lifecycle slot is the default path of a workload
         if reservation:
-            inputs.update(OKX_RESERVATION_AUTHORITY=str(management_reservation(management)),
-                          OKX_RESERVATION_AUTHORITY_SHA256=sha256_value(reservation.get("sha256"), "reservation.sha256"))
+            checksum = sha256_value(reservation.get("sha256"), "reservation.sha256")
+            inputs.update(OKX_RESERVATION_AUTHORITY=str(management_reservation(management, checksum=checksum)),
+                          OKX_RESERVATION_AUTHORITY_SHA256=checksum)
         if administrator:
             inputs.update(WP917_ADMIN_BINDING=str(contained(management, management / "admin" / f"{lab}.json",
                                                             "the administrator binding")),
@@ -512,19 +517,43 @@ def sha256_value(value, label):
     return value
 
 
-def management_reservation(home, config=None):
+def management_reservation(home, config=None, *, checksum=None):
     """The reservation authority file named in the management workspace day0.yaml, inside that workspace."""
     config = config if config is not None else doc(home / "day0.yaml", "deployment")
     reservation = config.get("reservation") if isinstance(config.get("reservation"), dict) else {}
     name = reservation.get("authority")
     if not isinstance(name, str) or not name or Path(name).is_absolute() or ".." in Path(name).parts:
         raise Stop("the management workspace day0.yaml must name reservation.authority, a file inside it")
-    sha256_value(reservation.get("sha256"), "the management reservation.sha256")
+    original = sha256_value(reservation.get("sha256"), "the management reservation.sha256")
+    if checksum is not None and checksum != original:
+        return authority_revision_path(home, checksum)
     # Contained as resolved, through any symlink, before anything reads it (OK-241 WP-5-R1).
     location = (home / name).resolve()
     if not location.is_relative_to(home.resolve()):
         raise Stop("the management workspace day0.yaml must name reservation.authority, a file inside it")
     return home / location.relative_to(home.resolve())
+
+
+def authority_revision_path(home, checksum):
+    checksum = sha256_value(checksum, "reservation.sha256")
+    return contained(home, home / "mgmt" / "host-preparation" / "authorities" / f"{checksum}.json",
+                     "the reservation authority revision")
+
+
+def commissioned_catalog(get, checksum, management, *, missing=False):
+    system = "okx-lifecycle-system"
+    origin = get(f"configmap/{CATALOG}", "-n", system, missing=True)
+    if origin is None and missing:
+        return None
+    if not valid_catalog(origin, CATALOG, management, (origin or {}).get("data", {}).get("authoritySHA256")):
+        raise Stop("the original commissioned reservation authority is unavailable")
+    if origin["data"]["authoritySHA256"] == checksum:
+        return origin
+    name = catalog_name(checksum)
+    revision = get(f"configmap/{name}", "-n", system, missing=True)
+    if not valid_catalog(revision, name, management, checksum):
+        raise Stop("live reservation authority differs from the approved management and catalog")
+    return revision
 
 
 # The files a workspace reads, whichever way Day-0 is entered (OK-241 WP-5-R1).
@@ -1027,7 +1056,7 @@ class Deployment:
         return {name: host for name, host in hosts.items() if host["eligible"]}
 
     def prepare_hosts(self, *, execute, original_pins=None):
-        """Prepare unused hosts before commissioning without touching management or workload objects."""
+        """Prepare unused hosts and stage inventories without touching existing workload objects."""
         def read_management_pins():
             return original_pins() if original_pins is not None else management_pins(self.home)[0]
 
@@ -1035,15 +1064,31 @@ class Deployment:
         self.api, self.ca, self.management_uid = (pins[key] for key in ("api", "caSHA256", "managementUID"))
         source = self.home / "hosts.yaml"
         source_sha = digest(source.read_bytes()) if owner_controlled(source, stat.S_ISREG, mask=0o022) else None
-        plan = host_preparation.read_plan(source)
         directory = self.directory / "host-preparation"
         if os.path.lexists(directory):
             owner_only_dir(directory)
+        system = "okx-lifecycle-system"
+        ref = "configmap/lifecycle-operation"
+        commissioned = self.get(f"namespace/{system}", missing=True) is not None
+        if commissioned and original_pins is not None:
+            raise Stop("release-bound host cleanup belongs before management commissioning")
+        previous, head, slot = None, None, None
+        if commissioned:
+            slot = self.get(ref, "-n", system)
+            self.authority_idle(slot, self.management_uid)
+            head = self.catalog_history(self.management_uid)[-1]
+            previous, _ = self.reservation_authority(head["data"]["authoritySHA256"])
+        plan = host_preparation.read_plan(source, append=commissioned)
 
         def verify_management():
             if read_management_pins() != pins or self.identity() != self.management_uid:
                 raise Stop("management identity changed during host preparation")
-            if self.get("namespace/okx-lifecycle-system", missing=True) is not None:
+            if commissioned:
+                if (self.get(ref, "-n", system) != slot
+                        or self.catalog_history(self.management_uid)[-1] != head):
+                    raise Stop("management slot or reservation authority changed during host preparation")
+                return
+            if self.get(f"namespace/{system}", missing=True) is not None:
                 raise Stop("host preparation belongs before management commissioning")
             if self.get(f"{BYOHOST},{BKC},clusters.cluster.x-k8s.io", "-A")["items"]:
                 raise Stop("management already has enrollment or workload objects")
@@ -1057,7 +1102,16 @@ class Deployment:
         if not host_preparation.MACHINE_ID.fullmatch(management_machine) or management_machine == "0" * 32:
             raise Stop("cannot verify the management host's machine ID")
         hosts = plan["hosts"]
-        names = sorted(hosts)
+        known_assets = {}
+        if commissioned:
+            for name, spec in hosts.items():
+                asset = previous["assets"].get(spec.get("asset_id", name))
+                if asset is not None:
+                    if (asset["sshFingerprint"] != spec["ssh_fingerprint"]
+                            or asset["machineID"] != spec.get("machine_id", asset["machineID"])):
+                        raise Stop(f"{name} differs from its existing reservation authority identity")
+                    known_assets[name] = {"machine_id": asset["machineID"], "fingerprint": asset["sshFingerprint"]}
+        names = sorted(hosts.keys() - known_assets.keys())
         with (tempfile.TemporaryDirectory(prefix="oklab-host-trust-") as scratch,
               ThreadPoolExecutor(max_workers=4) as readers):
             trust = reject_infrastructure_path(Path(scratch).resolve())
@@ -1085,10 +1139,14 @@ class Deployment:
                 self.trust_host(spec["private_ip"], spec["ssh_fingerprint"], f"hosts.yaml {name}", trust_workspace=trust)
             residue = {}
             machines = {management_machine}
+            existing_pins = set()
+            if commissioned:
+                machines.update(row["machineID"] for row in previous["assets"].values())
+                existing_pins.update(row["sshFingerprint"] for row in previous["assets"].values())
             for name, (machine, state) in zip(names, readers.map(read_residue, names), strict=True):
                 if machine == management_machine:
                     raise Stop(f"{name} resolves to the management host")
-                if machine == "0" * 32 or machine in machines:
+                if machine == "0" * 32 or machine in machines or hosts[name]["ssh_fingerprint"] in existing_pins:
                     raise Stop(f"{name} has an invalid or duplicate live machine ID")
                 if hosts[name].get("machine_id", machine) != machine:
                     raise Stop(f"{name} machine-id differs from hosts.yaml")
@@ -1119,21 +1177,39 @@ class Deployment:
             if original_pins is not None:
                 print("RETIRED HOSTS READY: continue host preparation with the original release", flush=True)
                 return
-            authority, inventories = host_preparation.outputs(plan, facts)
+            authority, inventories = host_preparation.outputs(plan, facts | known_assets, previous=previous)
             authority_text = json.dumps(authority, indent=2, sort_keys=True) + "\n"
             inventory_text = {lab: yaml.safe_dump(inventory, sort_keys=True) for lab, inventory in inventories.items()}
             files = {directory / lab / "inventory.yaml": data for lab, data in inventory_text.items()}
-            files[self.home / "authority.json"] = authority_text
-            prepared = {"managementUID": self.management_uid, "authoritySHA256": digest(authority_text.encode()),
+            checksum = digest(authority_text.encode())
+            if commissioned and authority == previous:
+                checksum = head["data"]["authoritySHA256"]
+            prepared = {"managementUID": self.management_uid, "authoritySHA256": checksum,
                         "inventories": {lab: digest(data.encode()) for lab, data in inventory_text.items()}}
+            receipt = directory / "prepared.json"
+            if commissioned:
+                receipt = directory / "append.json"
+                prepared["parent"] = {"uid": head["metadata"]["uid"], "sha256": head["data"]["authoritySHA256"]}
+                if authority != previous:
+                    files[authority_revision_path(self.home, checksum)] = authority_text
+                for lab, inventory in inventory_text.items():
+                    # Preserve existing inventory and its original receipt, including the initial preparation.
+                    existing = prepared_inventory(pins, lab)
+                    if existing is not None:
+                        if existing != inventory:
+                            raise Stop(f"host preparation would change the existing inventory for {lab}")
+                        continue
+                    files[directory / lab / "prepared.json"] = json.dumps(
+                        {**prepared, "inventories": {lab: prepared["inventories"][lab]}}, sort_keys=True) + "\n"
+            else:
+                files[self.home / "authority.json"] = authority_text
             for path, data in files.items():
                 if os.path.lexists(path.parent):
                     owner_only_dir(path.parent)
                 if os.path.lexists(path) and (not owner_controlled(path, stat.S_ISREG) or path.read_bytes() != data.encode()):
                     raise Stop(f"host preparation would replace {path}; preserve the existing file")
-            receipt = directory / "prepared.json"
             original = read_record(receipt)
-            if original is not None and original != prepared:
+            if not commissioned and original is not None and original != prepared:
                 raise Stop("host preparation differs from the original verified outputs; preserve the receipt")
 
             pending, blocked = {}, []
@@ -1190,8 +1266,9 @@ class Deployment:
                 if not owner_controlled(path, stat.S_ISREG) or path.read_bytes() != data.encode():
                     raise Stop(f"prepared output changed before publication: {path}")
             save_record(receipt, prepared, durable=True)
-            print(f"HOSTS PREPARED: review authority.json and set reservation.sha256 to {prepared['authoritySHA256']} "
-                  "after independent verification, then run make commission")
+            instruction = ("review the staged authority revision, then run ok commission"
+                           if commissioned else "review authority.json, set its verified digest and run make commission")
+            print(f"HOSTS PREPARED: reservation SHA256 {checksum}; {instruction}")
 
     @staticmethod
     def wait_for_prepared_host(name, original, probe):
@@ -1768,7 +1845,11 @@ class Deployment:
         target = contained(self.home, self.home / "admin" / f"{lab}.json", "the administrator binding")
         previous = read_record(target)
         sealed = previous["workloads"][lab] if previous else None
-        authority, checksum = self.reservation_authority()
+        reservation = object_at(config.get("reservation", {}), "reservation", "sha256")
+        requested = sha256_value(reservation.get("sha256"), "reservation.sha256") if reservation else None
+        authority, checksum = (self.reservation_authority(requested) if requested else self.reservation_authority())
+        if previous and previous["catalog"]["sha256"] != checksum:
+            raise Stop("an existing workload must retain its original reservation authority")
         scale_state = {}
         if sealed and {key: sealed[key] for key in current} != current:
             scale_state = {name: read_record(state / name) for name in ("protected-scale.json", "scale-out-plan.json")}
@@ -1823,16 +1904,20 @@ class Deployment:
         if not re.fullmatch(r"[a-f0-9]{64}", container) or "https://" + endpoint != pins["api"]:
             raise Stop("the management container does not publish the pinned management API")
         system = "okx-lifecycle-system"
-        catalog = self.get("configmap/reservation-authority", "-n", system)
+        catalog = commissioned_catalog(self.get, checksum, pins["managementUID"])
         slot = self.get("configmap/lifecycle-operation", "-n", system)
-        if (catalog.get("immutable") is not True or catalog["metadata"].get("deletionTimestamp")
-                or catalog["data"] != {"managementUID": pins["managementUID"], "authoritySHA256": checksum}
-                or slot["metadata"].get("deletionTimestamp") or not slot["metadata"].get("uid")):
+        if (slot["metadata"].get("deletionTimestamp") or not slot["metadata"].get("uid")
+                or slot["data"].get("operation") == "authority-append"):
             raise Stop("the commissioned catalog or lifecycle slot differs; run make commission first")
+        catalog_binding = {"uid": catalog["metadata"]["uid"], "sha256": checksum}
+        if "previousSHA256" in catalog["data"]:
+            catalog_binding["name"] = catalog_name(checksum)
+        if previous and catalog_binding != previous["catalog"]:
+            raise Stop("the original workload reservation authority identity changed")
         binding = {"kind": kind, "container": container, "endpoint": endpoint, "ca": pins["caSHA256"],
                    "managementUID": pins["managementUID"], "gateway": host, "knownHosts": str(known),
                    "knownHostsSHA256": digest(known.read_bytes()),
-                   "catalog": {"uid": catalog["metadata"]["uid"], "sha256": checksum},
+                   "catalog": catalog_binding,
                    "slotUID": slot["metadata"]["uid"], "workloads": {lab: entry}}
         scope = {"management_uid": pins["managementUID"],
                  "asset_ids": sorted(host["asset"] for host in entry["hosts"].values())}
@@ -1847,7 +1932,8 @@ class Deployment:
                 or digest(known.read_bytes()) != binding["knownHostsSHA256"]
                 or any(read_record(state / name) != recorded for name, recorded in scale_state.items())
                 or read_record(target) != previous or self.identity() != pins["managementUID"]
-                or self.get("configmap/reservation-authority", "-n", system) != catalog
+                or (self.reservation_authority(requested) if requested else self.reservation_authority()) != (authority, checksum)
+                or commissioned_catalog(self.get, checksum, pins["managementUID"]) != catalog
                 or self.get("configmap/lifecycle-operation", "-n", system) != slot
                 or up_guard is not None and guard_delegation(self) != up_guard):
             raise Stop("administrator binding inputs or lifecycle scope changed during confirmation")
@@ -3271,9 +3357,10 @@ class Deployment:
             raise Stop("lifecycle slot write is unresolved; preserve the reservation checkpoint")
         return live
 
-    def reservation_authority(self):
-        source = os.environ.get("OKX_RESERVATION_AUTHORITY", "")
-        expected = os.environ.get("OKX_RESERVATION_AUTHORITY_SHA256", "")
+    def reservation_authority(self, checksum=None):
+        source = (management_reservation(self.home, checksum=checksum) if checksum is not None
+                  else os.environ.get("OKX_RESERVATION_AUTHORITY", ""))
+        expected = checksum if checksum is not None else os.environ.get("OKX_RESERVATION_AUTHORITY_SHA256", "")
         if not source or not re.fullmatch(r"[a-f0-9]{64}", expected):
             raise Stop("no reservation authority: set reservation.sha256 in day0.yaml to its independently verified "
                        "digest (the management workspace names the file)")
@@ -3285,6 +3372,14 @@ class Deployment:
         if len(raw) > 1024 * 1024 or digest(raw) != expected:
             raise Stop("reservation authority digest differs from the approved digest")
         return decode_record(raw.decode("utf-8"), "reservation authority"), expected
+
+    def catalog_history(self, management):
+        config = {obj["metadata"]["name"]: obj
+                  for obj in self.get("configmaps", "-n", "okx-lifecycle-system")["items"]}
+        try:
+            return management_teardown.catalog_chain(config, management)
+        except management_teardown.Stop as error:
+            raise Stop(str(error)) from error
 
     def protected_scale_preflight(self, lab, *, reserve=False, execute=False):
         if lab != self.lab:
@@ -3969,12 +4064,7 @@ class Deployment:
                 or operation["managementUID"] != plan["managementUID"] or not re.fullmatch(r"[a-f0-9]{32}", operation["runID"])):
             raise Stop("scale reservation has no original operation authority")
         system = "okx-lifecycle-system"
-        catalog = self.get("configmap/reservation-authority", "-n", system)
-        if (catalog.get("immutable") is not True or not catalog["metadata"].get("uid")
-                or catalog["metadata"].get("deletionTimestamp")
-                or catalog["data"] != {"managementUID": plan["managementUID"],
-                                       "authoritySHA256": plan["originalAuthoritySHA256"]}):
-            raise Stop("scale reservation catalogue changed")
+        catalog = commissioned_catalog(self.get, plan["originalAuthoritySHA256"], plan["managementUID"])
         if reservation is None:
             reservation = self.get(f'configmap/{plan["assetReservation"]}', "-n", system)
         expected = self.protected_scale_reservation_data(plan, catalog["metadata"]["uid"], operation["runID"])
@@ -3990,13 +4080,10 @@ class Deployment:
         journal = self.directory / "protected-scale-reservation.json"
         if read_record(journal):
             raise Stop("scale reservation already attempted; retain the original operation")
-        cm = self.get("configmap/reservation-authority", "-n", system)
+        cm = commissioned_catalog(self.get, plan["originalAuthoritySHA256"], plan["managementUID"])
         epoch = slot["data"]["epoch"]
         if (slot.get("immutable") or not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch)
-                or slot["data"] != {"phase": "idle", "epoch": epoch, "managementUID": plan["managementUID"]}
-                or cm.get("immutable") is not True or cm["metadata"].get("deletionTimestamp")
-                or cm["data"] != {"managementUID": plan["managementUID"],
-                                  "authoritySHA256": plan["originalAuthoritySHA256"]}):
+                or slot["data"] != {"phase": "idle", "epoch": epoch, "managementUID": plan["managementUID"]}):
             raise Stop("scale reservation requires the verified idle authority and base catalog")
         next_epoch = str(int(epoch) + 1)
         if len(next_epoch) > 16:
@@ -4052,7 +4139,8 @@ class Deployment:
             return self.get(f"namespace/{namespace}", missing=True) is None
 
         if not absent():
-            raise Stop("coordination namespace already exists; preserve the original commissioning state")
+            self.append_authority(mgmt)
+            return
         confirm("Management administrator: commission the approved reservation authority and the management-wide "
                 "lifecycle slot, once. Both are kept for the lifetime of this management and are never recreated.")
         if self.identity() != mgmt or self.reservation_authority() != (authority, checksum) or not absent():
@@ -4068,6 +4156,135 @@ class Deployment:
                     or observed["data"] != obj["data"]):
                 raise Stop("coordination object failed exact commissioning readback")
         print("COMMISSIONED: reservation authority and lifecycle slot")
+
+    @staticmethod
+    def authority_idle(slot, management):
+        data, meta = slot["data"], slot["metadata"]
+        epoch = data.get("epoch", "")
+        if (slot.get("immutable") or meta.get("deletionTimestamp") or not meta.get("uid")
+                or not meta.get("resourceVersion") or not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch)
+                or data != {"managementUID": management, "phase": "idle", "epoch": epoch}):
+            raise Stop("reservation authority requires the original idle lifecycle slot")
+
+    def append_authority(self, management):
+        system, ref = "okx-lifecycle-system", "configmap/lifecycle-operation"
+        preparation = self.directory / "host-preparation"
+        draft_path = preparation / "append.json"
+        draft = read_record(draft_path)
+        history = self.catalog_history(management)
+        slot = self.get(ref, "-n", system)
+        if draft is None:
+            self.authority_idle(slot, management)
+            print("COMMISSIONED: verified no-op; no staged authority extension")
+            return
+        if draft["managementUID"] != management:
+            raise Stop("staged reservation authority belongs to a different management identity")
+        previous = sha256_value(draft["parent"]["sha256"], "previous reservation authority")
+        checksum = sha256_value(draft["authoritySHA256"], "staged reservation authority")
+        parent = next((obj for obj in history if obj["data"]["authoritySHA256"] == previous), None)
+        if parent is None or parent["metadata"]["uid"] != draft["parent"]["uid"]:
+            raise Stop("the original reservation authority predecessor changed")
+        current = next((obj for obj in history if obj["data"]["authoritySHA256"] == checksum), None)
+        journal = preparation / "authorities" / f"{checksum}.operation.json"
+        saved = read_record(journal)
+        if current is not None and (saved is None or saved.get("phase") == "done"):
+            self.authority_idle(slot, management)
+            if checksum != previous and current["data"].get("previousSHA256") != previous:
+                raise Stop("published reservation authority has a different predecessor")
+            if saved is not None and saved.get("publishedUID") != current["metadata"]["uid"]:
+                raise Stop("published reservation authority identity changed")
+            print("COMMISSIONED: verified no-op; the staged authority is already published")
+            return
+
+        base, _ = self.reservation_authority(previous)
+        authority, _ = self.reservation_authority(checksum)
+        additions = host_preparation.authority_additions(base, authority)
+        if not any(additions.values()):
+            raise Stop("authority revision has no additions")
+        added_assets = {key: authority["assets"][key] for key in additions["assets"]}
+        runtime = getattr(self, "runtime", None)
+        plan = {"draft": draft, "runtime": runtime.digest if runtime else None}
+        claim = plan_digest(plan)
+
+        def verify_inputs():
+            if (self.identity() != management or read_record(draft_path) != draft
+                    or self.reservation_authority(previous)[0] != base
+                    or self.reservation_authority(checksum)[0] != authority):
+                raise Stop("staged reservation authority inputs changed")
+            for record in self.get("configmaps", "-n", system)["items"]:
+                data = record.get("data", {})
+                if "assetBinding" not in data:
+                    continue
+                binding = json.loads(data["assetBinding"])
+                for key, row in added_assets.items():
+                    if key == data["assetID"]:
+                        conflict = row != binding
+                    else:
+                        conflict = (row["machineID"] == binding["machineID"]
+                                    or row["sshFingerprint"] == binding["sshFingerprint"])
+                    if conflict:
+                        raise Stop("an authority addition conflicts with a protected scale reservation")
+
+        verify_inputs()
+        if saved is None:
+            self.authority_idle(slot, management)
+            if history[-1] != parent:
+                raise Stop("reservation authority advanced; prepare the extension again")
+            epoch = str(int(slot["data"]["epoch"]) + 1)
+            if len(epoch) > 16:
+                raise Stop("lifecycle epoch cannot advance")
+            listeners = [f"{row['host']}:{row['port']}" for key in additions["listeners"]
+                         for row in authority["listeners"][key]]
+            keys = sorted([*("asset-" + digest(key.encode()) for key in additions["assets"]),
+                           *("endpoint-" + digest(key.encode()) for key in additions["listeners"])])
+            confirm_administrator(self, "commission", self.lab,
+                                  f"Append reservation authority {checksum}. New assets: "
+                                  f"{', '.join(added_assets) or 'none'}. New listeners: {', '.join(listeners) or 'none'}.",
+                                  scope={"management_uid": management, "asset_ids": keys},
+                                  inputs=plan, state={"slot": slot, "parent": parent},
+                                  changes=["append-reservation-authority"],
+                                  protections=["preserve-live-workloads", "preserve-existing-reservations"])
+            if self.get(ref, "-n", system) != slot or self.catalog_history(management)[-1] != parent:
+                raise Stop("management slot or reservation authority changed during confirmation")
+            verify_inputs()
+            active = {**slot["data"], "phase": "active", "epoch": epoch, "operation": "authority-append",
+                      "runID": uuid.uuid4().hex, "planSHA256": claim}
+            saved = {"phase": "publishing", "plan": claim, "before": slot, "active": active}
+            save_record(journal, saved, durable=True)
+        if (saved["phase"] != "publishing" or saved["plan"] != claim
+                or saved["before"]["metadata"]["uid"] != slot["metadata"]["uid"]):
+            raise Stop("reservation authority differs from the original publication claim")
+
+        active = saved["active"]
+        idle = {"managementUID": management, "epoch": active["epoch"], "phase": "idle"}
+        if slot["data"] == idle and current is not None and current["metadata"]["uid"] == saved.get("publishedUID"):
+            save_record(journal, {**saved, "phase": "done"}, durable=True)
+            print("COMMISSIONED: verified no-op; original publication already closed")
+            return
+        if slot == saved["before"] and current is None and history[-1] == parent:
+            slot = self.reservation_slot(system, ref, slot, active)
+        if slot["data"] != active or self.get(ref, "-n", system) != slot:
+            raise Stop("the original authority publication no longer holds the lifecycle slot")
+        verify_inputs()
+        history = self.catalog_history(management)
+        if history[-1] == parent:
+            body = {"apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
+                    "metadata": {"name": catalog_name(checksum), "namespace": system},
+                    "data": {"managementUID": management, "authoritySHA256": checksum, "previousSHA256": previous}}
+            try:
+                run(*self.k, "create", "-f", "-", input=json.dumps(body), capture=True)
+            except subprocess.CalledProcessError:
+                pass  # The response may have been lost. Only the exact immutable readback closes the claim.
+            history = self.catalog_history(management)
+        observed = history[-1]
+        if (observed["data"]["authoritySHA256"] != checksum or observed["data"].get("previousSHA256") != previous
+                or ("publishedUID" in saved and saved["publishedUID"] != observed["metadata"]["uid"])):
+            raise Stop("authority publication is unverified; retry the original commission")
+        saved["publishedUID"] = observed["metadata"]["uid"]
+        save_record(journal, saved, durable=True)
+        self.reservation_slot(system, ref, slot, idle)
+        save_record(journal, {**saved, "phase": "done"}, durable=True)
+        print(f"COMMISSIONED: appended reservation authority {checksum}")
 
     def demo_plan_digest(self, operation, scope, reservation, *, trust=None):
         return plan_digest({"operation": operation, "scope": scope,
@@ -4244,17 +4461,13 @@ class Deployment:
         pins = {host["address"]: enroll.pinned_fingerprint(host["address"], self.known) for host in eligible.values()}
         hosts, endpoint = reservation_keys(plan, authority, pins.__getitem__)
         namespace = "okx-lifecycle-system"
-        catalog = self.get("configmap/reservation-authority", "-n", namespace, missing=True)
+        catalog = commissioned_catalog(self.get, expected, scope["managementUID"], missing=True)
         if catalog is None:
             if acquire or require_bound:
                 raise Stop("management administrator must establish the immutable reservation authority")
             owner = None
         else:
             meta = catalog["metadata"]
-            if ((meta["namespace"], meta["name"]) != (namespace, "reservation-authority")
-                    or not meta.get("uid") or meta.get("deletionTimestamp") or catalog.get("immutable") is not True
-                    or catalog.get("data") != {"authoritySHA256": expected, "managementUID": scope["managementUID"]}):
-                raise Stop("live reservation authority differs from the approved management and catalog")
             owner = {"namespaceUID": scope["namespaceUID"], "authoritySHA256": expected,
                      "authorityUID": meta["uid"], "managementUID": scope["managementUID"]}
 
@@ -4276,7 +4489,7 @@ class Deployment:
         def recheck():
             if (self.checked_scope(allow_protected=True) != scope or doc(self.inventory, "inventory") != inventory
                     or doc(cluster_path, "Cluster") != cluster
-                    or self.get("configmap/reservation-authority", "-n", namespace, missing=True) != catalog
+                    or commissioned_catalog(self.get, expected, scope["managementUID"], missing=True) != catalog
                     or any(enroll.pinned_fingerprint(host, self.known) != pin for host, pin in pins.items())):
                 raise Stop("reservation scope changed during verification")
 

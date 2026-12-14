@@ -412,6 +412,17 @@ inventory already present. After setting the workload intent, authorize it
 from management and record the authorization digest in the workload YAML.
 Then run `make bootstrap` in that workload workspace before `make reserve`.
 
+To extend a commissioned management, update `hosts.yaml` with the added assets,
+workload inventories and listeners and run `ok hosts prepare`. Existing asset
+declarations may be referenced in a new inventory using their original SSH and
+machine identities. Preparation checks readiness only for added assets and
+preserves the original inventories and authority file. Review the staged SHA-256
+and run `ok commission`. Commissioning publishes the additive revision under
+the original lifecycle slot. Retry the same command after an interruption.
+Initialize the new workload and set its `reservation.sha256` to the published
+digest before running `ok authorize`. Existing workloads continue to use their
+original digest and catalog UID.
+
 ### Protected management release transition
 
 Use this before creating workload workspaces against the new release. Management bootstrap and its audit collector must already verify. Any workload or enrollment objects, an outstanding reservation, or an active lifecycle operation stops the transition. A commissioned idle lifecycle slot and authority are retained. The source and destination must be installed, authenticated releases for the same platform with identical runtime components and security pins.
@@ -798,7 +809,7 @@ targets and credentials.
 
 | Workspace | Target | Effect |
 | --- | --- | --- |
-| management | `make commission` | Administrator: create the immutable reservation catalog and the lifecycle slot once, from `reservation` in `day0.yaml`. |
+| management | `make commission` | Administrator: initialize the reservation authority and lifecycle slot, or publish a staged additive revision. |
 | management | `make authorize WORKLOAD=/absolute/workload` | Administrator: seal `admin/<lab>.json` for one workload and print its digest for the workload's `administrator.sha256`. |
 | workload | `make scale-out` | One worker on the protected path (see below); once per workload in this release (GA blocker S-1). |
 | workload | `make upgrade` | The approved in-place run to `upgrade.kubernetesVersion`: prerequisites, run, closure. |

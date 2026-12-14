@@ -88,9 +88,19 @@ def execute(request):
     identity = json.loads(k("auth", "whoami", "-o", "json"))["status"]["userInfo"]
     check(identity["username"] == "kubernetes-super-admin" and "system:masters" in identity["groups"],
           "gateway placement administrator")
-    owner = get("configmap/reservation-authority", coordination)
+    sha = catalog["sha256"]
+    name = catalog.get("name", "reservation-authority")
+    owner_data = {"managementUID": binding["managementUID"], "authoritySHA256": sha}
+    if "name" in catalog:
+        check(re.fullmatch(r"[a-f0-9]{64}", sha) and name == f"reservation-authority.{sha[:32]}.{sha[32:]}",
+              "reservation authority revision")
+    owner = get(f"configmap/{name}", coordination)
+    if "name" in catalog:
+        parent = owner["data"].get("previousSHA256", "")
+        check(re.fullmatch(r"[a-f0-9]{64}", parent) and parent != sha, "reservation authority predecessor")
+        owner_data["previousSHA256"] = parent
     check(matches(owner, catalog["uid"]) and owner.get("immutable") is True
-          and owner["data"] == {"managementUID": binding["managementUID"], "authoritySHA256": catalog["sha256"]},
+          and owner["data"] == owner_data,
           "reservation authority")
 
     def check_slot():

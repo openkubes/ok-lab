@@ -40,7 +40,7 @@ class RemoteTeardown(unittest.TestCase):
         self.ns = item(m.SYSTEM, uid="coordination") | {"status": {"phase": "Active"}}
         self.config = [item(m.SLOT, uid="slot", resourceVersion="9") | {
             "data": {"managementUID": UID, "phase": "idle", "epoch": "3"}},
-            item("reservation-authority") | {"immutable": True, "data": {"managementUID": UID, "authoritySHA256": CA}}]
+            item("reservation-authority", uid="catalog") | {"immutable": True, "data": {"managementUID": UID, "authoritySHA256": CA}}]
         self.resources = {}
         self.commands = []
         self.nodes = NODE
@@ -139,6 +139,22 @@ class RemoteTeardown(unittest.TestCase):
         self.assertEqual((archive / "inplace.state").read_text(), "guard rollout history")
         self.assertEqual((self.work / "unrelated").read_text(), "preserve")
         self.assertFalse((self.work / "bootstrap.state").exists())
+
+    def test_teardown_binds_published_revisions_and_rejects_a_foreign_one(self):
+        digest = "d" * 64
+        name = m.catalog_name(digest)
+        revision = item(name, uid="revision") | {"immutable": True, "data": {
+            "managementUID": UID, "authoritySHA256": digest, "previousSHA256": CA}}
+        self.config.append(revision)
+        plan = self.plan()
+        self.assertEqual([row["uid"] for row in plan["slot"]["catalogs"]], ["catalog", "revision"])
+        revision["metadata"]["uid"] = "recreated"
+        with self.assertRaisesRegex(m.Stop, "catalogs changed"):
+            self.run_host("apply", plan)
+        revision["data"]["previousSHA256"] = "e" * 64
+        with self.assertRaisesRegex(m.Stop, "no verified predecessor"):
+            self.plan()
+        self.assertEqual(self.removals(), [])
 
     def test_rejects_reservations_unrelated_workloads_and_unreadable_state(self):
         for resource in ("clusters.cluster.x-k8s.io", "byohosts.infrastructure.cluster.x-k8s.io",

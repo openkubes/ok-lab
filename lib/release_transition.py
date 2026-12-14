@@ -475,10 +475,8 @@ def _transition_workload(home, lab, work, state, previous, current, locator, rep
         if uid != admin["managementUID"]:
             raise day0.Stop("the workload management identity changed")
         _, authority = deployment.reservation_authority()
-        catalog = deployment.get("configmap/reservation-authority", "-n", "okx-lifecycle-system")
-        if (catalog.get("immutable") is not True or catalog["metadata"].get("deletionTimestamp")
-                or (catalog["metadata"]["uid"], authority) != (admin["catalog"]["uid"], admin["catalog"]["sha256"])
-                or catalog["data"] != {"managementUID": uid, "authoritySHA256": authority}):
+        catalog = day0.commissioned_catalog(deployment.get, authority, uid)
+        if (catalog["metadata"]["uid"], authority) != (admin["catalog"]["uid"], admin["catalog"]["sha256"]):
             raise day0.Stop("the commissioned reservation authority changed")
         slot = deployment.get("configmap/lifecycle-operation", "-n", "okx-lifecycle-system")
         if (slot.get("immutable") or slot["metadata"].get("deletionTimestamp")

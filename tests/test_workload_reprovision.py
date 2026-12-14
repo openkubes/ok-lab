@@ -48,13 +48,14 @@ class ReprovisionCycle(unittest.TestCase):
         self.slot = {"metadata": {"namespace": up.SYSTEM, "name": "lifecycle-operation",
                                   "uid": uid(3), "resourceVersion": "1"},
                      "data": {"managementUID": uid(1), "phase": "idle", "epoch": "0"}}
+        authority = "a" * 64
         self.auth = {"managementUID": uid(1), "slotUID": uid(3),
-                     "catalog": {"uid": uid(6), "sha256": "authority"},
+                     "catalog": {"uid": uid(6), "sha256": authority},
                      "workloads": {"example": {"upGuard": deepcopy(self.guard),
                                                "hosts": {"cp": {"asset": "asset", "role": "control-plane"}},
                                                "endpoint": "listener"}}}
         self.catalog = {"immutable": True, "metadata": {"uid": uid(6)},
-                        "data": {"managementUID": uid(1), "authoritySHA256": "authority"}}
+                        "data": {"managementUID": uid(1), "authoritySHA256": authority}}
         runtime_dir = self.home / "signed"
         (runtime_dir / "oklab").mkdir(parents=True)
         (runtime_dir / "oklab/Makefile").touch()
@@ -79,7 +80,7 @@ class ReprovisionCycle(unittest.TestCase):
         self.engine.audit_collector.return_value = None
         self.engine.enrollment_continuation.return_value = None
         self.engine.demo_admin_binding.return_value = self.auth
-        self.engine.reservation_authority.return_value = ({}, "authority")
+        self.engine.reservation_authority.return_value = ({}, authority)
         self.engine.grant.return_value = ""
         self.engine.reservation_slot.side_effect = self.set_slot
         self.engine.reservation_plan.side_effect = self.reserve

@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from contextlib import redirect_stdout
+from copy import deepcopy
 from io import StringIO
 import json
 from pathlib import Path
@@ -43,7 +44,8 @@ class HostPreparation(unittest.TestCase):
         self.flow.directory.mkdir(mode=0o700)
         self.flow.direct_management = ("management.example.test", "https://192.0.2.254:6443")
         self.flow.known = str(self.home / "known_hosts")
-        self.pins = {"api": self.flow.direct_management[1], "caSHA256": "a" * 64, "managementUID": "fixture-management"}
+        self.pins = {"api": self.flow.direct_management[1], "caSHA256": "a" * 64,
+                     "managementUID": "fixture-management", "workspace": str(self.home)}
         self.flow.identity = Mock(return_value=self.pins["managementUID"])
         self.flow.get = Mock(side_effect=lambda resource, *args, **kwargs: None if resource.startswith("namespace/") else {"items": []})
         self.flow.trust_host = Mock()
@@ -121,6 +123,88 @@ class HostPreparation(unittest.TestCase):
         self.assertEqual(self.reboots, [])
         self.assertIn("already exist", self.run_target(True))
         self.confirm.assert_called_once()
+
+    def test_commissioned_preparation_adds_only_new_hosts_and_resumes_original_publication(self):
+        self.fixture(1)
+        self.run_target(True)
+        management = self.pins["managementUID"]
+        original = self.home / "authority.json"
+        origin_sha = d.digest(original.read_bytes())
+        (self.home / "day0.yaml").write_text(yaml.safe_dump({
+            "reservation": {"authority": original.name, "sha256": origin_sha},
+        }))
+        old_inventory = self.flow.directory / "host-preparation/lab-1/inventory.yaml"
+        original_bytes, original_inventory = original.read_bytes(), old_inventory.read_bytes()
+        system, ref = "okx-lifecycle-system", "configmap/lifecycle-operation"
+        slot = {"metadata": {"uid": "slot", "resourceVersion": "1"},
+                "data": {"managementUID": management, "phase": "idle", "epoch": "3"}}
+        catalogs = {d.CATALOG: {"metadata": {"uid": "original", "name": d.CATALOG, "namespace": system},
+                                "immutable": True, "data": {"managementUID": management, "authoritySHA256": origin_sha}}}
+        self.flow.k, self.flow.lab = ["kubectl"], "management"
+
+        def get(name, *_args, **_kwargs):
+            if name == "namespace/" + system:
+                return {"metadata": {"uid": "coordination"}}
+            if name == ref:
+                return deepcopy(slot)
+            if name == "configmaps":
+                return {"items": deepcopy(list(catalogs.values()))}
+            return deepcopy(catalogs.get(name.removeprefix("configmap/")))
+
+        def write_slot(namespace, name, before, after):
+            self.assertEqual((namespace, name, before), (system, ref, slot))
+            slot["data"] = after.copy()
+            slot["metadata"]["resourceVersion"] = str(int(slot["metadata"]["resourceVersion"]) + 1)
+            return deepcopy(slot)
+
+        self.flow.get.side_effect = get
+        self.flow.reservation_slot = write_slot
+        self.fixture(1, 1)
+        self.events.clear()
+        self.assertIn("staged authority revision", self.run_target(True))
+        self.assertEqual({name for _, name in self.events}, {"host-2-0"})
+        self.assertEqual((original.read_bytes(), old_inventory.read_bytes()), (original_bytes, original_inventory))
+        pins = {**self.pins, "workspace": str(self.home)}
+        self.assertEqual(set(yaml.safe_load(d.prepared_inventory(pins, "lab-2"))), {"host-2-0"})
+        draft = d.read_record(self.flow.directory / "host-preparation/append.json")
+        revision = draft["authoritySHA256"]
+        self.assertEqual(draft["parent"], {"uid": "original", "sha256": origin_sha})
+        with self.assertRaisesRegex(d.Stop, "differs from the approved"):
+            d.commissioned_catalog(get, revision, management)
+        idle = slot["data"].copy()
+        slot["data"] = {**idle, "phase": "active", "operation": "reserve"}
+        with patch.object(d, "run") as writes, self.assertRaisesRegex(d.Stop, "idle lifecycle slot"):
+            self.flow.append_authority(management)
+        writes.assert_not_called()
+        slot["data"] = idle
+
+        def create(*args, input=None, capture=None):
+            self.assertEqual(args, ("kubectl", "create", "-f", "-"))
+            body = json.loads(input)
+            catalogs[body["metadata"]["name"]] = body
+            body["metadata"]["uid"] = "new-revision"
+            raise KeyboardInterrupt   # the API accepted the create but the publisher never saw the reply
+
+        with patch.object(d, "run", side_effect=create) as writes, redirect_stdout(StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                self.flow.append_authority(management)
+            self.assertEqual(slot["data"]["operation"], "authority-append")
+            self.flow.append_authority(management)
+            self.flow.append_authority(management)
+        writes.assert_called_once()
+        self.assertEqual(slot["data"], {"managementUID": management, "phase": "idle", "epoch": "4"})
+        self.assertEqual(d.commissioned_catalog(get, origin_sha, management)["metadata"]["uid"], "original")
+        self.assertEqual(d.commissioned_catalog(get, revision, management)["metadata"]["uid"], "new-revision")
+
+    def test_an_extension_cannot_change_existing_bindings_or_alias_existing_machines(self):
+        first = {"assets": {"cp": {"machineID": "1" * 32, "sshFingerprint": "SHA256:" + "A" * 43}},
+                 "listeners": {"a": [{"host": "192.0.2.1", "port": 6443}]}}
+        with self.assertRaisesRegex(d.Stop, "preserve the original"):
+            hp.authority_additions(first, {**first, "listeners": {"a": [{"host": "192.0.2.2", "port": 6443}]}})
+        alias = {**first, "assets": first["assets"] | {
+            "cp-alias": {"machineID": "1" * 32, "sshFingerprint": "SHA256:" + "B" * 43}}}
+        with self.assertRaisesRegex(d.Stop, "reuses an existing machine or SSH identity"):
+            hp.authority_additions(first, alias)
 
     def test_read_only_probes_overlap_across_hosts(self):
         self.fixture(2)

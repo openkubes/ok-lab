@@ -109,12 +109,12 @@ class Approval:
         self.admin = self.d.demo_admin_binding(seal=False)
         self.management = self.admin["managementUID"]
         self.slot = self.read_slot()
-        self.catalog = self.d.get("configmap/reservation-authority", "-n", SYSTEM)
-        _, authority_sha = self.d.reservation_authority()
-        if (self.catalog.get("immutable") is not True
-                or self.catalog["metadata"].get("deletionTimestamp")
-                or self.admin["catalog"] != {"uid": self.catalog["metadata"]["uid"], "sha256": authority_sha}
-                or self.catalog["data"] != {"managementUID": self.management, "authoritySHA256": authority_sha}):
+        _, self.authority_sha = self.d.reservation_authority()
+        self.catalog = d.commissioned_catalog(self.d.get, self.authority_sha, self.management)
+        expected = {"uid": self.catalog["metadata"]["uid"], "sha256": self.authority_sha}
+        if "previousSHA256" in self.catalog["data"]:
+            expected["name"] = d.catalog_name(self.authority_sha)
+        if self.admin["catalog"] != expected:
             raise d.Stop("administrator handoff or immutable reservation catalog changed")
         self.namespace = self.namespace_uid()
         self.cluster = self.cluster_uid()
@@ -275,7 +275,8 @@ class Approval:
                 or self.deadline is None or d.time() >= self.deadline
                 or self.current_inputs() != self.inputs or private_bytes(Path(self.d.known), missing=True) != self.expected_pins
                 or self.d.identity() != self.management or self.namespace_uid() != self.namespace
-                or self.cluster_uid() != self.cluster or self.d.get("configmap/reservation-authority", "-n", SYSTEM) != self.catalog
+                or self.cluster_uid() != self.cluster
+                or d.commissioned_catalog(self.d.get, self.authority_sha, self.management) != self.catalog
                 or self.live_reservations() != self.reservation_state or guard_delegation(self.d) != self.guard):
             raise d.Stop("unified up diverged from its authorized scope or expired")
         current = self.read_slot() if slot is None else slot

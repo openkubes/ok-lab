@@ -459,10 +459,10 @@ class ProtectedScale(unittest.TestCase):
 
     def test_ambiguous_reservation_retains_original_occupied_slot(self):
         plan = {"managementUID": "management", "namespaceUID": "namespace", "host": "worker",
-                "originalAuthoritySHA256": "authority"}
+                "originalAuthoritySHA256": "a" * 64}
         slot = {"metadata": {"uid": "slot"}, "data": {"phase": "idle", "epoch": "7", "managementUID": "management"}}
         catalog = {"immutable": True, "metadata": {"uid": "catalog"},
-                   "data": {"managementUID": "management", "authoritySHA256": "authority"}}
+                   "data": {"managementUID": "management", "authoritySHA256": "a" * 64}}
         binding = {"workloads": {"example-a": {"scaleAddition": {"planSHA256": plan_digest(plan)}}}}
         with tempfile.TemporaryDirectory() as directory:
             deployment = object.__new__(Deployment)
@@ -489,9 +489,9 @@ class ProtectedScale(unittest.TestCase):
         plan = {"managementUID": "management", "namespaceUID": "namespace", "clusterUID": "cluster",
                 "assetBinding": {"machineID": "1" * 32, "sshFingerprint": "SHA256:" + "A" * 43},
                 "assetReservation": "asset-entry", "assetID": "new-asset",
-                "originalAuthoritySHA256": "authority", "lifecycleSlotUID": "slot"}
+                "originalAuthoritySHA256": "a" * 64, "lifecycleSlotUID": "slot"}
         authority = {"metadata": {"uid": "catalog"}, "immutable": True,
-                     "data": {"managementUID": "management", "authoritySHA256": "authority"}}
+                     "data": {"managementUID": "management", "authoritySHA256": "a" * 64}}
         before = {"uid": "slot", "data": {"phase": "active", "operation": "scale-reserve", "runID": "c" * 32,
                                            "planSHA256": plan_digest(plan), "managementUID": "management"}}
         receipt = {"phase": "done", "plan": plan, "slot": before, "reservationUID": "original"}
