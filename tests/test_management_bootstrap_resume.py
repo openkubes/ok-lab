@@ -16,6 +16,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import day0 as d
@@ -256,6 +258,7 @@ esac''')
         original["artifacts"] = {"release": {"lock": "ok-runtime.json", "sha256": self.previous.manifest_sha256}}
         config.write_text(json.dumps(original) + " # keep operator formatting\n")
         self.approved["files"][str(config)] = d.digest(config.read_bytes())
+        self.approved["bootstrapConfigurationSHA256"] = d.plan_digest(d.bootstrap_configuration(original))
         old_plan = self.plan
         self.plan = d.plan_digest(self.approved)
         self.state.write_text(self.state.read_text().replace(old_plan, self.plan))
@@ -310,6 +313,11 @@ esac''')
             config.write_text(config.read_text() + "# changed after adoption\n")
             with self.assertRaisesRegex(d.Stop, "adopted management release binding changed"):
                 self.flow.bootstrap()
+            origin, authority, tip = self.configure_authority(config)
+            self.flow.get.return_value = {"items": [origin, authority, tip]}
+            self.flow.bootstrap()
+            self.asked.assert_not_called()
+            self.assertEqual(self.receipt.read_bytes(), prior[0])
 
     def test_release_transition_resumes_after_each_binding_rename(self):
         with self.transition_fixture(), redirect_stdout(io.StringIO()):
@@ -595,9 +603,87 @@ esac''')
 
     def test_normal_completed_bootstrap_uses_same_resume_verifier(self):
         self.flow.resume_completed_management = Mock()
+        self.flow.install_audit_collector = Mock()
         self.flow.bootstrap()
         self.flow.resume_completed_management.assert_called_once_with(d.read_record(self.receipt))
+        self.flow.install_audit_collector.assert_called_once_with()
         self.run.assert_not_called()
+
+    def configure_authority(self, path):
+        config = yaml.safe_load(path.read_text())
+        authority = self.home / "authority.json"
+        selected = {"assets": {"host-a": {"machineID": "1" * 32,
+                                          "sshFingerprint": config["management"]["sshFingerprint"]}},
+                    "listeners": {"workload": [{"host": "192.0.2.30", "port": 7443}]}}
+        authority.write_text(json.dumps(selected))
+        authority.chmod(0o600)
+        checksum = d.digest(authority.read_bytes())
+        config["reservation"] = {"authority": authority.name, "sha256": checksum}
+        path.write_text(json.dumps(config))
+
+        def revision(name, checksum, previous=None):
+            return {"metadata": {"name": name, "uid": name, "namespace": "okx-lifecycle-system"}, "immutable": True,
+                    "data": {"managementUID": UID, "authoritySHA256": checksum,
+                             **({"previousSHA256": previous} if previous is not None else {})}}
+
+        origin = revision(d.CATALOG, "1" * 64)
+        current = revision(d.catalog_name(checksum), checksum, "1" * 64)
+        tip = revision(d.catalog_name("2" * 64), "2" * 64, checksum)
+        return origin, current, tip
+
+    def test_completed_bootstrap_accepts_a_commissioned_authority_revision_without_mutating(self):
+        self.invoke_cross_release()  # The Management audit observer was already joined.
+        self.calls.clear()
+        self.asked.reset_mock()
+        self.flow.runtime = self.previous
+        path = self.home / "day0.yaml"
+        origin, current, tip = self.configure_authority(path)
+        config = yaml.safe_load(path.read_text())
+        authority = self.home / "authority.json"
+        self.flow.get = Mock(return_value={"items": [origin, current, tip]})
+        observed = (path, authority, self.receipt, self.state, self.known, self.root / ".ssh/authorized_keys")
+        before = [file.read_bytes() for file in observed]
+        with redirect_stdout(io.StringIO()) as output:
+            self.flow.bootstrap()
+        self.assertIn("BOOTSTRAP PASS: existing verified management", output.getvalue())
+        self.assertIn("AUDIT COLLECTOR VERIFIED: existing management observer", output.getvalue())
+        self.assertEqual([file.read_bytes() for file in observed], before)
+        self.asked.assert_not_called()
+        self.flow.get.assert_called_once_with("configmaps", "-n", "okx-lifecycle-system")
+
+        self.flow.get.return_value = {"items": [origin]}
+        with self.assertRaisesRegex(d.Stop, "outside the commissioned catalog history"):
+            self.flow.bootstrap()
+        with patch.object(self.flow, "get", return_value={"items": [origin, current, {**tip, "immutable": False}]}):
+            with self.assertRaisesRegex(d.Stop, "invalid or competing"):
+                self.flow.bootstrap()
+        for key, value in (("apiAudit", False), ("management", {**config["management"], "api": "https://192.0.2.11:6443"}),
+                           ("artifacts", {"release": {"sha256": "f" * 64}})):
+            with self.subTest(key=key):
+                self.calls.clear()
+                path.write_text(json.dumps({**config, key: value}))
+                with self.assertRaisesRegex(d.Stop, "completed bootstrap (input differs|receipt does not bind)"):
+                    self.flow.bootstrap()
+                self.assertEqual(self.calls, [])
+        self.asked.assert_not_called()
+
+    def test_legacy_bootstrap_authority_update_requires_exact_approved_configuration(self):
+        path = self.home / "day0.yaml"
+        config = json.loads(path.read_text())
+        added = {"reservation": {"authority": "authority.json", "sha256": "a" * 64}}
+        record = d.read_record(self.receipt)
+        inputs = record["bootstrapGuard"]["inputs"]
+        del inputs["bootstrapConfigurationSHA256"]
+        for original in (yaml.safe_dump(config, sort_keys=False), "# owner comment\n" + yaml.safe_dump(config)):
+            with self.subTest(original=original):
+                inputs["files"][str(path)] = d.digest(original.encode())
+                path.write_text(original + yaml.safe_dump(added))
+                self.assertEqual(d.approved_management_bootstrap_inputs(
+                    self.home, record, source_root=self.old / "oklab", allow_reservation=True), inputs)
+                path.write_text(path.read_text().replace("apiAudit: true", "apiAudit: false"))
+                with self.assertRaisesRegex(d.Stop, "completed bootstrap input differs"):
+                    d.approved_management_bootstrap_inputs(
+                        self.home, record, source_root=self.old / "oklab", allow_reservation=True)
 
     def test_completed_bootstrap_does_not_replace_missing_management_pin(self):
         config = self.home / "day0.yaml"

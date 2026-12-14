@@ -167,9 +167,17 @@ def historical_binding(deployment, record):
     if current is None or not history:
         raise day0.Stop("the management release transition is unresolved")
     previous, original, tip, updated, _ = verify_history(home, current, record, history)
-    if (link_path(home) != current.directory / "oklab/Makefile"
-            or tip != current or controlled_bytes(home / "day0.yaml", mask=0o022) != updated.encode()):
+    actual = controlled_bytes(home / "day0.yaml", mask=0o022)
+    if link_path(home) != current.directory / "oklab/Makefile" or tip != current:
         raise day0.Stop("the adopted management release binding changed")
+    if actual != updated.encode():
+        config, adopted = (day0.object_at(yaml.load(data, day0.UniqueKeyLoader), "deployment")
+                           for data in (actual, updated))
+        # Completed bootstrap independently checks this binding against the live
+        # catalog. The originally adopted release and bootstrap inputs stay bound.
+        if (not config.get("reservation") or config["reservation"] == adopted.get("reservation")
+                or day0.bootstrap_configuration(config) != day0.bootstrap_configuration(adopted)):
+            raise day0.Stop("the adopted management release binding changed")
     return previous, original.encode()
 
 

@@ -788,6 +788,10 @@ def management_pins(workspace, *, source_root=ROOT):
     return pins, scope["apiAuditSHA256"] is not None, config.get("artifacts")
 
 
+def bootstrap_configuration(config):
+    return {key: value for key, value in config.items() if key != "reservation"}
+
+
 def bootstrap_inputs(guard_bundle_sha=None, *, source_root=ROOT, environment=None):
     env = os.environ if environment is None else environment
     mgmt = source_root / "scripts/mgmt"
@@ -817,6 +821,7 @@ def bootstrap_inputs(guard_bundle_sha=None, *, source_root=ROOT, environment=Non
             "route": env.get("OK_LAB_GW_VIA") if not target else None}
     if standalone:
         plan["managementOnly"] = True
+        plan["bootstrapConfigurationSHA256"] = plan_digest(bootstrap_configuration(config))
         if target and config.get("audit") is not None:
             plan["auditCollector"] = audit_collector.collector_config(config)
     if target:
@@ -3101,13 +3106,20 @@ class Deployment:
         bundle_sha = record.get("guardBundleSHA256")
         if not isinstance(bundle_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", bundle_sha):
             raise Stop("completed management lacks its approved Guard bundle")
+        config_path = self.home / "day0.yaml"
+        if not owner_controlled(config_path, stat.S_ISREG, mask=0o022):
+            raise Stop("completed bootstrap requires the original owner-controlled day0.yaml path")
+        initial = config_path.read_bytes()
+        reservation = object_at(yaml.load(initial, UniqueKeyLoader), "deployment").get("reservation")
 
         def verify_inputs():
             if read_record(self.receipt) != record or any(os.path.lexists(self.directory / journal) for journal in (
                     "management-teardown.json", "management-partial-reset.json")):
                 raise Stop("completed management receipt changed or teardown is unresolved")
+            if config_path.read_bytes() != initial:
+                raise Stop("management configuration changed during completed bootstrap verification")
             return approved_management_bootstrap_inputs(self.home, record, source_root=root,
-                                                        original_config=original_config)
+                                                        original_config=original_config, allow_reservation=True)
 
         inputs = verify_inputs()
         if self.prepare_guard_bundle(expected=bundle_sha) != bundle_sha:
@@ -3129,6 +3141,15 @@ class Deployment:
             result = self.admin_ssh(host, self.known, command, input=script.decode(), timeout=60).strip()
             if result != f"resume:{scope['managementUID']}:{scope['caSHA256']}" or self.management_bootstrap_scope() != scope:
                 raise Stop("completed management differs from its host bootstrap checkpoint")
+            if reservation:
+                binding = object_at(reservation, "reservation", "authority", "sha256")
+                authority, checksum = self.reservation_authority(sha256_value(binding.get("sha256"), "reservation.sha256"))
+                reservation_catalog(authority)
+                if checksum not in {revision["data"]["authoritySHA256"]
+                                    for revision in self.catalog_history(scope["managementUID"])}:
+                    raise Stop("configured reservation authority is outside the commissioned catalog history")
+            if config_path.read_bytes() != initial:
+                raise Stop("management configuration changed during completed bootstrap verification")
 
         verify_discovery()
         if self.api_audit_sha256:
@@ -5976,7 +5997,30 @@ def collector_pin_prefix(known, data, collector):
     return b"".join(lines[:-1]) if pin == collector["sshFingerprint"] and known.read_bytes() == data else None
 
 
-def approved_management_bootstrap_inputs(home, record, *, source_root, original_config=None):
+def matches_bootstrap_configuration(raw, config, inputs, expected):
+    if not config.get("reservation"):
+        return False
+    bootstrap = bootstrap_configuration(config)
+    if "bootstrapConfigurationSHA256" in inputs:
+        return plan_digest(bootstrap) == inputs["bootstrapConfigurationSHA256"]
+    # Legacy receipts have only the full file hash. Recover the exact approved
+    # bytes when reservation was appended to a block mapping or to generated YAML.
+    text = raw.decode("utf-8")
+    root = yaml.compose(text, Loader=UniqueKeyLoader)
+    if not root.flow_style:
+        for key, value in root.value:
+            if key.value == "reservation" and key.start_mark.column == 0:
+                end = value.end_mark.index
+                if value.end_mark.column:
+                    newline = text.find("\n", end)
+                    end = len(text) if newline == -1 else newline + 1
+                original = text[:key.start_mark.index] + text[end:]
+                if digest(original.encode()) == expected and yaml.load(original, UniqueKeyLoader) == bootstrap:
+                    return True
+    return digest(yaml.safe_dump(bootstrap, sort_keys=False).encode()) == expected
+
+
+def approved_management_bootstrap_inputs(home, record, *, source_root, original_config=None, allow_reservation=False):
     """Verify the saved completed plan without constructing a new installation plan."""
     known, config_path = home / "known_hosts", home / "day0.yaml"
     if not owner_controlled(known, stat.S_ISREG, mask=0o022):
@@ -5986,7 +6030,8 @@ def approved_management_bootstrap_inputs(home, record, *, source_root, original_
     files = inputs.get("files", {})
     if not owner_controlled(config_path, stat.S_ISREG, mask=0o022):
         raise Stop("completed bootstrap requires the original owner-controlled day0.yaml path")
-    config = doc(config_path, "deployment") if original_config is None else yaml.load(original_config, UniqueKeyLoader)
+    raw = config_path.read_bytes() if original_config is None else original_config
+    config = object_at(yaml.load(raw, UniqueKeyLoader), "deployment")
     host, api = direct_management(config["management"])
     fingerprint = enroll.pinned_fingerprint(host, known)
     if (record.get("ready") is not True or approved.get("scope") != record.get("scope")
@@ -6004,8 +6049,9 @@ def approved_management_bootstrap_inputs(home, record, *, source_root, original_
             continue
         if (path != config_path and not path.is_relative_to(source_root) or path.resolve(strict=True) != path):
             raise Stop(f"completed bootstrap input differs from its approval: {path.name}")
-        data = original_config if path == config_path and original_config is not None else path.read_bytes()
-        if digest(data) != expected:
+        data = raw if path == config_path else path.read_bytes()
+        if digest(data) != expected and not (
+                path == config_path and allow_reservation and matches_bootstrap_configuration(raw, config, inputs, expected)):
             raise Stop(f"completed bootstrap input differs from its approval: {path.name}")
     known_sha, known_bytes = files[str(known)], known.read_bytes()
     if digest(known_bytes) != known_sha:
