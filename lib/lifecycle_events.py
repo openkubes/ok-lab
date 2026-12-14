@@ -291,6 +291,12 @@ def workspace_result(metadata):
         _active.target = metadata["target"]
 
 
+def installation_result(metadata, target):
+    if _active is not None:
+        _active.metadata["installation"] = metadata
+        _active.target = target
+
+
 def binding_result(workload, sha256, day0_path):
     if _active is not None:
         _active.metadata["administrator_binding"] = {"workload": workload, "sha256": sha256,

@@ -26,6 +26,7 @@ export OKC_PYTHON_FLAGS
 init: export OKC_INIT_WORKSPACE = $(WORKSPACE)
 init: export OKC_INIT_MODE = $(MANAGEMENT_MODE)
 init: export OKC_INIT_MANAGEMENT = $(MANAGEMENT)
+init: export OKC_INSTALLATION_PROFILE = $(INSTALLATION_PROFILE)
 init: export OKC_INIT_PYTHON = $(PYTHON)
 init:
 	@exec "$${OKC_INIT_PYTHON:-python3}" -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/workspace_tools.py) init
@@ -82,6 +83,11 @@ reconcile-legacy-audit:
 .PHONY: workspace-info
 workspace-info:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) workspace-info
+
+.PHONY: installation-info installation-authority
+installation-info installation-authority: export OKC_INSTALLATION_PROFILE = $(INSTALLATION_PROFILE)
+installation-info installation-authority:
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) $@
 
 retire-enrollments: export OKX_RETIRE_WITHOUT_BACKUP = $(RETIRE_WITHOUT_BACKUP)
 
@@ -148,6 +154,7 @@ $(day0_targets) $(day0_upgrades): export OKC_KNOWN_HOSTS = $(KNOWN_HOSTS)
 $(day0_targets) $(day0_upgrades): export OKC_AGENT_DIR = $(AGENT_DIR)
 # The one argument of an administrator target, like WORKSPACE of make init: the workload workspace to authorize.
 authorize: export OKC_AUTHORIZE_WORKLOAD = $(WORKLOAD)
+lifecycle-status: export OKC_INSTALLATION_PROFILE = $(INSTALLATION_PROFILE)
 reset native-reset hard-reset: export OKX_VERIFY_RESET_BACKUP = $(VERIFY_RESET_BACKUP)
 $(day0_upgrades): export OKX_NETCHECK_CONCURRENCY = $(or $(NETCHECK_CONCURRENCY),1)
 upgrade-run: export OKX_APPROVAL_MODE = $(APPROVAL_MODE)

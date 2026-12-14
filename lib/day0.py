@@ -213,6 +213,14 @@ def init_workspace():
             not makefile.is_symlink() or makefile.resolve() != ROOT / "Makefile"):
         raise Stop("workspace Makefile does not link to this reviewed checkout")
     examples = ROOT / "docs/examples"
+    profile = os.environ.get("OKC_INSTALLATION_PROFILE")
+    if profile:
+        from installation import scaffold
+        scaffold(Path(profile), home, runtime, configured, requested_management)
+        if not makefile.is_symlink():
+            makefile.symlink_to(ROOT / "Makefile")
+        print(f"Installation workspace prepared: {home.name}")
+        return
     templates = {}
     if configured is None:
         if mode == "fresh":
@@ -6162,6 +6170,10 @@ def main():
             lifecycle_events.workspace_result(info)
             print(json.dumps(info, sort_keys=True))
             return 0
+        if sys.argv[1:] in (["installation-info"], ["installation-authority"]):
+            from installation import operation
+            operation(sys.argv[1])
+            return 0
         if sys.argv[1:2] == ["hosts-prepare-retired"]:
             if len(sys.argv) != 3:
                 raise Stop("hosts-prepare-retired requires the digest of the original release")
@@ -6513,6 +6525,9 @@ def main():
                         deployment.install_audit_collector()   # last: the API servers exist and are verified
             finally:
                 print(f"TIMING day0={operation} elapsedSeconds={monotonic() - started:.2f}", file=sys.stderr)
+            if operation == "lifecycle-status" and os.environ.get("OKC_INSTALLATION_PROFILE"):
+                from installation import verify_status
+                verify_status(deployment)
         return 0
     except (Stop, BundleStop, ValueError, TypeError, KeyError, OSError, EOFError, subprocess.CalledProcessError,
             subprocess.TimeoutExpired) as error:
