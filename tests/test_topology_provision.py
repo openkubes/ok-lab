@@ -127,6 +127,41 @@ class TopologyProvision(unittest.TestCase):
                     judge["cmd_topology_target"](plan_path, "fixture", "api", "CA")
                 connect.assert_not_called()
 
+    def test_native_ha_requires_a_reachable_external_endpoint(self):
+        plan = {"providerPlacement": True,
+                "scope": {"apiEndpoint": {"host": "frontend.example.test", "port": 7443}, "controlPlaneReplicas": 3},
+                "eligible": {
+                    str(i): {"roles": ["worker" if i == 4 else "control-plane"], "address": f"192.0.2.{i}"}
+                    for i in range(1, 5)
+                }}
+        management = "https://192.0.2.5:6443"
+        resolve = {"frontend.example.test": "192.0.2.5"}
+
+        def addrinfo(host, *_args, **_kwargs):
+            return [(None, None, None, "", (resolve.get(host, host), 0))]
+
+        with patch.dict(judge["cmd_topology_target"].__globals__, {"topology_config": lambda *_: None}), \
+                patch("socket.getaddrinfo", side_effect=addrinfo), patch("socket.create_connection") as connect:
+            path = self.save("ha-target", plan)
+            for resume in (False, True):
+                judge["cmd_topology_target"](path, "fixture", management, "CA", resume=resume)
+            self.assertEqual(connect.call_count, 2)
+            connect.assert_called_with(("frontend.example.test", 7443), timeout=5)
+
+            connect.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                judge["cmd_topology_target"](path, "fixture", management, "CA")
+            connect.reset_mock()
+            for alias in ("192.0.2.2", "192.0.2.4"):
+                resolve["frontend.example.test"] = alias
+                with self.assertRaisesRegex(ValueError, "external to the selected BYOH hosts"):
+                    judge["cmd_topology_target"](path, "fixture", management, "CA")
+            resolve["frontend.example.test"] = "192.0.2.5"
+            plan["scope"]["apiEndpoint"]["port"] = 6443
+            with self.assertRaisesRegex(ValueError, "must differ from the management API"):
+                judge["cmd_topology_target"](self.save("ha-target", plan), "fixture", management, "CA")
+            connect.assert_not_called()
+
     def test_demo_native_selector_cannot_project_existing_or_foreign_authority(self):
         plan = copy.deepcopy(self.plan)
         prefix = judge["PROVIDER_PLACEMENT_PREFIX"]

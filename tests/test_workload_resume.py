@@ -7,7 +7,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import day0 as d
@@ -108,6 +108,29 @@ class WorkloadResume(unittest.TestCase):
             approval.finish_step("provision")
         self.assertEqual(approval.slot, closed)
         self.assertEqual(approval.cluster, "original-cluster")
+
+    def test_prepublication_resume_requires_the_original_unclaimed_hosts_and_secret_denials(self):
+        uid = "enrolled-uid"
+        host = {"metadata": {"name": "cp", "uid": uid}, "spec": {}}
+        deployment = SimpleNamespace(lab="workload", known="pinned", enrolled_host_uids=lambda _: {"cp": uid},
+                                     get=Mock(side_effect=[{"items": []}, {"items": [host]}]), grant=Mock())
+        self.assertEqual(workload_up.unpublished_hosts(deployment), {"cp": uid})
+        deployment.grant.assert_called_once_with("verify-secret-denials", capture=True)
+        deployment.grant.reset_mock()
+        deployment.get.side_effect = [{"items": [{"kind": "Cluster"}]}]
+        with self.assertRaisesRegex(d.Stop, "already has live topology"):
+            workload_up.unpublished_hosts(deployment)
+        deployment.get.side_effect = [{"items": []}, {"items": [{**host, "spec": {"byoMachineRef": {"uid": "other"}}}]}]
+        with self.assertRaisesRegex(d.Stop, "unclaimed BYOH enrollment cohort changed"):
+            workload_up.unpublished_hosts(deployment)
+        deployment.get.side_effect = [{"items": []}, {"items": [{**host, "metadata": {"name": "cp", "uid": "replacement"}}]}]
+        with self.assertRaisesRegex(d.Stop, "unclaimed BYOH enrollment cohort changed"):
+            workload_up.unpublished_hosts(deployment)
+        deployment.grant.assert_not_called()
+        deployment.get.side_effect = [{"items": []}, {"items": [host]}]
+        deployment.grant.side_effect = d.Stop("Secret access")
+        with self.assertRaisesRegex(d.Stop, "Secret access"):
+            workload_up.unpublished_hosts(deployment)
 
 
 class Deadlines(unittest.TestCase):

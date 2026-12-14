@@ -851,24 +851,36 @@ def topology_config(config_file, api, ca_sha):
 
 def cmd_topology_target(plan_file, config_file, api, ca_sha, *, resume=False):
     import socket
+    from urllib.parse import urlsplit
 
     topology_config(config_file, api, ca_sha)
     plan = load(plan_file)
     ep = plan["scope"]["apiEndpoint"]
     if plan.get("providerPlacement"):
-        # The disposable demo uses a reserved direct singleton endpoint on the selected CP.
-        control_planes = [host for host in plan["eligible"].values() if host["roles"] == ["control-plane"]]
-        if (len(control_planes) != 1 or plan["scope"]["controlPlaneReplicas"] != 1
-                or ep != {"host": control_planes[0]["address"], "port": 6443}):
-            raise ValueError("the workload endpoint must be the selected singleton control-plane address on TCP 6443")
-        if resume:
-            return  # The existing Cluster may be serving. Resume still verifies its TLS and readiness.
-        try:
-            with socket.create_connection((ep["host"], ep["port"]), timeout=5):
-                raise ValueError("the reserved direct endpoint is already serving")
-        except ConnectionRefusedError:
-            return
-    # The legacy external frontend must be listening. Both paths verify TLS and readyz after admission.
+        if plan["scope"]["controlPlaneReplicas"] == 1:
+            control_planes = [host for host in plan["eligible"].values() if host["roles"] == ["control-plane"]]
+            if len(control_planes) != 1 or ep != {"host": control_planes[0]["address"], "port": 6443}:
+                raise ValueError("the workload endpoint must be the selected singleton control-plane address on TCP 6443")
+            if resume:
+                return  # The existing singleton may be serving.
+            try:
+                with socket.create_connection((ep["host"], ep["port"]), timeout=5):
+                    raise ValueError("the reserved direct endpoint is already serving")
+            except ConnectionRefusedError:
+                return
+
+        # A reserved HA frontend must be independent of the selected BYOH machines.
+        def addresses(host):
+            return {row[4][0] for row in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
+
+        workload = addresses(ep["host"])
+        if any(workload & addresses(host["address"]) for host in plan["eligible"].values()):
+            raise ValueError("the HA API endpoint must be external to the selected BYOH hosts")
+        management = urlsplit(api)
+        if ep["port"] == (management.port or 443) and workload & addresses(management.hostname):
+            raise ValueError("the HA API endpoint must differ from the management API")
+
+    # CAPI uses the reserved frontend for kubeadm. The workload TLS identity and readyz are checked after admission.
     with socket.create_connection((ep["host"], ep["port"]), timeout=5):
         pass
 

@@ -4374,16 +4374,23 @@ class Deployment:
                 save_record(path, {**previous, "phase": "done"}, durable=True)
                 return
         elif resume:
-            checkpoint = read_record(self.work / "host-reuse/topology-state.json") or {}
+            checkpoint = read_record(self.work / "host-reuse/topology-state.json")
+            continuation = getattr(getattr(self, "up", None), "continuation", None) or {}
             original = {"uid": meta["uid"], "data": data}
             if (previous != {"phase": "active", **original}
                     or not re.fullmatch(r"[a-f0-9]{32}", data.get("runID", "")) or epoch == "0"
                     or data != {**idle, "phase": "active", "operation": operation,
                                 "runID": data["runID"], "planSHA256": plan_sha}
-                    or checkpoint.get("phase") != "applied" or not checkpoint.get("clusterUID")
-                    or checkpoint.get("namespaceUID") != scope["namespaceUID"]
-                    or not checkpoint.get("placementHostUIDs")
                     or os.path.lexists(self.work / "host-reuse/reset-state.json")):
+                raise Stop("provision cannot resume outside its original active slot and placement checkpoint")
+            if checkpoint is None and "unpublished_hosts" in continuation:
+                from workload_up import unpublished_hosts
+
+                if unpublished_hosts(self) != continuation["unpublished_hosts"]:
+                    raise Stop("the original unpublished provisioning cohort changed before execution")
+            elif (checkpoint is None or checkpoint.get("phase") != "applied" or not checkpoint.get("clusterUID")
+                  or checkpoint.get("namespaceUID") != scope["namespaceUID"] or not checkpoint.get("placementHostUIDs")
+                  or "unpublished_hosts" in continuation):
                 raise Stop("provision cannot resume outside its original active slot and placement checkpoint")
             active, live = data, before
         else:
@@ -6123,6 +6130,10 @@ def main():
             from destroy_resume import resume
             resume(*sys.argv[2:])
             return 0
+        if sys.argv[1:2] == ["up-from-development"]:
+            from workload_up import resume_development
+            resume_development(*sys.argv[2:])
+            return 0
         if sys.argv[1:2] == ["check-destroy-resume-retirement"]:
             from destroy_resume import retirement_scope
             print(json.dumps(retirement_scope(*sys.argv[2:]), sort_keys=True))
@@ -6304,7 +6315,8 @@ def main():
                 os.environ.pop("OKC_KNOWN_HOSTS", None)
             if original_up:
                 from destroy_resume import workload_predecessor
-                _, _, original_up = workload_predecessor(original_up)
+                _, _, original_up = workload_predecessor(
+                    original_up, development=os.environ.get("OK_INSTALLER_HANDOFF") == DEVELOPMENT_HANDOFF)
         deployment = Deployment(destroy_resume_release=original_up)
         if sealed_trust:
             # Only the sealed engine contract compares its bound trust pin with this value (OK-241 WP-5-R3).
@@ -6470,6 +6482,8 @@ def main():
 
 if __name__ == "__main__":
     operation = sys.argv[1] if len(sys.argv) > 1 else "day0"
+    if operation == "up-from-development":
+        sys.exit(lifecycle_events.run_entry("up", main))
     if operation in (*INTERNAL_OPERATIONS, "check-bootstrap-inputs", "check-host-tools-authorization",
                      "check-destroy-resume-retirement", "check-up-step"):
         sys.exit(main())

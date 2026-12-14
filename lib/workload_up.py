@@ -7,6 +7,7 @@ deadline bounds the authorized run, and short-lived grants keep their own narrow
 """
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -189,7 +190,8 @@ class Approval:
             self.plan["summary"] = f"Continue the recorded workload {deployment.lab} from provisioning."
             self.plan["warnings"] += ["The completed steps before provisioning have been verified and will be skipped."]
             self.plan["prerequisites"] += ["verified-original-approval-and-active-provisioning-slot",
-                                           "verified-previous-secret-revocation"]
+                                           ("verified-unpublished-topology-and-secret-denials" if "unpublished_hosts" in continuation
+                                            else "verified-previous-secret-revocation")]
         if enrollment is not None:
             self.plan["scope"]["original_slot_run"] = enrollment["receipt"]["data"]["runID"]
             self.plan["summary"] = f"Continue the recorded workload {deployment.lab} from enrollment."
@@ -476,6 +478,27 @@ def topology_identity(state):
                                            "placementHostUIDs", "artifacts")}
 
 
+def unpublished_hosts(deployment):
+    """Prove that the active provision claim still has only its enrolled hosts."""
+    native = ("clusters.cluster.x-k8s.io", "machines.cluster.x-k8s.io",
+              "machinesets.cluster.x-k8s.io", "machinedeployments.cluster.x-k8s.io",
+              "machinehealthchecks.cluster.x-k8s.io", "kubeadmcontrolplanes.controlplane.cluster.x-k8s.io",
+              "kubeadmconfigs.bootstrap.cluster.x-k8s.io", f"byoclusters.{d.enroll.INFRA}",
+              f"byomachines.{d.enroll.INFRA}", d.BKC,
+              "clusterresourcesets.addons.cluster.x-k8s.io", "clusterresourcesetbindings.addons.cluster.x-k8s.io")
+    if deployment.get(",".join(native), "-n", deployment.lab)["items"]:
+        raise d.Stop("the original provisioning claim already has live topology or bootstrap objects")
+    hosts = deployment.enrolled_host_uids(deployment.known)
+    observed = deployment.get(d.BYOHOST, "-n", deployment.lab)["items"]
+    if {item["metadata"]["name"]: item["metadata"]["uid"] for item in observed} != hosts or any(
+            any(item.get("spec", {}).get(key) for key in
+                ("byoMachineRef", "bootstrapSecret", "installationSecret", "inPlaceUpgrade", "resetRequested"))
+            for item in observed):
+        raise d.Stop("the original unclaimed BYOH enrollment cohort changed")
+    deployment.grant("verify-secret-denials", capture=True)
+    return hosts
+
+
 def observe(deployment, run_id, scratch):
     """Read-only proof that provisioning stopped on this workspace's active claim; nothing is healed here."""
     from host_reuse_judge import cmd_topology_provision_resume, cmd_topology_resume_records
@@ -486,20 +509,21 @@ def observe(deployment, run_id, scratch):
     scope = deployment.checked_scope()
     claim = d.read_record(deployment.directory / "demo-provision.json") or {}
     path = deployment.work / "host-reuse/topology-state.json"
-    state = d.read_record(path) or {}
+    state = d.read_record(path)
     slot = deployment.get(SLOT, "-n", SYSTEM)
     meta, data = slot["metadata"], slot["data"]
     reservation = deployment.reservation_plan(deployment.lab, require_bound=True)
     observed = {"uid": meta["uid"], "data": data}
     if (claim != {"phase": "active", **observed}
-            or meta.get("deletionTimestamp") or slot.get("immutable")
+            or (meta.get("namespace"), meta.get("name")) != (SYSTEM, "lifecycle-operation")
+            or not meta.get("resourceVersion") or meta.get("deletionTimestamp") or slot.get("immutable")
+            or not re.fullmatch(r"[1-9][0-9]{0,15}", data.get("epoch", ""))
             or not re.fullmatch(r"[a-f0-9]{32}", data.get("runID", ""))
             or data != {"managementUID": scope["managementUID"], "phase": "active", "operation": "provision",
                         "epoch": data["epoch"], "runID": data["runID"],
                         "planSHA256": deployment.demo_plan_digest("provision", scope, reservation)}
-            or state.get("phase") != "applied" or state.get("namespaceUID") != scope["namespaceUID"]
-            or state.get("secretAccess") != "" or any(state.get(key) for key in ("watchPid", "watchGroup", "watchId", "watchHost"))
             or os.path.lexists(path.parent / "reset-state.json")
+            or original["scope"]["asset_ids"] != sorted(key for key in reservation[1] if key.startswith("asset-"))
             or (original["scope"]["management_uid"], original["scope"]["namespace_uid"], original["scope"]["slot_uid"])
             != (scope["managementUID"], scope["namespaceUID"], meta["uid"])):
         raise d.Stop("the original provisioning slot, topology checkpoint or revocation state changed")
@@ -518,14 +542,24 @@ def observe(deployment, run_id, scratch):
         if not completed.verify_completed(deployment, step, include_audit=False, continuation=observed):
             raise d.Stop(f"the original {step} completion cannot be verified")
 
+    base = {"run_id": run_id, "original_plan": original["plan_id"], "evidence": evidence, "slot": slot,
+            "pending": pending}
+    if state is None:
+        intent = d.doc(Path(os.environ["OKC_CLUSTER"]), "Cluster")
+        endpoint = d.cluster_scope(intent, d.read_documents(d.PROFILE)[0])["apiEndpoint"]
+        if original["scope"]["cluster_uid"] is not None or original["scope"]["api_endpoint"] != endpoint:
+            raise d.Stop("the original unpublished plan has a different Cluster or API listener")
+        return {**base, "cluster_uid": None, "unpublished_hosts": unpublished_hosts(deployment)}
+
+    if (state.get("phase") != "applied" or state.get("namespaceUID") != scope["namespaceUID"]
+            or state.get("secretAccess") != "" or any(state.get(key) for key in ("watchPid", "watchGroup", "watchId", "watchHost"))):
+        raise d.Stop("the original topology checkpoint or revocation state changed")
     log = completed.provisioning_evidence(deployment, state, applied=True)
     plan = d.read_record(log / "plan.json")
     hosts = d.read_record(log / "hostmap.json")
     live = deployment.enrolled_host_uids(deployment.known)
     if (not plan["providerPlacement"] or plan["runId"] != state["runId"] or live != state["placementHostUIDs"]
             or live != {name: obj["uid"] for name, obj in hosts.items()}
-            or original["scope"]["asset_ids"] != sorted(
-                key for key in reservation[1] if key.startswith("asset-"))
             or original["scope"]["api_endpoint"] != plan["scope"]["apiEndpoint"]):
         raise d.Stop("the original topology, host assignments or API listener changed")
     objects, artifacts = completed.provisioning_objects(deployment, state)
@@ -549,11 +583,11 @@ def observe(deployment, run_id, scratch):
                 or any({"secrets", "*"} & set(rule.get("resources", ())) for rule in role.get("rules", ()))):
             raise d.Stop(f"{name} no longer proves the previous Secret revocation")
     deployment.grant("verify-secret-denials", capture=True)
-    return {"run_id": run_id, "original_plan": original["plan_id"], "evidence": evidence, "slot": slot,
+    return {**base,
             "cluster_uid": state["clusterUID"], "topology_identity": topology_identity(state),
             "topology_sha256": d.digest(private_bytes(path)),
             "provision_manifest_sha256": d.digest(private_bytes(log / "SHA256SUMS")),
-            "provision_log_sha256": d.digest(transcript), "revocation_epoch": epoch, "pending": pending}
+            "provision_log_sha256": d.digest(transcript), "revocation_epoch": epoch}
 
 
 def continue_provisioning(deployment):
@@ -577,8 +611,24 @@ def continue_provisioning(deployment):
         if observe(deployment, record["run_id"], scratch) != continuation:
             raise d.Stop("the original provisioning evidence changed during continuation authorization")
         deployment.up = approval
-        approval.record_run()
+        if getattr(deployment, "destroy_resume_release", None) is None:
+            approval.record_run()
         perform(approval)
+
+
+def resume_development(original):
+    from destroy_resume import deployment_for
+
+    deployment = deployment_for(original, development=True)
+    path = deployment.directory / "operator.lock"
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "w") as lock:
+        if not d.owner_controlled(path, stat.S_ISREG):
+            raise d.Stop("workload operator lock must be an owner-only file")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        claim = d.read_record(deployment.directory / "demo-provision.json") or {}
+        if claim.get("phase") != "active":
+            raise d.Stop("development recovery requires the original active provisioning claim")
+        continue_provisioning(deployment)
 
 
 def verify_child(step, scope_path, *, repair_checkpoint=None):
@@ -601,7 +651,7 @@ def verify_child(step, scope_path, *, repair_checkpoint=None):
         recovery = payload["inputs"].get("resume_provision")
         checkpoint = (Path(os.environ["OKLAB_WORKSPACE"]) /
                       f"workload-{d.dns_label(scope['namespace'], 'lab')}/host-reuse/topology-state.json")
-        if (step != "provision" or not recovery or Path(repair_checkpoint) != checkpoint
+        if (step != "provision" or not recovery or "topology_identity" not in recovery or Path(repair_checkpoint) != checkpoint
                 or checkpoint.resolve(strict=True) != checkpoint or scope["demoAuthority"] !=
                 {"uid": recovery["slot"]["metadata"]["uid"], "data": recovery["slot"]["data"]}
                 or topology_identity(d.read_record(checkpoint) or {}) != recovery["topology_identity"]):

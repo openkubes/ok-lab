@@ -50,6 +50,11 @@ resume-destroy: export OKC_ORIGINAL_JOURNAL_SHA256 = $(ORIGINAL_JOURNAL_SHA256)
 resume-destroy:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) resume-destroy "$$OKC_ORIGINAL_RELEASE" "$$OKC_ORIGINAL_JOURNAL_SHA256"
 
+.PHONY: up-from-development
+up-from-development: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
+up-from-development:
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) up-from-development "$$OKC_ORIGINAL_RELEASE"
+
 # Run through the verified destination release. The source remains bound until authorized.
 .PHONY: transition-release
 transition-release: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)

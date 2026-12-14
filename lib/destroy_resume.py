@@ -12,31 +12,36 @@ import lifecycle_events
 import release_transition
 import workspace_tools
 from byoh_enroll import Stop
-from release_runtime import verified_original_runtime, verified_runtime
+from release_runtime import verified_original_development, verified_original_runtime, verified_runtime
 
 OPERATION = "resume-destroy"
 PHASES = ("reset", "retiring", "retired", "closing", "done")
 
 
-def workload_predecessor(original):
+def workload_predecessor(original, *, development=False):
     current = verified_runtime()
     if (current is None or os.geteuid() == 0
             or Path(sys.executable).resolve() != (current.directory / "bin/python3").resolve(strict=True)):
         raise Stop("run cross-release workload recovery as the workspace owner through the verified installer")
-    previous = verified_original_runtime(original, current)
-    release_transition.compatible(previous, current)
     home = workspace_tools.reject_infrastructure_path(Path.cwd().resolve())
     workspace_tools.owner_only_dir(home)
     link = home / "Makefile"
-    if (not workspace_tools.owner_controlled(link, stat.S_ISLNK, mask=0)
-            or link.resolve(strict=True) != previous.directory / "oklab/Makefile"):
-        raise Stop("the workload is not bound to the original signed destroy release")
+    if not workspace_tools.owner_controlled(link, stat.S_ISLNK, mask=0):
+        raise Stop("the original workload Makefile must be an owner-controlled link")
+    bound = link.resolve(strict=True)
+    if development:
+        previous = verified_original_development(original, current, bound.parent.parent, home)
+    else:
+        previous = verified_original_runtime(original, current)
+    if bound != previous.directory / "oklab/Makefile":
+        raise Stop("the workload is not bound to the authenticated original runtime")
+    release_transition.compatible(previous, current)
     config = home / "day0.yaml"
     if not workspace_tools.owner_controlled(config, stat.S_ISREG, mask=0o022):
         raise Stop("the original workload configuration must be an owner-controlled regular file")
     settings = day0.doc(config, "deployment")
     if settings.get("kind") != "workload":
-        raise Stop("resume-destroy requires the original workload workspace")
+        raise Stop("recovery requires the original workload workspace")
     lab = day0.dns_label(settings["lab"], "lab")
     for path in (home / f"workload-{lab}", home / f"workload-{lab}/day0"):
         workspace_tools.owner_only_dir(path)
@@ -44,8 +49,8 @@ def workload_predecessor(original):
     return home, settings, previous
 
 
-def deployment_for(original):
-    home, settings, previous = workload_predecessor(original)
+def deployment_for(original, *, development=False):
+    home, settings, previous = workload_predecessor(original, development=development)
     config = home / "day0.yaml"
     tools = workspace_tools.verify_tools(home)
     for key in list(os.environ):

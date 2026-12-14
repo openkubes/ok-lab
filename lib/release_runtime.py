@@ -169,6 +169,19 @@ def verified_original_runtime(index, current):
     return verified_runtime(root=directory / "oklab", environment=env)
 
 
+def verified_original_development(tree, current, directory, workspace):
+    if not current.development_session or not DIGEST.fullmatch(tree) or tree == current.digest:
+        raise Stop("development recovery requires a distinct original tree digest")
+    record = installed_cli(current.directory, os.environ, "verify-development", tree, str(directory))
+    env = dict(zip(SELECTORS, (DEVELOPMENT_HANDOFF, str(directory), tree, record["platform"],
+                               record["manifest_digest"], tree, record["oklab_commit"], "development")))
+    env["OKLAB_WORKSPACE"] = str(workspace)
+    previous = verified_runtime(root=directory / "oklab", environment=env)
+    if previous.development_session != current.development_session:
+        raise Stop("both development runtimes must be in the same isolated session")
+    return previous
+
+
 
 def main(args):
     try:
