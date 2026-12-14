@@ -127,10 +127,11 @@ class CompletedManagementBootstrap(unittest.TestCase):
                               f"BYOH_PROVENANCE=VERIFIED|build=REPRODUCED|lock={'c' * 64}|fixture\n")
         self.executable("uname", '[ "$1" = -s ] && echo Linux && exit; echo x86_64')
         self.executable("ip", f'echo "2: eth0 inet {HOST}/24 scope global eth0"')
-        self.executable("stat", '''if [ "$2" = "%u:%a" ]; then
+        size_flag = "-c %s" if sys.platform.startswith("linux") else "-f %z"
+        self.executable("stat", f'''if [ "$2" = "%u:%a" ]; then
   case "$3" in */okx-audit-export) echo 0:755;; */authorized_keys) echo 0:600;; *) echo 0:700;; esac
 else
-  exec /usr/bin/stat -f "%z" "$3"
+  exec /usr/bin/stat {size_flag} "$3"
 fi''')
         self.executable("sha256sum", 'exec shasum -a 256 "$@"')
         self.executable("docker", f'case "$1" in ps) echo "ok-lab-mgmt-control-plane ok-lab-mgmt";; '
