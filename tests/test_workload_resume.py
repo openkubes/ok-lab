@@ -132,6 +132,21 @@ class WorkloadResume(unittest.TestCase):
         with self.assertRaisesRegex(d.Stop, "Secret access"):
             workload_up.unpublished_hosts(deployment)
 
+    def test_namespace_created_by_the_verified_prefix_is_bound_to_the_same_slot(self):
+        self.deployment.directory = self.home
+        original = {"scope": {"namespace_uid": None, "slot_uid": "slot"}, "changes": [*VERIFIED, *PENDING]}
+        before = {"uid": "slot", "rv": "5", "data": {"managementUID": "management", "epoch": "21", "phase": "idle"}}
+        receipt = {"phase": "done", "namespaceUID": "new-namespace", "slot": before}
+        path = self.home / "demo-namespace.json"
+        scope = {"managementUID": "management"}
+        d.save_record(path, receipt)
+        self.assertEqual(workload_up.original_namespace(self.deployment, original, scope, "24"), "new-namespace")
+        with self.assertRaisesRegex(d.Stop, "outside the original provisioning sequence"):
+            workload_up.original_namespace(self.deployment, original, scope, "25")
+        d.save_record(path, {**receipt, "slot": {**before, "uid": "replacement"}})
+        with self.assertRaisesRegex(d.Stop, "outside the original provisioning sequence"):
+            workload_up.original_namespace(self.deployment, original, scope, "24")
+
 
 class Deadlines(unittest.TestCase):
     def approval(self):

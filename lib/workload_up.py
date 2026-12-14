@@ -478,6 +478,26 @@ def topology_identity(state):
                                            "placementHostUIDs", "artifacts")}
 
 
+def original_namespace(deployment, original, scope, epoch):
+    planned = original["scope"]["namespace_uid"]
+    if planned is not None:
+        return planned
+    # A fresh plan authorizes creating the namespace. Its verified bootstrap binds
+    # the new UID to the idle slot before the same run's reserve, enroll and provision.
+    prefix = original["changes"][:original["changes"].index("provision")]
+    bootstrap = d.read_record(deployment.directory / "demo-namespace.json") or {}
+    slot = bootstrap.get("slot") or {}
+    before = slot.get("data") or {}
+    first_epoch = before.get("epoch", "")
+    if (prefix[-3:] != ["bootstrap", "reserve", "enroll"] or bootstrap.get("phase") != "done"
+            or slot.get("uid") != original["scope"]["slot_uid"] or not slot.get("rv")
+            or not re.fullmatch(r"0|[1-9][0-9]{0,15}", first_epoch)
+            or before != {"managementUID": scope["managementUID"], "epoch": first_epoch, "phase": "idle"}
+            or int(first_epoch) + 3 != int(epoch)):
+        raise d.Stop("the newly created namespace is outside the original provisioning sequence")
+    return bootstrap.get("namespaceUID")
+
+
 def unpublished_hosts(deployment):
     """Prove that the active provision claim still has only its enrolled hosts."""
     native = ("clusters.cluster.x-k8s.io", "machines.cluster.x-k8s.io",
@@ -524,8 +544,9 @@ def observe(deployment, run_id, scratch):
                         "planSHA256": deployment.demo_plan_digest("provision", scope, reservation)}
             or os.path.lexists(path.parent / "reset-state.json")
             or original["scope"]["asset_ids"] != sorted(key for key in reservation[1] if key.startswith("asset-"))
-            or (original["scope"]["management_uid"], original["scope"]["namespace_uid"], original["scope"]["slot_uid"])
-            != (scope["managementUID"], scope["namespaceUID"], meta["uid"])):
+            or (original["scope"]["management_uid"], original["scope"]["slot_uid"])
+            != (scope["managementUID"], meta["uid"])
+            or original_namespace(deployment, original, scope, data["epoch"]) != scope["namespaceUID"]):
         raise d.Stop("the original provisioning slot, topology checkpoint or revocation state changed")
 
     if reprovision.STEP in changes:
