@@ -355,6 +355,11 @@ Workload keys name the later workspace directories. Role assignments describe
 inventory membership. The supported topology and replica checks still run from
 each workload's `cluster.yaml`.
 
+The guided CLI accepts the same declaration with `ok init --inventory hosts.yaml`.
+It retains a private digest-bound copy and generates intent from the selected
+workload's role assignments and listener. The explicit management and workload
+approvals continue to use the native Day-0 paths.
+
 ```sh
 make hosts-plan
 make hosts-prepare

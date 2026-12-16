@@ -8,9 +8,10 @@ from pathlib import Path
 
 import day0 as d
 import lifecycle_events
+from provision_inputs import reservation_endpoint
 import workspace_tools as tools
 import yaml
-from release_runtime import verified_runtime
+from release_runtime import verified_original_runtime, verified_runtime
 
 
 def profile(path, runtime):
@@ -31,7 +32,55 @@ def profile(path, runtime):
     return data
 
 
-def management_inputs(data, runtime):
+def inventory_plan(path, data):
+    checksum = d.sha256_value(data["inventory_sha256"].removeprefix("sha256:"), "installation inventory")
+    inventory = path.parent / f"hosts-{checksum}.yaml"
+    if not tools.owner_controlled(inventory, stat.S_ISREG) or d.digest(inventory.read_bytes()) != checksum:
+        raise d.Stop("the saved hosts.yaml differs from its installation profile")
+    plan = d.host_preparation.read_plan(inventory)
+    if d.digest(inventory.read_bytes()) != checksum:
+        raise d.Stop("hosts.yaml changed while reading the saved inventory")
+    addresses = {data["management"]["api_address"], data["management"]["ssh_host"]}
+    fingerprints = {data["management"]["fingerprint"]}
+    if collector := data.get("collector"):
+        addresses.add(collector["ssh_host"])
+        fingerprints.add(collector["fingerprint"])
+    for spec in plan["hosts"].values():
+        if spec["private_ip"] in addresses or spec["ssh_fingerprint"] in fingerprints:
+            raise d.Stop("the management and audit hosts must be outside the BYOH inventory")
+    endpoints = set()
+    for lab in plan["workloads"]:
+        if len(lab) > 31 or not lab[0].isalpha() or lab.startswith("kube-") or lab in {*d.grants.DENY_NS, "default", "management"}:
+            raise d.Stop(f"invalid workload name in hosts.yaml: {lab}")
+    for listener, aliases in plan["listeners"].items():
+        if not isinstance(aliases, list) or not aliases:
+            raise d.Stop(f"hosts.yaml listener {listener} needs an API endpoint")
+        for alias in aliases:
+            key = reservation_endpoint(alias)
+            if key in endpoints or key[0] in addresses:
+                raise d.Stop("workload API listeners must be unique and separate from management and audit")
+            endpoints.add(key)
+    inventory_endpoint(plan, data["name"])
+    return plan
+
+
+def inventory_endpoint(plan, name):
+    members = plan["workloads"].get(name, {})
+    control_planes = {plan["hosts"][host]["private_ip"] for host, role in members.items() if role == "control-plane"}
+    if not control_planes:
+        raise d.Stop(f"hosts.yaml needs a control-plane assignment for {name}")
+    if name in plan["listeners"]:
+        return plan["listeners"][name][0]
+    aliases = [alias for key, group in plan["listeners"].items() if key not in plan["workloads"] for alias in group]
+    if len(plan["workloads"]) == 1 and len(aliases) == 1:
+        return aliases[0]
+    candidates = [alias for alias in aliases if alias["host"] in control_planes]
+    if len(candidates) != 1:
+        raise d.Stop(f"cannot identify the API endpoint for {name}; use its workload name as the listener ID")
+    return candidates[0]
+
+
+def management_inputs(data, runtime, path=None):
     mgmt = data["management"]
     config = {"kind": "management", "apiAudit": True,
               "management": {"mode": "fresh", "sshHost": mgmt["ssh_host"], "sshFingerprint": mgmt["fingerprint"],
@@ -55,6 +104,8 @@ def management_inputs(data, runtime):
             raise d.Stop("the audit collector must be distinct from the management host")
         addresses.add(collector["ssh_host"])
         fingerprints.add(collector["fingerprint"])
+    if data.get("inventory_sha256"):
+        return config, inventory_plan(path, data)
     for role, spec in (("control-plane", data["control_plane"]), ("worker", data["worker"])):
         host = d.dns_label(spec["hostname"], "host name")
         address = IPv4Address(spec["address"])
@@ -72,9 +123,9 @@ def management_inputs(data, runtime):
                     "listeners": {cluster: [{"host": data["control_plane"]["address"], "port": 6443}]}}
 
 
-def read_config(home, runtime):
+def read_config(home, runtime, *, source_root=None):
     tools.owner_only_dir(home)
-    tools.check_makefile(home)
+    tools.check_makefile(home, source_root)
     path = home / "day0.yaml"
     if not tools.owner_controlled(path, stat.S_ISREG):
         raise d.Stop("installation requires its private day0.yaml")
@@ -124,11 +175,19 @@ def workload_inputs(data, management, runtime):
     cluster = d.doc(d.ROOT / "docs/examples/day0-cluster.yaml", "Cluster")
     cluster["metadata"] = {"name": name, "namespace": name}
     topology = cluster["spec"]["topology"]
-    topology["controlPlane"]["replicas"] = 1
-    topology["workers"]["machineDeployments"][0]["replicas"] = 1
+    replicas, workers = 1, 1
+    if data.get("inventory_sha256"):
+        plan = inventory_plan(management.parent / "profile.json", data)
+        roles = list(plan["workloads"][name].values())
+        replicas, workers = roles.count("control-plane"), roles.count("worker")
+        endpoint = inventory_endpoint(plan, name)
+    else:
+        endpoint = {"host": data["control_plane"]["address"], "port": 6443}
+    topology["controlPlane"]["replicas"] = replicas
+    topology["workers"]["machineDeployments"][0]["replicas"] = workers
     variables = {field["name"]: field for field in topology["variables"]}
     variables["hostPool"]["value"] = name
-    variables["apiEndpoint"]["value"] = {"host": data["control_plane"]["address"], "port": 6443}
+    variables["apiEndpoint"]["value"] = endpoint
     inventory = d.prepared_inventory(pins, name)
     return config, cluster, inventory
 
@@ -152,7 +211,9 @@ def installation_root(path, data, runtime):
         return primary
     if path.name != f"cluster-{data['name']}.json" or data["name"] == primary["name"]:
         raise d.Stop("the saved workload profile must name a distinct cluster")
-    if management_inputs(primary, runtime)[0] != management_inputs(data, runtime)[0]:
+    if data.get("inventory_sha256") and data["inventory_sha256"] != primary.get("inventory_sha256"):
+        raise d.Stop("the additional workload must use the original pinned hosts.yaml")
+    if management_inputs(primary, runtime, path)[0] != management_inputs(data, runtime, path)[0]:
         raise d.Stop("the added workload must use the original management and audit configuration")
     return primary
 
@@ -161,7 +222,7 @@ def scaffold(path, home, runtime, configured, requested_management):
     data = profile(path, runtime)
     management, workload = path.parent / "management", path.parent / data["name"]
     primary = installation_root(path, data, runtime)
-    expected, hosts = management_inputs(primary, runtime)
+    expected, hosts = management_inputs(primary, runtime, path)
     if home == management and not requested_management and path.name == "profile.json":
         if configured is not None:
             check_management(home, configured, expected, hosts)
@@ -204,24 +265,46 @@ def record(home, path):
 def operation(name):
     runtime = verified_runtime(d.ROOT)
     path = Path(os.environ["OKC_INSTALLATION_PROFILE"])
+    if name == "installation-retired":
+        if runtime is None or runtime.development_session is not None:
+            raise d.Stop("reading earlier teardown evidence requires an authenticated release")
+        runtime = verified_original_runtime(os.environ["OKC_INSTALLATION_ORIGINAL"], runtime)
     data = profile(path, runtime)
+    if name == "installation-validate":
+        management_inputs(data, runtime, path)
+        return
     home, workload = path.parent / "management", path.parent / data["name"]
     if Path.cwd() != home:
         raise d.Stop("installation operation requires its management workspace")
-    actual = read_config(home, runtime)
+    actual = (read_config(home, runtime, source_root=runtime.directory / "oklab")
+              if name == "installation-retired" else read_config(home, runtime))
+    state = home / "mgmt"
+    if name in ("installation-info", "installation-retired") and retired(home, state, runtime):
+        lifecycle_events.installation_result(
+            {"management": "removed", "workload": "removed" if os.path.lexists(workload / "Makefile") else "absent",
+             "authority": "reservation" in actual},
+            data["name"])
+        return
+    if name == "installation-retired":
+        raise d.Stop("the original management teardown is not complete; use the bound runtime to recover it")
     primary = installation_root(path, data, runtime)
-    expected, hosts = management_inputs(primary, runtime)
+    expected, hosts = management_inputs(primary, runtime, path)
     check_management(home, actual, expected, hosts)
     if name == "installation-add":
         if path.name == "profile.json" or "reservation" not in actual:
             raise d.Stop("adding a workload requires commissioned management and a distinct saved profile")
         d.management_pins(home)
+        if data.get("inventory_sha256"):
+            return  # The primary preparation already recorded this declared pool.
         declaration = home / "hosts.yaml"
         current = d.host_preparation.read_plan(declaration)
         _, additions = management_inputs(data, runtime)
         for group, entries in additions.items():
             for key, value in entries.items():
                 if key in current[group] and current[group][key] != value:
+                    old = current[group][key]
+                    if group == "hosts" and all(old.get(field, False) == val for field, val in value.items()):
+                        continue  # Keep the original asset ID and optional machine ID.
                     raise d.Stop(f"an existing {group} entry differs: {key}")
                 current[group][key] = value
         other_hosts = {host for lab, members in current["workloads"].items() if lab != data["name"] for host in members}
@@ -238,7 +321,6 @@ def operation(name):
         if d.host_preparation.read_plan(declaration) != current:
             d.save_record(declaration, current, durable=True)
         return
-    state = home / "mgmt"
     if name == "installation-authority":
         pins, _, _ = d.management_pins(home)
         approved = authority(home, data, pins)
@@ -259,23 +341,11 @@ def operation(name):
             pins, _, _ = d.management_pins(home)
             management_uid = pins["managementUID"]
             phase = "ready"
-    elif os.path.lexists(state / "teardown"):
-        tools.owner_only_dir(state / "teardown")
-        archives = [candidate for candidate in (state / "teardown").iterdir()
-                    if re.fullmatch(r"[a-f0-9-]{36}", candidate.name)]
-        if len(archives) != 1:
-            raise d.Stop("expected one verified management teardown archive")
-        saved = record(home, archives[0] / "management-teardown.json") or {}
-        if (saved.get("phase") != "verified" or saved.get("remote", {}).get("verified") is not True
-                or saved.get("revision") != runtime.commit or saved.get("plan", {}).get("managementUID") != archives[0].name
-                or saved.get("inputs", {}).get("configSHA256") != d.digest((home / "day0.yaml").read_bytes())):
-            raise d.Stop("cannot verify the original management teardown receipt")
-        phase = "removed"
     elif os.path.lexists(home / "known_hosts"):
         # An authorized remote bootstrap can be interrupted before its local receipt arrives.
         phase = "bootstrapping"
     result = {"management": phase, "workload": "absent", "authority": "reservation" in actual,
-              "confirmation_plan": "guided-installation/v1",
+              "confirmation_plan": "" if primary.get("inventory_sha256") else "guided-installation/v1",
               "preparing": phase == "ready" and os.path.lexists(state / "host-preparation")}
     if phase == "ready" and os.path.lexists(workload / "Makefile"):
         config, cluster, inventory = workload_inputs(data, home, runtime)
@@ -298,13 +368,37 @@ def operation(name):
             slot_uid = binding["slotUID"]
         else:
             result["workload"] = "configured"
-    if phase == "removed" and os.path.lexists(workload / "Makefile"):
-        result["workload"] = "removed"
     if management_uid:
         result["management_uid"] = management_uid
     if slot_uid:
         result["slot_uid"] = slot_uid
     lifecycle_events.installation_result(result, data["name"])
+
+
+def retired(home, state, runtime):
+    archive = state / "teardown"
+    if (not os.path.lexists(archive) or os.path.lexists(state / "management-teardown.json")
+            or os.path.lexists(state / "management.json")):
+        return False
+    tools.owner_only_dir(archive)
+    archives = [candidate for candidate in archive.iterdir()
+                if re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", candidate.name)]
+    if len(archives) != 1:
+        raise d.Stop("expected one verified management teardown archive")
+    saved = record(home, archives[0] / "management-teardown.json") or {}
+    plan = saved.get("plan", {})
+    uid = archives[0].name
+    token = plan.get("token", "")
+    known = home / "known_hosts"
+    if (saved.get("phase") != "verified" or saved.get("revision") != runtime.commit
+            or plan.get("managementUID") != uid or not re.fullmatch(r"[a-f0-9]{64}", token)
+            or saved.get("remote") != {"verified": True, "token": token, "archive": f"/root/ok-lab/teardown/{uid}"}
+            or ("auditStop" in saved and "auditStopped" not in saved)
+            or not tools.owner_controlled(known, stat.S_ISREG, mask=0o022)
+            or saved.get("inputs") != {"configSHA256": d.digest((home / "day0.yaml").read_bytes()),
+                                       "knownHostsSHA256": d.digest(known.read_bytes())}):
+        raise d.Stop("cannot verify the original management teardown receipt")
+    return True
 
 
 def verify_status(deployment):

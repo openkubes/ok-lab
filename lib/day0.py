@@ -1026,8 +1026,12 @@ class Deployment:
 
     def require_workspace_venv(self):
         """A workspace kind runs only in the .venv that make verified with the base interpreter before it ran."""
-        if self.kind in ("management", "workload") and Path(sys.prefix).resolve() != (self.home / ".venv").resolve():
-            raise Stop("this workspace runs only in the .venv that make init prepared: run make init")
+        if self.kind in ("management", "workload"):
+            venv = self.home / ".venv"
+            if venv.is_symlink() and (runtime := getattr(self, "runtime", None)) is not None:
+                workspace_tools.verify_venv(self.home, expected_base=runtime.directory / "bin/python3")
+            if Path(sys.prefix).resolve() != venv.resolve():
+                raise Stop("this workspace runs only in the .venv that make init prepared: run make init")
 
     def trust_host(self, host, fingerprint, source, *, pin=True, trust_workspace=None):
         """Pin host's key from the fingerprint the operator read independently (console) and recorded in YAML,
@@ -6170,7 +6174,8 @@ def main():
             lifecycle_events.workspace_result(info)
             print(json.dumps(info, sort_keys=True))
             return 0
-        if sys.argv[1:] in (["installation-info"], ["installation-authority"], ["installation-add"]):
+        if sys.argv[1:] in (["installation-info"], ["installation-authority"], ["installation-add"],
+                            ["installation-validate"], ["installation-retired"]):
             from installation import operation
             operation(sys.argv[1])
             return 0

@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -27,7 +28,7 @@ class InstallationTest(unittest.TestCase):
         self.management.mkdir(mode=0o700)
         self.workload.mkdir(mode=0o700)
         self.runtime = SimpleNamespace(digest="sha256:" + "a" * 64, manifest_sha256="b" * 64,
-                                       development_session=None)
+                                       development_session=None, commit="c" * 40)
         self.uid = "11111111-2222-3333-4444-555555555555"
         self.data = {"format": "ok-installation/v1", "release": self.runtime.digest, "name": self.workload.name,
                      "destroy_without_backup": True,
@@ -143,6 +144,94 @@ class InstallationTest(unittest.TestCase):
         self.assertEqual(config.read_bytes(), original)
         with self.assertRaisesRegex(d.Stop, "does not bind"):
             installation.profile(self.path, SimpleNamespace(digest="sha256:" + "c" * 64))
+
+    def test_inventory_preserves_catalog_and_provisions_only_the_assigned_members(self):
+        config, plan = installation.management_inputs(self.data, self.runtime)
+        plan["hosts"].update({f"spare-{i}": {"private_ip": f"192.0.2.{20+i}",
+                                            "ssh_fingerprint": f"SHA256:{i:043d}",
+                                            "asset_id": f"baremetal/spare-{i}"}
+                              for i in range(8)})
+        plan["workloads"]["demo"]["spare-0"] = "worker"
+        plan["workloads"]["another"] = {"spare-1": "control-plane", "spare-2": "worker"}
+        plan["listeners"]["another"] = [{"host": "192.0.2.21", "port": 6443}]
+        raw = json.dumps(plan).encode()
+        checksum = d.digest(raw)
+        inventory = self.home / f"hosts-{checksum}.yaml"
+        d.publish_file(inventory, raw.decode())
+        self.data.update(inventory_sha256="sha256:" + checksum, control_plane={}, worker={})
+        d.save_record(self.path, self.data)
+        installation.scaffold(self.path, self.management, self.runtime, None, None)
+        prepared_plan = d.host_preparation.read_plan(self.management / "hosts.yaml")
+        self.assertEqual(prepared_plan, plan)
+        self.assertEqual(len(prepared_plan["hosts"]), 10)
+        facts = {name: {"machine_id": f"{i:032d}", "fingerprint": spec["ssh_fingerprint"]}
+                 for i, (name, spec) in enumerate(plan["hosts"].items(), 1)}
+        authority, pools = d.host_preparation.outputs(prepared_plan, facts)
+        self.assertIn("baremetal/spare-7", authority["assets"])
+        self.assertEqual(set(pools["demo"]), {"demo-cp", "demo-worker", "spare-0"})
+        self.assertEqual(set(pools["another"]), {"spare-1", "spare-2"})
+        config["reservation"] = {"authority": "authority.json", "sha256": "d" * 64}
+        d.save_record(self.management / "day0.yaml", config)
+        with patch.object(d, "management_pins", return_value=({}, True, config["artifacts"])), \
+                patch.object(d, "prepared_inventory", return_value="prepared inventory"), \
+                patch.object(installation, "authority", return_value=config["reservation"]):
+            _, intent, _ = installation.workload_inputs(self.data, self.management, self.runtime)
+        self.assertEqual(intent["spec"]["topology"]["workers"]["machineDeployments"][0]["replicas"], 2)
+        inventory.write_bytes(raw + b"\n")
+        with self.assertRaisesRegex(d.Stop, "differs from its installation profile"):
+            installation.scaffold(self.path, self.management, self.runtime, config, None)
+
+    def test_verified_teardown_precedes_historical_host_comparison(self):
+        installation.scaffold(self.path, self.management, self.runtime, None, None)
+        declaration = self.management / "hosts.yaml"
+        expanded = d.host_preparation.read_plan(declaration)
+        expanded["hosts"]["historical"] = {"private_ip": "192.0.2.20", "ssh_fingerprint": "SHA256:" + "Z" * 43}
+        d.save_record(declaration, expanded)
+        known = self.management / "known_hosts"
+        d.publish_file(known, "existing pin")
+        archive = self.management / "mgmt" / "teardown" / self.uid
+        installation.tools.private_dir(archive.parent)
+        installation.tools.private_dir(archive)
+        receipt = archive / "management-teardown.json"
+        token = "1" * 64
+        completed = {"phase": "verified", "revision": self.runtime.commit,
+                     "plan": {"managementUID": self.uid, "token": token},
+                     "remote": {"verified": True, "token": token, "archive": "/root/ok-lab/teardown/" + self.uid},
+                     "inputs": {"configSHA256": d.digest((self.management / "day0.yaml").read_bytes()),
+                                "knownHostsSHA256": d.digest(known.read_bytes())}}
+        d.save_record(receipt, completed)
+        with patch.object(installation, "verified_runtime", return_value=self.runtime), \
+                patch("installation.Path.cwd", return_value=self.management), \
+                patch.dict(os.environ, {"OKC_INSTALLATION_PROFILE": str(self.path)}), \
+                patch.object(installation.lifecycle_events, "installation_result") as result:
+            installation.operation("installation-info")
+            self.assertEqual(result.call_args.args[0]["management"], "removed")
+            known.write_text("changed pin")
+            with self.assertRaisesRegex(d.Stop, "cannot verify the original management teardown receipt"):
+                installation.operation("installation-info")
+            (receipt.parent / receipt.name).unlink()
+            receipt.parent.rmdir()
+            archive.parent.rmdir()
+            with self.assertRaisesRegex(d.Stop, "host declarations differ"):
+                installation.operation("installation-info")
+
+    def test_inventory_cannot_replace_an_independently_pinned_ssh_identity(self):
+        private_key = self.home / "test-host"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(private_key)],
+                       check=True, timeout=10)
+        known = self.management / "known_hosts"
+        key = private_key.with_suffix(".pub").read_text()
+        original = "192.0.2.11 " + key
+        d.publish_file(known, original)
+        flow = d.Deployment.__new__(d.Deployment)
+        flow.home, flow.known = self.management, str(known)
+        _, plan = installation.management_inputs(self.data, self.runtime)
+        proposed = plan["hosts"]["demo-cp"]
+        with patch.object(d, "run") as remote:
+            with self.assertRaisesRegex(d.Stop, "pinned host key .* differs from hosts.yaml"):
+                flow.trust_host(proposed["private_ip"], proposed["ssh_fingerprint"], "hosts.yaml demo-cp")
+            remote.assert_not_called()
+        self.assertEqual(known.read_text(), original)
 
 
 if __name__ == "__main__":
