@@ -110,7 +110,9 @@ class InstallationTest(unittest.TestCase):
             self.assertEqual(set(actual["workloads"]), {"demo", "second"})
 
             prep = self.management / "mgmt/host-preparation"
-            (prep / "second").mkdir(mode=0o700, parents=True)
+            prep.parent.mkdir(mode=0o700)
+            prep.mkdir(mode=0o700)
+            (prep / "second").mkdir(mode=0o700)
             (prep / "authorities").mkdir(mode=0o700)
             d.publish_file(prep / "prepared.json", json.dumps({"managementUID": self.uid,
                 "authoritySHA256": checksum, "inventories": {"demo": "b" * 64}}))
