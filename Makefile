@@ -84,9 +84,9 @@ reconcile-legacy-audit:
 workspace-info:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) workspace-info
 
-.PHONY: installation-info installation-authority
-installation-info installation-authority: export OKC_INSTALLATION_PROFILE = $(INSTALLATION_PROFILE)
-installation-info installation-authority:
+.PHONY: installation-info installation-authority installation-add
+installation-info installation-authority installation-add: export OKC_INSTALLATION_PROFILE = $(INSTALLATION_PROFILE)
+installation-info installation-authority installation-add:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) $@
 
 retire-enrollments: export OKX_RETIRE_WITHOUT_BACKUP = $(RETIRE_WITHOUT_BACKUP)

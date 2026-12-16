@@ -87,7 +87,9 @@ def check_management(home, actual, expected, hosts):
     if d.bootstrap_configuration(actual) != expected:
         raise d.Stop("management configuration differs from the saved installation")
     declaration = home / "hosts.yaml"
-    if d.host_preparation.read_plan(declaration) != hosts:
+    current = d.host_preparation.read_plan(declaration)
+    if (any(current[group].get(key) != value for group, entries in hosts.items() for key, value in entries.items())
+            or ("reservation" not in actual and current != hosts)):
         raise d.Stop("host declarations differ from the saved installation")
 
 
@@ -95,20 +97,25 @@ def authority(home, data, pins):
     directory = home / "mgmt" / "host-preparation"
     tools.owner_only_dir(directory)
     receipt = d.read_record(directory / "prepared.json")
+    if receipt and data["name"] not in receipt["inventories"]:
+        receipt = d.read_record(directory / data["name"] / "prepared.json")
     if (not receipt or receipt["managementUID"] != pins["managementUID"]
             or d.prepared_inventory(pins, data["name"]) is None):
         raise d.Stop("installation needs the verified preparation receipt of these hosts")
     checksum = d.sha256_value(receipt.get("authoritySHA256"), "prepared authority digest")
     path = home / "authority.json"
     if not tools.owner_controlled(path, stat.S_ISREG) or d.digest(path.read_bytes()) != checksum:
+        path = d.authority_revision_path(home, checksum)
+    if not tools.owner_controlled(path, stat.S_ISREG) or d.digest(path.read_bytes()) != checksum:
         raise d.Stop("the prepared authority file differs from its verified receipt")
-    return {"authority": path.name, "sha256": checksum}
+    return {"authority": str(path.relative_to(home)), "sha256": checksum}
 
 
 def workload_inputs(data, management, runtime):
     pins, audit, artifacts = d.management_pins(management)
     approved = authority(management, data, pins)
-    if read_config(management, runtime).get("reservation") != approved:
+    original = read_config(management, runtime).get("reservation")
+    if not original or (approved["authority"] == "authority.json" and original != approved):
         raise d.Stop("the workload needs the installation's original reservation authority")
     name = data["name"]
     config = {"kind": "workload", "lab": name, "hostPool": name, "apiAudit": audit, "management": pins,
@@ -139,11 +146,23 @@ def check_workload(home, config, cluster, inventory, runtime):
     return administrator
 
 
+def installation_root(path, data, runtime):
+    primary = profile(path.parent / "profile.json", runtime)
+    if path.name == "profile.json":
+        return primary
+    if path.name != f"cluster-{data['name']}.json" or data["name"] == primary["name"]:
+        raise d.Stop("the saved workload profile must name a distinct cluster")
+    if management_inputs(primary, runtime)[0] != management_inputs(data, runtime)[0]:
+        raise d.Stop("the added workload must use the original management and audit configuration")
+    return primary
+
+
 def scaffold(path, home, runtime, configured, requested_management):
     data = profile(path, runtime)
     management, workload = path.parent / "management", path.parent / data["name"]
-    expected, hosts = management_inputs(data, runtime)
-    if home == management and not requested_management:
+    primary = installation_root(path, data, runtime)
+    expected, hosts = management_inputs(primary, runtime)
+    if home == management and not requested_management and path.name == "profile.json":
         if configured is not None:
             check_management(home, configured, expected, hosts)
             return
@@ -190,8 +209,35 @@ def operation(name):
     if Path.cwd() != home:
         raise d.Stop("installation operation requires its management workspace")
     actual = read_config(home, runtime)
-    expected, hosts = management_inputs(data, runtime)
+    primary = installation_root(path, data, runtime)
+    expected, hosts = management_inputs(primary, runtime)
     check_management(home, actual, expected, hosts)
+    if name == "installation-add":
+        if path.name == "profile.json" or "reservation" not in actual:
+            raise d.Stop("adding a workload requires commissioned management and a distinct saved profile")
+        d.management_pins(home)
+        declaration = home / "hosts.yaml"
+        current = d.host_preparation.read_plan(declaration)
+        _, additions = management_inputs(data, runtime)
+        for group, entries in additions.items():
+            for key, value in entries.items():
+                if key in current[group] and current[group][key] != value:
+                    raise d.Stop(f"an existing {group} entry differs: {key}")
+                current[group][key] = value
+        other_hosts = {host for lab, members in current["workloads"].items() if lab != data["name"] for host in members}
+        if other_hosts.intersection(additions["hosts"]):
+            raise d.Stop("the selected hosts already belong to another workload")
+        # Validate the resulting declaration before publishing it. Existing
+        # declarations can only be extended, and the engine checks the live catalog.
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix=".addition-", dir=home) as scratch:
+            candidate = Path(scratch) / "hosts.yaml"
+            d.save_record(candidate, current)
+            if d.host_preparation.read_plan(candidate) != current:
+                raise d.Stop("the staged host declarations differ")
+        if d.host_preparation.read_plan(declaration) != current:
+            d.save_record(declaration, current, durable=True)
+        return
     state = home / "mgmt"
     if name == "installation-authority":
         pins, _, _ = d.management_pins(home)

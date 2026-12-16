@@ -6170,7 +6170,7 @@ def main():
             lifecycle_events.workspace_result(info)
             print(json.dumps(info, sort_keys=True))
             return 0
-        if sys.argv[1:] in (["installation-info"], ["installation-authority"]):
+        if sys.argv[1:] in (["installation-info"], ["installation-authority"], ["installation-add"]):
             from installation import operation
             operation(sys.argv[1])
             return 0
