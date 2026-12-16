@@ -26,7 +26,6 @@ from provision_inputs import InputError, PROFILE, provision_plan, read_documents
 D = os.path.join(R, "clusters", "ha1")
 ART = os.path.expanduser(os.environ.get("OK_LAB_ARTIFACTS", ""))
 BYOH_REPO = os.environ.get("OK_LAB_BYOH_REPO")
-BYOH_COMMIT = "15b668d4ced7fae2ee78b9175f23cf23c031f90a"
 PASS = FAIL = 0
 CAPI, BYOH = "cluster.x-k8s.io", "infrastructure.cluster.x-k8s.io"
 
@@ -66,6 +65,8 @@ objs = [d for f in FILES for d in yaml.safe_load_all(rd(os.path.join(D, f))) if 
 by = {(o["kind"], o["metadata"]["name"]): o for o in objs}
 get = lambda kind, name: by.get((kind, name))  # noqa: E731
 tools = dict(x.split("=", 1) for x in rd(os.path.join(R, "scripts", "mgmt", "tools.env")).splitlines() if "=" in x and not x.startswith("#"))
+_, byoh = lock(tools["BYOH_LOCK"])
+BYOH_COMMIT = byoh["source_commit"]
 inst_rows, inst = lock(tools["BYOH_INSTALLER_LOCK"])  # the installer lock that tools.env pins
 cil_rows, cil = lock("cilium-1.20.5.lock")
 
@@ -114,7 +115,7 @@ def crds():
         return None
     paths = [os.path.join(ART, "capi-v1.14.4", "repo", p) for p in ("cluster-api/v1.14.4/core-components.yaml",
              "control-plane-kubeadm/v1.14.4/control-plane-components.yaml", "bootstrap-kubeadm/v1.14.4/bootstrap-components.yaml")]
-    paths.append(os.path.join(ART, "byoh-15b668d", "manifest", "byoh-components.yaml"))
+    paths.append(os.path.join(ART, tools["BYOH_LOCK"].removesuffix(".lock"), "manifest", "byoh-components.yaml"))
     if not all(os.path.exists(p) for p in paths):
         return None
     out = {}
