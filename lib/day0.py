@@ -6315,7 +6315,7 @@ def main():
             workspace_inputs(configured, home, sys.argv[3] if operation == "upgrade" and len(sys.argv) > 3 else None)
             if operation == "scale-out" and configured["kind"] == "workload":
                 scale_out_inputs(home, configured)
-        elif operation in ("commission", "authorize", "scale-out", "destroy", "recover", "up", *WORKLOAD_ACCESS_OPERATIONS):
+        elif operation in ("commission", "authorize", "scale-out", "destroy", "recover", "up", "pivot-plan", *WORKLOAD_ACCESS_OPERATIONS):
             raise Stop("this target belongs to workspaces created by make init")
         if operation in HOST_PREPARATION_OPERATIONS:
             if not standalone or configured.get("kind") != "management":
@@ -6339,7 +6339,7 @@ def main():
             os.environ.pop("OKC_INVENTORY", None)
         elif not os.environ.get("OKC_INVENTORY"):
             raise Stop("the deployment directory has no inventory.yaml")
-        if (operation in ("up", "provision", "provision-plan", "reservation-plan", "reserve", "scale", "handoff-check",
+        if (operation in ("up", "provision", "provision-plan", "reservation-plan", "reserve", "scale", "handoff-check", "pivot-plan",
                          *WORKLOAD_ACCESS_OPERATIONS) and not os.environ.get("OKC_CLUSTER")):
             raise Stop("the deployment directory has no cluster.yaml")
         if (Path.cwd() == home.resolve() and config.exists() and selected_config.resolve() != config.resolve()
@@ -6422,7 +6422,7 @@ def main():
                     or uids != os.environ["OKC_DAY0_BOOTSTRAP_GUARD_UIDS"]):
                 raise Stop("bootstrap guard authorization changed")
             return 0
-        observer = operation == "hosts-plan" or (operation == "upgrade" and sys.argv[3:] in (["monitor"], ["status"]))
+        observer = operation in ("hosts-plan", "pivot-plan") or (operation == "upgrade" and sys.argv[3:] in (["monitor"], ["status"]))
         lockfile = nullcontext() if observer else (deployment.directory / "operator.lock").open("a")
         with lockfile as lock:
             if lock is not None:
@@ -6516,6 +6516,9 @@ def main():
                         deployment.reservation_plan(lab, acquire=operation == "reserve")
                 elif operation in WORKLOAD_ACCESS_OPERATIONS:
                     deployment.workload_access(operation, resolved_lab(sys.argv[2], deployment.lab))
+                elif operation == "pivot-plan":
+                    from pivot import preflight
+                    preflight(deployment)
                 elif operation == "register-guard":
                     deployment.register_guard(resolved_lab(sys.argv[2], deployment.lab))
                 elif operation == "install-reset-guard":
