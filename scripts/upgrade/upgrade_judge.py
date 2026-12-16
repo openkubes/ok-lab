@@ -5,6 +5,8 @@
       The one Cluster of namespace LAB with its KubeadmControlPlane and its one MachineDeployment, every ByoHost
       attached to one of its Machines, and the order in which Cluster API offers the hosts (control planes: oldest
       Machine first, ties by name; then the workers by Machine name). Prints JSON. Anything ambiguous is an error.
+  upgrade_judge.py direct-backends PLAN.json VERIFIED_INVENTORY
+      Map each live control-plane Node to its approved host address for direct API health checks.
   upgrade_judge.py hosts BYOHOSTS.json ROLES.json LAB
       Every ByoHost of LAB is bootstrapped (the agent reads a Secret only before that) and no per-host Role carries
       a Secret rule: an in-place upgrade needs no host Secret access, and none may be open.
@@ -40,6 +42,7 @@
       TARGET, and no second MachineSet with replicas.
 """
 import datetime
+import ipaddress
 import json
 import re
 import sys
@@ -242,6 +245,30 @@ def plan(objects, lab, target):
 
 def cmd_plan(objects, lab, target):
     print(json.dumps(plan(load(objects), lab, target), sort_keys=True))
+
+
+def cmd_direct_backends(plan_file, inventory):
+    proposed = load(plan_file)
+    addresses = {}
+    with open(inventory, encoding="utf-8") as file:
+        for line in file:
+            name, address, role, _ = line.split()
+            if name in addresses:
+                raise Refused("duplicate host in the verified inventory")
+            addresses[name] = (address, role)
+    backends = {}
+    for host in proposed["controlPlanes"]:
+        address, role = addresses[host]
+        node = proposed["hosts"][host]["node"]
+        if role != "control-plane" or not node or node in backends:
+            raise Refused("live control-plane placement differs from the verified inventory")
+        endpoint = ipaddress.ip_address(address)
+        if endpoint.is_unspecified or endpoint.is_loopback or str(endpoint) in backends.values():
+            raise Refused("invalid or duplicate direct control-plane address")
+        backends[node] = str(endpoint)
+    if not backends:
+        raise Refused("the upgrade plan has no control-plane endpoint")
+    print(json.dumps(backends, sort_keys=True))
 
 
 def cmd_hosts(byohosts, roles, lab):
@@ -568,7 +595,7 @@ def cmd_components(deployments, pods, guard_image, extension_image):
 
 
 COMMANDS = {"plan": (cmd_plan, 3), "hosts": (cmd_hosts, 3), "grants": (cmd_grants, 9), "closure": (cmd_closure, 3), "closure-expired": (cmd_closure_expired, 3), "backup-age": (cmd_backup_age, 3), "grant-intent": (cmd_grant_intent, 5),
-            "topology-patch": (cmd_topology_patch, 7),
+            "topology-patch": (cmd_topology_patch, 7), "direct-backends": (cmd_direct_backends, 2),
             "approvals": (cmd_approvals, 2), "fresh": (cmd_fresh, 8), "phase": (cmd_phase, 7), "leftovers": (cmd_leftovers, 1),
             "netpods": (cmd_netpods, 2), "netcheck": (cmd_netcheck, 3), "staticpods": (cmd_staticpods, 3),
             "components": (cmd_components, 4), "final": (cmd_final, 3)}

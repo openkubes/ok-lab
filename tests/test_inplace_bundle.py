@@ -71,7 +71,7 @@ def make_repo(root):
     os.makedirs(root)
     git(root, "init", "-q")
     tar = subprocess.run(["git", "-C", BYOH_REPO, "archive", "--format=tar", BYOH_COMMIT, "config/inplace",
-                          "hack/inplace/netcheck.sh", "hack/inplace/netcheck/workload.yaml"], capture_output=True, check=True).stdout
+                          "hack/inplace"], capture_output=True, check=True).stdout
     subprocess.run(["tar", "-x", "-C", root], input=tar, check=True)
     for p, text in (("go.mod", "module x\n"), ("go.sum", ""), ("cmd/no-replacement-guard/main.go", "package main\n"),
                     ("cmd/inplace-extension/main.go", "package main\n")):
@@ -294,6 +294,46 @@ def main():
              and rd(os.path.join(t, "docker.log")).count("go mod download && go mod verify") == before_docker + 2 else ko)(
             "freeze reproduces both locked binaries and packages render inputs without a lab or registry", result.stderr)
         if result.returncode == 0:
+            tooling = os.path.join(original_freeze, "guard/hack/inplace/host-step.sh")
+            source = subprocess.check_output(["git", "-C", BYOH_REPO, "show", f"{BYOH_COMMIT}:hack/inplace/host-step.sh"])
+            (ok if os.path.isfile(tooling) and rd(tooling).encode() == source else ko)(
+                "freeze includes the locked operator upgrade tooling unchanged")
+            verify_upgrade_inputs = """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import inplace_bundle
+from inplace_bundle import Stop
+guard, extension, package = map(Path, sys.argv[2:])
+runtime = SimpleNamespace(bundle=lambda name: package, commit="a" * 40)
+with patch("release_runtime.verified_runtime", return_value=runtime), \\
+        patch("workspace_tools.verify_tools", return_value={"kubectl": Path("/verified/bin/kubectl")}):
+    result = inplace_bundle.upgrade_inputs(guard, extension)
+    assert result["revision"] == runtime.commit
+    assert result["directory"] == str(package / "guard")
+    assert result["kubectl"] == "/verified/bin/kubectl"
+    script = package / "guard/hack/inplace/host-step.sh"
+    body = script.read_bytes()
+    try:
+        script.write_bytes(body + b"# tampered")
+        try:
+            inplace_bundle.upgrade_inputs(guard, extension)
+        except Stop:
+            pass
+        else:
+            raise AssertionError("altered locked tooling was accepted")
+    finally:
+        script.write_bytes(body)
+"""
+            verified_upgrade = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", verify_upgrade_inputs, os.path.join(R, "lib"), g, e, original_freeze],
+                capture_output=True, text=True, env={"PATH": "", "OKLAB_WORKSPACE": t},
+            )
+            (ok if verified_upgrade.returncode == 0 else ko)(
+                "authenticated upgrade inputs need neither Git nor a writable runtime and refuse altered tooling",
+                verified_upgrade.stderr)
             frozen_render = """
 import sys
 sys.path.insert(0, sys.argv[1])

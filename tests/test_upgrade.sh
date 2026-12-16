@@ -61,7 +61,7 @@ printf '{"v1.37.2": {"debs": []}}\n' > "$TB/config/inplace/base/packages-$V.json
 printf '{"v1.36.7": {"debs": []}}\n' > "$TB/config/inplace/base/packages-v1.36.7.json"
 "${GIT[@]}" -C "$TB" init -q; "${GIT[@]}" -C "$TB" add -A; "${GIT[@]}" -C "$TB" commit -q -m tooling; git -C "$TB" update-ref refs/remotes/origin/main HEAD
 pins() {   # DIR: test locks for the current tooling commit, pinned in a test tools.env
-  local d=$1 n c t; c=$(git -C "$TB" rev-parse HEAD); t=$(git -C "$TB" rev-parse 'HEAD^{tree}')
+  local d=$1 repo=${2:-$TB} n c t; c=$(git -C "$repo" rev-parse HEAD); t=$(git -C "$repo" rev-parse 'HEAD^{tree}')
   printf 'meta source_commit %s\nmeta source_tree %s\nmeta build_provenance REPRODUCED\nimage ghcr.io/openkubes/no-replacement-guard:git-x sha256:i sha256:%s sha256:c POLICY\n' "$c" "$t" "$(printf '1%.0s' {1..64})" > "$d/scripts/mgmt/byoh-guard-0000000.lock"
   printf 'meta source_commit %s\nmeta source_tree %s\nmeta build_provenance REPRODUCED\nimage ghcr.io/openkubes/inplace-extension:git-x sha256:i sha256:%s sha256:c POLICY\n' "$c" "$t" "$(printf '2%.0s' {1..64})" > "$d/scripts/mgmt/byoh-extension-0000000.lock"
   { echo KIND_CLUSTER_NAME=ok-lab-mgmt; for n in guard extension; do u=$(echo $n | tr '[:lower:]' '[:upper:]'); echo "INPLACE_${u}_LOCK=byoh-$n-0000000.lock"; echo "INPLACE_${u}_LOCK_SHA256=$(shasum -a 256 "$d/scripts/mgmt/byoh-$n-0000000.lock" | cut -d' ' -f1)"; done; } > "$d/scripts/mgmt/tools.env"
@@ -119,7 +119,7 @@ PYFIXTURE
     cp "$source/Makefile" "$R/.gitignore" "$d/"
   fi
   cp "$source/lib/"{workspace_tools,release_runtime,byoh_enroll}.py "$d/lib/"
-  pins "$d"
+  pins "$d" "${2:-$TB}"
   printf '#!/usr/bin/env bash\nexec python3 "%s" remote "$@"\n' "$FAKE" > "$d/scripts/mgmt/remote.sh"
   printf '#!/usr/bin/env bash\nexec python3 "%s" lab "$@"\n' "$FAKE" > "$d/bin/lab"
   echo '# test stand-in' > "$d/scripts/mgmt/inplace-up.sh"; cp "$source/lib/byoh_grants.py" "$d/lib/byoh_grants.py"
@@ -242,17 +242,21 @@ h1_resolver_checks() {
   else
     ko "WP-6 direct management start"; cat "$T/o"
   fi
+  if direct_pinned_tooling; then
+    ok "direct-capable pinned tooling receives only the verified control-plane addresses and blocks unhealthy APIs"
+  else
+    ko "direct endpoint capability and exact inventory forwarding"
+  fi
 }
 
-# Direct management (OK-241 WP-6): no gateway contract. Read-only commands run on the sealed scope; a changing
-# command stops before any write because the pinned host step requires the gateway's HAProxy check.
+# Direct management uses the sealed scope. Old pins retain the explicit B-1 failure.
 # Each fixture initializes its scope in a separate subshell.
 # shellcheck disable=SC2030
 h1_day0_direct() (
-  local command=$1 r=$T/root-day0-direct-$1 contract=$T/day0-direct-$1
+  local command=$1 r=$T/root-day0-direct-$1 contract=$T/day0-direct-$1 tooling=${2:-$TB}
   local OKC_DAY0_SCOPE OKC_DAY0_SCOPE_SHA256 OKC_MGMT_KUBECONFIG OKC_MGMT_CONTEXT OKC_KNOWN_HOSTS
   local OKC_MGMT_API OKC_MGMT_CA_SHA256
-  mkroot "$r"
+  mkroot "$r" "$tooling"
   printf 'print("VERIFY PASS: scoped fixture grants")\n' > "$r/lib/byoh_grants.py"
   "${GIT[@]}" -C "$r" commit -qam 'record scoped grants fixture' || return
   mkdir -m 700 "$contract" || return
@@ -285,7 +289,31 @@ PYFIXTURE
   ) || return
   export OKC_DAY0_SCOPE_SHA256
   OKC_DAY0_SCOPE_SHA256=$(shasum -a 256 "$OKC_DAY0_SCOPE" | cut -d' ' -f1)
-  UPROOT=$r up "$command" K8S_VERSION=$V "OK_LAB_BIN=$T/failing-resolver"
+  UPROOT=$r up "$command" K8S_VERSION=$V "OK_LAB_BIN=$T/failing-resolver" "OK_LAB_BYOH_REPO=$tooling"
+)
+
+direct_pinned_tooling() (
+  local direct_tree=$T/byoh-direct
+  cp -R "$TB" "$direct_tree" || return 1
+  for script in preflight.sh host-step.sh; do
+    printf '\n# OKX_DIRECT_CONTROL_PLANES: v1\n' >> "$direct_tree/hack/inplace/$script"
+  done
+  : > "$direct_tree/hack/inplace/direct-api-health.sh"
+  "${GIT[@]}" -C "$direct_tree" add hack/inplace
+  "${GIT[@]}" -C "$direct_tree" commit -qm 'fixture direct endpoint capability'
+  git -C "$direct_tree" update-ref refs/remotes/origin/main HEAD
+  ready
+  setk knobs.direct_api_unhealthy true
+  local rc=0
+  h1_day0_direct check "$direct_tree" || rc=$?
+  if [ "$rc" = 2 ] && [ "$(writes)" = 0 ] &&
+     ! grep -q 'GA blocker B-1' "$T/o" &&
+     grep -q 'FAIL  direct workload APIs' "$T/o" &&
+     grep -Fxq 'DIRECT API CHECK {"ha1-cp-1": "192.0.2.1", "ha1-cp-2": "192.0.2.2", "ha1-cp-3": "192.0.2.3"}' "$FAKE_DIR/calls.log"; then
+    return 0
+  else
+    cat "$T/o"; return 1
+  fi
 )
 
 # Each fixture initializes its scope in a separate subshell.

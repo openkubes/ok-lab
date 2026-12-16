@@ -66,6 +66,7 @@ SETTLE=${OKX_UPGRADE_SETTLE:-180}              # seconds for a removed object to
 SSH_OPTS="-o UserKnownHostsFile=$KNOWN -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none"
 TMPD=$(mktemp -d)
 LOCKED=""; WREADY=""; BLOCKERS=(); RESTORE_DIR=""; SNAPSHOT=""; DIRTY=""; SOURCE_REV=""
+ENDPOINT_HEALTH=gateway; DIRECT_CONTROL_PLANES=""; DIRECT_BACKENDS_SHA=""
 stop() { echo "STOP: $*" >&2; exit 1; }
 say() { echo; echo "== $*"; }
 confirm() {
@@ -252,16 +253,34 @@ tooling() {
 	if [ "$commit" != "$guard_commit" ]; then
 		[ "$(lock_value "$GUARD_LOCK" meta compatible_extension_sha256 3)" = "$(sha "$EXT_LOCK")" ] ||
 			stop "the mixed Guard lock does not authorize the exact retained extension lock"
-		[[ "$guard_commit" =~ ^[0-9a-f]{40}$ && -n "$BYOH" ]] &&
-			[ "$(git -C "$BYOH" rev-parse "$guard_commit^{tree}")" = "$(lock_value "$GUARD_LOCK" meta source_tree 3)" ] &&
-			git -C "$BYOH" merge-base --is-ancestor "$guard_commit" origin/main ||
-			stop "the mixed Guard source does not match the reviewed origin/main tree"
 	fi
 	[ "$(lock_value "$EXT_LOCK" meta build_provenance 3) $(lock_value "$GUARD_LOCK" meta build_provenance 3)" = "REPRODUCED REPRODUCED" ] || stop "a lock is not REPRODUCED"
 	GUARD_IMAGE=$(lock_value "$GUARD_LOCK" image "" 2); GUARD_IMAGE=${GUARD_IMAGE%%:*}@$(lock_value "$GUARD_LOCK" image "" 4)
 	EXT_IMAGE=$(lock_value "$EXT_LOCK" image "" 2); EXT_IMAGE=${EXT_IMAGE%%:*}@$(lock_value "$EXT_LOCK" image "" 4)
-	[ -n "$BYOH" ] || stop "set OK_LAB_BYOH_REPO to a checkout of https://github.com/openkubes/ok-baremetal-byoh"
 	BYOH_COMMIT=$commit
+	if [ -f "$ROOT/.oklab-commit" ] || [ -n "${OK_INSTALLER_HANDOFF:-}" ]; then
+		[ -z "$BYOH$AUTO$OP$RAW" ] || stop "the signed upgrade uses its locked tooling and the manual full verification profile"
+		local inputs=$TMPD/upgrade-inputs.json
+		python_source "$ROOT/lib/inplace_bundle.py" upgrade-inputs "$GUARD_LOCK" "$EXT_LOCK" > "$inputs" ||
+			stop "cannot authenticate the packaged upgrade inputs"
+		SOURCE_REV=$(jget "$inputs" revision)
+		TOOLDIR=$(jget "$inputs" directory); HI=$TOOLDIR/hack/inplace
+		TOOLING_DIGEST=$(jget "$inputs" toolingDigest)
+		KUBECTL=$(jget "$inputs" kubectl)
+		if [ "$NETCHECK_CONCURRENCY" != 1 ] && ! grep -Fxq '# OKX_NETCHECK_CONCURRENCY: 1..16' "$HI/netcheck.sh"; then
+			stop "the locked netcheck does not support parallel probes; use NETCHECK_CONCURRENCY=1 with these pins"
+		fi
+		DIRTY=0
+		echo "TOOLING=$TOOLDIR BYOH_COMMIT=$commit TOOLING_DIGEST=$TOOLING_DIGEST (authenticated runtime)"
+		return
+	fi
+	[ -n "$BYOH" ] || stop "set OK_LAB_BYOH_REPO to a checkout of https://github.com/openkubes/ok-baremetal-byoh"
+	if [ "$commit" != "$guard_commit" ]; then
+		[[ "$guard_commit" =~ ^[0-9a-f]{40}$ ]] &&
+			[ "$(git -C "$BYOH" rev-parse "$guard_commit^{tree}")" = "$(lock_value "$GUARD_LOCK" meta source_tree 3)" ] &&
+			git -C "$BYOH" merge-base --is-ancestor "$guard_commit" origin/main ||
+			stop "the mixed Guard source does not match the reviewed origin/main tree"
+	fi
 	git -C "$BYOH" cat-file -e "$commit^{commit}" 2> /dev/null || stop "the BYOH repository at $BYOH does not hold the locked commit $commit"
 	[ "$(git -C "$BYOH" rev-parse "$commit^{tree}")" = "$(lock_value "$EXT_LOCK" meta source_tree 3)" ] || stop "the BYOH repository does not hold $commit with the locked tree"
 	git -C "$BYOH" merge-base --is-ancestor "$commit" origin/main 2> /dev/null || stop "$commit is not on origin/main of the BYOH repository"
@@ -321,10 +340,10 @@ start_log() {
 	SOURCE_REV=$(git -C "$ROOT" rev-parse HEAD 2> /dev/null) || SOURCE_REV=""
 	DIRTY=$(git -C "$ROOT" status --porcelain 2> /dev/null | grep -c . || true)
 	echo "UTC=$(now) LAB=$LAB COMMAND=$CMD K8S_VERSION=${TARGET:--} ${HOST:+HOST=$HOST }CILIUM_PRERELEASE=${CILIUM:--}"
-	echo "SOURCE_REV=${SOURCE_REV:-none} DIRTY_FILES=$DIRTY"
 	(cd "$ROOT" && shasum -a 256 scripts/upgrade/*.sh scripts/upgrade/*.py scripts/host-reuse/host_reuse_judge.py scripts/host-reuse/backup-gate.sh scripts/mgmt/remote.sh scripts/mgmt/inplace-up.sh scripts/mgmt/tools.env lib/byoh_grants.py | sed 's/^/SHA256 /')
 	[ -z "$RAW_SESSION_READY" ] || return 0
 	tooling
+	echo "SOURCE_REV=${SOURCE_REV:-none} DIRTY_FILES=$DIRTY"
 	local legacy_resolver=()
 	if [ -z "${OKC_DAY0_SCOPE:-}" ]; then
 		legacy_resolver_required
@@ -394,12 +413,16 @@ gateway() {
 	[ "${OK_LAB_GW_VIA:-wg}" != public ] || via=gateway_public_ip
 	if [ -n "${OKC_DAY0_SCOPE:-}" ]; then
 		if [ -z "${OK_LAB_MGMT_CONTRACT:-}" ]; then
-			# Direct management (OK-241 WP-6): no HAProxy gateway. The read-only check verifies the in-place
-			# prerequisites on the management cluster; a run stops here, before any change, because the host step of
-			# the pinned BYOH tooling requires the gateway's HAProxy check (GW_SSH).
-			[[ "$CMD" =~ ^(check|status|monitor)$ ]] || stop "workload upgrade is not available yet for this workload (GA blocker B-1); nothing was changed. make upgrade-check reports the prerequisites"
-			DIRECT_MANAGEMENT=yes
 			day0_upgrade_scope
+			GW_SSH=""
+			if [ -f "$HI/direct-api-health.sh" ] &&
+				grep -Fxq '# OKX_DIRECT_CONTROL_PLANES: v1' "$HI/preflight.sh" &&
+				grep -Fxq '# OKX_DIRECT_CONTROL_PLANES: v1' "$HI/host-step.sh"; then
+				ENDPOINT_HEALTH=direct-api-v1
+			else
+				ENDPOINT_HEALTH=unsupported-direct
+				[[ "$CMD" =~ ^(check|status|monitor)$ ]] || stop "workload upgrade is not available yet for this workload (GA blocker B-1); nothing was changed. make upgrade-check reports the prerequisites"
+			fi
 			return
 		fi
 		day0_upgrade_scope
@@ -459,6 +482,12 @@ plan() {   # the live plan; sets P_* from it
 	P_TOPO_V=$(jq -r '.topology.version // ""' "$TMPD/plan.json")
 	P_HOLD=$(jq -r '.topology.workerHold // ""' "$TMPD/plan.json")
 	N_CP=$(tr ',' '\n' <<< "$P_CPS" | grep -c .); N_W=$(tr ',' '\n' <<< "$P_WS" | grep -c . || true)
+	if [ "$ENDPOINT_HEALTH" = direct-api-v1 ]; then
+		DIRECT_CONTROL_PLANES=$TMPD/direct-control-planes.json
+		judge direct-backends "$TMPD/plan.json" "$TMPD/day0-hosts" > "$DIRECT_CONTROL_PLANES" ||
+			stop "cannot prove direct API endpoints from the verified placement"
+		DIRECT_BACKENDS_SHA=$(sha "$DIRECT_CONTROL_PLANES")
+	fi
 	WREADY=""
 }
 hval() { jget "$TMPD/plan.json" "hosts.$1.$2"; }
@@ -515,6 +544,9 @@ bind_state() {
 	[ "$P_KCP_UID" = "$(sget kcpUID)" ] && [ "$P_MD_UID" = "$(sget mdUID)" ] || stop "the KubeadmControlPlane or MachineDeployment is not the object of the recorded run"
 	[ "$P_ID" = "$(sget identity)" ] || stop "the hosts of the cluster are not the ones recorded when the run began: a Machine, ByoMachine or ByoHost was added, removed or replaced"
 	[ "$MGMT_SERVER $MGMT_CA_SHA256" = "$(sget mgmtServer) $(sget mgmtCA)" ] || stop "the management cluster is not the one of the recorded run"
+	local recorded_health; recorded_health=$(sget endpointHealth)
+	[ "$ENDPOINT_HEALTH $DIRECT_BACKENDS_SHA" = "${recorded_health:-gateway} $(sget directBackendsSHA)" ] ||
+		stop "the upgrade endpoint health mode or reviewed backend set changed"
 	[ "$BYOH_COMMIT $TOOLING_DIGEST" = "$(sget byohCommit) $(sget toolingDigest)" ] || stop "the tooling is not the one the run began with ($(sget byohCommit)): a run is finished with the tooling it started with"
 	[ "$(sha "$GUARD_LOCK") $(sha "$EXT_LOCK")" = "$(sget guardLockSha) $(sget extLockSha)" ] || stop "the guard or extension lock is not the one the run began with"
 	[ "$SOURCE_REV" = "$(sget sourceRev)" ] || echo "NOTICE this repository is at $SOURCE_REV; the run began at $(sget sourceRev). The change is recorded with this command's log."
@@ -532,6 +564,8 @@ cilium_notice() {
 # every hack/inplace script, with the identity pins of this run; its own exit code is the decision
 tool() {
 	local name=$1; shift
+	local tooling_path=$PATH
+	if [[ "$KUBECTL" = /* ]]; then tooling_path="$(dirname "$KUBECTL"):$tooling_path"; fi
 	if [ "$PROFILE" != full ]; then
 		local dependencies=("hack/inplace/$name" hack/inplace/lib.sh hack/inplace/kubeconfig_identity.py)
 		case "$name" in
@@ -539,6 +573,7 @@ tool() {
 			preflight.sh) dependencies+=(hack/inplace/cilium_compat.py hack/inplace/cilium-compat.json) ;;
 			drainer-credential.sh) dependencies+=(config/inplace/workload/drainer.yaml) ;;
 		esac
+		if [ -n "$DIRECT_CONTROL_PLANES" ]; then dependencies+=(hack/inplace/direct-api-health.sh); fi
 		pinned_use "${dependencies[@]}"
 	fi
 	local runner=(bash)
@@ -546,8 +581,8 @@ tool() {
 		# shellcheck disable=SC2016
 		runner+=(-c 'declare -F kubectl >/dev/null || { echo "STOP: the approval adapter did not load" >&2; exit 1; }; source "$0"')
 	fi
-	MGMT_KUBECONFIG=$KC MGMT_CONTEXT=$KCTX MGMT_SERVER=$MGMT_SERVER MGMT_CA_SHA256=$MGMT_CA_SHA256 NS=$LAB CLUSTER=$LAB CLUSTER_UID=$P_UID \
-		GW_SSH=${GW_SSH:-} OKX_CILIUM_PRERELEASE=$CILIUM DOCKER_CONTEXT=${OK_LAB_DOCKER_CONTEXT:-colima} \
+	PATH="$tooling_path" MGMT_KUBECONFIG=$KC MGMT_CONTEXT=$KCTX MGMT_SERVER=$MGMT_SERVER MGMT_CA_SHA256=$MGMT_CA_SHA256 NS=$LAB CLUSTER=$LAB CLUSTER_UID=$P_UID \
+		GW_SSH=${GW_SSH:-} OKX_DIRECT_CONTROL_PLANES=$DIRECT_CONTROL_PLANES OKX_CILIUM_PRERELEASE=$CILIUM DOCKER_CONTEXT=${OK_LAB_DOCKER_CONTEXT:-colima} \
 		SEQUENCE=${SEQUENCE:-} UIDS_BASELINE=${UIDS_BASELINE:-} ETCD_MEMBERS=${ETCD_MEMBERS:-} \
 		SSH_CMD=${SSH_CMD:-} SCP_CMD=${SCP_CMD:-} SCP_HOST=${SCP_HOST:-} "${runner[@]}" "$HI/$name" "$@"
 }
@@ -848,6 +883,18 @@ window_env() {   # what the tooling's per-host gate needs; the sequence is this 
 	SEQUENCE=$(IFS=,; echo "${seq[*]}"); UIDS_BASELINE=$(sget baseline); ETCD_MEMBERS=$(sget members)
 	[ -s "$UIDS_BASELINE" ] && [ "$(sha "$UIDS_BASELINE")" = "$(sget baselineSha)" ] || stop "the UID baseline of the run ($UIDS_BASELINE) is gone or changed"
 }
+direct_plan_binding() {
+	[ -n "$DIRECT_CONTROL_PLANES" ] || return 0
+	printf '%s\n' "$P_UID" "$P_KCP_UID" "$P_MD_UID" "$P_ID" "$P_KCP_V" "$P_MD_V" "$P_TOPO_SCOPE" "$DIRECT_BACKENDS_SHA" |
+		shasum -a 256 | cut -d' ' -f1
+}
+recheck_direct_plan() {
+	[ -n "$1" ] || return 0
+	plan
+	[ "$(direct_plan_binding)" = "$1" ] || stop "the direct upgrade plan changed during confirmation"
+	workload
+	tool host-step.sh api-health || stop "the workload listener or a reviewed control-plane API is not ready"
+}
 remaining() { local h out=(); for h in $(tr ',' ' ' <<< "$1"); do grep -q -x -- "$h" <<< "$(sget verified | tr ',' '\n')" || out+=("$h"); done; echo "${out[*]:-}"; }
 host_fresh() {   # HOST: its success belongs to this run, this Cluster and its current Machine
 	local since; since=$(sget kcpPatchedAt); [ "$(hval "$1" role)" = control-plane ] || since=$(sget mdPatchedAt)
@@ -943,7 +990,7 @@ cmd_check() {
 		exit 3
 	fi
 	readiness
-	[ -z "${DIRECT_MANAGEMENT:-}" ] ||
+	[ "$ENDPOINT_HEALTH" != unsupported-direct ] ||
 		block "workload upgrade is not available yet for this workload (GA blocker B-1)"
 	say "result"
 	if [ ${#BLOCKERS[@]} -gt 0 ]; then
@@ -965,12 +1012,13 @@ new_run() {   # the record a run and its preparation are bound to
 	sset stage=prepared "runId=$id" "runDir=$RUN" "clusterUID=$P_UID" "target=$TARGET" "from=$P_KCP_V" "kcpName=$P_KCP" "kcpUID=$P_KCP_UID" "mdName=$P_MD" "mdUID=$P_MD_UID" \
 		"clusterClass=$P_CLASS" "topologyScope=$P_TOPO_SCOPE" "identity=$P_ID" "preview=$P_SEQ" "mgmtServer=$MGMT_SERVER" "mgmtCA=$MGMT_CA_SHA256" "cilium=$CILIUM" "startedAt=${AUTOMATION_STARTED_AT:-$(now)}" verified= approved= approving= \
 		"authorizationSHA=$RAW_AUTH_SHA" "verificationProfile=$PROFILE" \
+		"endpointHealth=$ENDPOINT_HEALTH" "directBackendsSHA=$DIRECT_BACKENDS_SHA" \
 		"byohCommit=$BYOH_COMMIT" "toolingDigest=$TOOLING_DIGEST" "guardLockSha=$(sha "$GUARD_LOCK")" "extLockSha=$(sha "$EXT_LOCK")" "sourceRev=$SOURCE_REV"
 }
 cmd_prepare() {
 	lock; start_log; committed; mgmt_identity; gateway; inventory; plan
 	day0_inplace_prerequisites || stop "Day-0 in-place prerequisites are incomplete"
-	local audit ds
+	local audit ds direct_binding
 	audit=$(secret_denial) || stop "host Secret access: $audit"; pass "$audit"
 	if open_run; then
 		[ "$(stage)" = prepared ] || stop "a run is open (stage $(stage)): its preparation is done; see make upgrade-status LAB=$LAB"
@@ -990,8 +1038,10 @@ cmd_prepare() {
 	echo "(remote.sh asks for its own phrase), the drainer identity (a ServiceAccount token valid 48 h and a Secret), and the"
 	echo "netcheck workload in namespace $NETNS of the workload cluster. No version changes, no host is touched. The preparation"
 	echo "is recorded: 'make upgrade-close' removes it again if the upgrade is not started."
+	direct_binding=$(direct_plan_binding)
 	confirm "UPGRADE-PREPARE $LAB $TARGET"
 	day0_inplace_prerequisites || stop "Day-0 in-place prerequisites changed during approval"
+	recheck_direct_plan "$direct_binding"
 	open_run || new_run
 	RUN=$(sget runDir); FROM=$(sget from)
 	say "KubeadmControlPlane maxSurge"
@@ -1432,7 +1482,9 @@ open_window() {
 		echo "It patches the KubeadmControlPlane version."
 	fi
 	if [ -z "$RAW" ]; then echo "No host starts before its own approval (make upgrade-host)."; fi
+	local direct_binding; direct_binding=$(direct_plan_binding)
 	confirm "UPGRADE $LAB $TARGET"
+	recheck_direct_plan "$direct_binding"
 	open_run || new_run
 	RUN=$(sget runDir)
 	record_fixtures

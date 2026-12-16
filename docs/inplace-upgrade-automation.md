@@ -118,6 +118,21 @@ images before and after qualification and compare them to the baseline.
 
 ## What a run is bound to
 
+The direct-management path requires locked BYOH tooling that provides the direct
+API health gate. It matches every live control-plane Node to its approved
+address, checks the authenticated workload listener, and checks each control
+plane directly using the same CA and workload identity. The upgrade journal
+binds the endpoint health mode and backend set. Gateway-based runs use their
+existing HAProxy gate. A lock with older BYOH tooling still blocks
+direct-management writes at B-1.
+
+Installer-authenticated OKLab uses the operator tooling from the frozen
+in-place bundle. The extension lock selects the operator tooling and the
+package manifests. The signed runtime, lock digests and frozen file manifest
+must agree. Development source workflows continue to verify the locked Git
+tree. Run 8 qualification requires rebuilding the affected bundle with the
+approved direct-capable pin.
+
 When a run begins it records the Cluster UID, the UIDs of the KubeadmControlPlane and MachineDeployment, every host
 with the UIDs of its ByoHost, ByoMachine and Machine, the management server and CA, the tooling commit with a digest
 of its file list, and the sha256 of the guard and extension locks. Every later command compares all of it. The order
