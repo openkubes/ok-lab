@@ -262,7 +262,10 @@ def cmd_direct_backends(plan_file, inventory):
         node = proposed["hosts"][host]["node"]
         if role != "control-plane" or not node or node in backends:
             raise Refused("live control-plane placement differs from the verified inventory")
-        endpoint = ipaddress.ip_address(address)
+        try:
+            endpoint = ipaddress.IPv4Address(address)
+        except ipaddress.AddressValueError:
+            raise Refused("direct control-plane address must be native IPv4") from None
         if endpoint.is_unspecified or endpoint.is_loopback or str(endpoint) in backends.values():
             raise Refused("invalid or duplicate direct control-plane address")
         backends[node] = str(endpoint)
