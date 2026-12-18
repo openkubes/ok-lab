@@ -444,7 +444,7 @@ assert json.loads(text.strip("'")) == {"registrations": []}
 REGISTRY
         bootstrap_guard_scope "$lab" "${@:5}"
         if [ $# = 5 ]; then
-          local existing guard_uid
+          local existing guard_uid record_guard=""
           checkpointed DAY0_GUARD_DEPLOYMENT_UID -n "$NS" get deployment no-replacement-guard
           checkpointed DAY0_GUARD_WEBHOOK_UID get validatingwebhookconfiguration okx-no-replacement-guard
           guard_uid=$(state_value DAY0_GUARD_NAMESPACE_UID)
@@ -468,11 +468,12 @@ REGISTRY
             runtime_ok no-replacement-guard "$GUARD_LOCK"
           else
             step_guard "$lab" "$guard_uid"
-            done_step "$step" "$lab"
+            record_guard=yes
           fi
           bootstrap_guard_scope "$lab" "$5" "$guard_uid"
           checkpointed DAY0_GUARD_DEPLOYMENT_UID -n "$NS" get deployment no-replacement-guard
           checkpointed DAY0_GUARD_WEBHOOK_UID get validatingwebhookconfiguration okx-no-replacement-guard
+          if [ -n "$record_guard" ]; then done_step "$step" "$lab"; fi
           for step in extension gates extensionconfig; do
             bootstrap_guard_scope "$lab" "$5" "$guard_uid"
             "step_$step" "$lab"
