@@ -893,6 +893,12 @@ python3 "$FAKE" set ns_label false; python3 "$FAKE" set knobs.dryrun_other_error
 printf '#!/usr/bin/env bash\npython3 "%s" remote "$@"; python3 "%s" set ns_label true\n' "$FAKE" "$FAKE" > "$B/remote"
 hr protect < /dev/null; rc=$?
 [ $rc != 0 ] && grep -q "NOT denied by the guard" "$T/o" && ok "protect: a dry run that fails for another reason is not accepted as the guard's denial" || { ko "protect proof"; cat "$T/o"; }
+sed -E 's/^(INPLACE_GUARD_LOCK=byoh-guard-[0-9a-f]{7,40})(-compat-[0-9a-f]{7,40})?\.lock$/\1-compat-0000000.lock/' \
+  "$R/scripts/mgmt/tools.env" > "$G/scripts/mgmt/tools.env"
+: > "$FAKE_DIR/calls.log"
+bash "$G/scripts/host-reuse/host-reuse.sh" ha1 protect < /dev/null > "$T/o" 2>&1; rc=$?
+[ $rc != 0 ] && grep -q "Guard compatibility filename does not match the pinned Extension" "$T/o" && [ "$(changed)" = 0 ] &&
+  [ "$(calls '^REMOTE ')" = 0 ] && ok "protect: an incompatible Guard lock is refused before any write or bundle operation" || { ko "protect lock pair"; cat "$T/o"; }
 scenario; python3 "$FAKE" set guard.managers '["ok-lab-inplace", "kubectl-client-side-apply"]'; do_reset; rc=$?
 [ $rc = 0 ] && grep -q "adopted by ok-lab-inplace" "$T/o" && [ "$(calls 'KUBECTL apply --server-side --field-manager=ok-lab-inplace --force-conflicts')" = 2 ] && [ "$(st guard.managers)" = '["ok-lab-inplace"]' ] &&
   ok "the state left by an earlier client-side apply is adopted once (same content, forced), then every apply is unforced" || { ko "legacy adoption"; cat "$T/o"; }

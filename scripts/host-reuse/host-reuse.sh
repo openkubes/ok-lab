@@ -1594,7 +1594,7 @@ day0_protect() {
 cmd_protect() {
 	inventory; lock; start_log
 	[ "$(rget phase)" != opened ] || stop "reconcile the opened reset before changing guard protection"
-	local uid dir reg m
+	local uid dir reg m guard extension rev extrev compatible
 	objects
 	uid=$(python3 -c 'import json, sys
 c = [i for i in json.load(open(sys.argv[1]))["items"] if i["kind"] == "Cluster" and i["metadata"].get("namespace") == sys.argv[2] and "deletionTimestamp" not in i["metadata"]]
@@ -1607,8 +1607,21 @@ print(c[0]["metadata"]["uid"] if len(c) == 1 else "")' "$TMPD/objects.json" "$LA
 	if ! demo_authority; then jq -e --arg lab "$LAB" 'all(.registrations[]; .namespace == $lab)' "$TMPD/registry.live" >/dev/null ||
 		stop "workload protection cannot change a shared Guard registry"; fi
 	if [ -n "$DAY0_RESET_SCOPE" ]; then day0_protect "$uid" "$m"; return; fi
-	[[ "$(tools_value INPLACE_GUARD_LOCK)" =~ ^byoh-guard-([0-9a-f]{7,40})\.lock$ ]] || stop "tools.env INPLACE_GUARD_LOCK is not a guard lock"
-	dir=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-${BASH_REMATCH[1]}-$LAB; reg=$dir.registry.json
+	guard=$(tools_value INPLACE_GUARD_LOCK); extension=$(tools_value INPLACE_EXTENSION_LOCK)
+	[[ "$guard" =~ ^byoh-guard-([0-9a-f]{7,40})(-compat-([0-9a-f]{7,40}))?\.lock$ ]] ||
+		stop "tools.env INPLACE_GUARD_LOCK must name byoh-guard-<commit>.lock or byoh-guard-<commit>-compat-<extension>.lock"
+	rev=${BASH_REMATCH[1]}; compatible=${BASH_REMATCH[3]}
+	[[ "$extension" =~ ^byoh-extension-([0-9a-f]{7,40})\.lock$ ]] ||
+		stop "tools.env INPLACE_EXTENSION_LOCK must name scripts/mgmt/byoh-extension-<commit>.lock"
+	extrev=${BASH_REMATCH[1]}
+	[ -z "$compatible" ] || [ "$compatible" = "$extrev" ] ||
+		stop "the Guard compatibility filename does not match the pinned Extension"
+	[ "$(shasum -a 256 "$ROOT/scripts/mgmt/$guard" | cut -d' ' -f1)" = "$(tools_value INPLACE_GUARD_LOCK_SHA256)" ] ||
+		stop "$guard does not match INPLACE_GUARD_LOCK_SHA256 of tools.env"
+	[ "$(shasum -a 256 "$ROOT/scripts/mgmt/$extension" | cut -d' ' -f1)" = "$(tools_value INPLACE_EXTENSION_LOCK_SHA256)" ] ||
+		stop "$extension does not match INPLACE_EXTENSION_LOCK_SHA256 of tools.env"
+	[ "$rev" = "$extrev" ] || rev="$rev-$extrev"
+	dir=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-$rev-$LAB; reg=$dir.registry.json
 	guard_adopt   # one field manager before the lab's server-side apply
 	if [ -e "$dir" ] && ! grep -q "\"$uid\"" "$reg" 2> /dev/null; then   # a bundle of an earlier Cluster of this name
 		mv "$dir" "$dir.before-$(date -u +%Y%m%dT%H%M%SZ)"; [ ! -f "$reg" ] || mv "$reg" "$reg.before-$(date -u +%Y%m%dT%H%M%SZ)"
