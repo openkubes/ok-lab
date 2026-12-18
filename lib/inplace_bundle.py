@@ -594,6 +594,7 @@ def verify_frozen(guard, extension, directory):
 def upgrade_inputs(guard, extension):
     """Resolve operator tooling in the authenticated runtime, without a source checkout."""
     from release_runtime import verified_runtime
+    import upgrade_runtime_tools
     from workspace_tools import Stop as RuntimeStop, verify_tools
 
     try:
@@ -602,6 +603,8 @@ def upgrade_inputs(guard, extension):
             raise Stop("upgrade runtime inputs require an authenticated OKLab release")
         package = runtime.bundle(Path(guard).stem)
         kubectl = verify_tools(Path(os.environ["OKLAB_WORKSPACE"]))["kubectl"]
+        upgrade_dir = runtime.directory / upgrade_runtime_tools.DIRECTORY
+        jq = upgrade_runtime_tools.verify_tools(upgrade_dir)
     except RuntimeStop as error:
         raise Stop(str(error)) from error
     locks = verify_frozen(guard, extension, package)
@@ -612,9 +615,10 @@ def upgrade_inputs(guard, extension):
                 "netcheck/workload.yaml", "netcheck/policy.yaml")
     if not all((source / "hack/inplace" / name).is_file() for name in required):
         raise Stop("the signed runtime does not include locked upgrade tooling")
-    return {"revision": runtime.commit, "directory": str(source),
-            "toolingDigest": sha((package / "frozen-inplace.json").read_bytes())[7:],
-            "kubectl": str(kubectl)}
+    frozen_sha = sha((package / "frozen-inplace.json").read_bytes())
+    inputs = json.dumps({"frozen": frozen_sha, "upgradeTools": jq}, sort_keys=True, separators=(",", ":")).encode()
+    return {"revision": runtime.commit, "directory": str(source), "toolingDigest": sha(inputs)[7:],
+            "kubectl": str(kubectl), "upgradeTools": str(upgrade_dir)}
 
 
 def freeze(guard, extension, out):

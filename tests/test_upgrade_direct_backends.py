@@ -2,6 +2,8 @@
 """Exercise the direct-backends command used before an upgrade can progress."""
 
 import json
+import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -54,6 +56,42 @@ class DirectBackends(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("differs from the verified inventory", result.stderr)
                 self.assertEqual(result.stdout, "")
+
+    def test_signed_direct_datastore_gate_keeps_identity_and_health_checks(self):
+        source = JUDGE.with_name("upgrade.sh").read_text()
+        check = re.search(r"^verify_live_datastore\(\) \{.*?^\}$", source, re.M | re.S)[0]
+        script = check + r'''
+set -euo pipefail
+N_CP=3
+P_CPS=one,two,three
+stop() { echo "$*" >&2; exit 1; }
+workload() { :; }
+backup() { stop "backup must not be called"; }
+wjson() { :; }
+jget() { if [ "$FAULT" = wrong-uid ]; then echo foreign; else echo workload; fi; }
+sget() { case "$1" in workloadKubeSystemUID) echo workload ;; members) echo 1,2,3 ;; esac; }
+tool() { if [ "$FAULT" = member-drift ]; then echo 1,2,4; else echo 1,2,3; fi; }
+hval() { echo node-one; }
+w() {
+    [[ "$*" == *"endpoint health --cluster --write-out=json"* ]] || return 1
+    cat "$TMPD/health"
+}
+verify_live_datastore
+'''
+        healthy = [{"endpoint": str(n), "health": True} for n in range(3)]
+        for fault, health, message in (
+                ("none", healthy, ""),
+                ("wrong-uid", healthy, "workload kube-system UID changed"),
+                ("member-drift", healthy, "etcd member identities changed"),
+                ("unhealthy", [*healthy[:2], {"endpoint": "3", "health": False}], "endpoint health failed"),
+                ("duplicate", [*healthy[:2], healthy[1]], "endpoint health failed")):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as work:
+                (Path(work) / "health").write_text(json.dumps(health))
+                result = subprocess.run(["bash", "-c", script],
+                                        env={**os.environ, "FAULT": fault, "TMPD": work},
+                                        text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1 if message else 0, result.stderr)
+                self.assertIn(message, result.stderr)
 
 
 if __name__ == "__main__":

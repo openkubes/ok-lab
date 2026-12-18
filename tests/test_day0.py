@@ -4821,6 +4821,21 @@ class WorkspaceKinds(unittest.TestCase):
         with patch.dict(os.environ), self.assertRaisesRegex(d.Stop, "configures reservation only"):
             d.workspace_inputs({**management, "upgrade": {}}, self.mgmt)
 
+    def test_public_upgrade_selects_a_version_without_changing_workspace_inputs(self):
+        self.handed_over()
+        config = d.doc(self.workload / "day0.yaml", "deployment")
+        with patch.dict(os.environ):
+            d.workspace_inputs(config, self.workload, "run", upgrade_target="v1.36.7")
+            self.assertEqual(os.environ["K8S_VERSION"], "v1.36.7")
+            self.assertNotIn("OKX_APPROVAL_MODE", os.environ)
+            with self.assertRaisesRegex(d.Stop, "version conflicts"):
+                d.workspace_inputs({**config, "upgrade": {"kubernetesVersion": "v1.36.6"}},
+                                   self.workload, "run", upgrade_target="v1.36.7")
+            with self.assertRaisesRegex(d.Stop, "version conflicts"):
+                d.workspace_inputs(config, self.workload, "verify", upgrade_target="v1.36.7")
+            with self.assertRaisesRegex(d.Stop, "must be vX.Y.Z"):
+                d.workspace_inputs(config, self.workload, "run", upgrade_target="v1.36")
+
     # ---- OK-241 WP-5-R1: the same input contract on every entry, and a contained reservation authority ----
 
     def direct_plan(self, home, environment):

@@ -27,10 +27,8 @@
 # objects, every host identity, the management identity and the tooling read when it began. Every version change is
 # preceded, at that moment, by all of its gates. Nothing is forced, the No-Replacement guard is never opened, a host
 # starts only after its own typed approval in this run, one host at a time.
-# The tooling is taken with 'git archive' from the commit of the in-place locks (whose sha256 tools.env pins), never
-# from a working tree, and compared with that commit before every use. OK_LAB_BIN selects the legacy infrastructure
-# output resolver. Repository scripts stay fixed; kubectl, git, python3, jq, ssh, scp, curl and docker come from PATH and are
-# recorded with their sha256. Every run logs to $OKLAB_WORKSPACE/workload-LAB/upgrade/<UTC>-<command>/.
+# The signed direct workflow selects its tooling and jq from the authenticated runtime. Development uses git archive
+# and compares its tooling with the locked commit. OK_LAB_BIN selects the historical infrastructure resolver.
 # shellcheck disable=SC2015,SC2029,SC2030,SC2031
 set -Eeuo pipefail
 umask 077
@@ -47,6 +45,7 @@ LAB_BIN=${OK_LAB_BIN:-}
 REMOTE=$ROOT/scripts/mgmt/remote.sh
 KUBECTL=kubectl
 DOCKER=(docker --context "${OK_LAB_DOCKER_CONTEXT:-colima}")
+SIGNED_UPGRADE_TOOLS=""
 JUDGE=$ROOT/scripts/upgrade/upgrade_judge.py
 HRJUDGE=$ROOT/scripts/host-reuse/host_reuse_judge.py
 KNOWN=$OKLAB_WORKSPACE/known_hosts
@@ -78,7 +77,7 @@ confirm() {
 		esac
 	fi
 	if [ -n "${OKC_DAY0_SCOPE:-}" ]; then
-		python_source "$ROOT/lib/day0_confirm.py" "Authorize $CMD for $LAB. Review the upgrade plan above." ||
+		python_source "$ROOT/lib/day0_confirm.py" "$1. Workload $LAB, Cluster UID $P_UID." ||
 			stop "not confirmed; nothing further was changed"
 		day0_upgrade_scope
 		return
@@ -239,6 +238,23 @@ lock() {
 # hack/inplace and the manifests it applies come from the locked extension source. The locks are the files tools.env pins by sha256. Every tooling file is
 # compared with that commit's blob before it is used; the digest of that listing identifies the tooling of a run.
 lock_value() { awk -v a="$2" -v b="$3" -v n="$4" '$1 == a && (b == "" || $2 == b) { print $n }' "$1"; }
+signed_upgrade_source() {
+	[ -f "$ROOT/.oklab-commit" ] || [ -n "${OK_INSTALLER_HANDOFF:-}" ]
+}
+signed_direct_upgrade() {
+	[ -n "$SIGNED_UPGRADE_TOOLS" ] && [ "$ENDPOINT_HEALTH" = direct-api-v1 ]
+}
+upgrade_progress() {
+	signed_direct_upgrade || return 0
+	python_source -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from lifecycle_events import helper_run
+run = helper_run()
+if run is not None:
+    level, step, message = sys.argv[2:]
+    run.emit(level, "WORKLOAD_UPGRADE_PROGRESS", message, step=step)
+' "$ROOT/lib" "$@"
+}
 tooling() {
 	local name key path commit guard_commit tree tmp
 	for key in INPLACE_GUARD_LOCK INPLACE_EXTENSION_LOCK; do
@@ -258,7 +274,7 @@ tooling() {
 	GUARD_IMAGE=$(lock_value "$GUARD_LOCK" image "" 2); GUARD_IMAGE=${GUARD_IMAGE%%:*}@$(lock_value "$GUARD_LOCK" image "" 4)
 	EXT_IMAGE=$(lock_value "$EXT_LOCK" image "" 2); EXT_IMAGE=${EXT_IMAGE%%:*}@$(lock_value "$EXT_LOCK" image "" 4)
 	BYOH_COMMIT=$commit
-	if [ -f "$ROOT/.oklab-commit" ] || [ -n "${OK_INSTALLER_HANDOFF:-}" ]; then
+	if signed_upgrade_source; then
 		[ -z "$BYOH$AUTO$OP$RAW" ] || stop "the signed upgrade uses its locked tooling and the manual full verification profile"
 		local inputs=$TMPD/upgrade-inputs.json
 		python_source "$ROOT/lib/inplace_bundle.py" upgrade-inputs "$GUARD_LOCK" "$EXT_LOCK" > "$inputs" ||
@@ -267,6 +283,12 @@ tooling() {
 		TOOLDIR=$(jget "$inputs" directory); HI=$TOOLDIR/hack/inplace
 		TOOLING_DIGEST=$(jget "$inputs" toolingDigest)
 		KUBECTL=$(jget "$inputs" kubectl)
+		SIGNED_UPGRADE_TOOLS=$(jget "$inputs" upgradeTools)
+		# Put only the verified kubectl on PATH from the workspace. A sibling file
+		# in its bin directory must not shadow the signed jq or Python.
+		install -d -m 700 "$TMPD/upgrade-path"
+		ln -s "$KUBECTL" "$TMPD/upgrade-path/kubectl"
+		export PATH="$SIGNED_UPGRADE_TOOLS:$TMPD/upgrade-path:$PATH"
 		if [ "$NETCHECK_CONCURRENCY" != 1 ] && ! grep -Fxq '# OKX_NETCHECK_CONCURRENCY: 1..16' "$HI/netcheck.sh"; then
 			stop "the locked netcheck does not support parallel probes; use NETCHECK_CONCURRENCY=1 with these pins"
 		fi
@@ -333,12 +355,15 @@ legacy_resolver_required() {
 	[ -n "$LAB_BIN" ] || stop "this historical command requires an explicit infrastructure resolver (OK_LAB_BIN)"
 }
 start_log() {
-	local p path
+	local p path legacy_tools=()
 	LOGD=$UPDIR/$(date -u +%Y%m%dT%H%M%SZ)-$CMD
 	install -d -m 700 "$LOGD"
 	exec > >(tee -a "$LOGD/log") 2>&1
-	SOURCE_REV=$(git -C "$ROOT" rev-parse HEAD 2> /dev/null) || SOURCE_REV=""
-	DIRTY=$(git -C "$ROOT" status --porcelain 2> /dev/null | grep -c . || true)
+	if ! signed_upgrade_source; then
+		SOURCE_REV=$(git -C "$ROOT" rev-parse HEAD 2> /dev/null) || SOURCE_REV=""
+		DIRTY=$(git -C "$ROOT" status --porcelain 2> /dev/null | grep -c . || true)
+		legacy_tools=(git docker)
+	fi
 	echo "UTC=$(now) LAB=$LAB COMMAND=$CMD K8S_VERSION=${TARGET:--} ${HOST:+HOST=$HOST }CILIUM_PRERELEASE=${CILIUM:--}"
 	(cd "$ROOT" && shasum -a 256 scripts/upgrade/*.sh scripts/upgrade/*.py scripts/host-reuse/host_reuse_judge.py scripts/host-reuse/backup-gate.sh scripts/mgmt/remote.sh scripts/mgmt/inplace-up.sh scripts/mgmt/tools.env lib/byoh_grants.py | sed 's/^/SHA256 /')
 	[ -z "$RAW_SESSION_READY" ] || return 0
@@ -349,7 +374,7 @@ start_log() {
 		legacy_resolver_required
 		legacy_resolver=("$LAB_BIN")
 	fi
-	for p in bash "$KUBECTL" git python3 jq ssh scp curl docker shasum "${legacy_resolver[@]}"; do
+	for p in bash "$KUBECTL" python3 jq ssh scp curl shasum "${legacy_tools[@]}" "${legacy_resolver[@]}"; do
 		path=$(type -P "$p") || stop "$p is not in PATH"   # the executable, never a function of this script
 		echo "EXECUTABLE $p $path sha256 $(sha "$path")"
 	done
@@ -425,6 +450,7 @@ gateway() {
 			fi
 			return
 		fi
+		[ -z "$SIGNED_UPGRADE_TOOLS" ] || stop "the signed upgrade requires direct workload API verification"
 		day0_upgrade_scope
 		cp "$OK_LAB_MGMT_CONTRACT" "$TMPD/contract.json"
 	else
@@ -565,7 +591,7 @@ cilium_notice() {
 tool() {
 	local name=$1; shift
 	local tooling_path=$PATH
-	if [[ "$KUBECTL" = /* ]]; then tooling_path="$(dirname "$KUBECTL"):$tooling_path"; fi
+	if [ -z "$SIGNED_UPGRADE_TOOLS" ] && [[ "$KUBECTL" = /* ]]; then tooling_path="$(dirname "$KUBECTL"):$tooling_path"; fi
 	if [ "$PROFILE" != full ]; then
 		local dependencies=("hack/inplace/$name" hack/inplace/lib.sh hack/inplace/kubeconfig_identity.py)
 		case "$name" in
@@ -762,22 +788,27 @@ backup_receipt() {
 }
 
 backup_reuse() {
-	local live node members expected
 	backup_receipt
+	verify_live_datastore
+}
+
+# Verify the original datastore independently of the legacy snapshot receipt.
+verify_live_datastore() {
+	local live node members expected
 	workload
-	wjson "$TMPD/backup-ns.json" get namespace kube-system
-	live=$(jget "$TMPD/backup-ns.json" metadata.uid)
-	[ "$live" = "$(sget workloadKubeSystemUID)" ] || stop "workload kube-system UID changed since backup qualification"
+	wjson "$TMPD/datastore-ns.json" get namespace kube-system
+	live=$(jget "$TMPD/datastore-ns.json" metadata.uid)
+	[ -n "$live" ] && [ "$live" = "$(sget workloadKubeSystemUID)" ] || stop "the original workload kube-system UID changed"
 	expected=$(sget members)
 	members=$(tool host-step.sh members) && [ -n "$expected" ] && [ "$members" = "$expected" ] ||
-		stop "etcd member identities changed since backup qualification"
+		stop "the original etcd member identities changed"
 	node=$(hval "${P_CPS%%,*}" node)
 	w -n kube-system exec "etcd-$node" -- etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt \
 		--cert=/etc/kubernetes/pki/etcd/healthcheck-client.crt --key=/etc/kubernetes/pki/etcd/healthcheck-client.key \
-		--command-timeout=5s endpoint health --cluster --write-out=json > "$TMPD/backup-quorum.json" ||
+		--command-timeout=5s endpoint health --cluster --write-out=json > "$TMPD/datastore-quorum.json" ||
 		stop "etcd endpoint health failed before the version write"
 	jq -e --argjson n "$N_CP" 'length == $n and ([.[].endpoint] | unique | length) == $n and all(.[]; (.endpoint | type) == "string" and .health == true)' \
-		"$TMPD/backup-quorum.json" >/dev/null || stop "etcd quorum or endpoint health failed before the version write"
+		"$TMPD/datastore-quorum.json" >/dev/null || stop "etcd quorum or endpoint health failed before the version write"
 }
 
 # The fixtures a run leaves behind are recorded with their UIDs: only these objects are removed at the end.
@@ -958,8 +989,13 @@ gates() {   # PHASE
 	if [ -n "$OP" ]; then network_state=$(op_network_digest) || stop "cannot read operational network state"; fi
 	network policy "policy-before-$phase"
 	pass "$(judge netcheck "$RUN/netcheck-policy-before-$phase.txt" policy "$NODES"), denied clients show dropped connections"
-	backup
-	pass "etcd snapshot $(basename "$SNAPSHOT") sha256 $(sget snapshotSha): passed the backup gate now"
+	if signed_direct_upgrade; then
+		verify_live_datastore
+		pass "original workload UID and etcd members verified; every expected endpoint is healthy"
+	else
+		backup
+		pass "etcd snapshot $(basename "$SNAPSHOT") sha256 $(sget snapshotSha): passed the backup gate now"
+	fi
 	if [ -n "$OP" ]; then
 		[ "$(op_network_digest)" = "$network_state" ] || stop "networking changed during full baseline verification"
 		sset "operationalNetwork=$network_state" "operationalBackupSession=$OP_SESSION" "operationalSession=$OP_SESSION" "operationalApp=$OP_APP_ID"
@@ -1112,8 +1148,13 @@ ka() { local sa=$1; shift; "$KUBECTL" --kubeconfig "$TMPD/$sa.kubeconfig" --cont
 # holds. A usable grant is continued only when it is this run's own (its recorded name, or a claim that carries the
 # run id); any other usable grant of the target stops the run.
 render_grant() {
-	local kind=$1 name=$2 uid=$3 dir=$4 not_after
+	local kind=$1 name=$2 uid=$3 dir=$4 not_after operator
 	not_after=$(python3 -I -c 'import datetime, sys; print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=int(sys.argv[1]))).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$WINDOW")
+	if signed_upgrade_source; then
+		operator=$(id -un)
+	else
+		operator=$(git -C "$ROOT" config user.name 2> /dev/null || echo unknown)
+	fi
 	cat > "$TMPD/request.md" <<EOF
 # Change request: in-place Kubernetes upgrade, $kind $name of lab $LAB
 
@@ -1122,7 +1163,7 @@ render_grant() {
 - Target: $kind $name, UID $uid
 - Transition: $FROM -> $TARGET, in place, one host at a time, per-host approval
 - Payload: package lock packages-$TARGET.json of ok-baremetal-byoh $BYOH_COMMIT, sha256 $(sha "$PKG")
-- Requested: $(now) by the lab operator ($(git -C "$ROOT" config user.name 2> /dev/null || echo unknown)), with make upgrade
+- Requested: $(now) by the lab operator ($operator)
 - Run: $(sget runId); evidence: $RUN
 - Change window: until $not_after
 EOF
@@ -1369,6 +1410,7 @@ topology_patch() {   # PHASE KIND NAME UID of the claimed grant
 		if [ "$short" = kcp ]; then raw_event technical_begin upgrade; else raw_event worker_release_begin upgrade; fi
 	fi
 	day0_upgrade_scope
+	if signed_direct_upgrade; then verify_live_datastore; fi
 	require_secret_denial
 	record_patch_intent "$short" "$uid" "$rv"
 	if ! ( usable_grant "$kind" "$name" "$uid" &&
@@ -1410,6 +1452,7 @@ version_patch() {   # RESOURCE NAME UID JSONPATH PATCH-SPEC SHORT
 	printf '{"metadata":{"uid":"%s","resourceVersion":"%s"},"spec":%s}' "$uid" "$rv" "$spec" > "$TMPD/patch.json"
 	keep "$TMPD/patch.json" "$RUN/patch-$short.json"
 	k -n "$LAB" patch "$res" "$name" --type merge --dry-run=server --patch-file "$RUN/patch-$short.json" > "$TMPD/patch.txt" 2>&1 || { cat "$TMPD/patch.txt"; stop "the guard or the API server refused the version patch as a dry run"; }
+	if signed_direct_upgrade; then verify_live_datastore; fi
 	require_secret_denial
 	record_patch_intent "$short" "$uid" "$rv"
 	echo "$(now) patch $(cat "$RUN/patch-$short.json")" >> "$TMPD/patch.txt"
@@ -1475,7 +1518,11 @@ open_window() {
 	if [ -z "$RAW$OP" ]; then tool negative-tests.sh || stop "the No-Replacement guard does not deny every case: no upgrade"; fi
 	say "window"
 	echo "This opens the upgrade window of Cluster $LAB (UID $P_UID): $FROM -> $TARGET."
-	echo "It applies netcheck policies, takes an etcd snapshot, and claims the grant for $P_KCP (valid $WINDOW h)."
+	if signed_direct_upgrade; then
+		echo "It tests workload connectivity and etcd health before claiming the grant for $P_KCP (valid $WINDOW h)."
+	else
+		echo "It applies netcheck policies, takes an etcd snapshot, and claims the grant for $P_KCP (valid $WINDOW h)."
+	fi
 	if [ -n "$P_CLASS" ]; then
 		echo "It advances Cluster topology and defers workers until their own grant is ready."
 	else
@@ -1773,7 +1820,7 @@ cmd_status() {
 	echo "preview:  $(sget preview)"; echo "approved: $(sget approved | grep . || echo -)"; echo "verified: $(sget verified | grep . || echo -)"
 	echo "selected by Cluster API now: ${P_SELECTED:--}"
 	echo "grants:   KubeadmControlPlane $(sget kcpGrant | grep . || echo -) until $(sget kcpGrantEnd | grep . || echo -); MachineDeployment $(sget mdGrant | grep . || echo -) until $(sget mdGrantEnd | grep . || echo -)"
-	echo "backup:   $(sget snapshot | grep . || echo -)"
+	if ! signed_direct_upgrade; then echo "backup:   $(sget snapshot | grep . || echo -)"; fi
 	[ -z "$(sget authorizationPendingUntil)" ] || echo "closure:  authorization pending until $(sget authorizationPendingUntil)"
 	approvals "$(sget approved)" || echo "STOP-CONDITION $(cat "$TMPD/jerr")"
 	say "progress (progress.sh)"
@@ -1785,14 +1832,15 @@ cmd_status() {
 	fi
 }
 final_verification() {   # full|light: light leaves out the connectivity check (the netcheck workload is removed)
-	local h out suffix=""
+	local h out suffix="" evidence
 	[ "$1" != light ] || [ -z "$(sget manualClosureBinding)" ] || suffix=-closure-recheck
 	plan; bind_state; window_env
+	evidence=${2:-$RUN}
 	say "identities: before the window and now (uids.py compare --expect-version $TARGET)"
-	uids_snapshot "$RUN/uids-final$suffix.json"
-	python3 -I "$HI/uids.py" compare "$UIDS_BASELINE" "$RUN/uids-final$suffix.json" --expect-version "$TARGET" > "$TMPD/uids-compare.json" || { cat "$TMPD/uids-compare.json"; stop "a Machine, ByoMachine, ByoHost or Node was added, removed or replaced, or is not at $TARGET"; }
+	uids_snapshot "$evidence/uids-final$suffix.json"
+	python3 -I "$HI/uids.py" compare "$UIDS_BASELINE" "$evidence/uids-final$suffix.json" --expect-version "$TARGET" > "$TMPD/uids-compare.json" || { cat "$TMPD/uids-compare.json"; stop "a Machine, ByoMachine, ByoHost or Node was added, removed or replaced, or is not at $TARGET"; }
 	grep -q '"verdict": "PASS"' "$TMPD/uids-compare.json" || stop "uids.py reported no PASS"
-	keep "$TMPD/uids-compare.json" "$RUN/uids-compare$suffix.json"
+	keep "$TMPD/uids-compare.json" "$evidence/uids-compare$suffix.json"
 	pass "every Machine, ByoMachine, ByoHost and Node keeps its UID and reports $TARGET"
 	say "rollout state"
 	judge final "$TMPD/objects.json" "$LAB" "$TARGET" 2> "$TMPD/jerr" || stop "the rollout is not complete: $(cat "$TMPD/jerr")"
@@ -1808,21 +1856,39 @@ final_verification() {   # full|light: light leaves out the connectivity check (
 	say "etcd, Nodes, Cilium, CoreDNS, HAProxy (host-step.sh verify)"
 	h=$(tr ',' '\n' <<< "$P_SEQ" | tail -1)
 	tool host-step.sh verify "$TARGET" "$h" > "$TMPD/verify-final.txt" 2>&1 && grep -q "^VERIFY PASS: $h\$" "$TMPD/verify-final.txt" || { cat "$TMPD/verify-final.txt"; stop "the final health check failed"; }
-	keep "$TMPD/verify-final.txt" "$RUN/verify-final$suffix.txt"; grep -E '^(PASS|VERIFY)' "$RUN/verify-final$suffix.txt"
+	keep "$TMPD/verify-final.txt" "$evidence/verify-final$suffix.txt"; grep -E '^(PASS|VERIFY)' "$evidence/verify-final$suffix.txt"
 	say "the guard and the extension still run the locked images"
 	out=$(components) || stop "in-place components: $(cat "$TMPD/jerr")"; echo "$out"
 	[ -z "$RAW" ] || return 0
 	[ "$1" != live ] || return 0
 	tool negative-tests.sh > "$TMPD/negative.txt" 2>&1 && grep -q -E '^RESULT: [1-9][0-9]* denied by the guard, 0 not$' "$TMPD/negative.txt" || { cat "$TMPD/negative.txt"; stop "the No-Replacement guard does not deny every case"; }
-	keep "$TMPD/negative.txt" "$RUN/negative-final$suffix.txt"; tail -1 "$RUN/negative-final$suffix.txt"
+	keep "$TMPD/negative.txt" "$evidence/negative-final$suffix.txt"; tail -1 "$evidence/negative-final$suffix.txt"
 	if [ "$1" = full ]; then
 		say "connectivity"
 		network policy policy-final
 		pass "$(judge netcheck "$RUN/netcheck-policy-final.txt" policy "$NODES")"
 	fi
 }
+verify_closed_upgrade() {
+	bind_state
+	[ "$(sget outcome)" = completed ] && cmp -s "$STATE" "$RUN/state-final.json" &&
+		(cd "$RUN" && shasum -a 256 -c SHA256SUMS > "$LOGD/seal-check.log") ||
+		stop "the completed upgrade evidence is missing or changed"
+	final_verification light "$LOGD"
+	verify_live_datastore
+	require_secret_denial
+	closure_grants
+	jq -e '.pending | length == 0' "$TMPD/closure.json" >/dev/null ||
+		stop "a grant of the completed upgrade is still usable"
+	echo "VERIFIED: original workload $LAB (UID $P_UID) is healthy at $TARGET."
+}
+
 cmd_verify() {
 	lock; start_log; committed; mgmt_identity; gateway; inventory; plan
+	if signed_direct_upgrade && [ "$(stage)" = closed ]; then
+		verify_closed_upgrade
+		return
+	fi
 	open_run || stop "no open run"
 	bind_state; cilium_notice
 	[ -z "$(sget manualClosureBinding)" ] || stop "closure is already authorized: resume with make upgrade-close"
@@ -2216,7 +2282,15 @@ cmd_monitor() {
 # Dispatch existing commands with their own logs and scratch directories, under the
 # same lifecycle lock. Do not interpret their human-facing NEXT lines as state.
 run_step() {
-	local rc started
+	local rc started step=${1#cmd_} label=""
+	case "$step" in
+	prepare) label="Prepare protected upgrade to $TARGET" ;;
+	start) label="Check upgrade gates and apply the approved version change" ;;
+	host) label="Upgrade and verify $HOST at $TARGET" ;;
+	verify) label="Verify versions, original identities and protection" ;;
+	close) label="Close the verified upgrade and its temporary grants" ;;
+	esac
+	if [ -n "$label" ]; then upgrade_progress WAIT "$step" "$label"; fi
 	started=$(date +%s)
 	set +e
 	(
@@ -2233,6 +2307,7 @@ run_step() {
 	rc=$?
 	set -e
 	echo "TIMING step=${1#cmd_} host=${HOST:--} elapsedSeconds=$(($(date +%s) - started)) exit=$rc"
+	if [ "$rc" = 0 ] && [ -n "$label" ]; then upgrade_progress OK "$step" "$label completed."; fi
 	STEP_RC=$rc
 }
 
@@ -2306,7 +2381,7 @@ cmd_run() {
 				[ "$(sget target)" = "$TARGET" ] && [ "$(sget outcome)" = completed ]; then
 				[ "$P_KCP_V" = "$TARGET" ] && [ "$P_MD_V" = "$TARGET" ] ||
 					stop "the live versions differ from the completed upgrade"
-				if [ -n "$AUTO" ]; then bind_state; fi
+				if signed_direct_upgrade; then verify_closed_upgrade; elif [ -n "$AUTO" ]; then bind_state; fi
 				echo "UPGRADE RUN CLOSED: $(sget runId). Evidence: $(sget runDir)"
 				run_durations
 				return

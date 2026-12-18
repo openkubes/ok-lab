@@ -453,7 +453,7 @@ def flag(value, label):
     return "1" if value else ""
 
 
-def workspace_inputs(config, home, action=None):
+def workspace_inputs(config, home, action=None, *, upgrade_target=""):
     """A management or workload workspace takes every input from its own files (OK-241 WP-5): Make settings stop,
     and day0.yaml supplies what the unchanged engines read. A workload uses the shared lifecycle slot."""
     refuse_make_settings()
@@ -486,6 +486,10 @@ def workspace_inputs(config, home, action=None):
         inputs["OKX_RETIRE_WITHOUT_BACKUP"] = flag(retirement.get("withoutBackup"), "retirement.withoutBackup")
         inputs["OKX_VERIFY_RESET_BACKUP"] = flag(reset.get("verifyBackup"), "reset.verifyBackup")
         version = upgrade.get("kubernetesVersion", "")
+        if upgrade_target:
+            if action not in ("check", "start", "run") or (version != "" and version != upgrade_target):
+                raise Stop("the requested Kubernetes version conflicts with the configured upgrade")
+            version = upgrade_target
         cilium = upgrade.get("ciliumPrerelease", "")
         window = upgrade.get("windowHours", 6)
         concurrency = upgrade.get("networkCheckConcurrency", 1)
@@ -501,7 +505,7 @@ def workspace_inputs(config, home, action=None):
         if approval not in ("manual", "automatic"):
             raise Stop("upgrade.approval must be manual or automatic")
         if action in ("check", "prepare", "start", "run", "host") and not version:
-            raise Stop("set upgrade.kubernetesVersion in day0.yaml to the one target version")
+            raise Stop("select one target with ok upgrade --kubernetes-version or upgrade.kubernetesVersion in day0.yaml")
         inputs.update(K8S_VERSION=version, CILIUM_PRERELEASE=cilium, UPGRADE_WINDOW_HOURS=str(window),
                       OKX_NETCHECK_CONCURRENCY=str(concurrency),
                       OKX_APPROVAL_MODE="" if approval == "manual" else approval)
@@ -6318,7 +6322,13 @@ def main():
         standalone = management_only(configured)
         if configured.get("kind") in ("management", "workload"):
             os.environ.pop("OK_LAB_BIN", None)
-            workspace_inputs(configured, home, sys.argv[3] if operation == "upgrade" and len(sys.argv) > 3 else None)
+            upgrade_action = sys.argv[3] if operation == "upgrade" and len(sys.argv) > 3 else None
+            upgrade_target = os.environ.pop("OKC_UPGRADE_TARGET_VERSION", "") if upgrade_action else ""
+            if upgrade_target:
+                runtime = verified_runtime(ROOT)
+                if configured["kind"] != "workload" or runtime is None or runtime.development_session is not None:
+                    raise Stop("the public upgrade target requires an authenticated workload runtime")
+            workspace_inputs(configured, home, upgrade_action, upgrade_target=upgrade_target)
             if operation == "scale-out" and configured["kind"] == "workload":
                 scale_out_inputs(home, configured)
         elif operation in ("commission", "authorize", "scale-out", "destroy", "recover", "up", "pivot-plan", *WORKLOAD_ACCESS_OPERATIONS):
@@ -6506,6 +6516,14 @@ def main():
                     elif action == "run" and mode not in ("", "manual"):
                         raise Stop("the upgrade approval must be manual or automatic")
                     deployment.lifecycle(action, resolved_lab(lab, deployment.lab), upgrade=True)
+                    event = lifecycle_events.active()
+                    if event is not None and action in ("run", "verify"):
+                        state = read_record(deployment.work / "upgrade/state.json") or {}
+                        if state.get("outcome") == "completed" and state.get("stage") == "closed":
+                            version = state["target"]
+                            event.emit("OK", "WORKLOAD_UPGRADE_VERIFIED",
+                                       f"{deployment.lab}: protected upgrade to {version} verified.",
+                                       step="verification", details={"version": version})
                 elif operation == "protected-scale-plan":
                     lab = resolved_lab(sys.argv[2], deployment.lab)
                     if os.environ.get("OKX_CHECK_SCALE_CLOSURE") == "1":

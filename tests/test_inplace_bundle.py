@@ -307,13 +307,16 @@ sys.path.insert(0, sys.argv[1])
 import inplace_bundle
 from inplace_bundle import Stop
 guard, extension, package = map(Path, sys.argv[2:])
-runtime = SimpleNamespace(bundle=lambda name: package, commit="a" * 40)
+runtime = SimpleNamespace(bundle=lambda name: package, directory=package.parent, commit="a" * 40)
 with patch("release_runtime.verified_runtime", return_value=runtime), \\
-        patch("workspace_tools.verify_tools", return_value={"kubectl": Path("/verified/bin/kubectl")}):
+        patch("workspace_tools.verify_tools", return_value={"kubectl": Path("/verified/bin/kubectl")}), \\
+        patch("upgrade_runtime_tools.verify_tools", return_value=[{"name": "jq"}]) as checked:
     result = inplace_bundle.upgrade_inputs(guard, extension)
     assert result["revision"] == runtime.commit
     assert result["directory"] == str(package / "guard")
     assert result["kubectl"] == "/verified/bin/kubectl"
+    assert result["upgradeTools"] == str(package.parent / "artifacts/upgrade-tools")
+    checked.assert_called_once_with(package.parent / "artifacts/upgrade-tools")
     script = package / "guard/hack/inplace/host-step.sh"
     body = script.read_bytes()
     try:
