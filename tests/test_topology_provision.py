@@ -1000,6 +1000,48 @@ wait "$WATCH_PID"
                                capture_output=True, timeout=3)
         self.assertEqual(probe.returncode, 1, "a fixture grant process is still running")
 
+    def test_fresh_provision_requires_a_durable_cluster_uid_before_grant_supervision(self):
+        shell = (ROOT / "scripts/host-reuse/host-reuse.sh").read_text()
+        start = shell.index('\n\tREPRO_ARMED=1\n', shell.index("cmd_provision() {"))
+        end = shell.index("\n\tif demo_authority; then", start)
+        harness = r"""
+set -euo pipefail
+RAW='' LAB=workload previous='' PSTATE=$TMPD/state
+stop() { echo "$*" >&2; exit 1; }
+day0_scope() { :; }
+k() {
+    [ "$FAULT" != create ] || return 1
+    printf '{"metadata":{"uid":"cluster-uid"}}\n'
+}
+judge() {
+    case "$1 $2" in
+        "state set")
+            [ "$FAULT" != seal ] || return 1
+            [ "$4 $5" = "phase=applied clusterUID=cluster-uid" ]
+            echo "$4 $5" > "$PSTATE" ;;
+        "state get") echo '{"uid":"cluster-uid"}' ;;
+    esac
+}
+start_watch() { cat "$PSTATE"; echo watch; }
+"""
+        plan = {"scope": {}}
+        self.save("plan.json", plan)
+        for name in ("intent.json", "profile.json", "cni.json", "hostmap.json", "final-hosts.json"):
+            self.save(name, {})
+        log = self.temp / "grant-log"
+        log.mkdir()
+        for name in ("plan.json", "intent.json", "profile.json", "cni.json"):
+            (log / name).write_bytes((self.temp / name).read_bytes())
+        env = {**os.environ, "TMPD": str(self.temp), "LOGD": str(log)}
+        for fault in ("create", "seal", "none"):
+            with self.subTest(fault=fault):
+                result = subprocess.run(["bash", "-c", harness + shell[start:end]],
+                                        env={**env, "FAULT": fault}, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0 if fault == "none" else 1, result.stderr)
+                self.assertEqual(result.stdout.splitlines(),
+                                 ["phase=applied clusterUID=cluster-uid", "watch"] if fault == "none" else [])
+                self.assertEqual((self.temp / "state").exists(), fault == "none")
+
     def test_native_resume_reaches_grants_only_after_all_rechecks_and_a_fresh_fence(self):
         shell = (ROOT / "scripts/host-reuse/host-reuse.sh").read_text()
         functions = shell[shell.index("provision_resume_evidence() {"):shell.index("handoff_namespace() {")]
@@ -1026,6 +1068,7 @@ python_source() {
         */day0.py)
             case "$2" in
                 check-up-step) echo bound ;;
+                check-up-provision-fence) echo verified ;;
                 check-provision-resume)
                     if [ "${5:-}" = complete-placement ]; then echo placement; else echo authority; fi
                     [ "$FAULT" != authority ] ;;
@@ -1037,6 +1080,7 @@ python_source() {
 secrets_denied() { echo denied; [ "$FAULT" != denied ]; }
 ns_read() { NS_PROTECTED=no; }
 close_reprovision_grants() { echo fence; [ "$FAULT" != fence ]; }
+require_no_old_watch() { :; }
 start_watch() { echo watch; }; provision_finish() { echo finish; }
 provision_resume
 """

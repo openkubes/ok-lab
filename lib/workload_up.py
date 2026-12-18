@@ -189,9 +189,19 @@ class Approval:
             self.plan["scope"]["original_run"] = continuation["run_id"]
             self.plan["summary"] = f"Continue the recorded workload {deployment.lab} from provisioning."
             self.plan["warnings"] += ["The completed steps before provisioning have been verified and will be skipped."]
-            self.plan["prerequisites"] += ["verified-original-approval-and-active-provisioning-slot",
-                                           ("verified-unpublished-topology-and-secret-denials" if "unpublished_hosts" in continuation
-                                            else "verified-previous-secret-revocation")]
+            if continuation["evidence"]["result.json"] is None:
+                self.plan["warnings"] += ["The original run ended without a terminal receipt. Its approved plan, "
+                                          "recorded steps and live provisioning claim were verified."]
+            self.plan["prerequisites"] += ["verified-original-approval-and-active-provisioning-slot"]
+            if continuation.get("recover_secret_access"):
+                self.plan["warnings"] += [
+                    "Fence the original temporary Secret grants and verify effective denial before continuing provisioning."
+                ]
+            else:
+                self.plan["prerequisites"] += [
+                    "verified-unpublished-topology-and-secret-denials" if "unpublished_hosts" in continuation
+                    else "verified-previous-secret-revocation"
+                ]
         if enrollment is not None:
             self.plan["scope"]["original_slot_run"] = enrollment["receipt"]["data"]["runID"]
             self.plan["summary"] = f"Continue the recorded workload {deployment.lab} from enrollment."
@@ -431,7 +441,7 @@ def perform(approval, previous=None, snapshot=None, pending=None):
         approval.run.emit("OK", "WORKLOAD_STEP_VERIFIED", f"Verified {step.replace('-', ' ')}.", step=step)
 
 
-def original_run(deployment, run_id):
+def original_run(deployment, run_id, *, allow_missing_result=False):
     """The interrupted run: its personal authorization, the verified prefix and the stop at provisioning."""
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", run_id):
         raise d.Stop("the original lifecycle run ID is invalid")
@@ -441,10 +451,12 @@ def original_run(deployment, run_id):
         raise d.Stop("the original lifecycle run must be in the canonical state directory")
     d.owner_only_dir(path)
     files = ("plan.json", "authorization.json", "result.json", "events.ndjson")
-    plan_bytes, auth_bytes, result_bytes, stream = (private_bytes(path / name) for name in files)
-    if any(not d.owner_controlled(path / name, stat.S_ISREG) for name in files):
+    plan_bytes, auth_bytes, result_bytes, stream = (private_bytes(path / name,
+        missing=allow_missing_result and name == "result.json") for name in files)
+    if any(not d.owner_controlled(path / name, stat.S_ISREG)
+           for name, raw in zip(files, (plan_bytes, auth_bytes, result_bytes, stream)) if raw is not None):
         raise d.Stop("the original lifecycle evidence is not private")
-    plan, auth, result = map(json.loads, (plan_bytes, auth_bytes, result_bytes))
+    plan, auth = map(json.loads, (plan_bytes, auth_bytes))
     events = [json.loads(line) for line in stream.splitlines()]
     payload = {key: value for key, value in plan.items() if key != "plan_id"}
     plan_id = "sha256:" + d.plan_digest(payload)
@@ -458,10 +470,7 @@ def original_run(deployment, run_id):
             or [row["details"]["authorization"] for row in events if row["code"] == "PLAN_AUTHORIZED"] != [auth]
             or [row["step"] for row in events if row["code"] == "WORKLOAD_STEP_RUNNING"] != [*verified, "provision"]
             or [row["step"] for row in events if row["code"] == "WORKLOAD_STEP_VERIFIED"] != list(verified)
-            or events[-1]["code"] != "LIFECYCLE_RESULT" or events[-1]["details"]["result"] != result
-            or result["run_id"] != run_id or result["outcome"] not in ("failed", "stopped", "interrupted")
-            or result["exit_status"] == 0
-            or any(record["plan_id"] != plan_id for record in (plan, auth, result))
+            or any(record["plan_id"] != plan_id for record in (plan, auth))
             or auth["run_id"] != run_id or not authorization_matches(runtime, auth)
             or auth["role"] != "workload-operator" or auth["expires_at"] != plan["expires_at"]
             or not auth["approved_at"] < auth["expires_at"]
@@ -470,7 +479,18 @@ def original_run(deployment, run_id):
             or plan["workspace"] != deployment.home.name or plan["target"] != deployment.lab
             or plan["role"] != "workload-operator"):
         raise d.Stop("the original workload approval does not prove a stop at provisioning after its verified steps")
-    return plan, {name: d.digest(data) for name, data in zip(files, (plan_bytes, auth_bytes, result_bytes, stream))}
+    terminal = [event for event in events if event["code"] == "LIFECYCLE_RESULT"]
+    if result_bytes is None:
+        if terminal:
+            raise d.Stop("the original provisioning result event has lost its receipt")
+    else:
+        result = json.loads(result_bytes)
+        if (terminal != [events[-1]] or events[-1]["details"]["result"] != result
+                or result["run_id"] != run_id or result["plan_id"] != plan_id
+                or result["outcome"] not in ("failed", "stopped", "interrupted") or result["exit_status"] == 0):
+            raise d.Stop("the original workload approval does not prove a stop at provisioning after its verified steps")
+    return plan, {name: d.digest(data) if data is not None else None
+                  for name, data in zip(files, (plan_bytes, auth_bytes, result_bytes, stream))}
 
 
 def topology_identity(state):
@@ -519,17 +539,21 @@ def unpublished_hosts(deployment):
     return hosts
 
 
-def observe(deployment, run_id, scratch):
+def observe(deployment, run_id, scratch, *, recover_secret_access=False):
     """Read-only proof that provisioning stopped on this workspace's active claim; nothing is healed here."""
     from host_reuse_judge import cmd_topology_provision_resume, cmd_topology_resume_records
 
-    original, evidence = original_run(deployment, run_id)
+    original, evidence = original_run(deployment, run_id, allow_missing_result=recover_secret_access)
     changes = original["changes"]
     pending = changes[changes.index("provision"):]
     scope = deployment.checked_scope()
     claim = d.read_record(deployment.directory / "demo-provision.json") or {}
     path = deployment.work / "host-reuse/topology-state.json"
     state = d.read_record(path)
+    unreceipted = evidence["result.json"] is None
+    applied = bool(state and state.get("phase") == "applied")
+    if unreceipted and not applied:
+        raise d.Stop("provisioning without a terminal receipt requires its original applied topology checkpoint")
     slot = deployment.get(SLOT, "-n", SYSTEM)
     meta, data = slot["metadata"], slot["data"]
     reservation = deployment.reservation_plan(deployment.lab, require_bound=True)
@@ -559,8 +583,13 @@ def observe(deployment, run_id, scratch):
                 or retired["source"] != previous or previous["cluster_uid"] != original["scope"]["previous_cluster_uid"]
                 or reprovision.PreviousGeneration(deployment, source, archive).proof != previous):
             raise d.Stop("the completed previous-generation retirement differs from the original workload approval")
+    grant_state = state.get("secretAccess") if state else None
+    has_watcher = state and any(state.get(key) for key in ("watchPid", "watchGroup", "watchId", "watchHost"))
+    recovery = (recover_secret_access and applied
+                and (grant_state == "unclear" or (unreceipted and grant_state == "" and not has_watcher)))
     for step in ("bootstrap", "reserve", "enroll"):
-        if not completed.verify_completed(deployment, step, include_audit=False, continuation=observed):
+        if not completed.verify_completed(deployment, step, include_audit=False, continuation=observed,
+                                          defer_provision_secret_denials=recovery):
             raise d.Stop(f"the original {step} completion cannot be verified")
 
     base = {"run_id": run_id, "original_plan": original["plan_id"], "evidence": evidence, "slot": slot,
@@ -573,7 +602,7 @@ def observe(deployment, run_id, scratch):
         return {**base, "cluster_uid": None, "unpublished_hosts": unpublished_hosts(deployment)}
 
     if (state.get("phase") != "applied" or state.get("namespaceUID") != scope["namespaceUID"]
-            or state.get("secretAccess") != "" or any(state.get(key) for key in ("watchPid", "watchGroup", "watchId", "watchHost"))):
+            or (not recovery and (grant_state != "" or has_watcher))):
         raise d.Stop("the original topology checkpoint or revocation state changed")
     log = completed.provisioning_evidence(deployment, state, applied=True)
     plan = d.read_record(log / "plan.json")
@@ -592,11 +621,22 @@ def observe(deployment, run_id, scratch):
     cmd_topology_resume_records(path, object_file, artifact_file)
 
     transcript = private_bytes(log / "log")
-    fences = re.findall(rb"^PASS every host Role carries the epoch ([0-9]+-[0-9]+) of this revocation and no Secret rule:",
-                        transcript, re.MULTILINE)
-    if not fences:
+    raw_checkpoint = private_bytes(path)
+    if d.decode_record(raw_checkpoint, path.name) != state:
+        raise d.Stop("the original topology checkpoint changed during readback")
+    proof = {**base, "cluster_uid": state["clusterUID"], "topology_identity": topology_identity(state),
+             "topology_sha256": d.digest(raw_checkpoint),
+             "provision_manifest_sha256": d.digest(private_bytes(log / "SHA256SUMS")),
+             "provision_log_sha256": d.digest(transcript)}
+    if recovery:
+        return {**proof, "recover_secret_access": True}
+    epoch = state.get("revocationEpoch")
+    if epoch is None:
+        fences = re.findall(rb"^PASS every host Role carries the epoch ([0-9]+-[0-9]+) of this revocation and no Secret rule:",
+                            transcript, re.MULTILINE)
+        epoch = fences[-1].decode() if fences else ""
+    if not isinstance(epoch, str) or not re.fullmatch(r"[0-9]+-[0-9]+", epoch):
         raise d.Stop("the original provisioning evidence has no verified Secret revocation fence")
-    epoch = fences[-1].decode()
     for name in sorted(live):
         role = deployment.get(f"role/byoh-host-{name}", "-n", deployment.lab)
         if (role["metadata"].get("deletionTimestamp")
@@ -604,11 +644,7 @@ def observe(deployment, run_id, scratch):
                 or any({"secrets", "*"} & set(rule.get("resources", ())) for rule in role.get("rules", ()))):
             raise d.Stop(f"{name} no longer proves the previous Secret revocation")
     deployment.grant("verify-secret-denials", capture=True)
-    return {**base,
-            "cluster_uid": state["clusterUID"], "topology_identity": topology_identity(state),
-            "topology_sha256": d.digest(private_bytes(path)),
-            "provision_manifest_sha256": d.digest(private_bytes(log / "SHA256SUMS")),
-            "provision_log_sha256": d.digest(transcript), "revocation_epoch": epoch}
+    return {**proof, "revocation_epoch": epoch}
 
 
 def continue_provisioning(deployment):
@@ -618,7 +654,8 @@ def continue_provisioning(deployment):
         raise d.Stop("the interrupted provisioning names no unified up run; preserve it for reconciliation")
     with tempfile.TemporaryDirectory(prefix="workload-continue-", dir=deployment.directory) as directory:
         scratch = Path(directory)
-        continuation = observe(deployment, record["run_id"], scratch)
+        recover = getattr(deployment, "destroy_resume_release", None) is None
+        continuation = observe(deployment, record["run_id"], scratch, recover_secret_access=recover)
         if continuation["original_plan"] != record["plan_id"]:
             raise d.Stop("the recorded unified up run does not match its plan")
         steps = [step for step in continuation["pending"]
@@ -629,11 +666,11 @@ def continue_provisioning(deployment):
         approval.plan["scope"]["original_slot_run"] = continuation["slot"]["data"]["runID"]
         d.confirm(approval.plan)
         approval.authorized()
-        if observe(deployment, record["run_id"], scratch) != continuation:
+        if observe(deployment, record["run_id"], scratch, recover_secret_access=recover) != continuation:
             raise d.Stop("the original provisioning evidence changed during continuation authorization")
         deployment.up = approval
-        if getattr(deployment, "destroy_resume_release", None) is None:
-            approval.record_run()
+        # Retain the proven original run across retries. A second hard stop can
+        # occur before the new run even records entry into provisioning.
         perform(approval)
 
 
@@ -652,7 +689,7 @@ def resume_development(original):
         continue_provisioning(deployment)
 
 
-def verify_child(step, scope_path, *, repair_checkpoint=None):
+def verify_child(step, scope_path, *, repair_checkpoint=None, grant_checkpoint=None):
     fd = int(os.environ.get(FD_ENV, "-1"))
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink or info.st_mode & 0o077:
@@ -668,15 +705,18 @@ def verify_child(step, scope_path, *, repair_checkpoint=None):
             or d.digest(Path(scope_path).read_bytes()) != payload["scope_sha256"]
             or any(d.digest(private_bytes(Path(path))) != signed for path, signed in payload["inputs"]["files"].items())):
         raise d.Stop("the workload engine child differs from its original authorized step")
-    if repair_checkpoint is not None:
+    if repair_checkpoint is not None or grant_checkpoint is not None:
         recovery = payload["inputs"].get("resume_provision")
         checkpoint = (Path(os.environ["OKLAB_WORKSPACE"]) /
                       f"workload-{d.dns_label(scope['namespace'], 'lab')}/host-reuse/topology-state.json")
-        if (step != "provision" or not recovery or "topology_identity" not in recovery or Path(repair_checkpoint) != checkpoint
+        requested = Path(grant_checkpoint if grant_checkpoint is not None else repair_checkpoint)
+        if (step != "provision" or not recovery or "topology_identity" not in recovery or requested != checkpoint
                 or checkpoint.resolve(strict=True) != checkpoint or scope["demoAuthority"] !=
                 {"uid": recovery["slot"]["metadata"]["uid"], "data": recovery["slot"]["data"]}
                 or topology_identity(d.read_record(checkpoint) or {}) != recovery["topology_identity"]):
-            raise d.Stop("host placement repair is outside the original provisioning slot or topology")
+            raise d.Stop("recovery is outside the original provisioning slot or topology")
+        if grant_checkpoint is not None and d.digest(private_bytes(checkpoint)) != recovery["topology_sha256"]:
+            raise d.Stop("Secret grant recovery is outside the approved provisioning checkpoint")
     for name in ("plan.json", "authorization.json"):
         with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=run.fd)) as stream:
             record = json.load(stream)
@@ -691,4 +731,6 @@ def verify_child(step, scope_path, *, repair_checkpoint=None):
                 raise d.Stop("the child is outside the authorized workload plan")
         elif not authorization_matches(runtime, record) or record["run_id"] != run.id:
             raise d.Stop("the child has no matching authorization for this invocation")
+    if grant_checkpoint is not None:
+        return "fence" if recovery.get("recover_secret_access") else "verified"
     return payload["inputs"].get("workspace_release")

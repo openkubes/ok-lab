@@ -287,7 +287,9 @@ on_exit() {
 			echo "== interrupted: every grant writer has ended; revoking temporary Secret access (resume with: make reprovision LAB=$LAB)"
 		fi
 		(close_reprovision_grants) || {
-			if [[ "$CMD" =~ ^(provision|scale)$ ]]; then
+			if [ "$CMD" = provision ] && [ -n "${DAY0_SCOPE:-}" ] && jq -e 'has("unifiedUp")' "$DAY0_SCOPE" >/dev/null; then
+				echo "STOP: Secret denial is unverified. Run ok up again in the same workload workspace to review the recovery plan." >&2
+			elif [[ "$CMD" =~ ^(provision|scale)$ ]]; then
 				echo "STOP: Secret access could NOT be verified; use scoped byoh_grants.py revocation after reviewing $PSTATE" >&2
 			else
 				echo "STOP: the Secret access could NOT be revoked and verified: run 'scripts/mgmt/remote.sh byoh-grants $LAB revoke-secrets' now" >&2
@@ -356,7 +358,9 @@ watch_unclear() {
 	touch "$WATCH_CONTROL/force" || true
 	while pgrep -g "$WATCH_PID" > /dev/null 2>&1 && [ "$(date +%s)" -lt "$end" ]; do sleep 1; done
 	echo "STOP: grant writers in process group $WATCH_PID did not stop within $WATCH_JOIN s or could not be verified. A request they sent may still take effect: the Secret access of the hosts is UNCLEAR and is not reported as revoked." >&2
-	if [[ "$CMD" =~ ^(provision|scale)$ ]]; then
+	if [ "$CMD" = provision ] && [ -n "${DAY0_SCOPE:-}" ] && jq -e 'has("unifiedUp")' "$DAY0_SCOPE" >/dev/null; then
+		echo "STOP: wait for the recorded grant writers to exit, then run ok up again in the same workload workspace." >&2
+	elif [[ "$CMD" =~ ^(provision|scale)$ ]]; then
 		echo "STOP: after verifying group $WATCH_PID is empty, use scoped byoh_grants.py revocation and review $PSTATE" >&2
 	else
 		echo "STOP: explicit recovery: 1) make sure no process of group $WATCH_PID is left (pgrep -g $WATCH_PID); 2) scripts/mgmt/remote.sh byoh-grants $LAB revoke-secrets; 3) make reprovision LAB=$LAB (it verifies a new fence before it continues)" >&2
@@ -518,15 +522,18 @@ for h in sys.argv[3].split():
 print("; ".join(bad)); sys.exit(1 if bad else 0)' "$TMPD/roles.json" "$epoch" "$HOSTS" > "$TMPD/fence.out" ||
 		{ echo "STOP: the revocation is not in place on every host Role ($(cat "$TMPD/fence.out")): the Secret access is UNCLEAR, nothing is reported as revoked" >&2; return 1; }
 	secrets_denied || return 1
+	VERIFIED_REVOCATION_EPOCH=$epoch
 	echo "PASS every host Role carries the epoch $epoch of this revocation and no Secret rule: a grant sent before it is rejected by the API server (stale resourceVersion)"
 }
 close_reprovision_grants() {
+	local VERIFIED_REVOCATION_EPOCH=""
 	[ -z "${DAY0_SCOPE:-}" ] || day0_scope - || return 1
 	# Keep an incomplete or unverified fence visible to the next run, including on the exit path.
 	[ -z "$WATCH_PID" ] || return 1
 	judge state set "$PSTATE" secretAccess=unclear || return 1
 	revoke_secret_access || return 1
-	judge state set "$PSTATE" secretAccess= watchPid= watchGroup= watchId= watchHost=
+	judge state set "$PSTATE" secretAccess= watchPid= watchGroup= watchId= watchHost= \
+		"revocationEpoch=$VERIFIED_REVOCATION_EPOCH"
 }
 secrets_denied() {   # read-only
 	local audited=${HOSTS// /,} live sealed
@@ -1999,8 +2006,28 @@ provision_resume_evidence() {
 	fi
 }
 
+provision_resume_secret_access() {
+	local unified_resume=$1 state
+	state=$(pget secretAccess) || stop "cannot read the provisioning Secret access checkpoint"
+	if demo_authority && [ "$unified_resume" = yes ]; then
+		require_no_old_watch
+		local recovery
+		recovery=$(python_source "$ROOT/lib/day0.py" check-up-provision-fence "$DAY0_SCOPE" "$PSTATE") ||
+			stop "Secret grant recovery differs from the original authorized checkpoint"
+		if [ "$recovery" = fence ]; then
+			close_reprovision_grants || stop "could not fence the previous grant writer"
+		elif [ "$recovery" != verified ] || [ "$state" != "" ]; then
+			stop "temporary Secret access requires an authorized revocation fence"
+		fi
+	elif [ "$state" = unclear ]; then
+		! demo_authority || stop "unclear Secret access requires the authorized workload continuation"
+		close_reprovision_grants || stop "could not fence the previous grant writer"
+	fi
+	secrets_denied || stop "temporary Secret access is not closed"
+}
+
 provision_resume() {
-	local dir stage state
+	local dir stage
 	stage=$(pget phase)
 	case "$stage" in applied | done) ;; *) stop "the recorded preparation has no confirmed Cluster UID; review $PSTATE before retrying" ;; esac
 	CL_UID=$(pget clusterUID)
@@ -2038,11 +2065,7 @@ provision_resume() {
 	cp "$dir/"{plan,intent,profile,cni,hostmap}.json "$TMPD/"
 	cp "$dir/"{plan,intent,profile,cni,hostmap}.json "$LOGD/"
 	(cd "$LOGD" && shasum -a 256 plan.json intent.json profile.json cni.json hostmap.json > SHA256SUMS)
-	state=$(pget secretAccess)
-	if [ "$state" = unclear ] && ! demo_authority; then
-		close_reprovision_grants || stop "could not fence the previous grant writer"
-	fi
-	secrets_denied || stop "temporary Secret access is not closed"
+	provision_resume_secret_access "$unified_resume"
 	ns_read; [ "$NS_PROTECTED" = no ] || stop "namespace protection changed during approval"
 	topology_objects
 	judge topology-provision-resume "$dir/plan.json" "$TMPD/plan.json" "$dir/hostmap.json" "$TMPD/objects.json" "$CL_UID" ||
@@ -2205,9 +2228,8 @@ sys.exit(ids(sys.argv[1]) != ids(sys.argv[2]))' "$TMPD/hostmap.json" "$TMPD/fina
 	REPRO_ARMED=1
 	if [ -n "$RAW" ]; then raw_scope ""; fi
 	day0_scope -
-	start_watch
 	if [ -n "$RAW" ]; then raw_event technical_begin provision; fi
-	# Recheck complete selector coverage after starting grant supervision.
+	# Recheck complete selector coverage before submitting the Cluster.
 	if jq -e 'has("placement")' "$TMPD/plan.json" >/dev/null; then
 		topology_objects
 		judge topology-hosts "$TMPD/plan.json" "$TMPD/objects.json" apply > "$TMPD/final-hosts.json" ||
@@ -2227,6 +2249,9 @@ sys.exit(ids(sys.argv[1]) != ids(sys.argv[2]))' "$TMPD/hostmap.json" "$TMPD/fina
 	cp "$TMPD/hostmap.json" "$LOGD/hostmap.json"
 	(cd "$LOGD" && shasum -a 256 plan.json intent.json profile.json cni.json hostmap.json > SHA256SUMS)
 	judge state set "$PSTATE" phase=applied "clusterUID=$CL_UID"
+	# A live grant writer always has a durable, UID-bound recovery checkpoint.
+	day0_scope
+	start_watch
 	if demo_authority; then
 		for h in $HOSTS; do
 			day0_scope

@@ -169,6 +169,48 @@ class UnifiedUp(unittest.TestCase):
             return 0
         self.assertEqual(events.run_entry("up", action), 0)
 
+    def test_child_fences_only_the_exact_authorized_grant_checkpoint(self):
+        workspace = self.home.resolve()
+        checkpoint = workspace / "workload-example/host-reuse/topology-state.json"
+        checkpoint.parent.mkdir(parents=True)
+        state = {"phase": "applied", "clusterUID": "original", "secretAccess": "unclear"}
+        d.save_record(checkpoint, state)
+        authority = {"uid": "original-slot", "data": {"operation": "provision"}}
+        recovery = {"slot": {"metadata": {"uid": authority["uid"]}, "data": authority["data"]},
+                    "topology_identity": up.topology_identity(state),
+                    "topology_sha256": d.digest(checkpoint.read_bytes()), "recover_secret_access": True}
+
+        def action():
+            inputs = {"files": {}, "resume_provision": recovery}
+            runtime = self.deployment.runtime
+            plan = {"target": "example", "role": "workload-operator", "operation": "up", "changes": ["provision"],
+                    "runtime": up.runtime_identity(runtime), "expires_at": "2099-12-13T00:00:00Z",
+                    "inputs_digest": "sha256:" + d.plan_digest(inputs)}
+            run = events.active()
+            identifier = run.display_plan(plan)
+            run.authorize(identifier, plan)
+            path = workspace / "scope.json"
+            scope = {"operation": "provision", "unifiedUp": identifier, "demoAuthority": authority,
+                     "namespace": "example"}
+            d.save_record(path, scope)
+            approval = object.__new__(up.Approval)
+            approval.run, approval.plan, approval.scratch = run, plan, workspace
+            approval.step, approval.expires, approval.bound_inputs = "provision", int(d.time()) + 600, inputs
+            approval.authorized()
+            with approval.child("provision", path) as fd, patch.dict(os.environ, {
+                    up.FD_ENV: str(fd), "OKLAB_WORKSPACE": str(workspace)
+            }), patch.object(up, "verified_runtime", return_value=runtime), \
+                    patch.object(d, "day0_contract", return_value=(scope, {})):
+                self.assertEqual(up.verify_child("provision", str(path), grant_checkpoint=str(checkpoint)), "fence")
+                with self.assertRaisesRegex(d.Stop, "original provisioning slot or topology"):
+                    up.verify_child("provision", str(path), grant_checkpoint=str(workspace / "foreign.json"))
+                d.save_record(checkpoint, {**state, "watchGroup": "12345"})
+                with self.assertRaisesRegex(d.Stop, "approved provisioning checkpoint"):
+                    up.verify_child("provision", str(path), grant_checkpoint=str(checkpoint))
+            return 0
+
+        self.assertEqual(events.run_entry("up", action), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,9 @@ from contextlib import redirect_stdout
 import io
 import os
 from pathlib import Path
+import re
+import signal
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -29,7 +32,7 @@ class WorkloadResume(unittest.TestCase):
         self.runtime = SimpleNamespace(digest="sha256:" + "1" * 64, tree="sha256:" + "2" * 64, commit="3" * 40)
         self.deployment = SimpleNamespace(home=self.home / "workload", lab="workload", runtime=self.runtime)
 
-    def seed(self, *, last="provision", verified=VERIFIED, pending=PENDING):
+    def seed(self, *, last="provision", verified=VERIFIED, pending=PENDING, interruption=None):
         def action():
             stream = lifecycle_events.active()
             plan = {"operation": "up", "role": "workload-operator", "workspace_kind": "workload",
@@ -41,12 +44,17 @@ class WorkloadResume(unittest.TestCase):
                 stream.emit("WAIT", "WORKLOAD_STEP_RUNNING", "Running", step=step)
                 stream.emit("OK", "WORKLOAD_STEP_VERIFIED", "Verified", step=step)
             stream.emit("WAIT", "WORKLOAD_STEP_RUNNING", "Running", step=last)
+            if interruption == "interrupt":
+                raise KeyboardInterrupt
+            if interruption == "kill":
+                os.kill(os.getpid(), signal.SIGKILL)
             return 1
 
         with tempfile.TemporaryFile() as terminal, patch.object(sys, "stdin", terminal), redirect_stdout(io.StringIO()):
             terminal.write(b"ok\n")
             terminal.seek(0)
-            self.assertEqual(lifecycle_events.run_entry("up", action, workspace=self.deployment.home), 1)
+            expected = 130 if interruption == "interrupt" else 1
+            self.assertEqual(lifecycle_events.run_entry("up", action, workspace=self.deployment.home), expected)
 
     def test_completed_prefix_is_bound_to_the_original_interactive_run(self):
         self.seed()
@@ -77,6 +85,46 @@ class WorkloadResume(unittest.TestCase):
         self.seed(last="audit-collector")
         with self.assertRaisesRegex(d.Stop, "stop at provisioning"):
             workload_up.original_run(self.deployment, self.run.name)
+
+    def test_missing_result_can_be_allowed_only_for_an_intact_unfinished_provisioning_stream(self):
+        self.seed(interruption="interrupt")
+        result = self.run / "result.json"
+        self.assertEqual(d.read_record(result)["outcome"], "interrupted")
+        _, proof = workload_up.original_run(self.deployment, self.run.name)
+        self.assertEqual(proof["result.json"], d.digest(result.read_bytes()))
+        stream = self.run / "events.ndjson"
+        records = stream.read_bytes().splitlines(keepends=True)
+        result.unlink()
+        with self.assertRaisesRegex(d.Stop, "lost its receipt"):
+            workload_up.original_run(self.deployment, self.run.name, allow_missing_result=True)
+        stream.write_bytes(b"".join(records[:-1]))
+        with self.assertRaisesRegex(d.Stop, "result.json"):
+            workload_up.original_run(self.deployment, self.run.name)
+        _, proof = workload_up.original_run(self.deployment, self.run.name, allow_missing_result=True)
+        self.assertIsNone(proof["result.json"])
+        self.assertEqual(proof["events.ndjson"], d.digest(stream.read_bytes()))
+        stream.write_bytes(b"".join(records[:-1])[:-1])
+        with self.assertRaisesRegex(d.Stop, "does not prove a stop at provisioning"):
+            workload_up.original_run(self.deployment, self.run.name, allow_missing_result=True)
+        self.assertFalse(result.exists())
+
+    def test_hard_killed_provisioning_preserves_the_original_authorized_prefix(self):
+        helper = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from test_workload_resume import WorkloadResume, SimpleNamespace, Path
+case = WorkloadResume()
+case.run = Path(sys.argv[2])
+case.runtime = SimpleNamespace(digest="sha256:" + "1" * 64, tree="sha256:" + "2" * 64, commit="3" * 40)
+case.deployment = SimpleNamespace(home=Path(sys.argv[3]), lab="workload", runtime=case.runtime)
+case.seed(interruption="kill")
+"""
+        child = subprocess.run([sys.executable, "-I", "-B", "-c", helper, str(Path(__file__).parent),
+                                str(self.run), str(self.deployment.home)], capture_output=True, timeout=5)
+        self.assertEqual(child.returncode, -signal.SIGKILL, child.stderr)
+        self.assertFalse((self.run / "result.json").exists())
+        _, proof = workload_up.original_run(self.deployment, self.run.name, allow_missing_result=True)
+        self.assertIsNone(proof["result.json"])
 
     def test_completed_enrollment_can_be_read_under_only_the_original_active_provision(self):
         prior = {"managementUID": "management", "phase": "active", "operation": "enroll",
@@ -209,6 +257,75 @@ class RegularContinuation(unittest.TestCase):
         with self.assertRaisesRegex(d.Stop, "names no unified up run"):
             workload_up.continue_provisioning(self.deployment)
 
+    def test_only_applied_provisioning_can_prepare_a_fresh_secret_fence(self):
+        deployment = self.deployment
+        scope = {"managementUID": "management", "namespaceUID": "namespace"}
+        deployment.checked_scope = lambda: scope
+        data = {"managementUID": "management", "phase": "active", "operation": "provision",
+                "epoch": "10", "runID": "e" * 32, "planSHA256": "pinned-plan"}
+        slot = {"metadata": {"namespace": workload_up.SYSTEM, "name": "lifecycle-operation",
+                             "uid": "original-slot", "resourceVersion": "23"}, "data": data}
+        deployment.get = Mock(return_value=slot)
+        deployment.reservation_plan = Mock(return_value=(None, {"asset-cp": {}}))
+        deployment.demo_plan_digest = Mock(return_value="pinned-plan")
+        deployment.known = "pinned"
+        deployment.enrolled_host_uids = Mock(return_value={"cp": "host"})
+        deployment.grant = Mock()
+        d.save_record(deployment.directory / "demo-provision.json",
+                      {"phase": "active", "uid": "original-slot", "data": data})
+        original = {"plan_id": "original-plan", "changes": [*VERIFIED, *PENDING], "scope": {
+            "asset_ids": ["asset-cp"], "management_uid": "management", "slot_uid": "original-slot",
+            "namespace_uid": "namespace", "api_endpoint": "api"}}
+        log = deployment.work / "host-reuse/original-log"
+        log.mkdir(parents=True, mode=0o700)
+        checkpoint = log.parent / "topology-state.json"
+        state = {"phase": "applied", "namespaceUID": "namespace", "clusterUID": "cluster",
+                 "secretAccess": "unclear", "watchGroup": "12345", "log": str(log),
+                 "runId": "placement-run", "placementHostUIDs": {"cp": "host"}}
+        d.save_record(checkpoint, state)
+        plan = {"providerPlacement": True, "runId": "placement-run", "scope": {"apiEndpoint": "api"}}
+        d.save_record(log / "plan.json", plan)
+        d.save_record(log / "hostmap.json", {"cp": {"uid": "host"}})
+        for name in ("log", "SHA256SUMS"):
+            (log / name).touch(mode=0o600)
+        scratch = self.home / "scratch"
+        scratch.mkdir()
+        with patch.object(workload_up, "original_run", return_value=(original, {"result.json": None})) as original_run, \
+                patch.object(workload_completion, "provisioning_evidence", return_value=log), \
+                patch.object(workload_completion, "verify_completed", return_value=True) as prior, \
+                patch.object(workload_completion, "provisioning_objects", return_value=({"items": []}, {"items": []})), \
+                patch("host_reuse_judge.cmd_topology_provision_resume"), \
+                patch("host_reuse_judge.cmd_topology_resume_records"):
+            original_run.return_value = (original, {"result.json": "sealed"})
+            with self.assertRaisesRegex(d.Stop, "topology checkpoint or revocation state changed"):
+                workload_up.observe(deployment, "original", scratch)
+            self.assertTrue(all(not call.kwargs["defer_provision_secret_denials"] for call in prior.call_args_list))
+            prior.reset_mock()
+            original_run.return_value = (original, {"result.json": None})
+            proof = workload_up.observe(deployment, "original", scratch, recover_secret_access=True)
+            self.assertIs(proof["recover_secret_access"], True)
+            self.assertEqual(proof["topology_sha256"], d.digest(checkpoint.read_bytes()))
+            self.assertNotIn("revocation_epoch", proof)
+            self.assertEqual([call.args[1] for call in prior.call_args_list], list(VERIFIED))
+            self.assertTrue(all(call.kwargs["defer_provision_secret_denials"] for call in prior.call_args_list))
+            d.save_record(checkpoint, {**state, "secretAccess": "", "watchGroup": ""})
+            self.assertIs(workload_up.observe(deployment, "original", scratch,
+                                             recover_secret_access=True)["recover_secret_access"], True)
+            d.save_record(checkpoint, {**state, "phase": "preparing"})
+            with self.assertRaisesRegex(d.Stop, "without a terminal receipt requires its original applied topology checkpoint"):
+                workload_up.observe(deployment, "original", scratch, recover_secret_access=True)
+            deployment.grant.assert_not_called()
+            original_run.return_value = (original, {"result.json": "sealed"})
+            d.save_record(checkpoint, {**state, "secretAccess": "", "watchGroup": "", "revocationEpoch": "123-45"})
+            role = {"metadata": {"annotations": {d.grants.REVOKED: "123-45"}}, "rules": []}
+            deployment.get.side_effect = [slot, role]
+            verified = workload_up.observe(deployment, "original", scratch, recover_secret_access=True)
+            self.assertEqual(verified["revocation_epoch"], "123-45")
+            deployment.grant.assert_called_once_with("verify-secret-denials", capture=True)
+            deployment.get.side_effect = [slot, {"metadata": {"annotations": {d.grants.REVOKED: "123-46"}}}]
+            with self.assertRaisesRegex(d.Stop, "no longer proves the previous Secret revocation"):
+                workload_up.observe(deployment, "original", scratch, recover_secret_access=True)
+
     def test_the_run_record_is_written_before_any_mutation(self):
         approval = object.__new__(workload_up.Approval)
         approval.d = self.deployment
@@ -216,3 +333,65 @@ class RegularContinuation(unittest.TestCase):
         approval.record_run()
         self.assertEqual(d.read_record(self.deployment.work / workload_up.RUN_RECORD),
                          {"run_id": "run-1", "plan_id": "sha256:" + "b" * 64})
+
+    def test_native_continuation_does_not_pass_an_unverified_secret_fence(self):
+        source = (Path(__file__).resolve().parents[1] / "scripts/host-reuse/host-reuse.sh").read_text()
+        functions = "\n".join(re.search(rf"^{name}\(\) \{{.*?^\}}$", source, re.M | re.S)[0]
+                              for name in ("revoke_secret_access", "close_reprovision_grants",
+                                           "provision_resume_secret_access"))
+        script = functions + r'''
+set -eu
+ROOT=/fixture DAY0_SCOPE=scope PSTATE=checkpoint WATCH_PID= LAB=workload HOSTS=cp
+stop() { echo "STOP: $*"; exit 1; }
+pget() { [ "$TEST_CASE" != unreadable ] || return 1; echo "${ACCESS:-unclear}"; }
+demo_authority() { return 0; }
+require_no_old_watch() {
+    echo watcher
+    [ "$TEST_CASE" != running ] || stop running
+}
+python_source() {
+    [ "$*" = "/fixture/lib/day0.py check-up-provision-fence scope checkpoint" ]
+    echo authorization >&2
+    echo "${FENCE_REPLY:-fence}"
+    [ "$TEST_CASE" != wrong ]
+}
+day0_scope() { echo scope; }
+judge() { echo "${*:4}"; }
+grants() {
+    [ "$1" = revoke-secrets ]
+    echo "fixture revocation (epoch 123-45)"
+    [ "$TEST_CASE" != failed ] || return 1
+}
+k() {
+    local epoch=123-45
+    [ "$TEST_CASE" != stale ] || epoch=123-44
+    printf '{"items":[{"metadata":{"name":"byoh-host-cp","annotations":{"ok-lab.kubernauts.io/grants-revoked":"%s"}},"rules":[]}]}\n' "$epoch"
+}
+python3() { "$TEST_PYTHON" "$@"; }
+secrets_denied() { echo denied; [ "$TEST_CASE" != still-allowed ]; }
+provision_resume_secret_access "$2"
+echo next-stage
+'''
+        prefix = ["watcher", "scope", "secretAccess=unclear", "fixture revocation (epoch 123-45)"]
+        cleared = "secretAccess= watchPid= watchGroup= watchId= watchHost= revocationEpoch=123-45"
+        verified = ("PASS every host Role carries the epoch 123-45 of this revocation and no Secret rule: "
+                    "a grant sent before it is rejected by the API server (stale resourceVersion)")
+        rejected = "STOP: could not fence the previous grant writer"
+        for scenario, unified, expected in (
+                ("ok", "yes", [*prefix, "denied", verified, cleared, "denied", "next-stage"]),
+                ("running", "yes", ["watcher", "STOP: running"]),
+                ("wrong", "yes", ["watcher", "STOP: Secret grant recovery differs from the original authorized checkpoint"]),
+                ("unreadable", "yes", ["STOP: cannot read the provisioning Secret access checkpoint"]),
+                ("failed", "yes", [*prefix, rejected]),
+                ("still-allowed", "yes", [*prefix, "denied", rejected]),
+                ("stale", "yes", [*prefix, rejected]),
+                ("ok", "no", ["STOP: unclear Secret access requires the authorized workload continuation"])):
+            with self.subTest(scenario=scenario, unified=unified):
+                result = subprocess.run(["/bin/bash", "-c", script, "fixture", "unused", unified],
+                                        env={**os.environ, "TEST_CASE": scenario, "TEST_PYTHON": sys.executable,
+                                             "TMPD": str(self.home)},
+                                        text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 0 if expected[-1] == "next-stage" else 1, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), expected)
+                if scenario == "stale":
+                    self.assertIn("the Role does not carry the epoch of this revocation", result.stderr)

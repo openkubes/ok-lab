@@ -6205,6 +6205,12 @@ def main():
             from workload_up import verify_child
             verify_child(*sys.argv[2:])
             return 0
+        if sys.argv[1:2] == ["check-up-provision-fence"]:
+            from workload_up import verify_child
+            if len(sys.argv) != 4:
+                raise Stop("provisioning Secret recovery requires the original scope and checkpoint")
+            print(verify_child("provision", sys.argv[2], grant_checkpoint=sys.argv[3]))
+            return 0
         if sys.argv[1:2] == ["transition-release"]:
             if len(sys.argv) != 3:
                 raise Stop("transition-release requires the digest of the original release")
@@ -6554,7 +6560,7 @@ if __name__ == "__main__":
     if operation == "up-from-development":
         sys.exit(lifecycle_events.run_entry("up", main))
     if operation in (*INTERNAL_OPERATIONS, "check-bootstrap-inputs", "check-host-tools-authorization",
-                     "check-destroy-resume-retirement", "check-up-step"):
+                     "check-destroy-resume-retirement", "check-up-step", "check-up-provision-fence"):
         sys.exit(main())
     if operation in ("recover", "reset-recover", "resume-destroy", "resume-management-bootstrap",
                      "hosts-prepare-retired", "transition-release"):
