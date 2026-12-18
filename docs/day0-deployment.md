@@ -724,10 +724,13 @@ identity, inventory and trust file before remote writes. In fresh mode,
 global BYOH hardening requires zero enrolled hosts and bootstrap requests.
 The same confirmation also authorizes the existing pinned guard installer
 with an empty registry. Bootstrap waits for the guard rollout, serving
-certificate and six fail-closed webhooks. It leaves protection inactive and
-does not install or enable the upgrade extension. The guard bundle uses the
-same pinned release artifact and independent reproduction checks as the
-existing installer.
+certificate and six fail-closed webhooks. Fresh standalone direct management
+also installs the pinned in-place Extension, enables the required CAPI
+feature gates and verifies discovery of all three upgrade hooks under the
+same approval. It serves the package lock for the shipped profile's
+`v1.36.6` to `v1.36.7` upgrade. Workload bootstrap installs the locked upgrade permissions
+in its own namespace. Protection is activated separately by the workload
+lifecycle. Gateway bootstrap retains its separate upgrade administrator step.
 For existing management, the topology gates and global hardening remain
 administrator-provided prerequisites.
 
@@ -1159,10 +1162,12 @@ exact Cluster UID before running `make protect`. The target verifies that
 the guard denies a server dry-run Machine delete.
 
 Upgrade still requires the approved package lock, compatible Cilium,
-pinned extension and discovered hooks, RuntimeSDK and InPlaceUpdates
-feature gates, a protected namespace and the existing recovery backup,
-quorum, drain and networking gates. The existing in-place installer remains
-the separate administrator step for the extension, controller gates and
+pinned Extension and discovered hooks, RuntimeSDK and InPlaceUpdates
+feature gates, a protected namespace and live datastore, drain and networking
+checks. The signed direct workflow leaves backups outside OpenKubes.
+Legacy upgrade commands retain their existing backup gate. For gateway and
+other independently prepared management, the in-place installer remains
+the separate administrator step for the Extension, controller gates and
 ExtensionConfig. On existing management, supply a `management.gatewayContract`
 when using the pinned HAProxy host-step checks. It names the prepared
 gateway and uses the independently pinned SSH ledger. This setting grants

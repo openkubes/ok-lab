@@ -210,7 +210,10 @@ ok "positional BYOH manifests, a repeated --byoh and --kind-only --byoh are refu
   export OK_LAB_MGMT_CONTRACT=$T/unused
   guard_lock=$(sed -n 's/^INPLACE_GUARD_LOCK=byoh-guard-\(.*\)\.lock$/\1/p' "$G/scripts/mgmt/tools.env")
   ext_lock=$(sed -n 's/^INPLACE_EXTENSION_LOCK=byoh-extension-\(.*\)\.lock$/\1/p' "$G/scripts/mgmt/tools.env")
-  reset_bundle=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-$guard_lock-$ext_lock-ha1
+  guard_lock=${guard_lock%%-compat-*}
+  bundle_rev=$guard_lock
+  [ "$guard_lock" = "$ext_lock" ] || bundle_rev="$guard_lock-$ext_lock"
+  reset_bundle=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-$bundle_rev-ha1
   guard_bundle=$reset_bundle-bootstrap
   for bundle in "$guard_bundle" "$reset_bundle"; do
     mkdir -p "$bundle/manifest"
@@ -425,7 +428,8 @@ PY
     grep -qx "GUARD_BUNDLE_SHA256=$reset_sha" "$receipt" &&
     grep -qx "PAYLOAD_SHA256=$(sh256 "$FAKE_LOG.archive")" "$receipt" || exit 1
   # Standalone uses the same verified payload path with only the management UID.
-  standalone_bundle=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-$guard_lock-$ext_lock-okx-inplace-system-bootstrap
+  standalone_target=$(sed -n 's/^INPLACE_STANDALONE_TARGET=//p' "$R/scripts/mgmt/tools.env")
+  standalone_bundle=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-$bundle_rev-okx-inplace-system-bootstrap-$standalone_target
   cp -R "$guard_bundle" "$standalone_bundle"
   sed -i.o -e '/^lab:/d' -e '/^hostPool:/d' "$OKC_DAY0_CONFIG"
   unset OKC_INVENTORY

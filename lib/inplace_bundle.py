@@ -690,6 +690,24 @@ def render_frozen(guard, extension, directory, lab, registry, kustomize, package
         return render_checked_sources(src, extension_src, lab, registry, locks, kustomize, package_target, bootstrap)
 
 
+def upgrade_namespace_permissions(guard, extension, directory, lab, kustomize):
+    """Select only the existing workload Roles and RoleBindings from the locked overlay."""
+    import yaml
+
+    if lab == SYSTEM_NS:
+        raise Stop("upgrade permissions require a workload namespace")
+    files = render_frozen(guard, extension, directory, lab, b'{"registrations":[]}', kustomize, bootstrap=True)
+    names = {"okx-upgrade-approver", "okx-upgrade-initiator",
+             "okx-inplace-extension", "okx-inplace-extension-kubeconfig"}
+    expected = {(kind, name) for kind in ("Role", "RoleBinding") for name in names}
+    roles = [(kind, name, body) for step in ("40-guard", "60-extension")
+             for kind, name, namespace, body in documents(files[f"manifest/{step}.yaml"].decode())
+             if namespace == lab]
+    if len(roles) != len(expected) or {(kind, name) for kind, name, _ in roles} != expected:
+        raise Stop("locked upgrade overlay differs from its workload permission scope")
+    return [yaml.safe_load(body) for _, _, body in roles]
+
+
 def registry_from_release(guard, extension, lab, registry, live=None):
     from release_runtime import verified_runtime
     from workspace_tools import verify_tools
@@ -834,7 +852,7 @@ def main(argv):
     try:
         if len(argv) in (6, 7) and argv[0] == "build":
             build(*argv[1:])
-        elif len(argv) == 6 and argv[0] == "build-bootstrap-guard":
+        elif len(argv) in (6, 7) and argv[0] == "build-bootstrap-guard":
             build(*argv[1:], bootstrap=True)
         elif len(argv) in (4, 5) and argv[0] == "verify":
             verify(*argv[1:])

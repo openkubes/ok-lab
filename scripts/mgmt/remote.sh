@@ -958,13 +958,17 @@ cmd_baremetal_verify() {
 # their bundle for LAB, built on this Mac by lib/inplace_bundle.py under $OKLAB_WORKSPACE/mgmt/artifacts/inplace-<commit>-LAB;
 # sets INPLACE_GUARD_PATH, INPLACE_EXTENSION_PATH, INPLACE_BUNDLE_DIR and INPLACE_REGISTRY
 inplace_locks() {
-  local lab=$1 guard extension rev extrev
+  local lab=$1 guard extension rev extrev compatible
   guard=$(tools_value INPLACE_GUARD_LOCK); extension=$(tools_value INPLACE_EXTENSION_LOCK)
-  [[ "$guard" =~ ^byoh-guard-([0-9a-f]{7,40})\.lock$ ]] || stop "tools.env INPLACE_GUARD_LOCK must name scripts/mgmt/byoh-guard-<commit>.lock"
+  [[ "$guard" =~ ^byoh-guard-([0-9a-f]{7,40})(-compat-([0-9a-f]{7,40}))?\.lock$ ]] ||
+    stop "tools.env INPLACE_GUARD_LOCK must name byoh-guard-<commit>.lock or byoh-guard-<commit>-compat-<extension>.lock"
   rev=${BASH_REMATCH[1]}
+  compatible=${BASH_REMATCH[3]}
   [[ "$extension" =~ ^byoh-extension-([0-9a-f]{7,40})\.lock$ ]] ||
     stop "tools.env INPLACE_EXTENSION_LOCK must name scripts/mgmt/byoh-extension-<commit>.lock"
   extrev=${BASH_REMATCH[1]}
+  [ -z "$compatible" ] || [ "$compatible" = "$extrev" ] ||
+    stop "the Guard compatibility filename does not match the pinned Extension"
   [ "$rev" = "$extrev" ] || rev="$rev-$extrev"
   INPLACE_GUARD_PATH=$ROOT/scripts/mgmt/$guard INPLACE_EXTENSION_PATH=$ROOT/scripts/mgmt/$extension
   INPLACE_BUNDLE_DIR=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-$rev-$lab INPLACE_REGISTRY=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-$rev-$lab.registry.json
@@ -1044,12 +1048,22 @@ cmd_inplace() {
       fi
     fi
     INPLACE_BUNDLE_DIR=$INPLACE_BUNDLE_DIR-bootstrap
+    local target=""
+    if [ "$lab" = okx-inplace-system ] && [ -n "${OKC_DAY0_MANAGEMENT_HOST:-}" ]; then
+      target=$(tools_value INPLACE_STANDALONE_TARGET)
+      [[ "$target" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || stop "missing pinned standalone upgrade target"
+      # Completed older installs may still verify their original Guard-only bundle by digest.
+      if ! { [ "$prepare" = 1 ] && [ -n "$bundle_sha" ] && [ ! -e "$INPLACE_BUNDLE_DIR-$target" ]; }; then
+        INPLACE_BUNDLE_DIR=$INPLACE_BUNDLE_DIR-$target
+      fi
+    fi
     INPLACE_REGISTRY=$INPLACE_BUNDLE_DIR.registry.json
     if [ ! -e "$INPLACE_BUNDLE_DIR" ] && [ ! -L "$INPLACE_BUNDLE_DIR" ]; then
       [ -z "$bundle_sha" ] || stop "the approved bootstrap Guard bundle is missing"
       install -d -m 700 "$OKLAB_WORKSPACE/mgmt" "$OKLAB_WORKSPACE/mgmt/artifacts"
       printf '{"registrations": []}\n' > "$INPLACE_REGISTRY"
-      python3 -I "$ROOT/lib/inplace_bundle.py" build-bootstrap-guard "$INPLACE_GUARD_PATH" "$INPLACE_EXTENSION_PATH" "$lab" "$INPLACE_REGISTRY" "$INPLACE_BUNDLE_DIR"
+      python3 -I "$ROOT/lib/inplace_bundle.py" build-bootstrap-guard "$INPLACE_GUARD_PATH" "$INPLACE_EXTENSION_PATH" \
+        "$lab" "$INPLACE_REGISTRY" "$INPLACE_BUNDLE_DIR" ${target:+"$target"}
     fi
   fi
   if [ "$prepare" = 1 ]; then

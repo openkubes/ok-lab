@@ -1053,7 +1053,7 @@ class Day0(unittest.TestCase):
     def test_signed_management_bootstrap_presents_one_plan_including_the_collector(self):
         collector = {"sshHost": "192.0.2.50", "sshFingerprint": "SHA256:" + "A" * 43, "path": "/srv/audit"}
         inputs = {"target": {"host": "192.0.2.25", "api": "https://192.0.2.25:6443"},
-                  "guardBundleSHA256": "b" * 64, "auditCollector": collector}
+                  "guardBundleSHA256": "b" * 64, "upgradeComponents": "b1", "auditCollector": collector}
         config = self.path / "day0.yaml"
         config.write_text(json.dumps({"apiAudit": True}))
         policy = d.api_audit.policy_digest({"apiAudit": True})
@@ -1068,8 +1068,43 @@ class Day0(unittest.TestCase):
         plan = self.confirm.call_args.args[0]
         self.assertEqual(plan["operation"], "bootstrap")
         self.assertEqual(plan["scope"]["collector"], collector)
-        self.assertEqual(plan["changes"], ["bootstrap-management", "join-management-audit-collector"])
+        self.assertEqual(plan["changes"], ["bootstrap-management", "prepare-protected-upgrade-components",
+                                           "join-management-audit-collector"])
+        self.assertIn("verify discovery of all three upgrade hooks", plan["warnings"][0])
         self.assertEqual(plan["inputs_digest"], "sha256:" + d.plan_digest(inputs))
+
+    def test_workload_bootstrap_upgrade_permissions_are_scoped_and_create_only(self):
+        flow = self.mock
+        management = self.path / "mgmt"
+        management.mkdir()
+        flow.management, flow.lab, flow.k = {"workspace": str(self.path)}, LAB, ["kubectl-fixture"]
+        management_scope = {"managementUID": "management", "caSHA256": "a" * 64, "api": "https://192.0.2.1:6443"}
+        scope = {**management_scope, "namespaceUID": "workload"}
+        receipt = {"ready": True, "scope": management_scope,
+                   "bootstrapGuard": {"inputs": {"upgradeComponents": "b1"}}}
+        d.save_record(management / "management.json", receipt)
+        obj = {"kind": "Role", "metadata": {"name": "okx-inplace-extension-kubeconfig", "namespace": LAB},
+               "rules": [{"resources": ["secrets"], "verbs": ["get"], "resourceNames": [f"{LAB}-inplace-drainer"]}]}
+        flow.lockfile.side_effect = [Path("guard.lock"), Path("extension.lock")] * 4
+        flow.scope.return_value = scope
+        with patch("inplace_bundle.upgrade_namespace_permissions", return_value=[obj]), \
+                patch.dict(os.environ, {"OK_LAB_KUSTOMIZE": "/verified/kustomize"}):
+            flow.get.side_effect = [None, obj]
+            d.Deployment.install_upgrade_permissions(flow, scope)
+            self.run.assert_called_once_with("kubectl-fixture", "-n", LAB, "create", "-f", "-",
+                                             input=json.dumps(obj))
+            self.run.reset_mock()
+            flow.get.side_effect = [{**obj, "rules": []}]
+            with self.assertRaisesRegex(d.Stop, "differs from the locked workload"):
+                d.Deployment.install_upgrade_permissions(flow, scope)
+            self.run.assert_not_called()
+            flow.scope.return_value = {**scope, "namespaceUID": "replacement"}
+            with self.assertRaisesRegex(d.Stop, "scope changed"):
+                d.Deployment.install_upgrade_permissions(flow, scope)
+            self.run.assert_not_called()
+            d.save_record(management / "management.json", {**receipt, "bootstrapGuard": {}})
+            d.Deployment.install_upgrade_permissions(flow, scope)
+            self.run.assert_not_called()
 
     def test_fleet_authorization_reuse_expiry_and_drift(self):
         receipt = self.path / "authorization.json"
@@ -1599,7 +1634,7 @@ class Day0(unittest.TestCase):
         observed = {}
         flow.get = Mock(side_effect=lambda resource, *a, **k: observed.get(resource) if k.get("missing")
                         else observed.get(resource, {"items": []}))
-        flow.providers = Mock(side_effect=[d.Stop("interrupted during topology verification"), None, None])
+        flow.providers = Mock(side_effect=[d.Stop("interrupted during topology verification"), None, None, None])
         flow.guard_ready = Mock(return_value={"immutable": True, "data": {"registry.json": '{"registrations":[]}'}})
         inputs = {"managementOnly": True, "guardBundleSHA256": "b" * 64}
         env = {"OKC_DAY0_GUARD_BUNDLE_SHA256": "b" * 64, "OKC_DAY0_DIRECT_PLAN": d.plan_digest(inputs)}
@@ -1676,6 +1711,16 @@ class Day0(unittest.TestCase):
                     return f"resume:{flow.identity()}:{flow.ca}\n"
                 return None
 
+            def undiscovered(*args, **kwargs):
+                if args[-1] == "bootstrap-guard":
+                    raise subprocess.CalledProcessError(1, args, stderr="ExtensionConfig not Discovered")
+                return submit(*args, **kwargs)
+
+            self.run.side_effect = undiscovered
+            with self.assertRaises(subprocess.CalledProcessError):
+                flow.finish_management_bootstrap(original, [], *approved)
+            self.assertEqual(flow.receipt.read_bytes(), original_bytes)
+            self.run.reset_mock()
             self.run.side_effect = submit
             flow.guard_ready.return_value["immutable"] = False
             with self.assertRaisesRegex(d.Stop, "immutable and empty"):

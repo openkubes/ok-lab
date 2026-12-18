@@ -834,6 +834,8 @@ def bootstrap_inputs(guard_bundle_sha=None, *, source_root=ROOT, environment=Non
     if standalone:
         plan["managementOnly"] = True
         plan["bootstrapConfigurationSHA256"] = plan_digest(bootstrap_configuration(config))
+        if target:
+            plan["upgradeComponents"] = "b1"
         if target and config.get("audit") is not None:
             plan["auditCollector"] = audit_collector.collector_config(config)
     if target:
@@ -3093,6 +3095,8 @@ class Deployment:
         self.grant("plan")
         self.grant("apply" if hardened else "harden", scoped=bool(hardened))
         self.grant("verify")
+        if self.kind == "workload" and self.runtime is not None:
+            self.install_upgrade_permissions(scope)
         if guard_inputs is not None:
             plan = self.bootstrap_guard_plan(self.lab)
             Deployment.install_bootstrap_guard(self, self.lab, plan)
@@ -3101,6 +3105,39 @@ class Deployment:
             completed["guardBundleSHA256"] = guard_bundle_sha
         save_record(self.receipt, completed, durable=bool(self.direct_management))
         print(f"BOOTSTRAP PASS: {self.lab}")
+
+    def install_upgrade_permissions(self, scope):
+        management = Path(self.management["workspace"])
+        receipt = read_record(management / "mgmt/management.json") or {}
+        if receipt.get("bootstrapGuard", {}).get("inputs", {}).get("upgradeComponents") != "b1":
+            return
+        bound = receipt.get("scope", {})
+        if receipt.get("ready") is not True or any(
+                bound.get(key) != scope[key] for key in ("managementUID", "caSHA256", "api")):
+            raise Stop("upgrade permissions require the original completed management and its verified runtime")
+        from inplace_bundle import Stop as BundleStop, upgrade_namespace_permissions
+
+        guard = self.lockfile("INPLACE_GUARD_LOCK")
+        extension = self.lockfile("INPLACE_EXTENSION_LOCK")
+        try:
+            objects = upgrade_namespace_permissions(guard, extension, self.runtime.bundle(guard.stem),
+                                                    self.lab, os.environ["OK_LAB_KUSTOMIZE"])
+        except BundleStop as error:
+            raise Stop(str(error)) from error
+        for obj in objects:
+            if self.scope() != scope or read_record(management / "mgmt/management.json") != receipt:
+                raise Stop("workload scope changed before applying its upgrade permissions")
+            resource = f'{obj["kind"].lower()}/{obj["metadata"]["name"]}'
+            live = self.get(resource, "-n", self.lab, missing=True)
+            if live is None:
+                run(*self.k, "-n", self.lab, "create", "-f", "-", input=json.dumps(obj))
+                live = self.get(resource, "-n", self.lab)
+            fields = ("rules",) if obj["kind"] == "Role" else ("roleRef", "subjects")
+            if (live["metadata"].get("namespace") != self.lab or live["metadata"].get("deletionTimestamp")
+                    or any(live.get(key) != obj[key] for key in fields)):
+                raise Stop(f"{resource} differs from the locked workload upgrade permissions")
+        if self.scope() != scope:
+            raise Stop("workload scope changed after applying its upgrade permissions")
 
     def management_bootstrap_scope(self):
         uid = self.identity()
@@ -6249,11 +6286,17 @@ def main():
                     raise Stop("invalid bootstrap authorization scope")
                 collector = inputs.get("auditCollector")
                 development = os.environ.get("OK_INSTALLER_HANDOFF") == DEVELOPMENT_HANDOFF
+                upgrade_components = inputs.get("upgradeComponents") == "b1"
+                if upgrade_components:
+                    summary += (" Install the pinned in-place upgrade Extension, enable its CAPI feature gates "
+                                "and verify discovery of all three upgrade hooks.")
                 if collector is None and not development:
                     confirm(summary)
                 else:
                     scope = {"management": inputs["target"]}
                     changes = ["bootstrap-management"]
+                    if upgrade_components:
+                        changes.append("prepare-protected-upgrade-components")
                     protections = ["retain-audit-archives"]
                     prerequisites = ["verified-management-ssh-pin"]
                     if collector is not None:
