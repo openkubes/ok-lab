@@ -1994,10 +1994,19 @@ class Day0(unittest.TestCase):
         script = (ROOT / "scripts/host-reuse/host-reuse.sh").read_text()
         provision = script.split("cmd_provision() {", 1)[1].split("scale_snapshot() {", 1)[0]
         self.assertLess(provision.index("day0_scope"), provision.index("handoff_retire"))
-        self.assertIn('day0_scope "$TMPD/objects.json"', provision.split('confirm "PROVISION', 1)[1])
-        final_gate = provision.split("start_watch", 1)[1].split('create -f "$TMPD/intent.json"', 1)[0]
-        self.assertIn('day0_scope "$TMPD/objects.json"', final_gate)
-        self.assertIn('else\n\t\tday0_scope', final_gate)
+        confirmed = provision.split('confirm "PROVISION', 1)[1]
+        create = '\n\tk -n "$LAB" create -f "$TMPD/intent.json"'
+        before_create, after_create = confirmed.split(create, 1)
+        self.assertNotRegex(provision.split(create, 1)[0], r"(?m)^\s*start_watch\b")
+        self.assertTrue(before_create.endswith('\n\t\tday0_scope "$TMPD/objects.json"\n\telse\n\t\tday0_scope\n\tfi'))
+        before_watch, _ = after_create.split("\n\tstart_watch\n", 1)
+        self.assertNotRegex(before_watch, r"(?m)^\s*start_watch\b")
+        self.assertIn('||\n\t\tstop "Cluster create failed or its outcome is uncertain"', before_watch)
+        self.assertIn('||\n\t\tstop "created Cluster differs from the authorized intent; review before continuing"',
+                      before_watch)
+        self.assertIn('[ -n "$CL_UID" ] && [ "$CL_UID" != "$previous" ] || stop', before_watch)
+        self.assertRegex(before_watch, r'\n\tjudge state set "\$PSTATE" phase=applied "clusterUID=\$CL_UID"\n'
+                                       r'(?:\t#[^\n]*\n)*\tday0_scope$')
 
     def test_day0_ssh_excludes_conflicting_global_pins_and_control_socket(self):
         config = self.path / "ssh_config"
@@ -4784,10 +4793,11 @@ class WorkspaceKinds(unittest.TestCase):
         """T-08: under env -i the targets need nothing but the workspace. Missing settings stop with the day0.yaml
         key to set; no message names a variable. Inherited internal inputs are never used."""
         env = self.handed_over()
+        missing_version = "select one target with ok upgrade --kubernetes-version or upgrade.kubernetesVersion in day0.yaml"
         for target, message in (
                 ("reservation-plan", "no reservation authority: set reservation.sha256 in day0.yaml"),
-                ("upgrade-check", "set upgrade.kubernetesVersion in day0.yaml"),
-                ("upgrade-run", "set upgrade.kubernetesVersion in day0.yaml")):
+                ("upgrade-check", missing_version),
+                ("upgrade-run", missing_version)):
             with self.subTest(target=target):
                 result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"], cwd=self.workload, env=env,
                                              text=True, capture_output=True)
