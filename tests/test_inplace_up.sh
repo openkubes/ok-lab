@@ -278,7 +278,8 @@ standalone_bootstrap_fixture() {
 }
 standalone_bootstrap_fixture
 if run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
-   [ "$(applied)" = "10-namespace 20-identities 30-policies 40-guard 40-guard.rest 50-webhooks " ] &&
+   [ "$(applied)" = "10-namespace 20-identities 30-policies 40-guard 40-guard.rest 50-webhooks 60-extension 70-extensionconfig " ] &&
+   [ "$(sed -n 's/^STEP=\([a-z0-9-]*\)|.*/\1/p' "$W/inplace.state" | tr '\n' ' ')" = "bootstrap-guard extension gates extensionconfig " ] &&
    grep -qx 'DAY0_GUARD_NAMESPACE_UID=99999999-0000-4000-8000-000000000004' "$W/bootstrap.state" &&
    grep -qx 'DAY0_GUARD_DEPLOYMENT_UID=99999999-0000-4000-8000-000000000005' "$W/bootstrap.state" &&
    grep -qx 'DAY0_GUARD_WEBHOOK_UID=99999999-0000-4000-8000-000000000006' "$W/bootstrap.state" &&
@@ -286,7 +287,7 @@ if run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
    [ "$(grep -c 'create -f .*50-webhooks.object.yaml' "$T/log")" = 1 ] &&
    ! grep -q 'apply --server-side .*manifest/40-guard.yaml' "$T/log" &&
    ! grep -Eq 'get namespaces kube-system ha1|label namespace' "$T/log"; then
-  ok "standalone bootstrap Guard checkpoints the created system namespace UID and leaves protection unarmed"
+  ok "standalone bootstrap checkpoints Guard before installing upgrade prerequisites and leaves protection unarmed"
 else ko "standalone bootstrap Guard"; cat "$T/out"; fi
 standalone_bootstrap_fixture
 touch "$S/apply_fail.20-identities"
@@ -294,7 +295,7 @@ if ! run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
    [ "$(applied)" = "10-namespace " ]; then
   rm "$S/apply_fail.20-identities"
   if run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
-     [ "$(applied)" = "10-namespace 20-identities 30-policies 40-guard 40-guard.rest 50-webhooks " ] && [ ! -e "$S/label" ] &&
+     [ "$(applied)" = "10-namespace 20-identities 30-policies 40-guard 40-guard.rest 50-webhooks 60-extension 70-extensionconfig " ] && [ ! -e "$S/label" ] &&
      [ "$(grep -c 'create -f .*10-namespace.yaml' "$T/log")" = 1 ]; then
     ok "standalone Guard resumes the checkpointed namespace without creating it again"
   else ko "standalone Guard resume"; cat "$T/out"; fi
@@ -391,7 +392,7 @@ standalone_bootstrap_fixture
 touch "$S/replace_during_wait"
 if ! run apply "$T/tools.env" okx-inplace-system bootstrap-guard "$UID0" &&
    grep -q 'does not match its CREATE checkpoint' "$T/out" && ! grep -q '^STEP=bootstrap-guard' "$W/bootstrap.state" 2>/dev/null &&
-   ! grep -q 'STEP=bootstrap-guard' "$W/inplace.state" 2>/dev/null; then
+   ! grep -q 'STEP=bootstrap-guard' "$W/inplace.state" 2>/dev/null && [ ! -e "$S/applied.60-extension" ]; then
   ok "standalone Guard does not complete when its Deployment is replaced during the install"
 else ko "standalone Guard completed over a replaced Deployment"; cat "$T/out"; fi
 standalone_bootstrap_fixture
@@ -436,7 +437,10 @@ if run apply "$T/tools.env" ha1 gates && [ "$(cat "$S/gates.core")" = "--feature
   ok "gates: RuntimeSDK and InPlaceUpdates on the core controller, InPlaceUpdates on KCP; no gate is added that a controller does not list"
 else ko "gates"; cat "$T/out" "$S/gates.core" "$S/gates.kcp"; fi
 grep -q '"op":"test"' "$T/log" && [ "$(grep -c 'rollout status deployment capi' "$T/log")" = 2 ] && ok "gates: each patch tests the value it read (compare-and-swap) and awaits the rollout" || ko "gates: test op / rollout"
-: > "$T/log"; run apply "$T/tools.env" ha1 gates && grep -q "already enabled" "$T/out" && ! grep -q 'patch deployment' "$T/log" && ok "gates: repeating the step patches nothing" || { ko "gates: repeat"; cat "$T/out"; }
+: > "$T/log"
+run apply "$T/tools.env" ha1 gates && [ "$(grep -c 'rollout verified' "$T/out")" = 2 ] &&
+  [ "$(grep -c 'rollout status deployment capi' "$T/log")" = 2 ] && ! grep -q 'patch deployment' "$T/log" &&
+  ok "gates: repeating the step verifies both rollouts without patching" || { ko "gates: repeat"; cat "$T/out"; }
 run apply "$T/tools.env" ha1 extensionconfig && [ -e "$S/applied.70-extensionconfig" ] && grep -q "Discovered with CanUpdateMachine, CanUpdateMachineSet and UpdateMachine" "$T/out" &&
   ok "extensionconfig: applied after the gates, Discovered with the three handlers" || { ko "extensionconfig"; cat "$T/out"; }
 [ "$(sed -n 's/^STEP=\([a-z0-9-]*\)|.*/\1/p' "$W/inplace.state" | tr '\n' ' ')" = "guard extension gates gates extensionconfig " ] && ok "every completed step is recorded with the lock digests" || ko "state: $(cat "$W/inplace.state")"

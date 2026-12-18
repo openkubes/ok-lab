@@ -474,6 +474,10 @@ PYPLAN
 cp "$R/lib/byoh_grants.py" "$G/lib/"; g add lib/byoh_grants.py; g commit -qm "byoh grants"
 cat > "$B/kubectl-fake" <<EOF
 #!/usr/bin/env bash
+if [ "\$#" -eq 7 ] && [ "\$1" = --kubeconfig ] && [ "\$3 \$4 \$5 \$6 \$7" = 'config view --raw -o json' ]; then
+  echo "LOCAL_CONFIG_VIEW \$2" >> "$FAKE_LOG"
+  exec python3 -c 'import json, sys, yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1]))))' "\$2"
+fi
 echo "KUBECTL \$*" >> "$FAKE_LOG"
 case "\$*" in *" auth can-i "*) echo no; exit 1 ;; *" get clusters.cluster.x-k8s.io "*) echo "\${FAKE_CLUSTER_UID:-}" ;; *" get "*" -o jsonpath="*) ;; *" get "*) echo '{"items": []}' ;; *" apply "*) cat > /dev/null ;; esac
 EOF
@@ -532,6 +536,7 @@ EXTENSION_LOCK=$(sed -n 's/^INPLACE_EXTENSION_LOCK=//p' "$G/scripts/mgmt/tools.e
 cp "$R/scripts/mgmt/inplace-up.sh" "$R/scripts/mgmt/$GUARD_LOCK" "$R/scripts/mgmt/$EXTENSION_LOCK" "$G/scripts/mgmt/" 2>/dev/null
 g add -A; g commit -qm "inplace"
 guard_rev=${GUARD_LOCK#byoh-guard-}; guard_rev=${guard_rev%.lock}
+guard_rev=${guard_rev%%-compat-*}
 extension_rev=${EXTENSION_LOCK#byoh-extension-}; extension_rev=${extension_rev%.lock}
 bundle_rev=$guard_rev
 [ "$guard_rev" = "$extension_rev" ] || bundle_rev=$guard_rev-$extension_rev
