@@ -6388,7 +6388,9 @@ def main():
             upgrade_target = os.environ.pop("OKC_UPGRADE_TARGET_VERSION", "") if upgrade_action else ""
             if upgrade_target:
                 runtime = verified_runtime(ROOT)
-                if configured["kind"] != "workload" or runtime is None or runtime.development_session is not None:
+                # verified_runtime checks the signature or the separately administered
+                # development session and exact local tree before exposing this input.
+                if configured["kind"] != "workload" or runtime is None:
                     raise Stop("the public upgrade target requires an authenticated workload runtime")
             workspace_inputs(configured, home, upgrade_action, upgrade_target=upgrade_target)
             if operation == "scale-out" and configured["kind"] == "workload":
