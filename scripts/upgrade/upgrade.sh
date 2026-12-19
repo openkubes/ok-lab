@@ -1272,6 +1272,7 @@ grant_automatic() {
 	jq -e --arg name "$gname" '.items[] | select(.metadata.name == $name)' "$TMPD/cms.json" > "$TMPD/grant-live.json" ||
 		stop "cannot retain original grant evidence"
 	keep "$TMPD/grant-live.json" "$dir/grant-live.json"
+	sset "${short}GrantLiveSHA=$(sha "$dir/grant-live.json")"
 	pass "original grant $gname claimed (not after $end)"
 	if [ -n "$RAW" ]; then raw_event grant_claimed "$short"; fi
 }
@@ -1329,7 +1330,8 @@ sys.exit(0 if json.load(open(sys.argv[2]))["usable"]["data"] == json.load(open(s
 		esac
 	else pass "grant $gname is this run's, usable and claimed (not after $not_after): continued"; fi
 	k -n "$LAB" get configmap "$gname" -o json > "$TMPD/grant-live.json" 2> /dev/null && keep "$TMPD/grant-live.json" "$dir/grant-live.json" || stop "the grant $gname could not be stored as evidence"
-	sset "${short}Grant=$gname" "${short}GrantEnd=$not_after"
+	sset "${short}Grant=$gname" "${short}GrantEnd=$not_after" \
+		"${short}GrantUID=$(jget "$dir/grant-live.json" metadata.uid)" "${short}GrantLiveSHA=$(sha "$dir/grant-live.json")"
 }
 usable_grant() {   # KIND NAME UID -> 0 when a usable, claimed grant exists
 	package_lock > /dev/null || stop "$(package_lock)"
@@ -1886,6 +1888,7 @@ verify_closed_upgrade() {
 	final_verification light "$LOGD"
 	verify_live_datastore
 	require_secret_denial
+	verify_grant_revocation_receipt
 	closure_grants
 	jq -e '.pending | length == 0' "$TMPD/closure.json" >/dev/null ||
 		stop "a grant of the completed upgrade is still usable"
@@ -2032,11 +2035,15 @@ revoke_run_drainer() {
 
 # Only the objects this run recorded are removed; replacements are refused.
 cleanup() {
-	local out end manual
+	local out end manual resumable=""
 	manual=$(sget manualClosureBinding)
+	if [ -n "$manual$AUTO" ] || [ "$CMD" = close-recover ] ||
+		{ signed_direct_upgrade && [ "$(sget outcome)" = completed ]; }; then
+		resumable=yes
+	fi
 	if [ -n "$manual" ]; then manual_cleanup_fixtures; else fixture_uids; same_fixtures; fi
 	say "drainer identity"
-	if [ -n "$manual$AUTO" ] || [ "$CMD" = close-recover ]; then
+	if [ -n "$resumable" ]; then
 		revoke_run_drainer "$manual"
 	elif [ -n "$F_SECRET$F_SA" ]; then
 		if [ -n "$F_SECRET" ]; then
@@ -2048,7 +2055,7 @@ cleanup() {
 	fi
 	fixture_uids
 	[ -z "$F_SECRET$F_SA" ] || stop "the drainer Secret or ServiceAccount still exists after the revocation"
-	if [ -z "$manual$AUTO" ] && [ "$CMD" != close-recover ]; then
+	if [ -z "$resumable" ]; then
 		if [ -s "$TMPD/drainer.kubeconfig" ]; then
 			prove_drainer_rejection
 			pass "drainer Secret and ServiceAccount are gone, and the workload cluster rejects the drainer token (Unauthorized)"
@@ -2061,7 +2068,7 @@ cleanup() {
 	if [ -n "$manual" ]; then
 		manual_delete_fixture manualCloseNamespace F_NS netnsUID w "/api/v1/namespaces/$NETNS"
 	elif [ -n "$F_NS" ]; then
-		if [ "$CMD" = close-recover ]; then
+		if [ "$CMD" = close-recover ] || { signed_direct_upgrade && [ "$(sget outcome)" = completed ]; }; then
 			delete_fixture w "/api/v1/namespaces/$NETNS" "$F_NS"
 		else
 			if [ "$PROFILE" != full ]; then pinned_use hack/inplace/netcheck/policy.yaml hack/inplace/netcheck/workload.yaml; fi
@@ -2151,8 +2158,12 @@ print(c[0]["metadata"]["uid"] if len(c) == 1 else ("" if not c else "ambiguous")
 		final_verification light
 	elif [ "$st" != closure-pending ]; then
 		echo "This closes run $(sget runId) of lab $LAB as '$outcome'. $([ "$outcome" = completed ] && echo 'The upgrade is verified again now. ')The drainer identity is revoked and"
-		echo "the netcheck workload is removed (only the objects this run recorded). The upgrade grants cannot be deleted (the guard"
-		echo "denies it): the run is closed when no grant of this Cluster is usable any more; until then the closure stays pending."
+		echo "the netcheck workload is removed (only the objects this run recorded)."
+		if signed_direct_upgrade && [ "$outcome" = completed ]; then
+			echo "The verified run's grants are permanently revoked after cleanup."
+		else
+			echo "The run closes when no grant of this Cluster is usable any more."
+		fi
 		confirm "UPGRADE-CLOSE $LAB"
 		if [ "$outcome" = completed ]; then
 			if [ -n "$OP" ]; then
@@ -2179,6 +2190,10 @@ print(c[0]["metadata"]["uid"] if len(c) == 1 else ("" if not c else "ambiguous")
 	elif [ -n "$P_CLASS" ]; then
 		[ "$P_TOPO_V" = "$TARGET" ] && [ -z "$P_HOLD" ] || stop "completed topology or worker release changed"
 	fi
+	if signed_direct_upgrade && [ "$outcome" = completed ] && [ "$st" != closure-pending ]; then
+		# Persist the verified authority before cleanup can remove a fixture.
+		sset stage=closure-pending "closureAuthorizedAt=$(now)"
+	fi
 	cleanup
 	if [ -n "$(sget manualClosureBinding)" ]; then
 		plan; bind_state
@@ -2189,11 +2204,12 @@ print(c[0]["metadata"]["uid"] if len(c) == 1 else ("" if not c else "ambiguous")
 	fi
 	# The full close verification and cleanup succeeded. Retrying a failed seal
 	# cannot re-run probes in the netcheck namespace we just removed.
-	if [ "$st" != closure-pending ]; then
+	if [ -z "$(sget closurePendingAt)" ]; then
 		sset stage=closure-pending "closurePendingAt=$(now)"
 		if [ -n "$RAW$OP" ]; then raw_event operational_end upgrade; fi
 		if [ -n "$RAW" ]; then raw_upgrade_journals; fi
 	fi
+	if signed_direct_upgrade && [ "$outcome" = completed ]; then revoke_upgrade_grants; fi
 	say "authorization closure: every grant of this Cluster that the guard would still accept"
 	closure_grants
 	keep "$TMPD/closure.json" "$RUN/closure-$(date -u +%Y%m%dT%H%M%SZ).json"
@@ -2204,7 +2220,7 @@ for p in json.load(open(sys.argv[1]))["pending"]: print("  %s (%s, %s) until %s"
 		sset "authorizationPendingUntil=$until"
 		echo "$pending"
 		echo "NOT CLOSED: the cleanup is done and confirmed, but the grants above are still accepted by the guard until $until."
-		echo "They cannot be revoked. Each admits only its recorded transition of its one target of Cluster UID $P_UID."
+		echo "Each admits only its recorded transition of its one target of Cluster UID $P_UID."
 		if [ -n "$AUTO" ]; then
 			echo "NEXT: make upgrade-close-recover LAB=$LAB RUN_ID=$(sget runId) after $until."
 		else
@@ -2240,19 +2256,26 @@ cmd_close_recover() {
 	start_log; committed; mgmt_identity; gateway; inventory; plan; bind_state
 	[ "$RUN" = "$UPDIR/run-$id" ] || stop "closure evidence does not belong to the original run"
 	[ "$P_TOPO_V" = "$TARGET" ] && [ -z "$P_HOLD$P_SELECTED" ] || stop "topology is not at the completed rollout"
-	judge closure-expired "$STATE" "$(date +%s)" "$P_WS" || stop "original recorded grant windows have not safely expired"
-	closure_grants
-	jq -e '.pending | length == 0' "$TMPD/closure.json" >/dev/null || stop "a grant of this Cluster is still usable"
+	if ! signed_direct_upgrade || [ "$st" = closed ]; then
+		if ! signed_direct_upgrade; then
+			judge closure-expired "$STATE" "$(date +%s)" "$P_WS" || stop "original recorded grant windows have not safely expired"
+		fi
+		closure_grants
+		jq -e '.pending | length == 0' "$TMPD/closure.json" >/dev/null || stop "a grant of this Cluster is still usable"
+	fi
 	fixture_uids; same_fixtures
 	if [ "$st" = closed ]; then
 		[ -z "$F_SECRET$F_SA$F_NS" ] || stop "unexpected fixture after closure"
+		verify_grant_revocation_receipt
 		revoke_run_drainer
 		secret_denial || stop "host Secret access is unclear after closure"
 		echo "ALREADY CLOSED: $id"
 		return
 	fi
 	final_verification live
+	if signed_direct_upgrade; then sset stage=closure-pending outcome=completed; fi
 	cleanup
+	if signed_direct_upgrade; then revoke_upgrade_grants; fi
 	closure_grants
 	jq -e '.pending | length == 0' "$TMPD/closure.json" >/dev/null || stop "a grant of this Cluster became usable during cleanup"
 	keep "$TMPD/closure.json" "$RUN/closure-recovery.json"
@@ -2265,6 +2288,48 @@ closure_grants() {
 	kjson "$TMPD/cms.json" -n "$LAB" get configmaps
 	judge closure "$TMPD/cms.json" "$P_UID" "$(date +%s)" > "$TMPD/closure.json" ||
 		stop "the grants could not be judged"
+}
+
+revocation_snapshot() {
+	kjson "$TMPD/cms.json" -n "$LAB" get configmaps
+	judge revocation-plan "$TMPD/cms.json" "$STATE" "$LAB" "$P_WS" "$(date +%s)" > "$TMPD/revocations.json" ||
+		stop "cannot prove the grants of this verified upgrade"
+}
+
+revoke_upgrade_grants() {
+	local phase entry name uid rv
+	for phase in kcp md; do
+		revocation_snapshot
+		entry=$(jq -c --arg phase "$phase" '.[] | select(.phase == $phase and .revoked == false)' "$TMPD/revocations.json")
+		[ -n "$entry" ] || continue
+		name=$(jq -er .name <<< "$entry")
+		uid=$(jq -er .uid <<< "$entry")
+		rv=$(jq -er .resourceVersion <<< "$entry")
+		as_identity "$INITIATOR"
+		require_secret_denial
+		jq -n --arg uid "$uid" --arg rv "$rv" '{metadata:{uid:$uid,resourceVersion:$rv},data:{revoked:"true"}}' > "$TMPD/revocation-patch.json"
+		ka "$INITIATOR" -n "$LAB" patch configmap "$name" --type merge --patch-file "$TMPD/revocation-patch.json" -o name ||
+			echo "revocation response failed; checking the original grant on the API server"
+		rm -f "$TMPD/$INITIATOR.kubeconfig"
+		revocation_snapshot
+		jq -e --arg phase "$phase" 'any(.[]; .phase == $phase and .revoked == true)' "$TMPD/revocations.json" >/dev/null ||
+			stop "grant revocation was not observed; retry this closure with the pinned revocation-capable Guard"
+	done
+	jq -e 'length > 0 and all(.[]; .revoked == true)' "$TMPD/revocations.json" >/dev/null ||
+		stop "an original grant has not been revoked"
+	keep "$TMPD/revocations.json" "$RUN/grant-revocations.json"
+	sset "grantRevocationsSHA=$(sha "$RUN/grant-revocations.json")"
+	pass "every original upgrade grant has an irreversible revocation marker on the management API"
+}
+
+verify_grant_revocation_receipt() {
+	local digest
+	digest=$(sget grantRevocationsSHA)
+	[ -n "$digest" ] || return 0
+	revocation_snapshot
+	[ "$(sha "$RUN/grant-revocations.json")" = "$digest" ] &&
+		cmp -s "$TMPD/revocations.json" "$RUN/grant-revocations.json" ||
+		stop "the sealed grant revocation receipt differs from the original live tombstones"
 }
 
 same_fixtures() {
@@ -2446,7 +2511,8 @@ cmd_run() {
 			if [ "$st" = closure-pending ]; then
 				[ "$(sget outcome)" = completed ] && [ -n "$verified_at" ] ||
 					stop "the pending closure is not from a verified upgrade"
-				grace=$(sget authorizationPendingUntil)
+				grace=""
+				if ! signed_direct_upgrade; then grace=$(sget authorizationPendingUntil); fi
 				if [ -n "$grace" ]; then
 					end=$(python3 -I -c 'from datetime import datetime; import sys
 d = datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
@@ -2461,7 +2527,7 @@ print(int(d.timestamp()) + 1)' "$grace") || stop "invalid recorded authorization
 			run_step cmd_close
 			if [ "$STEP_RC" = 3 ] && [ "$(stage)" = closure-pending ]; then
 				run_durations
-				if [ -n "$AUTO" ]; then return 3; fi
+				if [ -n "$AUTO" ] || signed_direct_upgrade; then return 3; fi
 				continue
 			fi
 			;;

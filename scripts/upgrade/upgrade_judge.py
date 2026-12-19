@@ -42,15 +42,18 @@
       TARGET, and no second MachineSet with replicas.
 """
 import datetime
+import hashlib
 import ipaddress
 import json
 import re
 import sys
+from pathlib import Path
 
 CP_GROUP = "controlplane.cluster.x-k8s.io"
 UID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 VERSION = re.compile(r"v\d+\.\d+\.\d+")
 GRANT_LABEL = "safety.openkubes.org/grant"
+GRANT_REVOKED = "revoked"
 APPROVAL = "inplace.openkubes.org/approved-upgrade"
 IN_PROGRESS = "in-place-updates.internal.cluster.x-k8s.io/update-in-progress"
 NETNS_ROLES = ("allowed", "denied")
@@ -331,6 +334,8 @@ def cmd_grants(configmaps, cluster_uid, kind, name, target_uid, from_v, to_v, no
             raise Refused(f"grant {md(cm)['name']} of this target has an end that cannot be read: its validity is unclear")
         if end is not None and end <= now:
             why.append("expired")
+        if d.get(GRANT_REVOKED) == "true":
+            why.append("revoked")
         if why:
             stale.append({"name": md(cm)["name"], "why": ", ".join(why), "notAfter": d.get("notAfter", "")})
         else:
@@ -405,7 +410,7 @@ def cmd_closure(configmaps, cluster_uid, now):
     pending, until = [], None
     for cm in grant_items(configmaps):
         d = cm.get("data") or {}
-        if d.get("clusterUID") != cluster_uid:
+        if d.get("clusterUID") != cluster_uid or d.get(GRANT_REVOKED) == "true":
             continue
         end = not_after(d)
         if end is not None and end <= now:
@@ -417,6 +422,64 @@ def cmd_closure(configmaps, cluster_uid, now):
         elif until != "UNREADABLE" and (until is None or end > until):
             until = end
     print(json.dumps({"pending": pending, "until": until.strftime("%Y-%m-%dT%H:%M:%SZ") if isinstance(until, datetime.datetime) else (until or "")}, sort_keys=True))
+
+
+def cmd_revocation_plan(configmaps, state_file, namespace, workers, now):
+    """Reconcile the exact original grant objects, including after a lost response."""
+    state = load(state_file)
+    if state["stage"] not in ("verified", "closure-pending", "closed") or not state.get("verifiedAt"):
+        raise Refused("grant revocation requires the verified rollout")
+    if state["stage"] != "verified" and state.get("outcome") != "completed":
+        raise Refused("grant revocation requires a completed outcome")
+    cluster = state["clusterUID"]
+    run = Path(state["runDir"])
+    live = grant_items(configmaps)
+    phases = ("kcp", "md") if workers or state.get("mdGrant") else ("kcp",)
+    result = []
+    for phase in phases:
+        kind = {"kcp": "KubeadmControlPlane", "md": "MachineDeployment"}[phase]
+        name = state[phase + "Grant"]
+        grant_dir = run / ("grant-" + phase)
+        desired = load(grant_dir / "grant.json")
+        original_bytes = (grant_dir / "grant-live.json").read_bytes()
+        if hashlib.sha256(original_bytes).hexdigest() != state.get(phase + "GrantLiveSHA"):
+            raise Refused(f"original {phase} grant evidence is missing or changed")
+        original = json.loads(original_bytes)
+        expected = dict(original["data"])
+        claim = expected.pop("claim", "")
+        uid = md(original).get("uid")
+        if (not name.startswith("okx-grant-") or not UID.fullmatch(uid or "")
+                or not claim or expected != desired["data"] or GRANT_REVOKED in expected
+                or not_after(expected) is None or expected.get("notAfter") != state[phase + "GrantEnd"]
+                or (expected.get("clusterUID"), expected.get("targetKind"), expected.get("targetName"),
+                    expected.get("targetUID"), expected.get("fromVersion"), expected.get("toVersion"))
+                != (cluster, kind, state[phase + "Name"], state[phase + "UID"], state["from"], state["target"])
+                or any(md(cm).get("name") != name or md(cm).get("namespace") != namespace
+                       for cm in (desired, original))
+                or state.get(phase + "GrantUID") != uid):
+            raise Refused(f"original {phase} grant evidence does not bind this run and target")
+        current = one([cm for cm in live if md(cm).get("name") == name], f"original {phase} grant")
+        metadata = md(current)
+        rv = metadata.get("resourceVersion")
+        current_data = dict(current["data"])
+        revoked = current_data.pop(GRANT_REVOKED, None)
+        if (metadata.get("namespace") != namespace or metadata.get("uid") != uid or not rv
+                or metadata.get("labels") != md(original).get("labels") or metadata.get("deletionTimestamp")
+                or current_data != original["data"] or revoked not in (None, "true")):
+            raise Refused(f"live {phase} grant was replaced or changed")
+        result.append({"name": name, "namespace": namespace, "uid": uid, "resourceVersion": rv, "revoked": revoked == "true",
+                       "phase": phase, "clusterUID": cluster, "targetUID": expected["targetUID"],
+                       "runId": state["runId"], "notAfter": expected["notAfter"]})
+    names = {entry["name"] for entry in result}
+    current_time = datetime.datetime.fromtimestamp(int(now), datetime.timezone.utc)
+    for cm in live:
+        data = cm.get("data") or {}
+        if (data.get("clusterUID") == cluster and md(cm).get("name") not in names
+                and data.get(GRANT_REVOKED) != "true"):
+            end = not_after(data)
+            if end is None or end > current_time:
+                raise Refused("another grant of this Cluster is still usable or its expiry is unclear")
+    print(json.dumps(result, sort_keys=True))
 
 
 def cmd_approvals(plan_json, allowed):
@@ -597,7 +660,7 @@ def cmd_components(deployments, pods, guard_image, extension_image):
             print(f"RUNNING {name} pod {md(p)['name']} imageID {ids[0]}")
 
 
-COMMANDS = {"plan": (cmd_plan, 3), "hosts": (cmd_hosts, 3), "grants": (cmd_grants, 9), "closure": (cmd_closure, 3), "closure-expired": (cmd_closure_expired, 3), "backup-age": (cmd_backup_age, 3), "grant-intent": (cmd_grant_intent, 5),
+COMMANDS = {"plan": (cmd_plan, 3), "hosts": (cmd_hosts, 3), "grants": (cmd_grants, 9), "closure": (cmd_closure, 3), "closure-expired": (cmd_closure_expired, 3), "revocation-plan": (cmd_revocation_plan, 5), "backup-age": (cmd_backup_age, 3), "grant-intent": (cmd_grant_intent, 5),
             "topology-patch": (cmd_topology_patch, 7), "direct-backends": (cmd_direct_backends, 2),
             "approvals": (cmd_approvals, 2), "fresh": (cmd_fresh, 8), "phase": (cmd_phase, 7), "leftovers": (cmd_leftovers, 1),
             "netpods": (cmd_netpods, 2), "netcheck": (cmd_netcheck, 3), "staticpods": (cmd_staticpods, 3),
