@@ -32,7 +32,7 @@ class WorkloadResume(unittest.TestCase):
         self.runtime = SimpleNamespace(digest="sha256:" + "1" * 64, tree="sha256:" + "2" * 64, commit="3" * 40)
         self.deployment = SimpleNamespace(home=self.home / "workload", lab="workload", runtime=self.runtime)
 
-    def seed(self, *, last="provision", verified=VERIFIED, pending=PENDING, interruption=None):
+    def seed(self, *, last="provision", verified=VERIFIED, pending=PENDING, interruption=None, explicit=False):
         def action():
             stream = lifecycle_events.active()
             plan = {"operation": "up", "role": "workload-operator", "workspace_kind": "workload",
@@ -50,7 +50,9 @@ class WorkloadResume(unittest.TestCase):
                 os.kill(os.getpid(), signal.SIGKILL)
             return 1
 
-        with tempfile.TemporaryFile() as terminal, patch.object(sys, "stdin", terminal), redirect_stdout(io.StringIO()):
+        with (tempfile.TemporaryFile() as terminal, patch.object(sys, "stdin", terminal),
+              patch.dict(os.environ, {"OKC_CLI_APPROVAL_MODE": "explicit-cli" if explicit else ""}),
+              redirect_stdout(io.StringIO())):
             terminal.write(b"ok\n")
             terminal.seek(0)
             expected = 130 if interruption == "interrupt" else 1
@@ -61,8 +63,20 @@ class WorkloadResume(unittest.TestCase):
         plan, evidence = workload_up.original_run(self.deployment, self.run.name)
         self.assertEqual(plan["runtime"], workload_up.runtime_identity(self.runtime))
         self.assertEqual(evidence["plan.json"], d.digest((self.run / "plan.json").read_bytes()))
+        with self.assertRaisesRegex(d.Stop, "original workload approval"):
+            workload_up.original_run(self.deployment, self.run.name, explicit_preapply=True)
         proof = d.read_record(self.run / "authorization.json")
         d.save_record(self.run / "authorization.json", {**proof, "method": "unattended"})
+        with self.assertRaisesRegex(d.Stop, "original workload approval"):
+            workload_up.original_run(self.deployment, self.run.name)
+
+    def test_explicit_cli_receipt_is_valid_for_the_same_signed_failed_run(self):
+        self.seed(explicit=True)
+        plan, evidence = workload_up.original_run(self.deployment, self.run.name, explicit_preapply=True)
+        self.assertEqual(d.read_record(self.run / "authorization.json")["method"], "explicit-cli")
+        self.assertEqual(plan["runtime"], workload_up.runtime_identity(self.runtime))
+        self.assertEqual(evidence["result.json"], d.digest((self.run / "result.json").read_bytes()))
+        self.runtime.development_session = "sha256:" + "6" * 64
         with self.assertRaisesRegex(d.Stop, "original workload approval"):
             workload_up.original_run(self.deployment, self.run.name)
 
@@ -297,6 +311,9 @@ class RegularContinuation(unittest.TestCase):
                 patch("host_reuse_judge.cmd_topology_provision_resume"), \
                 patch("host_reuse_judge.cmd_topology_resume_records"):
             original_run.return_value = (original, {"result.json": "sealed"})
+            with self.assertRaisesRegex(d.Stop, "no topology apply checkpoint"):
+                workload_up.observe(deployment, "original", scratch, explicit_preapply=True)
+            prior.assert_not_called()
             with self.assertRaisesRegex(d.Stop, "topology checkpoint or revocation state changed"):
                 workload_up.observe(deployment, "original", scratch)
             self.assertTrue(all(not call.kwargs["defer_provision_secret_denials"] for call in prior.call_args_list))

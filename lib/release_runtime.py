@@ -113,7 +113,7 @@ def development_session(release, env, *related):
 def authorization_matches(runtime, proof):
     session = getattr(runtime, "development_session", None)
     if session is None:
-        return proof.get("method") == "interactive" and "development_session" not in proof
+        return proof.get("method") in ("interactive", "explicit-cli") and "development_session" not in proof
     return proof.get("method") == "development-session" and proof.get("development_session") == session
 
 

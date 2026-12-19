@@ -6336,9 +6336,9 @@ def main():
             from destroy_resume import resume
             resume(*sys.argv[2:])
             return 0
-        if sys.argv[1:2] == ["up-from-development"]:
-            from workload_up import resume_development
-            resume_development(*sys.argv[2:])
+        if sys.argv[1:2] in (["up-from-development"], ["up-from-release"]):
+            from workload_up import resume_cross_release
+            resume_cross_release(*sys.argv[2:], development=sys.argv[1] == "up-from-development")
             return 0
         if sys.argv[1:2] == ["check-destroy-resume-retirement"]:
             from destroy_resume import retirement_scope
@@ -6728,7 +6728,7 @@ def main():
 
 if __name__ == "__main__":
     operation = sys.argv[1] if len(sys.argv) > 1 else "day0"
-    if operation == "up-from-development":
+    if operation in ("up-from-development", "up-from-release"):
         sys.exit(lifecycle_events.run_entry("up", main))
     if operation in (*INTERNAL_OPERATIONS, "check-bootstrap-inputs", "check-host-tools-authorization",
                      "check-destroy-resume-retirement", "check-up-step", "check-up-provision-fence"):

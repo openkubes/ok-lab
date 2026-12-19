@@ -23,6 +23,8 @@ def workload_predecessor(original, *, development=False):
     if (current is None or os.geteuid() == 0
             or Path(sys.executable).resolve() != (current.directory / "bin/python3").resolve(strict=True)):
         raise Stop("run cross-release workload recovery as the workspace owner through the verified installer")
+    if not development and current.development_session is not None:
+        raise Stop("signed cross-release workload recovery requires a signed target runtime")
     home = workspace_tools.reject_infrastructure_path(Path.cwd().resolve())
     workspace_tools.owner_only_dir(home)
     link = home / "Makefile"

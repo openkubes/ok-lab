@@ -56,6 +56,12 @@ up-from-development: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
 up-from-development:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) up-from-development "$$OKC_ORIGINAL_RELEASE"
 
+# Resume a receipted, unapplied Production provisioning claim in a compatible signed runtime.
+.PHONY: up-from-release
+up-from-release: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
+up-from-release:
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) up-from-release "$$OKC_ORIGINAL_RELEASE"
+
 # Run through the verified destination release. The source remains bound until authorized.
 .PHONY: transition-release
 transition-release: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)

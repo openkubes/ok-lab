@@ -441,7 +441,7 @@ def perform(approval, previous=None, snapshot=None, pending=None):
         approval.run.emit("OK", "WORKLOAD_STEP_VERIFIED", f"Verified {step.replace('-', ' ')}.", step=step)
 
 
-def original_run(deployment, run_id, *, allow_missing_result=False):
+def original_run(deployment, run_id, *, allow_missing_result=False, explicit_preapply=False):
     """The interrupted run: its personal authorization, the verified prefix and the stop at provisioning."""
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", run_id):
         raise d.Stop("the original lifecycle run ID is invalid")
@@ -472,6 +472,7 @@ def original_run(deployment, run_id, *, allow_missing_result=False):
             or [row["step"] for row in events if row["code"] == "WORKLOAD_STEP_VERIFIED"] != list(verified)
             or any(record["plan_id"] != plan_id for record in (plan, auth))
             or auth["run_id"] != run_id or not authorization_matches(runtime, auth)
+            or (explicit_preapply and auth["method"] != "explicit-cli")
             or auth["role"] != "workload-operator" or auth["expires_at"] != plan["expires_at"]
             or not auth["approved_at"] < auth["expires_at"]
             or plan["runtime"] != runtime_identity(runtime)
@@ -487,7 +488,8 @@ def original_run(deployment, run_id, *, allow_missing_result=False):
         result = json.loads(result_bytes)
         if (terminal != [events[-1]] or events[-1]["details"]["result"] != result
                 or result["run_id"] != run_id or result["plan_id"] != plan_id
-                or result["outcome"] not in ("failed", "stopped", "interrupted") or result["exit_status"] == 0):
+                or result["outcome"] not in ("failed", "stopped", "interrupted") or result["exit_status"] == 0
+                or (explicit_preapply and result["outcome"] != "failed")):
             raise d.Stop("the original workload approval does not prove a stop at provisioning after its verified steps")
     return plan, {name: d.digest(data) if data is not None else None
                   for name, data in zip(files, (plan_bytes, auth_bytes, result_bytes, stream))}
@@ -539,11 +541,12 @@ def unpublished_hosts(deployment):
     return hosts
 
 
-def observe(deployment, run_id, scratch, *, recover_secret_access=False):
+def observe(deployment, run_id, scratch, *, recover_secret_access=False, explicit_preapply=False):
     """Read-only proof that provisioning stopped on this workspace's active claim; nothing is healed here."""
     from host_reuse_judge import cmd_topology_provision_resume, cmd_topology_resume_records
 
-    original, evidence = original_run(deployment, run_id, allow_missing_result=recover_secret_access)
+    original, evidence = original_run(deployment, run_id, allow_missing_result=recover_secret_access,
+                                     explicit_preapply=explicit_preapply)
     changes = original["changes"]
     pending = changes[changes.index("provision"):]
     scope = deployment.checked_scope()
@@ -551,6 +554,8 @@ def observe(deployment, run_id, scratch, *, recover_secret_access=False):
     path = deployment.work / "host-reuse/topology-state.json"
     state = d.read_record(path)
     unreceipted = evidence["result.json"] is None
+    if explicit_preapply and (state is not None or os.path.lexists(path) or unreceipted):
+        raise d.Stop("signed continuation requires a terminal receipt and no topology apply checkpoint")
     applied = bool(state and state.get("phase") == "applied")
     if unreceipted and not applied:
         raise d.Stop("provisioning without a terminal receipt requires its original applied topology checkpoint")
@@ -647,7 +652,7 @@ def observe(deployment, run_id, scratch, *, recover_secret_access=False):
     return {**proof, "revocation_epoch": epoch}
 
 
-def continue_provisioning(deployment):
+def continue_provisioning(deployment, *, explicit_preapply=False):
     """Regular `ok up` after an interrupted provisioning: one plan for the verified rest, one personal ok."""
     record = d.read_record(deployment.work / RUN_RECORD)
     if not record or set(record) != {"run_id", "plan_id"}:
@@ -655,7 +660,8 @@ def continue_provisioning(deployment):
     with tempfile.TemporaryDirectory(prefix="workload-continue-", dir=deployment.directory) as directory:
         scratch = Path(directory)
         recover = getattr(deployment, "destroy_resume_release", None) is None
-        continuation = observe(deployment, record["run_id"], scratch, recover_secret_access=recover)
+        continuation = observe(deployment, record["run_id"], scratch, recover_secret_access=recover,
+                               explicit_preapply=explicit_preapply)
         if continuation["original_plan"] != record["plan_id"]:
             raise d.Stop("the recorded unified up run does not match its plan")
         steps = [step for step in continuation["pending"]
@@ -666,7 +672,8 @@ def continue_provisioning(deployment):
         approval.plan["scope"]["original_slot_run"] = continuation["slot"]["data"]["runID"]
         d.confirm(approval.plan)
         approval.authorized()
-        if observe(deployment, record["run_id"], scratch, recover_secret_access=recover) != continuation:
+        if observe(deployment, record["run_id"], scratch, recover_secret_access=recover,
+                   explicit_preapply=explicit_preapply) != continuation:
             raise d.Stop("the original provisioning evidence changed during continuation authorization")
         deployment.up = approval
         # Retain the proven original run across retries. A second hard stop can
@@ -674,10 +681,10 @@ def continue_provisioning(deployment):
         perform(approval)
 
 
-def resume_development(original):
+def resume_cross_release(original, *, development=False):
     from destroy_resume import deployment_for
 
-    deployment = deployment_for(original, development=True)
+    deployment = deployment_for(original, development=development)
     path = deployment.directory / "operator.lock"
     with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "w") as lock:
         if not d.owner_controlled(path, stat.S_ISREG):
@@ -685,8 +692,8 @@ def resume_development(original):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         claim = d.read_record(deployment.directory / "demo-provision.json") or {}
         if claim.get("phase") != "active":
-            raise d.Stop("development recovery requires the original active provisioning claim")
-        continue_provisioning(deployment)
+            raise d.Stop("cross-release recovery requires the original active provisioning claim")
+        continue_provisioning(deployment, explicit_preapply=not development)
 
 
 def verify_child(step, scope_path, *, repair_checkpoint=None, grant_checkpoint=None):
