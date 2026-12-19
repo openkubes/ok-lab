@@ -212,7 +212,13 @@ def installation_root(path, data, runtime):
     if path.name != f"cluster-{data['name']}.json" or data["name"] == primary["name"]:
         raise d.Stop("the saved workload profile must name a distinct cluster")
     if data.get("inventory_sha256") and data["inventory_sha256"] != primary.get("inventory_sha256"):
-        raise d.Stop("the additional workload must use the original pinned hosts.yaml")
+        if runtime.development_session is None:
+            raise d.Stop("the additional workload must use the original pinned hosts.yaml")
+        extra = inventory_plan(path, data)
+        name = data["name"]
+        if (set(extra["workloads"]) != {name} or set(extra["listeners"]) != {name}
+                or set(extra["hosts"]) != set(extra["workloads"][name])):
+            raise d.Stop("a separate development inventory must declare exactly its own workload, hosts and listener")
     if management_inputs(primary, runtime, path)[0] != management_inputs(data, runtime, path)[0]:
         raise d.Stop("the added workload must use the original management and audit configuration")
     return primary
@@ -294,11 +300,11 @@ def operation(name):
         if path.name == "profile.json" or "reservation" not in actual:
             raise d.Stop("adding a workload requires commissioned management and a distinct saved profile")
         d.management_pins(home)
-        if data.get("inventory_sha256"):
+        if data.get("inventory_sha256") and data["inventory_sha256"] == primary.get("inventory_sha256"):
             return  # The primary preparation already recorded this declared pool.
         declaration = home / "hosts.yaml"
         current = d.host_preparation.read_plan(declaration)
-        _, additions = management_inputs(data, runtime)
+        _, additions = management_inputs(data, runtime, path)
         for group, entries in additions.items():
             for key, value in entries.items():
                 if key in current[group] and current[group][key] != value:
@@ -310,6 +316,9 @@ def operation(name):
         other_hosts = {host for lab, members in current["workloads"].items() if lab != data["name"] for host in members}
         if other_hosts.intersection(additions["hosts"]):
             raise d.Stop("the selected hosts already belong to another workload")
+        endpoints = [reservation_endpoint(alias) for aliases in current["listeners"].values() for alias in aliases]
+        if len(endpoints) != len(set(endpoints)):
+            raise d.Stop("the added workload overlaps another API listener")
         # Validate the resulting declaration before publishing it. Existing
         # declarations can only be extended, and the engine checks the live catalog.
         import tempfile

@@ -145,6 +145,54 @@ class InstallationTest(unittest.TestCase):
         with self.assertRaisesRegex(d.Stop, "does not bind"):
             installation.profile(self.path, SimpleNamespace(digest="sha256:" + "c" * 64))
 
+    def test_separate_dev_inventory_appends_only_its_workload(self):
+        self.runtime.development_session = "test-development-session"
+        self.runtime.directory = self.home
+        self.data.pop("collector")
+        self.data["development_runtime"] = str(self.home)
+        d.save_record(self.path, self.data)
+        installation.scaffold(self.path, self.management, self.runtime, None, None)
+        declaration = self.management / "hosts.yaml"
+        original = d.host_preparation.read_plan(declaration)
+        config_path = self.management / "day0.yaml"
+        config = d.doc(config_path, "management")
+        config["reservation"] = {"authority": "authority.json", "sha256": "b" * 64}
+        d.save_record(config_path, config)
+        addition = self.home / "cluster-second.json"
+        profile = {**self.data, "name": "second"}
+        profile.pop("control_plane")
+        profile.pop("worker")
+        inventory = {
+            "hosts": {"second-cp": {"private_ip": "192.0.2.13", "ssh_fingerprint": "SHA256:" + "E" * 43},
+                      "second-worker": {"private_ip": "192.0.2.14", "ssh_fingerprint": "SHA256:" + "F" * 43}},
+            "workloads": {"second": {"second-cp": "control-plane", "second-worker": "worker"}},
+            "listeners": {"second": [{"host": "192.0.2.13", "port": 6443}]},
+        }
+
+        def bind():
+            contents = json.dumps(inventory)
+            digest = d.digest(contents.encode())
+            dest = self.home / f"hosts-{digest}.yaml"
+            d.publish_file(dest, contents)
+            d.save_record(addition, {**profile, "inventory_sha256": "sha256:" + digest})
+
+        bind()
+        with patch.object(d, "management_pins"), patch.object(installation, "verified_runtime", return_value=self.runtime), \
+                patch("installation.Path.cwd", return_value=self.management), \
+                patch.dict(os.environ, {"OKC_INSTALLATION_PROFILE": str(addition)}):
+            installation.operation("installation-add")
+            added = declaration.read_bytes()
+            installation.operation("installation-add")
+            self.assertEqual(declaration.read_bytes(), added)
+            current = d.host_preparation.read_plan(declaration)
+            for group, values in original.items():
+                self.assertEqual(current[group], {**values, **inventory[group]})
+            inventory["listeners"]["second"][0]["host"] = "192.0.2.11"
+            bind()
+            with self.assertRaisesRegex(d.Stop, "listener.*differs|listeners.*differs|overlaps"):
+                installation.operation("installation-add")
+            self.assertEqual(declaration.read_bytes(), added)
+
     def test_inventory_preserves_catalog_and_provisions_only_the_assigned_members(self):
         config, plan = installation.management_inputs(self.data, self.runtime)
         plan["hosts"].update({f"spare-{i}": {"private_ip": f"192.0.2.{20+i}",
