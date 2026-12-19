@@ -1072,6 +1072,17 @@ class Day0(unittest.TestCase):
                                            "join-management-audit-collector"])
         self.assertIn("verify discovery of all three upgrade hooks", plan["warnings"][0])
         self.assertEqual(plan["inputs_digest"], "sha256:" + d.plan_digest(inputs))
+        local = {key: value for key, value in inputs.items() if key != "auditCollector"}
+        env["OKC_DAY0_BOOTSTRAP_INPUTS"], env["OKC_DAY0_DIRECT_PLAN"] = json.dumps(local), d.plan_digest(local)
+        self.confirm.reset_mock()
+        with patch.dict(os.environ, env), patch.object(sys, "argv", argv), \
+                patch.object(d, "bootstrap_inputs", return_value=local), patch.object(d, "verified_runtime", return_value=runtime):
+            self.assertEqual(d.main(), 0)
+        self.confirm.assert_called_once()
+        plan = self.confirm.call_args.args[0]
+        self.assertEqual(plan["changes"], ["bootstrap-management", "prepare-protected-upgrade-components"])
+        self.assertNotIn("collector", plan["scope"])
+        self.assertIn("audit logs on the audited hosts", plan["warnings"][0])
 
     def test_workload_bootstrap_upgrade_permissions_are_scoped_and_create_only(self):
         flow = self.mock

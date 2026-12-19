@@ -1737,7 +1737,17 @@ class Deployment:
                 raise Stop("management or collector scope changed after bootstrap authorization")
         elif resume is None:
             if getattr(self, "up", None) is None:
-                confirm(summary)
+                if self.management_only and getattr(self, "runtime", None) is not None:
+                    confirm_administrator(self, "bootstrap", "management", summary,
+                                          scope={"management_uid": management_uid, "collector": collector},
+                                          inputs={"collector": collector, "sources": sources, "known_hosts": lines},
+                                          state={"observers": readback}, changes=["join-management-audit-collector"],
+                                          protections=["restrict-collector-to-read-only-audit", "retain-audit-archives"],
+                                          prerequisites=["verified-management-identity", "configured-collector-ssh-fingerprint"])
+                    if self.identity() != management_uid or self.audit_collector() != collector or self.audit_sources() != sources:
+                        raise Stop("management or collector scope changed during authorization")
+                else:
+                    confirm(summary)
             else:
                 self.up.require("audit-collector")
         else:
@@ -6377,12 +6387,12 @@ def main():
                 if option != "--confirm" or guard or not re.fullmatch(r"fresh|resume:[a-f0-9-]{36}:[a-f0-9]{64}", discovery):
                     raise Stop("invalid bootstrap authorization scope")
                 collector = inputs.get("auditCollector")
-                development = os.environ.get("OK_INSTALLER_HANDOFF") == DEVELOPMENT_HANDOFF
+                runtime = verified_runtime(ROOT)
                 upgrade_components = inputs.get("upgradeComponents") == "b1"
                 if upgrade_components:
                     summary += (" Install the pinned in-place upgrade Extension, enable its CAPI feature gates "
                                 "and verify discovery of all three upgrade hooks.")
-                if collector is None and not development:
+                if runtime is None and collector is None:
                     confirm(summary)
                 else:
                     scope = {"management": inputs["target"]}
@@ -6400,7 +6410,7 @@ def main():
                         prerequisites.append("configured-collector-ssh-fingerprint")
                     else:
                         summary += " Retain Kubernetes API audit logs on the audited hosts."
-                    confirm_administrator(SimpleNamespace(runtime=verified_runtime(ROOT), home=home, kind="management"),
+                    confirm_administrator(SimpleNamespace(runtime=runtime, home=home, kind="management"),
                                           "bootstrap", "management", summary, scope=scope, inputs=inputs,
                                           state={"management_discovery": discovery}, changes=changes,
                                           protections=protections, prerequisites=prerequisites)
