@@ -2017,6 +2017,18 @@ class Deployment:
         print(f"SCALE-OUT VERIFIED: {lab}. The management administrator seals the new baseline with "
               f"make authorize WORKLOAD={self.home}.")
 
+    def management_extension_image(self, receipt):
+        if (receipt.get("ready") is not True
+                or receipt.get("bootstrapGuard", {}).get("inputs", {}).get("upgradeComponents") != "b1"):
+            return None
+        from inplace_bundle import Stop as BundleStop, parse_locks, pinned
+
+        try:
+            _, extension = parse_locks(self.lockfile("INPLACE_GUARD_LOCK"), self.lockfile("INPLACE_EXTENSION_LOCK"))
+        except BundleStop as error:
+            raise Stop(str(error)) from error
+        return pinned(extension)
+
     def destroy_management(self):
         """Retire the standalone management runtime, keeping evidence and host configuration."""
         if self.kind != "management" or not self.direct_management:
@@ -2076,8 +2088,13 @@ class Deployment:
             self.api, self.ca, self.management_uid = api, pins["caSHA256"], pins["managementUID"]
             if self.identity() != self.management_uid:
                 raise Stop("management identity differs from the completed bootstrap")
-            plan = remote("plan", {"managementUID": self.management_uid, "caSHA256": self.ca})
-            if (plan["managementUID"], plan["caSHA256"], plan["api"], plan["kind"]) != (self.management_uid, self.ca, api, name):
+            request = {"managementUID": self.management_uid, "caSHA256": self.ca}
+            extension_image = self.management_extension_image(read_record(self.receipt) or {})
+            if extension_image is not None:
+                request["extensionImage"] = extension_image
+            plan = remote("plan", request)
+            if ((plan["managementUID"], plan["caSHA256"], plan["api"], plan["kind"]) != (self.management_uid, self.ca, api, name)
+                    or plan.get("extensionImage") != extension_image):
                 raise Stop("management teardown plan does not match the completed bootstrap")
             saved = {"phase": "approved", "revision": revision, "host": host,
                      "inputs": original_inputs, "plan": plan,
@@ -2097,7 +2114,9 @@ class Deployment:
         else:
             plan = saved["plan"]
             if (saved["revision"] != revision or saved["host"] != host or (plan["api"], plan["kind"]) != (api, name)
-                    or saved["inputs"] != original_inputs):
+                    or saved["inputs"] != original_inputs
+                    or (saved["phase"] == "approved" and "extensionImage" in plan and plan["extensionImage"]
+                        != self.management_extension_image(read_record(self.receipt) or {}))):
                 raise Stop("management teardown inputs changed; preserve the original receipt")
             confirm(f"Continue the recorded management teardown and archival for {host}, UID {plan['managementUID']}.")
             if input_digests() != original_inputs:

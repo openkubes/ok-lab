@@ -286,11 +286,16 @@ esac''')
         (self.home / ".venv").mkdir(mode=0o700)
         (self.home / ".venv/interpreter").write_text(str(self.old / "bin/python3"))
         self.flow.get = Mock()
+        lockfile = d.Deployment.lockfile
+        self.flow.tools.update(line.split("=", 1) for line in (ROOT / "scripts/mgmt/tools.env").read_text().splitlines()
+                               if line.startswith(("INPLACE_GUARD_LOCK=", "INPLACE_GUARD_LOCK_SHA256=",
+                                                   "INPLACE_EXTENSION_LOCK=", "INPLACE_EXTENSION_LOCK_SHA256=")))
+        self.flow.lockfile.side_effect = lambda key: lockfile(self.flow, key)
         with patch.object(d, "signed_management_recovery", side_effect=signed_recovery), patch.object(
                 d, "Deployment", return_value=self.flow), patch.multiple(
                 transition, verified_runtime=Mock(return_value=self.current),
                 verified_original_runtime=Mock(return_value=self.previous), verify_venv=verify_venv,
-                stage_venv=stage_venv, workload_empty=Mock(), gate_state=Mock(return_value=None)):
+                stage_venv=stage_venv, workload_empty=Mock(return_value=None), gate_state=Mock(return_value=None)):
             yield config
 
     def test_release_transition_keeps_receipt_and_repeats_without_authorization(self):
@@ -347,6 +352,16 @@ esac''')
                 transition.transition_release(self.previous.digest)
             self.assertFalse((self.directory / "release-transition").exists())
             self.assertEqual((self.home / "Makefile").resolve(), self.old / "oklab/Makefile")
+
+    def test_release_transition_refuses_replaced_pinned_extension_after_ok(self):
+        with self.transition_fixture(), redirect_stdout(io.StringIO()):
+            transition.workload_empty.side_effect = ["original-extension", "replaced-extension"]
+            with self.assertRaisesRegex(d.Stop, "scope changed after authorization"):
+                transition.transition_release(self.previous.digest)
+            self.asked.assert_called_once()
+            self.assertRegex(transition.workload_empty.call_args.kwargs["extension_image"],
+                             r"^ghcr\.io/openkubes/inplace-extension@sha256:[0-9a-f]{64}$")
+            self.assertFalse((self.directory / "release-transition").exists())
 
     def test_release_transition_refuses_incompatible_runtime_before_plan(self):
         with self.transition_fixture(), redirect_stdout(io.StringIO()):

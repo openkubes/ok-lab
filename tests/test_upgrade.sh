@@ -632,6 +632,23 @@ echo '# changed' >> "$UD/tooling-$TC/hack/inplace/host-step.sh"; n0=$(calls .); 
 R2=$T/root2; mkroot "$R2"; echo '# x' >> "$R2/scripts/mgmt/byoh-guard-0000000.lock"; "${GIT[@]}" -C "$R2" commit -q -am lock
 ready; UPROOT=$R2 up check K8S_VERSION=$V $C; rc=$?
 [ $rc = 1 ] && grep -q 'is not the lock that tools.env pins' "$T/o" && [ "$(calls .)" = 0 ] && ok "H1: a lock that does not match its tools.env sha256 is not trusted" || ko "H1 lock sha"
+R2C=$T/root2-compat; mkroot "$R2C"
+(
+  cd "$R2C/scripts/mgmt" || exit 1
+  mv byoh-guard-0000000.lock byoh-guard-0000000-compat-0000000.lock
+  sed 's/byoh-guard-0000000.lock/byoh-guard-0000000-compat-0000000.lock/' tools.env > pair.env
+  mv pair.env tools.env
+)
+ready; UPROOT=$R2C up check K8S_VERSION=$V $C; rc=$?
+[ $rc = 0 ] && grep -q 'LOCKS guard=byoh-guard-0000000-compat-0000000.lock' "$T/o" && ok "H1: upgrade reads an exact compatibility filename" || ko "H1 compatibility filename"
+(
+  cd "$R2C/scripts/mgmt" || exit 1
+  mv byoh-guard-0000000-compat-0000000.lock byoh-guard-0000000-compat-1111111.lock
+  sed 's/compat-0000000.lock/compat-1111111.lock/' tools.env > pair.env
+  mv pair.env tools.env
+)
+ready; UPROOT=$R2C up check K8S_VERSION=$V $C; rc=$?
+[ $rc = 1 ] && grep -q 'compatibility filename does not match the pinned Extension' "$T/o" && [ "$(calls .)" = 0 ] && ok "H1: upgrade rejects a mismatched compatibility suffix before cluster access" || ko "H1 mismatched compatibility filename"
 ready; setk knobs.image_id '{"inplace-extension": "ghcr.io/openkubes/inplace-extension@sha256:0000"}'; echo "UPGRADE ha1 $V" | up start K8S_VERSION=$V $C; rc=$?
 [ $rc = 2 ] && grep -q 'BLOCKER in-place components' "$T/o" && [ "$(writes):$(mut)" = "0:0" ] && ok "H1: an extension or guard pod that does not run the locked image blocks" || ko "H1 images"
 ready; echo dirty >> "$ROOT/scripts/mgmt/inplace-up.sh"; echo "UPGRADE ha1 $V" | up start K8S_VERSION=$V $C; rc=$?; git -C "$ROOT" checkout -q -- scripts/mgmt/inplace-up.sh

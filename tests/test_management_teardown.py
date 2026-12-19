@@ -21,6 +21,7 @@ CA = "a" * 64
 NODE = "b" * 64
 NAME = "fixture-management"
 API = "https://192.0.2.10:6443"
+EXTENSION_IMAGE = f"ghcr.io/openkubes/inplace-extension@sha256:{'d' * 64}"
 
 
 def item(name, **meta):
@@ -110,11 +111,52 @@ class RemoteTeardown(unittest.TestCase):
     def run_host(self, action, request, node=NODE, identity=f"resume:{UID}:{CA}"):
         return m.teardown(action, self.work, "kubectl", NAME, API, node, identity, request)
 
-    def plan(self):
-        return self.run_host("plan", {"managementUID": UID, "caSHA256": CA})
+    def plan(self, **pins):
+        return self.run_host("plan", {"managementUID": UID, "caSHA256": CA, **pins})
 
     def removals(self):
         return [args for args in self.commands if args[:2] == ("docker", "rm")]
+
+    def extension(self, *, namespace=m.GUARD, uid="extension-controller", image=EXTENSION_IMAGE,
+                  service_account=m.EXTENSION, deletion=None, extra_container=False):
+        spec = {"serviceAccountName": service_account, "containers": [{"name": "manager", "image": image}]}
+        if extra_container:
+            spec["containers"].append({"name": "extra", "image": image})
+        deployment = item(m.EXTENSION, namespace=namespace, uid=uid, deletionTimestamp=deletion) | {
+            "kind": "Deployment", "spec": {"template": {"spec": spec}}}
+        replica_set = item("extension-rs", namespace=namespace, uid="extension-rs-uid", ownerReferences=[{
+            "controller": True, "kind": "Deployment", "name": m.EXTENSION, "uid": uid}]) | {
+            "spec": {"template": {"spec": spec}}}
+        pod = item("extension-pod", namespace=namespace, ownerReferences=[{
+            "controller": True, "kind": "ReplicaSet", "name": "extension-rs", "uid": "extension-rs-uid"}]) | {"spec": spec}
+        self.resources.update(deployments=[deployment], replicasets=[replica_set], pods=[pod])
+
+    def test_pinned_extension_and_its_owned_pods_allow_teardown(self):
+        self.extension()
+        plan = self.plan(extensionImage=EXTENSION_IMAGE)
+        self.assertEqual((plan["extensionImage"], plan["extensionUID"]), (EXTENSION_IMAGE, "extension-controller"))
+        self.assertTrue(self.run_host("apply", plan)["verified"])
+        self.assertEqual(len(self.removals()), 1)
+
+    def test_untrusted_or_changed_extension_cannot_fence_or_remove_management(self):
+        for variant in ({"namespace": "default"}, {"image": "untrusted:latest"}, {"service_account": "default"},
+                        {"deletion": "2026-01-01T00:00:00Z"}, {"extra_container": True}):
+            with self.subTest(variant=variant), self.assertRaisesRegex(m.Stop, "Extension|unrelated"):
+                self.extension(**variant)
+                self.plan(extensionImage=EXTENSION_IMAGE)
+        self.extension()
+        with self.assertRaisesRegex(m.Stop, "unrelated"):
+            self.plan()
+        plan = self.plan(extensionImage=EXTENSION_IMAGE)
+        self.resources["pods"][0]["spec"] = {
+            "serviceAccountName": m.EXTENSION, "containers": [{"name": "manager", "image": "untrusted:latest"}]}
+        with self.assertRaisesRegex(m.Stop, "pinned pod"):
+            self.run_host("apply", plan)
+        self.extension(uid="replacement")
+        with self.assertRaisesRegex(m.Stop, "identity changed after approval"):
+            self.run_host("apply", plan)
+        self.assertEqual(self.removals(), [])
+        self.assertFalse(any("patch" in args for args in self.commands))
 
     def test_scoped_removal_fences_the_slot_and_archives_evidence(self):
         deployment = item("coredns", namespace="kube-system", uid="dns-controller") | {"kind": "Deployment"}
@@ -336,7 +378,7 @@ class WorkspaceTeardown(unittest.TestCase):
         flow.tools = {"KIND_CLUSTER_NAME": NAME, "KUBECTL_SHA256": CA}
         flow.identity = Mock(return_value=UID)
         for path in (home / "day0.yaml", Path(flow.known), flow.receipt, Path(flow.kubeconfig)):
-            d.publish_file(path, "original\n")
+            d.publish_file(path, "{}\n" if path == flow.receipt else "original\n")
         (directory / "artifacts").mkdir(mode=0o700)
         (home / "admin").mkdir(mode=0o700)
         d.publish_file(home / "admin/workload.json", "binding")
@@ -355,7 +397,7 @@ class WorkspaceTeardown(unittest.TestCase):
         with patch.object(d, "confirm"):
             flow.destroy_management()
         archive = directory / "teardown" / UID
-        self.assertEqual((archive / "management.json").read_text(), "original\n")
+        self.assertEqual((archive / "management.json").read_text(), "{}\n")
         self.assertEqual((archive / "admin/workload.json").read_text(), "binding")
         self.assertTrue((archive / "management-teardown.json").is_file())
         self.assertTrue((directory / "artifacts").is_dir())

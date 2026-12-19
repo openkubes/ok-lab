@@ -295,8 +295,12 @@ def transition_management(original_index):
 
         def state():
             try:
-                workload_empty(deployment.get, deployment.tools["KIND_CLUSTER_NAME"])
-                return {"lifecycle_slot": gate_state(deployment.get, inputs["scope"]["managementUID"])}
+                extension_uid = workload_empty(deployment.get, deployment.tools["KIND_CLUSTER_NAME"],
+                                               extension_image=deployment.management_extension_image(record))
+                observed = {"lifecycle_slot": gate_state(deployment.get, inputs["scope"]["managementUID"])}
+                if extension_uid is not None:
+                    observed["extension_uid"] = extension_uid
+                return observed
             except ManagementStop as error:
                 raise day0.Stop(str(error)) from error
 

@@ -256,13 +256,22 @@ if run is not None:
 ' "$ROOT/lib" "$@"
 }
 tooling() {
-	local name key path commit guard_commit tree tmp
-	for key in INPLACE_GUARD_LOCK INPLACE_EXTENSION_LOCK; do
-		name=$(tools_value "$key"); path=$ROOT/scripts/mgmt/$name
-		[[ "$name" =~ ^byoh-[a-z]+-[0-9a-f]{7,40}\.lock$ ]] && [ -f "$path" ] || stop "tools.env $key names no lock file"
-		[ "$(sha "$path")" = "$(tools_value "${key}_SHA256")" ] || stop "$name is not the lock that tools.env pins (${key}_SHA256): the tooling commit and the expected images are not trusted from it"
+	local guard extension compatible key path commit guard_commit tree tmp
+	guard=$(tools_value INPLACE_GUARD_LOCK); extension=$(tools_value INPLACE_EXTENSION_LOCK)
+	[[ "$guard" =~ ^byoh-guard-([0-9a-f]{7,40})(-compat-([0-9a-f]{7,40}))?\.lock$ ]] ||
+		stop "tools.env INPLACE_GUARD_LOCK must name byoh-guard-<commit>.lock or byoh-guard-<commit>-compat-<extension>.lock"
+	compatible=${BASH_REMATCH[3]}
+	[[ "$extension" =~ ^byoh-extension-([0-9a-f]{7,40})\.lock$ ]] ||
+		stop "tools.env INPLACE_EXTENSION_LOCK must name scripts/mgmt/byoh-extension-<commit>.lock"
+	[ -z "$compatible" ] || [ "$compatible" = "${BASH_REMATCH[1]}" ] ||
+		stop "the Guard compatibility filename does not match the pinned Extension"
+	GUARD_LOCK=$ROOT/scripts/mgmt/$guard; EXT_LOCK=$ROOT/scripts/mgmt/$extension
+	key=INPLACE_GUARD_LOCK
+	for path in "$GUARD_LOCK" "$EXT_LOCK"; do
+		[ -f "$path" ] || stop "tools.env $key names no lock file"
+		[ "$(sha "$path")" = "$(tools_value "${key}_SHA256")" ] || stop "${path##*/} is not the lock that tools.env pins (${key}_SHA256): the tooling commit and the expected images are not trusted from it"
+		key=INPLACE_EXTENSION_LOCK
 	done
-	GUARD_LOCK=$ROOT/scripts/mgmt/$(tools_value INPLACE_GUARD_LOCK); EXT_LOCK=$ROOT/scripts/mgmt/$(tools_value INPLACE_EXTENSION_LOCK)
 	commit=$(lock_value "$EXT_LOCK" meta source_commit 3)
 	[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || stop "the extension lock names no source commit"
 	guard_commit=$(lock_value "$GUARD_LOCK" meta source_commit 3)
