@@ -789,6 +789,8 @@ def management_pins(workspace, *, source_root=ROOT):
             or not re.fullmatch(r"[a-f0-9-]{36}", str(scope["managementUID"]))
             or not re.fullmatch(r"[a-f0-9]{64}", str(scope["caSHA256"]))):
         raise Stop("the management workspace has no completed bootstrap receipt for its configuration")
+    if "release" in (config.get("artifacts") or {}):
+        audit_collector.bound_collector(config, receipt)
     kubeconfig = state / "kubeconfig"
     if not owner_controlled(kubeconfig, stat.S_ISREG):
         raise Stop("the management kubeconfig must be an owner-only regular file")
@@ -935,11 +937,10 @@ class Deployment:
         self.management_only = management_only(config)
         if "audit" in config and not self.management_only:
             raise Stop("audit.collector belongs to the management workspace; its workloads join that collector")
-        # The off-host collector (OK-241 WP-7): required with apiAudit for a release, validated before anything else.
         development = getattr(self.runtime, "development_session", None) is not None
-        self.collector = audit_collector.collector_config(config, development=development) if self.management_only else None
-        if development and not self.api_audit_sha256:
-            raise Stop("development requires API audit on management and workloads")
+        self.collector = None
+        if self.runtime is not None and not self.api_audit_sha256:
+            raise Stop("authenticated deployments require API audit on management and workloads")
         self.management = object_at(config.get("management"), "management", "mode", "kubeconfig", "context",
                                     "api", "caSHA256", "gatewayContract", "sshHost", "sshFingerprint", "workspace",
                                     "managementUID")
@@ -968,6 +969,9 @@ class Deployment:
                 raise Stop("Day-0 requires nonempty, disjoint eligible host sets")
         private_dir(self.directory)
         self.receipt = self.directory / "management.json"
+        if self.management_only:
+            original_audit = read_record(self.receipt) if self.runtime is not None else None
+            self.collector = audit_collector.bound_collector(config, original_audit, development=development)
         self.tools = dict(line.split("=", 1) for line in (MGMT / "tools.env").read_text().splitlines()
                           if line and not line.startswith("#") and "=" in line)
         self.known = os.environ.get("OKC_KNOWN_HOSTS") or str(self.home / "known_hosts")
@@ -1651,8 +1655,11 @@ class Deployment:
             return self.collector
         if self.kind != "workload":
             return None   # legacy deployments keep their existing, operator-run collection (D7)
-        config = doc(Path(self.management["workspace"]) / "day0.yaml", "deployment")
-        return audit_collector.collector_config(config, development=getattr(self.runtime, "development_session", None) is not None)
+        workspace = Path(self.management["workspace"])
+        config = doc(workspace / "day0.yaml", "deployment")
+        return audit_collector.bound_collector(config,
+            read_record(workspace / "mgmt/management.json") if self.runtime is not None else None,
+            development=getattr(self.runtime, "development_session", None) is not None)
 
     def audit_sources(self):
         """The audited API servers of this workspace: the management host, or the workload's control-plane hosts."""
@@ -1824,7 +1831,10 @@ class Deployment:
         """Read-only: what the collector holds per audited API server. Never assumed, always read back."""
         collector = self.audit_collector()
         if collector is None:
-            print("AUDIT COLLECTION NOT CONFIGURED" + ("" if self.api_audit_sha256 else " (apiAudit is off)"))
+            if self.api_audit_sha256:
+                print("AUDIT LOCAL: Kubernetes API logs are retained on the audited hosts; no off-host archive is configured.")
+            else:
+                print("AUDIT COLLECTION NOT CONFIGURED (apiAudit is off)")
             return
         sources = self.audit_sources()
         try:
@@ -2083,18 +2093,33 @@ class Deployment:
             info = path.lstat()
             return [info.st_dev, info.st_ino]
 
+        def approve_teardown(summary):
+            plan = saved["plan"]
+            confirm_administrator(self, "destroy", "management", summary,
+                                  scope={"management_uid": plan["managementUID"], "host": host, "api": api,
+                                         "container": plan["container"]},
+                                  inputs=original_inputs, state=saved,
+                                  changes=["destroy-owned-kind-management", "archive-management-evidence"]
+                                  + (["stop-management-audit-observer"] if saved.get("auditStop") is not None else []),
+                                  protections=["preserve-host-networking-and-other-runtimes", "preserve-audit-archives"],
+                                  prerequisites=["verified-management-identity", "verified-empty-management"])
+
         if saved is None:
             pins, _, _ = management_pins(self.home)
             self.api, self.ca, self.management_uid = api, pins["caSHA256"], pins["managementUID"]
             if self.identity() != self.management_uid:
                 raise Stop("management identity differs from the completed bootstrap")
             request = {"managementUID": self.management_uid, "caSHA256": self.ca}
+            if self.runtime is not None:
+                self.verify_management_audit()
+                request["auditPolicySHA256"] = self.api_audit_sha256
             extension_image = self.management_extension_image(read_record(self.receipt) or {})
             if extension_image is not None:
                 request["extensionImage"] = extension_image
             plan = remote("plan", request)
             if ((plan["managementUID"], plan["caSHA256"], plan["api"], plan["kind"]) != (self.management_uid, self.ca, api, name)
-                    or plan.get("extensionImage") != extension_image):
+                    or plan.get("extensionImage") != extension_image
+                    or plan.get("auditPolicySHA256") != request.get("auditPolicySHA256")):
                 raise Stop("management teardown plan does not match the completed bootstrap")
             saved = {"phase": "approved", "revision": revision, "host": host,
                      "inputs": original_inputs, "plan": plan,
@@ -2102,12 +2127,13 @@ class Deployment:
             audit = self.audit_stop_plan(self.management_uid)
             if audit is not None:
                 saved["auditStop"] = audit
-            confirm(f"DESTROY Kind management {name} on {host} ({api}), UID {self.management_uid}, "
+            summary = (f"DESTROY Kind management {name} on {host} ({api}), UID {self.management_uid}, "
                     f"container {plan['container']}. Workloads, reservations and enrollments are absent. "
                     "Archive management installation evidence and remove the owned Kind runtime. "
                     "Keep the host, networking and other runtime resources."
                     + (" Stop the original management audit observer after verified teardown and retain its archive."
                        if audit is not None else ""))
+            approve_teardown(summary)
             if input_digests() != original_inputs or {key: identity(*value) for key, value in state.items()} != saved["files"]:
                 raise Stop("management teardown inputs changed during confirmation")
             save_record(journal, saved, durable=True)
@@ -2118,7 +2144,7 @@ class Deployment:
                     or (saved["phase"] == "approved" and "extensionImage" in plan and plan["extensionImage"]
                         != self.management_extension_image(read_record(self.receipt) or {}))):
                 raise Stop("management teardown inputs changed; preserve the original receipt")
-            confirm(f"Continue the recorded management teardown and archival for {host}, UID {plan['managementUID']}.")
+            approve_teardown(f"Continue the recorded management teardown and archival for {host}, UID {plan['managementUID']}.")
             if input_digests() != original_inputs:
                 raise Stop("management teardown inputs changed during confirmation")
 
@@ -2127,7 +2153,10 @@ class Deployment:
             raise Stop("invalid management UID in the teardown receipt")
         if saved["phase"] == "approved":
             result = remote("apply", plan)
-            if result != {"verified": True, "token": plan["token"], "archive": f"/root/ok-lab/teardown/{uid}"}:
+            expected = {"verified": True, "token": plan["token"], "archive": f"/root/ok-lab/teardown/{uid}"}
+            if "auditPolicySHA256" in plan:
+                expected["auditManifestSHA256"] = sha256_value(result.get("auditManifestSHA256"), "local management audit archive")
+            if result != expected:
                 raise Stop("management cleanup or remote archival could not be verified")
             saved.update(phase="verified", remote=result)
             save_record(journal, saved, durable=True)
@@ -2169,6 +2198,7 @@ class Deployment:
         path = self.directory / "destroy.json"
         journal = read_record(path)
         provision = read_record(self.directory / "demo-provision.json")
+        resume = journal is not None
         if journal is None and provision and provision.get("phase") != "done":
             # v1.1.0 does not abort an unfinished provisioning: nothing is changed here. The supported way is the
             # regular continuation (ok up), then the regular coordinated destroy.
@@ -2189,6 +2219,12 @@ class Deployment:
         if journal["phase"] == "done":
             print(f"DESTROYED: {lab}. Management, namespace receipts and infrastructure are retained.")
             return
+        if resume and self.runtime is not None and journal.get("coordination"):
+            active = lifecycle_events.active()
+            if active is not None and active.operation == "destroy":
+                self.confirm_destroy_plan(journal["coordination"], resume=True)
+                if read_record(path) != journal:
+                    raise Stop("the original teardown checkpoint changed during approval")
         # A commissioned native workload has an original slot identity even if
         # it is now the sole remaining workload. Keep the uncommissioned path.
         if journal.get("coordination") or provision:
@@ -2204,6 +2240,13 @@ class Deployment:
             journal["phase"] = "reset"
             save_record(path, journal, durable=True)
         if journal["phase"] == "reset":
+            plan = journal.get("coordination", {}).get("plan", {})
+            if plan.get("localAudit"):
+                evidence = self.workload_local_audit(plan)
+                if "localAudit" in journal and journal["localAudit"] != evidence:
+                    raise Stop("the local workload audit evidence changed during teardown")
+                journal["localAudit"] = evidence
+                save_record(path, journal, durable=True)
             self.retire_enrollments("")
             if journal.get("coordination"):
                 journal["phase"] = "retiring"
@@ -2315,7 +2358,15 @@ class Deployment:
         approval = {"role": "workload-operator", "issued": issued, "expires": issued + ENROLLMENT_VALIDITY}
         run_id = uuid.uuid4().hex
         prepared = self.prepare_destroy(provision, run_id, approval)
+        self.confirm_destroy_plan(prepared)
+        if not issued <= time() < approval["expires"] or self.prepare_destroy(provision, run_id, approval) != prepared:
+            raise Stop("the reviewed destroy scope changed or expired during authorization")
+        return {"phase": "authorized", "coordination": prepared}
+
+    def confirm_destroy_plan(self, prepared, *, resume=False):
         plan = prepared["plan"]
+        approval = plan["approval"]
+        deadline = int(time()) + 300 if resume else approval["expires"]
         presented = {"schema_version": "1", "operation": "destroy", "workspace": self.home.name,
                      "topology": "byoh", "workspace_kind": "workload", "target": self.lab,
                      "runtime": plan["inputs"]["runtime"], "role": approval["role"],
@@ -2333,16 +2384,15 @@ class Deployment:
                      "protections": ["preserve-management", "preserve-siblings", "preserve-infrastructure",
                                      "preserve-evidence"],
                      "prerequisites": ["verified-management-fence", "verified-host-identities"],
-                     "expires_at": datetime.fromtimestamp(approval["expires"], timezone.utc)
+                     "expires_at": datetime.fromtimestamp(deadline, timezone.utc)
                          .isoformat(timespec="seconds").replace("+00:00", "Z")}
         if plan["recovery"]["backupSHA256"]:
             presented["warnings"].append("Backup SHA-256: " + plan["recovery"]["backupSHA256"])
         if plan.get("auditStop") is not None:
             presented["changes"].append("stop-target-audit-observers-after-teardown")
+        if resume:
+            presented["warnings"].append("Continue only the original authorized teardown from its recorded checkpoint.")
         confirm(presented)
-        if not issued <= time() < approval["expires"] or self.prepare_destroy(provision, run_id, approval) != prepared:
-            raise Stop("the reviewed destroy scope changed or expired during authorization")
-        return {"phase": "authorized", "coordination": prepared}
 
     def prepare_destroy(self, provision, run_id, approval=None):
         if (not provision or provision["phase"] != "done"
@@ -2393,10 +2443,31 @@ class Deployment:
             plan["hostIdentities"] = hosts
             plan["reservationState"] = live_reservations
             plan["auditStop"] = self.audit_stop_plan(scope["managementUID"], cluster_uid)
+            if self.runtime is not None:
+                plan["localAudit"] = self.api_audit_sha256
             plan["enrollmentCSRs"] = self.destroy_csr_plan(host_uids)
         active = {**before["data"], "phase": "active", "epoch": str(int(epoch) + 1), "runID": run_id,
                   "operation": "destroy", "planSHA256": plan_digest(plan)}
         return {"before": before, "active": active, "plan": plan}
+
+    def workload_local_audit(self, plan):
+        relative = "lib/management_teardown.py"
+        script = self.runtime.source(relative).decode()
+        command = shlex.join(("env", "-i", "PATH=/usr/bin:/bin", "python3", "-I", "-B", "-c",
+                              script, "workload-audit-manifest"))
+        results = {}
+        for name, host in sorted(plan["hostIdentities"].items()):
+            if host["roles"] != ["control-plane"]:
+                continue
+            result = json.loads(self.admin_ssh(host["address"], self.known, command, timeout=180))
+            if not isinstance(result, dict) or "api.ndjson" not in result or not any(row["bytes"] > 0 for row in result.values()):
+                raise Stop("local workload audit logs are missing")
+            for entry in result.values():
+                sha256_value(entry["sha256"], "local workload audit log")
+            results[name] = result
+        if not results:
+            raise Stop("no original control-plane host provided local audit evidence")
+        return results
 
     def claim_destroy(self, path, journal, provision):
         if not journal.get("coordination"):
@@ -5685,6 +5756,8 @@ class Deployment:
             args = (self.lab, operation, host)
         engine = ROOT / ("scripts/upgrade/upgrade.sh" if upgrade else "scripts/host-reuse/host-reuse.sh")
         if upgrade:
+            if scope.get("apiAuditSHA256"):
+                data["apiAuditSHA256"] = scope["apiAuditSHA256"]
             gateway = os.environ.get("OK_LAB_MGMT_CONTRACT")
             if gateway:
                 data["gateway"] = {"path": gateway, "sha256": digest(Path(gateway).read_bytes()),
@@ -6326,7 +6399,7 @@ def main():
                         protections.insert(0, "restrict-collector-to-read-only-audit")
                         prerequisites.append("configured-collector-ssh-fingerprint")
                     else:
-                        summary += " Enable API auditing for local development snapshots."
+                        summary += " Retain Kubernetes API audit logs on the audited hosts."
                     confirm_administrator(SimpleNamespace(runtime=verified_runtime(ROOT), home=home, kind="management"),
                                           "bootstrap", "management", summary, scope=scope, inputs=inputs,
                                           state={"management_discovery": discovery}, changes=changes,
@@ -6563,6 +6636,8 @@ def main():
                     getattr(deployment, operation.replace("-", "_"))(resolved_lab(sys.argv[2], deployment.lab))
                 elif operation == "lifecycle-status" and deployment.management_only:
                     print(f"MANAGEMENT {deployment.identity()}", flush=True)
+                    if deployment.runtime is not None:
+                        deployment.verify_management_audit()
                     deployment.print_audit_coverage()
                 elif operation in ("protect", "lifecycle-status"):
                     with (deployment.demo_operation(operation)
@@ -6579,6 +6654,10 @@ def main():
                         action = "automatic-run"
                     elif action == "run" and mode not in ("", "manual"):
                         raise Stop("the upgrade approval must be manual or automatic")
+                    if action == "run" and deployment.runtime is not None:
+                        deployment.verify_management_audit()
+                        if deployment.audit_collector() is not None:
+                            deployment.install_audit_collector(verify_only=True)
                     deployment.lifecycle(action, resolved_lab(lab, deployment.lab), upgrade=True)
                     event = lifecycle_events.active()
                     if event is not None and action in ("run", "verify"):

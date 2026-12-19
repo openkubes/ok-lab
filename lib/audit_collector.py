@@ -27,19 +27,13 @@ class CollectorError(ValueError):
 
 
 def collector_config(config, *, development=False):
-    """Read the off-host collector. Development retains API audit for local snapshots."""
-    if development:
-        if config.get("apiAudit") is not True:
-            raise CollectorError("development audit snapshots require apiAudit: true")
-        if "audit" in config:
-            raise CollectorError("development audit uses local snapshots; remove the off-host audit collector configuration")
-        return None
-    audit = config.get("audit")
+    """Validate the optional off-host collector without making API audit optional."""
     release = "release" in (config.get("artifacts") or {})
-    if audit is None:
-        if release:
-            raise CollectorError("a release deployment requires apiAudit: true and audit.collector in day0.yaml")
+    if (release or development) and config.get("apiAudit") is not True:
+        raise CollectorError("authenticated deployments require apiAudit: true")
+    if "audit" not in config:
         return None
+    audit = config["audit"]
     if not isinstance(audit, dict) or set(audit) != {"collector"} or not isinstance(audit["collector"], dict):
         raise CollectorError("audit configures exactly collector: {sshHost, sshFingerprint, path}")
     collector = audit["collector"]
@@ -56,6 +50,15 @@ def collector_config(config, *, development=False):
     if config.get("apiAudit") is not True:
         raise CollectorError("audit.collector requires apiAudit: true")
     return {"sshHost": host, "sshFingerprint": fingerprint, "path": path.rstrip("/")}
+
+
+def bound_collector(config, receipt, *, development=False):
+    collector = collector_config(config, development=development)
+    if receipt is not None:
+        inputs = (receipt.get("bootstrapGuard") or {}).get("inputs")
+        if not isinstance(inputs, dict) or inputs.get("auditCollector") != collector:
+            raise CollectorError("audit collection differs from the original management bootstrap policy")
+    return collector
 
 
 def export_script(log_directory):

@@ -8,6 +8,12 @@ It does not upgrade anything itself: every check, the per-host gate, the typed h
 the tooling's own scripts, run unchanged. The script adds the order of the gates, the binding of a run to its
 cluster, the two upgrade grants and version patches, resume, cleanup and the evidence.
 
+The authenticated direct Day-0 route through `ok upgrade run` presents one
+cluster-wide plan in Production Mode. It still runs the native gate and binds
+each CAPI-selected host patch to the reviewed UID and resourceVersion. Verified
+closure revokes the original grants without a separate prompt. The individual
+manual Make targets below retain their own confirmation behavior.
+
 ## Targets
 
 | Target | What it does | Phrase |

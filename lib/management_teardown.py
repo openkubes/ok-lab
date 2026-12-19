@@ -344,8 +344,14 @@ def audit_manifest(directory):
                 visit(entry)
             elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                 with os.fdopen(os.open(entry, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
+                    opened = os.fstat(source.fileno())
                     os.fsync(source.fileno())
                     digest = hashlib.file_digest(source, "sha256").hexdigest()
+                    after = os.fstat(source.fileno())
+                    if ((opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) !=
+                            (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+                            or (after.st_size, after.st_mtime_ns) != (opened.st_size, opened.st_mtime_ns)):
+                        raise Stop("audit log changed while its checksum was recorded")
                     files[entry.relative_to(directory).as_posix()] = {"bytes": info.st_size, "sha256": digest}
             else:
                 raise Stop("unexpected entry type in the audit archive")
@@ -353,7 +359,7 @@ def audit_manifest(directory):
 
     visit(directory)
     if "api.ndjson" not in files or not any(entry["bytes"] for entry in files.values()):
-        raise Stop("cannot prove the original management API audit log is present")
+        raise Stop("cannot prove the original API audit log is present")
     return files
 
 
@@ -394,6 +400,8 @@ def teardown(action, work, kubectl, name, api, node, identity, request, *, parti
     paused = partial and bool(node) and partial_container(node, work)
     if node and identity != ("paused" if paused else expected):
         raise Stop("live management UID or CA differs from the completed bootstrap")
+    if node and "auditPolicySHA256" in request and partial_container(node, work):
+        raise Stop("completed management audit writer is unexpectedly paused")
     kube = (kubectl, "--kubeconfig", str(work / "mgmt.kubeconfig"), "--context", f"kind-{name}", "--request-timeout=15s")
 
     def get(resource, *args, missing=False):
@@ -434,6 +442,14 @@ def teardown(action, work, kubectl, name, api, node, identity, request, *, parti
                  "container": node, "slot": gate_state(get, uid), "files": files()}
         if "extensionImage" in request:
             value.update(extensionImage=request["extensionImage"], extensionUID=extension_uid)
+        if "auditPolicySHA256" in request:
+            checksum = request["auditPolicySHA256"]
+            if (not re.fullmatch(r"[a-f0-9]{64}", checksum) or not value["files"]["api-audit"]
+                    or not value["files"]["api-audit-policy.yaml"]
+                    or not file_identity(work / "api-audit/api.ndjson", stat.S_ISREG)
+                    or hashlib.sha256((work / "api-audit-policy.yaml").read_bytes()).hexdigest() != checksum):
+                raise Stop("the original local management audit policy or log directory is missing")
+            value["auditPolicySHA256"] = checksum
         if partial:
             if (value["slot"] is not None or not value["files"]["api-audit"]
                     or any(value["files"][entry] for entry in STATE if entry.startswith(("inplace", "40-", "50-")))):
@@ -509,6 +525,8 @@ def teardown(action, work, kubectl, name, api, node, identity, request, *, parti
             or command("docker", "ps", "-a", "--filter", f"label=io.x-k8s.kind.cluster={name}", "--format", "{{.ID}}")
             or command("ss", "-H", "-ltn", f"sport = :{api.rsplit(':', 1)[1]}")):
         raise Stop("management Kind containers or API listener still present; preserve the teardown receipt")
+    if "auditPolicySHA256" in plan:
+        audit_sha = archive_partial_audit(work, archive, plan, can_move=True)
     # Keep the original bootstrap checkpoint until the last move. Fresh bootstraps refuse orphaned state.
     for entry in sorted(STATE, key=lambda entry: entry == "bootstrap.state"):
         kind = STATE[entry]
@@ -518,16 +536,22 @@ def teardown(action, work, kubectl, name, api, node, identity, request, *, parti
             (work / entry).rename(archive / entry)
         elif before is not None or after != expected_file:
             raise Stop(f"management evidence changed during archival: {entry}")
+    if "auditPolicySHA256" in plan and hashlib.sha256(
+            (archive / "api-audit-policy.yaml").read_bytes()).hexdigest() != plan["auditPolicySHA256"]:
+        raise Stop("archived management API audit policy checksum changed")
     sync_directory(work)
     sync_directory(archive)
     result = {"verified": True, "token": token, "archive": str(archive)}
-    if partial:
+    if partial or "auditPolicySHA256" in plan:
         result["auditManifestSHA256"] = audit_sha
     return result
 
 
 if __name__ == "__main__":
     try:
+        if sys.argv[1:] == ["workload-audit-manifest"]:
+            print(encoded(audit_manifest(Path("/var/log/openkubes/audit"))))
+            sys.exit(0)
         mode, root, *args = sys.argv[1:]
         request = json.load(sys.stdin)
         if mode == "verify-legacy-archive" and not args:

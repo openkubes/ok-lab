@@ -66,6 +66,7 @@ SSH_OPTS="-o UserKnownHostsFile=$KNOWN -o StrictHostKeyChecking=yes -o ConnectTi
 TMPD=$(mktemp -d)
 LOCKED=""; WREADY=""; BLOCKERS=(); RESTORE_DIR=""; SNAPSHOT=""; DIRTY=""; SOURCE_REV=""
 ENDPOINT_HEALTH=gateway; DIRECT_CONTROL_PLANES=""; DIRECT_BACKENDS_SHA=""
+RUN_APPROVAL=""; RUN_APPROVAL_UNTIL=""
 stop() { echo "STOP: $*" >&2; exit 1; }
 say() { echo; echo "== $*"; }
 confirm() {
@@ -77,12 +78,24 @@ confirm() {
 		esac
 	fi
 	if [ -n "${OKC_DAY0_SCOPE:-}" ]; then
+		if [ -n "$RUN_APPROVAL" ]; then
+			case "$1" in
+			"UPGRADE-PREPARE $LAB $TARGET"|"UPGRADE $LAB $TARGET"|"UPGRADE-WORKERS $LAB $TARGET"|"UPGRADE-CLOSE $LAB"|\
+			"UPGRADE-RECOVER $LAB $TARGET"|"UPGRADE-RENEW $LAB $TARGET")
+				day0_upgrade_scope; require_run_approval; return ;;
+			*) stop "this action is outside the approved upgrade plan" ;;
+			esac
+		fi
 		python_source "$ROOT/lib/day0_confirm.py" "$1. Workload $LAB, Cluster UID $P_UID." ||
 			stop "not confirmed; nothing further was changed"
 		day0_upgrade_scope
 		return
 	fi
-	local ans; printf 'Type exactly "%s" to continue: '  "$1"; read -r ans || true; [ "$ans" = "$1" ] || stop "not confirmed; nothing further was changed"; }
+	local ans
+	printf 'Type exactly "%s" to continue: ' "$1"
+	read -r ans || true
+	[ "$ans" = "$1" ] || stop "not confirmed; nothing further was changed"
+}
 tools_value() { sed -n "s/^$1=//p" "$ROOT/scripts/mgmt/tools.env" | tail -1; }
 judge() { python3 -I "$JUDGE" "$@"; }
 backup_judge() { python3 -I "$HRJUDGE" "$@"; }
@@ -523,7 +536,59 @@ plan() {   # the live plan; sets P_* from it
 			stop "cannot prove direct API endpoints from the verified placement"
 		DIRECT_BACKENDS_SHA=$(sha "$DIRECT_CONTROL_PLANES")
 	fi
+	if [ -n "$RUN_APPROVAL" ]; then require_run_approval; fi
 	WREADY=""
+}
+
+run_approval_scope() {
+	{
+		printf '%s\n' "$MGMT_SERVER" "$MGMT_CA_SHA256" "$DIRECT_BACKENDS_SHA" "$TOOLING_DIGEST" "$PROFILE" "$CILIUM" "$WINDOW"
+		sha "$OKC_DAY0_SCOPE"
+		sha "$KNOWN"
+		jq -ceS '{clusterUID,target,identity,
+			kcp:(.kcp|{name,uid}),md:(.md|{name,uid}),topology:.topology.scope,
+			hosts:(.hosts|map_values({role,node}))}' "$TMPD/plan.json"
+	} | shasum -a 256 | cut -d' ' -f1
+}
+
+require_run_approval() {
+	local current
+	current=$(run_approval_scope) || stop "cannot verify the approved upgrade plan"
+	[ -n "$RUN_APPROVAL" ] && [ "$current" = "$RUN_APPROVAL" ] &&
+		[ "$(date +%s)" -lt "$RUN_APPROVAL_UNTIL" ] || stop "the approved upgrade scope changed or expired"
+}
+
+run_approval_state() {
+	jq -ceS 'del(.kcp.resourceVersion,.md.resourceVersion) | .hosts |= map_values(del(.byoHostRV))' "$TMPD/plan.json"
+}
+
+approve_run() {
+	local initial checkpoint live
+	plan
+	if open_run; then bind_state; fi
+	if [ "$(sget stage)" = closed ] && [ "$(sget clusterUID)" = "$P_UID" ] &&
+		[ "$(sget target)" = "$TARGET" ] && [ "$(sget outcome)" = completed ]; then
+		return
+	fi
+	day0_inplace_prerequisites || stop "Day-0 in-place prerequisites are incomplete"
+	initial=$(run_approval_scope) || stop "cannot bind the upgrade scope"
+	checkpoint=none
+	if [ -f "$STATE" ]; then checkpoint=$(sha "$STATE"); fi
+	live=$(run_approval_state) || stop "cannot read the verified upgrade plan"
+	jq -ce --arg cilium "$CILIUM" --arg window "$WINDOW" '. + {cilium:$cilium,windowHours:$window}' <<< "$live" > "$TMPD/approval-plan.json"
+	python_source "$ROOT/lib/upgrade_run_approval.py" "$OKLAB_WORKSPACE" "$OKC_DAY0_SCOPE" "$TMPD/approval-plan.json" "$checkpoint" ||
+		stop "upgrade authorization declined"
+	plan
+	[ "$(run_approval_scope)" = "$initial" ] && [ "$(run_approval_state)" = "$live" ] ||
+		stop "the verified upgrade plan changed during approval"
+	day0_inplace_prerequisites || stop "Day-0 in-place prerequisites changed during approval"
+	if [ -f "$STATE" ]; then
+		[ "$(sha "$STATE")" = "$checkpoint" ] || stop "the upgrade checkpoint changed during approval"
+	else
+		[ "$checkpoint" = none ] || stop "the upgrade checkpoint disappeared during approval"
+	fi
+	RUN_APPROVAL="$initial"
+	RUN_APPROVAL_UNTIL=$(($(date +%s) + WINDOW * 3600))
 }
 hval() { jget "$TMPD/plan.json" "hosts.$1.$2"; }
 topology_class() {
@@ -1650,7 +1715,7 @@ print(json.dumps({"metadata": {"uid": sys.argv[1], "resourceVersion": sys.argv[2
 		tool host-step.sh gate "$TARGET" "$HOST" > "$gate" 2>&1 &&
 			[ "$(tail -1 "$gate")" = "APPROVAL-GATE PASS $HOST $TARGET $reviewed_rv" ] ||
 			{ cat "$gate"; stop "pinned live host gate refused approval or resourceVersion changed"; }
-		if [ -z "$AUTO" ]; then
+		if [ -z "$AUTO$RUN_APPROVAL" ]; then
 			python_source "$ROOT/lib/day0_confirm.py" 				"Approve $HOST for a PDB-safe drain and in-place upgrade to $TARGET." || stop "host approval declined"
 			tool host-step.sh gate "$TARGET" "$HOST" > "$gate" 2>&1 &&
 				[ "$(tail -1 "$gate")" = "APPROVAL-GATE PASS $HOST $TARGET $reviewed_rv" ] ||
@@ -1864,6 +1929,19 @@ final_verification() {   # full|light: light leaves out the connectivity check (
 	done
 	workload
 	for h in $(tr ',' ' ' <<< "$P_CPS"); do static_pods "$h" 2> "$TMPD/jerr" || stop "$(cat "$TMPD/jerr")"; done
+	if [ -n "${OKC_DAY0_SCOPE:-}" ] && jq -e 'has("apiAuditSHA256")' "$OKC_DAY0_SCOPE" >/dev/null; then
+		wjson "$TMPD/audit-pods.json" -n kube-system get pods -l component=kube-apiserver
+		python_source -c 'import json,sys
+sys.path.insert(0,sys.argv[1])
+import api_audit
+if api_audit.policy_digest({"apiAudit": True}) != sys.argv[4]:
+    sys.exit("API audit policy digest changed")
+with open(sys.argv[2]) as source:
+    api_audit.verify_api_servers(json.load(source), int(sys.argv[3]))
+' "$ROOT/lib" "$TMPD/audit-pods.json" "$N_CP" "$(jget "$OKC_DAY0_SCOPE" apiAuditSHA256)" ||
+			stop "workload API audit settings differ from the original durable policy"
+		pass "every workload API server retains the pinned local API audit configuration"
+	fi
 	say "etcd, Nodes, Cilium, CoreDNS, HAProxy (host-step.sh verify)"
 	h=$(tr ',' '\n' <<< "$P_SEQ" | tail -1)
 	tool host-step.sh verify "$TARGET" "$h" > "$TMPD/verify-final.txt" 2>&1 && grep -q "^VERIFY PASS: $h\$" "$TMPD/verify-final.txt" || { cat "$TMPD/verify-final.txt"; stop "the final health check failed"; }
@@ -2436,6 +2514,7 @@ cmd_run() {
 		raw_receipt "$P_UID" scale read
 		raw_inventory
 	fi
+	if [ -z "$AUTO" ] && [ -n "${OKC_DAY0_SCOPE:-}" ] && signed_direct_upgrade; then approve_run; fi
 	while :; do
 		st=$(sget stage) || stop "the upgrade checkpoint is unreadable"
 		# Re-bind before choosing steps, including after reconnecting to a running host.

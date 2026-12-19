@@ -35,6 +35,19 @@ Management and workload workspaces bind to the verified runtime manifest.
 The launcher and OKLab authenticate the release with the OK CLI's current
 trust root before accepting its tools, bundles or reviewed sources.
 
+For a named installation, `ok init` saves configuration without a lifecycle
+approval. Production `ok up`, `ok upgrade run`, and `ok down` each ask once
+when there is work to authorize. The approved plan binds the runtime, target,
+and scope. The engine rechecks that scope before applying each phase. A
+changed scope stops the operation. Read-only status and automatic closure of
+the verified upgrade grants do not ask for approval. An authenticated
+Development Mode session does not prompt.
+
+For CI or a non-interactive operator, pass `--yes` to `ok up`, `ok upgrade run`,
+or `ok down`. The CLI approves only the verified plan for that invocation and
+records the explicit option in the receipt. It stops if the runtime lacks
+this capability or the engine requests a different or additional approval.
+
 ### Verify workload access and networking
 
 From the workload workspace after successful provisioning and with the lifecycle
@@ -357,8 +370,9 @@ each workload's `cluster.yaml`.
 
 The guided CLI accepts the same declaration with `ok init --inventory hosts.yaml`.
 It retains a private digest-bound copy and generates intent from the selected
-workload's role assignments and listener. The explicit management and workload
-approvals continue to use the native Day-0 paths.
+workload's role assignments and listener. The single `ok up` approval covers
+the declared management and workload roles. Native Day-0 gates still verify
+each step.
 
 ```sh
 make hosts-plan
@@ -952,7 +966,16 @@ control-plane host stores its logs in `/var/log/openkubes/audit`. These paths ar
 root-only and persist across API-server container restarts. For a new management
 bootstrap, archive existing logs outside the active directory before proceeding.
 
-For qualification, begin off-host capture before opening lifecycle operations.
+Local retention is the default in Production and Development Mode. The
+existing Kubernetes API audit policy remains mandatory. The API servers
+must use the pinned audit settings and durable host mounts. Teardown retains
+the underlying workload audit logs and records their checksums. The
+management audit logs are retained with the verified teardown archive on the
+management host. This evidence shares the hosts' failure domains and remains
+subject to the existing log rotation limits.
+
+For qualification that requires independent off-host protection, begin
+off-host capture before opening lifecycle operations.
 Use the existing pinned SSH route and keep the destination outside Git with mode
 0700. For each API server, set `host`, `known_hosts`, `log_path` and `archive` to
 its sealed values. Run the observer independently from a trusted collector:
@@ -975,8 +998,12 @@ and off-host retention on all APIs before relying on the resulting evidence.
 
 ### Off-host collector (management and workload workspaces)
 
-Name the collector in the management `day0.yaml`; workloads join it. A release
-deployment requires both settings:
+Select `ok init --audit-collector` or configure the collector in the management
+profile. The existing `--audit-local` option still runs the collector on a
+separate Linux operator host. Workloads inherit the management audit policy.
+The configured collector, its SSH fingerprint and the archive path are bound
+to the original bootstrap. An existing installation stops if that configuration
+is removed or replaced. A deployment using an independent collector specifies:
 
 ```yaml
 apiAudit: true

@@ -54,7 +54,8 @@ class RemoteTeardown(unittest.TestCase):
 
         def linux_root(path):
             info = original(path)
-            return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_dev=info.st_dev, st_ino=info.st_ino, st_size=info.st_size, st_nlink=info.st_nlink)
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_dev=info.st_dev, st_ino=info.st_ino,
+                                   st_size=info.st_size, st_mtime_ns=info.st_mtime_ns, st_nlink=info.st_nlink)
 
         self.enterContext(patch.object(Path, "lstat", linux_root))
         self.enterContext(patch.object(m, "command", side_effect=self.command))
@@ -136,6 +137,20 @@ class RemoteTeardown(unittest.TestCase):
         plan = self.plan(extensionImage=EXTENSION_IMAGE)
         self.assertEqual((plan["extensionImage"], plan["extensionUID"]), (EXTENSION_IMAGE, "extension-controller"))
         self.assertTrue(self.run_host("apply", plan)["verified"])
+        self.assertEqual(len(self.removals()), 1)
+
+    def test_completed_teardown_keeps_and_verifies_local_audit_without_collector(self):
+        policy = b"pinned audit policy"
+        (self.work / "api-audit-policy.yaml").write_bytes(policy)
+        plan = self.plan(auditPolicySHA256=hashlib.sha256(policy).hexdigest())
+        result = self.run_host("apply", plan)
+        archive = self.work / "teardown" / UID
+        manifest = archive / "audit-manifest.json"
+        self.assertEqual(result["auditManifestSHA256"], hashlib.sha256(manifest.read_bytes()).hexdigest())
+        self.assertEqual(self.run_host("apply", plan, node=""), result)
+        (archive / "api-audit" / "api.ndjson").write_text("changed")
+        with self.assertRaisesRegex(m.Stop, "audit archive failed checksum verification"):
+            self.run_host("apply", plan, node="")
         self.assertEqual(len(self.removals()), 1)
 
     def test_untrusted_or_changed_extension_cannot_fence_or_remove_management(self):

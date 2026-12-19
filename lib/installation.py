@@ -354,7 +354,7 @@ def operation(name):
         # An authorized remote bootstrap can be interrupted before its local receipt arrives.
         phase = "bootstrapping"
     result = {"management": phase, "workload": "absent", "authority": "reservation" in actual,
-              "confirmation_plan": "" if primary.get("inventory_sha256") else "guided-installation/v1",
+              "confirmation_plan": "guided-installation/v1",
               "preparing": phase == "ready" and os.path.lexists(state / "host-preparation")}
     if phase == "ready" and os.path.lexists(workload / "Makefile"):
         config, cluster, inventory = workload_inputs(data, home, runtime)
@@ -377,6 +377,14 @@ def operation(name):
             slot_uid = binding["slotUID"]
         else:
             result["workload"] = "configured"
+        if result["workload"] in ("protected", "tearing-down"):
+            original = record(workload, day0 / "demo-provision.json") or {}
+            evidence = original.get("evidence", {})
+            reservation = record(workload, day0 / "reservation-operation.json") or {}
+            assets = (journal or {}).get("coordination", {}).get("plan", {}).get("reservations")
+            result.update(workload_uid=evidence.get("clusterUID"),
+                          workload_assets=sorted(assets if assets is not None else reservation.get("reservationUIDs", {})),
+                          management_container=(binding or {}).get("container"))
     if management_uid:
         result["management_uid"] = management_uid
     if slot_uid:
@@ -399,9 +407,13 @@ def retired(home, state, runtime):
     uid = archives[0].name
     token = plan.get("token", "")
     known = home / "known_hosts"
+    remote = {"verified": True, "token": token, "archive": f"/root/ok-lab/teardown/{uid}"}
+    if "auditPolicySHA256" in plan:
+        remote["auditManifestSHA256"] = d.sha256_value((saved.get("remote") or {}).get("auditManifestSHA256"),
+                                                    "local management audit archive")
     if (saved.get("phase") != "verified" or saved.get("revision") != runtime.commit
             or plan.get("managementUID") != uid or not re.fullmatch(r"[a-f0-9]{64}", token)
-            or saved.get("remote") != {"verified": True, "token": token, "archive": f"/root/ok-lab/teardown/{uid}"}
+            or saved.get("remote") != remote
             or ("auditStop" in saved and "auditStopped" not in saved)
             or not tools.owner_controlled(known, stat.S_ISREG, mask=0o022)
             or saved.get("inputs") != {"configSHA256": d.digest((home / "day0.yaml").read_bytes()),

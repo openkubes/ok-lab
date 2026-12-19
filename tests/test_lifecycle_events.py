@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -50,7 +51,8 @@ class LifecycleRun(unittest.TestCase):
         def work():
             try:
                 d.run(sys.executable, "-I", "-B", ROOT / "lib/day0_confirm.py", "Review.",
-                      input="", timeout=10, env={**os.environ, "OKC_APPROVED": "yes"})
+                      input="", timeout=10, env={**os.environ, "OKC_APPROVED": "yes",
+                                                 "OKC_CLI_APPROVAL_MODE": "explicit-cli"})
             except subprocess.CalledProcessError:
                 return 1
             self.fail("authorization accepted on EOF")
@@ -99,6 +101,106 @@ class LifecycleRun(unittest.TestCase):
         self.assertEqual(proof["method"], "development-session")
         self.assertEqual(proof["development_session"], session)
         self.assertEqual(proof, rows[2]["details"]["authorization"])
+
+    def test_explicit_cli_approval_is_recorded_and_still_requires_the_approval_line(self):
+        executable = [
+            sys.executable, "-I", "-B", "-c",
+            "import json,sys; sys.path.insert(0,sys.argv[1]); "
+            "from lifecycle_events import run_entry; from day0_confirm import okay; "
+            "sys.exit(run_entry('upgrade-run',lambda: 0 if okay(json.loads(sys.argv[2])) else 1))",
+            str(ROOT / "lib"),
+        ]
+        plan = {"target": "workload", "role": "workload-operator",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()}
+        result = subprocess.run([*executable, json.dumps(plan)], input=b"ok\n", capture_output=True, timeout=10,
+                                env={**os.environ, "OKC_CLI_APPROVAL_MODE": "explicit-cli"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        proof = json.loads((self.path / "authorization.json").read_text())
+        self.assertEqual(proof["method"], "explicit-cli")
+        self.assertEqual(proof["plan_id"], json.loads((self.path / "plan.json").read_text())["plan_id"])
+
+    def test_upgrade_child_binds_the_same_plan_through_terminal_result(self):
+        scope, plan = self.home / "scope.json", self.home / "candidate.json"
+        scope.write_text(json.dumps({"cluster": "workload", "managementUID": "management",
+                                     "namespaceUID": "namespace"}))
+        plan.write_text(json.dumps({
+            "clusterUID": "cluster", "target": "v1.36.7", "cilium": "", "windowHours": "6",
+            "kcp": {"name": "cp", "version": "v1.36.6"}, "md": {"name": "workers", "version": "v1.36.6"},
+            "controlPlanes": ["host"], "workers": [],
+            "hosts": {"host": {"role": "control-plane", "byoHostUID": "host-uid", "machineUID": "machine-uid"}},
+        }))
+        child = (
+            "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); "
+            "import upgrade_run_approval as c; from release_runtime import Runtime; "
+            "c.verified_runtime=lambda:Runtime(Path('/'), 'index', 'commit', 'tree', 'manifest', None); "
+            "sys.exit(0 if c.approve_upgrade(*sys.argv[2:]) else 1)"
+        )
+
+        def action():
+            d.run(sys.executable, "-I", "-B", "-c", child, ROOT / "lib", self.home, scope, plan, "none",
+                  input="ok\n", timeout=10)
+            events.active().emit("INFO", "WORKLOAD_UPGRADE_PROGRESS", "Close verified upgrade", step="close")
+            return 0
+
+        self.assertEqual(events.run_entry("upgrade-run", action), 0)
+        rows = self.rows()
+        self.assertEqual([row["code"] for row in rows].count("AUTHORIZATION_REQUIRED"), 1)
+        projected = json.loads((self.path / "plan.json").read_text())
+        self.assertEqual(projected["scope"]["hosts"]["host"]["byo_host_uid"], "host-uid")
+        self.assertEqual(projected["scope"]["target_version"], "v1.36.7")
+        self.assertEqual(projected["changes"][-1], "close")
+        self.assertEqual({row["plan_id"] for row in rows[1:]}, {projected["plan_id"]})
+        self.assertEqual(rows[-1]["details"]["result"]["plan_id"], projected["plan_id"])
+
+    def test_native_upgrade_confirmation_is_reused_only_for_the_original_scope(self):
+        source = (ROOT / "scripts/upgrade/upgrade.sh").read_text()
+        functions = ("confirm", "run_approval_scope", "require_run_approval", "run_approval_state", "approve_run")
+        code = "\n".join(re.search(rf"^{name}\(\) \{{.*?^\}}", source, re.MULTILINE | re.DOTALL)[0] for name in functions)
+        contract = self.home / "scope.json"
+        contract.write_text("{}")
+        (self.home / "plan.json").write_text(json.dumps({
+            "clusterUID": "cluster", "target": "v1.36.7", "identity": "original",
+            "kcp": {"name": "cp", "uid": "cp-uid", "resourceVersion": "1"},
+            "md": {"name": "md", "uid": "md-uid", "resourceVersion": "2"},
+            "hosts": {"host": {"role": "control-plane", "node": "host", "byoHostRV": "3"}},
+        }))
+        fixture = r'''
+set -euo pipefail
+TMPD=$1; variant=$2; ROOT=unused; OKLAB_WORKSPACE=$TMPD
+STATE=$TMPD/no-checkpoint; OKC_DAY0_SCOPE=$TMPD/scope.json; KNOWN=$OKC_DAY0_SCOPE
+LAB=workload; TARGET=v1.36.7; AUTO=""; RUN_APPROVAL=""; RUN_APPROVAL_UNTIL=""
+MGMT_SERVER=api; MGMT_CA_SHA256=ca; DIRECT_BACKENDS_SHA=backends; TOOLING_DIGEST=tools
+PROFILE=full; CILIUM=""; WINDOW=6; P_UID=cluster
+stop() { echo "STOP: $*"; exit 1; }
+sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+plan() { :; }
+day0_upgrade_scope() { :; }
+day0_inplace_prerequisites() { :; }
+open_run() { return 1; }
+sget() { :; }
+python_source() {
+    test "$1" = "$ROOT/lib/upgrade_run_approval.py"
+    printf 'one approval\n'
+    if [ "$variant" = during ]; then printf '{"changed":true}\n' > "$OKC_DAY0_SCOPE"; fi
+}
+'''
+        steps = r'''
+approve_run
+if [ "$variant" = after ]; then printf '{"changed":true}\n' > "$OKC_DAY0_SCOPE"; fi
+confirm "UPGRADE-PREPARE $LAB $TARGET"
+confirm "UPGRADE $LAB $TARGET"
+confirm "UPGRADE-WORKERS $LAB $TARGET"
+confirm "UPGRADE-CLOSE $LAB"
+printf 'all scoped steps accepted\n'
+'''
+        for variant in ("same", "during", "after"):
+            with self.subTest(variant=variant):
+                contract.write_text("{}")
+                result = subprocess.run(["bash", "-c", fixture + code + "\n" + steps, "fixture", self.home, variant],
+                                        capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.stdout.count("one approval"), 1, (result.stdout, result.stderr))
+                self.assertEqual(result.returncode, 0 if variant == "same" else 1, result.stdout)
+                self.assertEqual("all scoped steps accepted" in result.stdout, variant == "same")
 
     def test_development_refuses_a_missing_session_without_accepting_operator_input(self):
         with (patch.dict(os.environ, {"OK_INSTALLER_HANDOFF": "ok-installer-development/v1"}),

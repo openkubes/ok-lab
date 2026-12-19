@@ -288,7 +288,8 @@ def transition_management(original_index):
         deployment = day0.Deployment(host_cleanup_release=effective)
         _, verify = deployment.resume_completed_management(record, original_release=first or previous,
                                                            original_config=(initial if first else original).encode())
-        deployment.install_audit_collector(verify_only=True)
+        if deployment.audit_collector() is not None:
+            deployment.install_audit_collector(verify_only=True)
         if saved and saved["phase"] == "complete":
             print("RELEASE TRANSITION VERIFIED: existing management workspace binding")
             return
@@ -312,7 +313,7 @@ def transition_management(original_index):
                 changes=["update-workspace-release-binding", "prepare-target-operator-environment"],
                 protections=["preserve-management-identity", "preserve-networking", "preserve-reservations",
                              "preserve-enrollments", "preserve-audit-archives", "preserve-bootstrap-receipt"],
-                prerequisites=["verified-signed-source-and-target", "verified-management-bootstrap-and-collector",
+                prerequisites=["verified-signed-source-and-target", "verified-management-bootstrap-and-audit-policy",
                                "no-workload-or-enrollment-objects", "no-outstanding-reservations-or-operation"])
             saved = {"phase": "approved", "binding": inputs, "state": observed, "original_config": original,
                      "plan": plan, "plan_id": "sha256:" + day0.plan_digest(plan)}
@@ -325,7 +326,8 @@ def transition_management(original_index):
                     or workspace_phase(home, directory, previous, current, original, updated) != phase):
                 raise day0.Stop("release transition scope changed after authorization")
             verify_history(home, current, record, prefix, known=(previous,))
-            deployment.install_audit_collector(verify_only=True)
+            if deployment.audit_collector() is not None:
+                deployment.install_audit_collector(verify_only=True)
 
         recheck()
         journal = directory / "receipt.json"

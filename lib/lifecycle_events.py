@@ -110,8 +110,9 @@ class Run:
             target = self.target or (prior or {}).get("target")
             if target:
                 event["target"] = target
-            if self.plan_id:
-                event["plan_id"] = self.plan_id
+            plan_id = self.plan_id or (prior or {}).get("plan_id")
+            if plan_id:
+                event["plan_id"] = plan_id
             if details is not None:
                 event["details"] = details
             if duration_ms is not None:
@@ -150,7 +151,7 @@ class Run:
                   details={"plan": plan})
         return plan_id
 
-    def authorize(self, plan_id, plan, *, development_session=None):
+    def authorize(self, plan_id, plan, *, development_session=None, explicit_cli=False):
         proof = {"schema_version": "1", "run_id": self.id, "plan_id": plan_id,
                  "role": plan["role"], "method": "interactive", "approved_at": timestamp(),
                  "expires_at": plan["expires_at"]}
@@ -158,6 +159,9 @@ class Run:
         if development_session is not None:
             proof.update(method="development-session", development_session=development_session)
             message = "The isolated development session authorized the bound plan."
+        elif explicit_cli:
+            proof["method"] = "explicit-cli"
+            message = "The explicit CLI option authorized the bound plan."
         self.project("authorization.json", proof)
         self.emit("INFO", "PLAN_AUTHORIZED", message, step="authorization",
                   details={"authorization": proof})
@@ -165,6 +169,10 @@ class Run:
     def finish(self, status):
         with os.fdopen(self.stream(os.O_RDONLY), "rb") as stream:
             prior = previous_event(stream)
+        if self.plan_id is None and prior is not None:
+            # A verified shell helper may have published the one bound plan
+            # using this invocation's inherited directory descriptor.
+            self.plan_id = prior.get("plan_id")
         if status != 0 and prior and prior["code"] == "AUTHORIZATION_DECLINED":
             self.failure = "stopped"
         outcome, level, message = {
