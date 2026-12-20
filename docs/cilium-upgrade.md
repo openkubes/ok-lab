@@ -8,6 +8,21 @@ respectively. This is an experimental path. The BYOH preflight requires the
 pinned agent and operator digests and `OKX_CILIUM_PRERELEASE=1.21.0-pre.4`.
 Changing to a different Cilium release requires reviewing and updating the pins.
 
+## Secret access in the authenticated BYOH runtime
+
+The pinned BYOH renders disable Cilium TLS Secret synchronization and restrict
+policy Secret reads to the dedicated `cilium-secrets` namespace. The Cilium
+operator has no Secret permissions. BYOH uses the Kubernetes network and
+NetworkPolicy datapath. The shipped profiles do not enable Cilium Gateway API,
+Ingress, or TLS interception policies that depend on synchronization.
+
+The protected Kubernetes upgrade checks the Cilium identities and effective
+Secret permissions on the workload API before granting access or changing the
+cluster. An unsafe or unverifiable installation stops. Have the cluster
+administrator review existing Cilium configuration and RBAC under its original
+ownership model. An additive apply by itself can leave older namespaced RBAC
+grants in place.
+
 ## Order
 Cilium first, on Kubernetes v1.36.6 (1.21 also lists 1.36), verified on its own; the Kubernetes upgrade is a
 later, separate gate. Cilium upgrades and rolls back one minor at a time (1.20 ↔ 1.21).
@@ -15,19 +30,19 @@ later, separate gate. Cilium upgrades and rolls back one minor at a time (1.20 �
 ## Lock (offline gate for 1.21.0-pre.4)
 `scripts/mgmt/cilium-1.21.0-pre.4.lock`: chart URL and sha256 (helm.cilium.io index digest = sha256 of the
 downloaded .tgz), the agent and operator images with the chart's digests, and the files below with their sha256.
-- `clusters/ha1/cni/cilium-values.yaml` — the verified 1.20.5 values, **unchanged**.
+- `clusters/ha1/cni/cilium-values.yaml` — the shared 1.20.5 values, including the TLS settings above.
 - `clusters/ha1/cni/cilium-1.21.0-pre.4/upgrade-values.yaml` — the pins. `helm template` cannot see the installed
   release and would otherwise apply the 1.21 defaults for new deployments (BPF masquerading, BPF host routing):
   `upgradeCompatibility: "1.20"`, `bpf.masquerade: false`, `bpf.hostLegacyRouting: true` (verify iptables masquerading and legacy host routing with
   `cilium-dbg status`) and `maxUnavailable: 1`.
 - `clusters/ha1/cni/cilium-1.21.0-pre.4/cilium.yaml` — the render; byte-identical for `--kube-version` v1.36.6 and
-  v1.37.2; same 18 objects as the 1.20.5 render (nothing to prune either way).
+  v1.37.2; the same object set as the hardened 1.20.5 render.
 - `clusters/ha1/cni/cilium-1.21.0-pre.4/preflight.yaml` (+ `preflight-values.yaml`) — the image pre-pull.
 
 The example assumes no mutual authentication, ClusterMesh, Gateway API, L7 or
 `toServices` policies, CiliumNodeConfig, or custom CNI configuration. Review the
 upstream upgrade notes against your workload before proceeding. `tests/test_cilium_upgrade.py` checks the
-lock, the pins, the unchanged base values and object set, and re-renders from the verified chart when it is cached
+lock, the pins, the shared base values and object set, and re-renders from the verified chart when it is cached
 (`$OK_LAB_ARTIFACTS/cilium-1.21.0-pre.4.tgz`).
 
 ## ClusterResourceSet and operator responsibilities

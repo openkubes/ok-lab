@@ -572,6 +572,7 @@ approve_run() {
 		return
 	fi
 	day0_inplace_prerequisites || stop "Day-0 in-place prerequisites are incomplete"
+	if [ "$(sget stage)" != closure-pending ]; then cilium_secret_access; fi
 	initial=$(run_approval_scope) || stop "cannot bind the upgrade scope"
 	checkpoint=none
 	if [ -f "$STATE" ]; then checkpoint=$(sha "$STATE"); fi
@@ -693,6 +694,12 @@ workload() {
 	[ -z "$WREADY" ] || return 0
 	cluster_kubeconfig "$P_UID"
 	WREADY=1
+}
+cilium_secret_access() {
+	signed_direct_upgrade || return 0
+	workload
+	python_source "$ROOT/lib/cilium_secret_access.py" "$KUBECTL" "$TMPD/cluster.kubeconfig" ||
+		stop "Cilium Secret access verification failed; have an administrator review the installed Cilium RBAC"
 }
 nodes() { wjson "$TMPD/nodes.json" get nodes; NODES=$(python3 -I -c 'import json, sys; print(",".join(sorted(i["metadata"]["name"] for i in json.load(open(sys.argv[1]))["items"])))' "$TMPD/nodes.json"); [ -n "$NODES" ] || stop "the workload cluster reports no Node"; }
 upgrade_host_snapshot() {
@@ -1000,6 +1007,7 @@ recheck_direct_plan() {
 	[ "$(direct_plan_binding)" = "$1" ] || stop "the direct upgrade plan changed during confirmation"
 	workload
 	tool host-step.sh api-health || stop "the workload listener or a reviewed control-plane API is not ready"
+	cilium_secret_access
 }
 remaining() { local h out=(); for h in $(tr ',' ' ' <<< "$1"); do grep -q -x -- "$h" <<< "$(sget verified | tr ',' '\n')" || out+=("$h"); done; echo "${out[*]:-}"; }
 host_fresh() {   # HOST: its success belongs to this run, this Cluster and its current Machine
@@ -1016,6 +1024,7 @@ gates() {   # PHASE
 	local phase=$1 out h rc
 	say "gates before the $([ "$phase" = kcp ] && echo control-plane || echo worker) version change (checked now)"
 	plan; bind_state
+	cilium_secret_access
 	out=$(components) || stop "in-place components: $(cat "$TMPD/jerr")"; echo "$out"
 	out=$(host_access) || stop "host Secret access: $(cat "$TMPD/jerr")"
 	out=$(secret_denial) || stop "host Secret access: $out"; pass "$out"
@@ -1081,6 +1090,7 @@ gates() {   # PHASE
 cmd_check() {
 	start_log; mgmt_identity; gateway; inventory; plan
 	local st; st=$(stage)
+	cilium_secret_access
 	if open_run; then
 		[ "$(sget clusterUID)" = "$P_UID" ] || stop "the recorded run or preparation (stage $st) belongs to another Cluster UID: archive it with make upgrade-close LAB=$LAB"
 		bind_state; echo "recorded run: stage $st, started $(sget startedAt), target $TARGET"
@@ -1129,6 +1139,7 @@ new_run() {   # the record a run and its preparation are bound to
 cmd_prepare() {
 	lock; start_log; committed; mgmt_identity; gateway; inventory; plan
 	day0_inplace_prerequisites || stop "Day-0 in-place prerequisites are incomplete"
+	cilium_secret_access
 	local audit ds direct_binding
 	audit=$(secret_denial) || stop "host Secret access: $audit"; pass "$audit"
 	if open_run; then
@@ -1630,6 +1641,7 @@ cmd_start() {
 	local st left
 	st=$(stage)
 	[ "$st" != closure-pending ] || { echo "the last run is not closed: its closure is pending. NEXT: make upgrade-close LAB=$LAB"; exit 3; }
+	cilium_secret_access
 	if [ -z "$st" ] || [ "$st" = closed ] || [ "$st" = prepared ]; then open_window; fi
 	bind_state; cilium_notice
 	st=$(stage)
@@ -1812,6 +1824,7 @@ cmd_host() {
 		rc=0; tool host-step.sh next "$TARGET" > "$LOGD/next.txt" 2>&1 || rc=$?
 		cat "$LOGD/next.txt"
 		[ "$rc" = 0 ] && [[ "$(tail -1 "$LOGD/next.txt")" == "APPROVE: $HOST "* ]] || stop "the per-host gate does not offer $HOST for approval now (exit $rc): read the lines above; nothing was changed"
+		cilium_secret_access
 		say "approval of $HOST"
 		rv=$(hval "$HOST" byoHostRV)
 		echo "reviewed: ByoHost $HOST UID $huid (resourceVersion $rv), ByoMachine UID $bmuid, Machine $(hval "$HOST" machine) UID $muid, Node $node, Cluster UID $P_UID, to $TARGET"
@@ -1960,6 +1973,7 @@ with open(sys.argv[2]) as source:
 	fi
 }
 verify_closed_upgrade() {
+	cilium_secret_access
 	bind_state
 	[ "$(sget outcome)" = completed ] && cmp -s "$STATE" "$RUN/state-final.json" &&
 		(cd "$RUN" && shasum -a 256 -c SHA256SUMS > "$LOGD/seal-check.log") ||

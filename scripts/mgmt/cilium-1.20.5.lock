@@ -13,5 +13,5 @@ meta helm_render helm template cilium <chart> --namespace kube-system --kube-ver
 chart https://helm.cilium.io/cilium-1.20.5.tgz 0c7592eb75179ecf46dd3ec22145916f0164c4401214ea15afb5b230b1d11a21
 image quay.io/cilium/cilium:v1.20.5@sha256:aa72499f075ad729947ea91b026218aceba24f1a8e4534bf36b8368c7c561526
 image quay.io/cilium/operator-generic:v1.20.5@sha256:c6e7de6665aa9701db86c4fe46828a75a0d167afe084a9ffb5bce34b2c4fa8c4
-file clusters/ha1/cni/cilium-values.yaml 490d006c5eb0313beefaba087304333c24edadcd225f28de3cab013e5df0ba1b
-file clusters/ha1/cni/cilium.yaml d16d3440a7e9408ad92626c2f5389f9066e991b5ce81a18b98f0fce59d67f260
+file clusters/ha1/cni/cilium-values.yaml 800a279aa229a0387451f8540a66e7244accb98677d3cb9141eb0a22c7ed0e9b
+file clusters/ha1/cni/cilium.yaml d9faa9e8fdbeaaff1c5036cd0c666b2afc6cae1d6ff2b950692771f2bafd38ac

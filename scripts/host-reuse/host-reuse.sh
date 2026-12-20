@@ -1984,6 +1984,13 @@ handoff_retire() {
 	echo "Prior generation retired and archived at $directory"
 }
 
+provision_cilium_access() {
+	if [ -f "$ROOT/.oklab-commit" ] || [ -n "${OK_INSTALLER_RELEASE:-}" ]; then
+		python_source "$ROOT/lib/cilium_secret_access.py" "$KUBECTL" "$WK" ||
+			stop "Cilium Secret access verification failed; have an administrator review the installed Cilium RBAC"
+	fi
+}
+
 provision_finish() {
 	local started
 	started=$(date +%s)
@@ -1999,6 +2006,7 @@ provision_finish() {
 		topology_objects
 		judge topology-observe "$TMPD/plan.json" "$TMPD/objects.json" "$CL_UID" "$PSTATE" &&
 			topology_early && topology_ready || stop "topology changed after grant closure"
+		provision_cilium_access
 	fi
 	cp "$TMPD/outcome.json" "$LOGD/outcome.json"
 	(cd "$LOGD" && shasum -a 256 plan.json intent.json profile.json cni.json hostmap.json outcome.json > SHA256SUMS)
@@ -2059,6 +2067,7 @@ provision_resume() {
 		secrets_denied || stop "unexpected current host Secret access"
 		if jq -e 'has("apiAuditSHA256")' "$TMPD/plan.json" >/dev/null; then
 			topology_early && topology_api_audit || stop "recorded workload API auditing cannot be verified"
+			provision_cilium_access
 		fi
 		if [ -n "$RAW" ]; then raw_receipt "$CL_UID" provision write; fi
 		echo "PROVISION ALREADY COMPLETE: $LAB/$CLUSTER_NAME UID $CL_UID. Evidence: $dir"

@@ -1227,7 +1227,7 @@ else
   API_PIDS+=($!)
   "$ENVT/kube-apiserver" "--etcd-servers=http://127.0.0.1:$EP" "--cert-dir=$A/certs" "--secure-port=$AP" --bind-address=127.0.0.1 --service-account-issuer=https://t \
     "--service-account-key-file=$A/sa.key" "--service-account-signing-key-file=$A/sa.key" "--token-auth-file=$A/tokens.csv" --authorization-mode=RBAC \
-    --service-cluster-ip-range=10.0.0.0/24 --disable-admission-plugins=ServiceAccount > "$A/api.log" 2>&1 &
+    --advertise-address=127.0.0.1 --allow-privileged=true --service-cluster-ip-range=10.0.0.0/24 --disable-admission-plugins=ServiceAccount > "$A/api.log" 2>&1 &
   API_PIDS+=($!)
   K=(kubectl --request-timeout=10s "--server=https://127.0.0.1:$AP" --insecure-skip-tls-verify --token=tok)
   n=0; until "${K[@]}" get namespace default > /dev/null 2>&1 || [ $n -gt 60 ]; do sleep 1; n=$((n + 1)); done
@@ -1273,6 +1273,9 @@ EOF
     }
     secret_denial_fixture && ok "Secret denial audit refuses group and named permissions on the disposable API server" ||
       { ko "real API server Secret denial audit"; cat "$A/audit.log"; }
+    bash "$R/tests/cilium-secret-access-api-fixture.sh" "$A" "$AP" > "$A/cilium-access.log" 2>&1 &&
+      ok "Cilium Secret access accepts the locked render and fences inherited and cluster-wide rights on the disposable API server" ||
+      { ko "real API server Cilium Secret access fence"; cat "$A/cilium-access.log"; }
     real_label_preconditions() {
       local resource=$1 name=$2 patch=$3 key=$4 expected=$5 stale wrong live
       "${K[@]}" patch "$resource" "$name" --type=json -p "$patch" > "$A/label.out" 2>&1 || return 1
