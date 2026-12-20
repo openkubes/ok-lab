@@ -21,8 +21,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  OKLAB_COMMIT: 5200ebfe6f58f6e8c6dc4ed93dd8bde60d7523a6
-  OKLAB_TREE: 38ae7cc9faf718fdc9b408024a37a48641fad7c7
+  OKLAB_COMMIT: 291b9998d3f037bb148a3497f9c37a048c145316
+  OKLAB_TREE: d3c5ae519300eb22191e3a63724dbd618e099cb2
   PBS_RELEASE: "20241219"
   PBS_PYTHON: 3.12.8
   MAKE_VERSION: 4.4.1
@@ -98,7 +98,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: openkubes/ok-cluster
-          ref: 078c0c963cf780d8c3cd5afa6a29830b6f25fe0b
+          ref: ce04c2e48e769a4b386e1be01501b5cd8fbbf8e1
           persist-credentials: false
 
       - name: Check out the pinned OKLab engine
