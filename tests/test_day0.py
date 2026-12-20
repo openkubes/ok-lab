@@ -6095,7 +6095,7 @@ python_source() { "$PYTHON" -I -B -X pycache_prefix=/dev/null "$DRIVER" "$@"; }
         asked.assert_not_called()
         self.assertEqual(known.read_bytes(), pinned)
 
-    def test_status_reports_audit_coverage_only_from_the_collector(self):
+    def test_status_distinguishes_local_audit_from_collector_coverage(self):
         collector = {"sshHost": "192.0.2.50", "sshFingerprint": "SHA256:" + "A" * 43, "path": "/srv/okx-audit"}
         answers = ["management active 4096 2\n"]
 
@@ -6115,7 +6115,13 @@ python_source() { "$PYTHON" -I -B -X pycache_prefix=/dev/null "$DRIVER" "$@"; }
         fake.audit_collector = lambda: None
         with redirect_stdout(io.StringIO()) as out:
             d.Deployment.print_audit_coverage(fake)
-        self.assertIn("AUDIT COLLECTION NOT CONFIGURED", out.getvalue())
+        self.assertIn("AUDIT LOCAL: Kubernetes API logs are retained on the audited hosts", out.getvalue())
+        self.assertIn("no off-host archive is configured", out.getvalue())
+        self.assertNotIn("AUDIT COVERED", out.getvalue())
+        fake.api_audit_sha256 = None
+        with redirect_stdout(io.StringIO()) as out:
+            d.Deployment.print_audit_coverage(fake)
+        self.assertIn("AUDIT COLLECTION NOT CONFIGURED (apiAudit is off)", out.getvalue())
 
     def test_workspace_settings_belong_to_workspaces_created_by_make_init(self):
         legacy = self.path / "legacy"

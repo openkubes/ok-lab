@@ -58,12 +58,34 @@ kept() {
 	ip route show table main | grep -v -E 'cilium|lxc' | sed 's/^/route /'
 	echo "services $(systemctl is-active ssh systemd-networkd systemd-resolved 2>/dev/null | tr '\n' ' ') node-net=$(systemctl is-active ok-lab-node-net 2>/dev/null || true)"
 }
+# Inspect the ordinary IPv4 lookup rules in priority order. A rule that
+# suppresses defaults or only matches marked/source-specific traffic cannot
+# establish a default for this root cleanup command.
+default_gateway() {
+	local rules table routes
+	rules=$(ip -4 rule show) || return 1
+	while read -r table; do
+		[ -n "$table" ] || continue
+		# An unused built-in table can be absent; no route there is usable.
+		routes=$(ip -4 route show table "$table" default 2>/dev/null) || continue
+		[ -n "$routes" ] || continue
+		awk 'NR == 1 && $1 == "default" && $2 == "via" {
+			for (i = 4; i < NF; i++) if ($i == "dev") {print $3, $(i + 1); found = 1; exit}
+		} END {if (!found) exit 1}' <<< "$routes"
+		return
+	done < <(awk '$2 == "from" && $3 == "all" && $4 == "lookup" &&
+		(NF == 5 || (NF == 7 && $6 == "proto")) {print $5}' <<< "$rules")
+	return 1
+}
 # connectivity that must hold at every moment: empty output = fine, otherwise the reasons
 net_bad() {
-	local gw api
-	gw=$(ip route show default | awk '/^default via/ {g=$3} END {print g}')
-	[ -n "$gw" ] || echo "no default route"
-	[ -z "$gw" ] || ping -c 2 -W 2 -q "$gw" >/dev/null 2>&1 || echo "gateway $gw does not answer"
+	local gateway gw interface api
+	if gateway=$(default_gateway); then
+		read -r gw interface <<< "$gateway"
+		ping -I "$interface" -c 2 -W 2 -q "$gw" >/dev/null 2>&1 || echo "gateway $gw does not answer"
+	else
+		echo "no usable default gateway"
+	fi
 	[ "$(systemctl is-active ssh 2>/dev/null || true)" = active ] || echo "ssh is not active"
 	[ -n "$(ss -ltnH | awk '$4 ~ /(^|:)22$/')" ] || echo "nothing listens on port 22"
 	[ -n "$(ip rule | awk '/lookup local/')" ] || echo "no ip rule for the local table"
@@ -204,7 +226,7 @@ verify() {
 	chk "no in-place leftovers" "[ -z \"\$(find /var/lib/byoh-hostagent -maxdepth 1 -name 'inplace-upgrade-*')\" ] && [ \"\$(systemctl list-units --all --no-legend --plain 'okx-inplace-*' | wc -l)\" = 0 ]"
 	chk "BYOH agent active, registration present" "[ \"\$(systemctl is-active byoh-hostagent)\" = active ] && [ -s /root/.byoh/config ]"
 	chk "connectivity: default route, gateway, sshd :22, management API" "[ -z \"\$(net_bad)\" ]"
-	chk "ssh, networkd active; default route present" "[ \"\$(systemctl is-active ssh)\" = active ] && [ \"\$(systemctl is-active systemd-networkd)\" = active ] && [ -n \"\$(ip route show default)\" ]"
+	chk "ssh and networkd active" "[ \"\$(systemctl is-active ssh)\" = active ] && [ \"\$(systemctl is-active systemd-networkd)\" = active ]"
 	[ -f "$ROOT/kept.before" ] && chk "kept state identical to before the clean" "kept | diff -q - $ROOT/kept.before >/dev/null"
 	[ $bad = 0 ] || die "verify FAILED on $(hostname)"
 	say "verify PASS: $(hostname) is clean; identity $(cat /etc/machine-id) $(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | cut -d' ' -f2)"

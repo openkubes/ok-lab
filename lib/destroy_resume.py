@@ -18,7 +18,7 @@ OPERATION = "resume-destroy"
 PHASES = ("reset", "retiring", "retired", "closing", "done")
 
 
-def workload_predecessor(original, *, development=False):
+def workload_predecessor(original, *, development=False, destroy_cleanup_update=False):
     current = verified_runtime()
     if (current is None or os.geteuid() == 0
             or Path(sys.executable).resolve() != (current.directory / "bin/python3").resolve(strict=True)):
@@ -37,7 +37,7 @@ def workload_predecessor(original, *, development=False):
         previous = verified_original_runtime(original, current)
     if bound != previous.directory / "oklab/Makefile":
         raise Stop("the workload is not bound to the authenticated original runtime")
-    release_transition.compatible(previous, current)
+    release_transition.compatible(previous, current, destroy_cleanup_update=destroy_cleanup_update)
     config = home / "day0.yaml"
     if not workspace_tools.owner_controlled(config, stat.S_ISREG, mask=0o022):
         raise Stop("the original workload configuration must be an owner-controlled regular file")
@@ -51,21 +51,123 @@ def workload_predecessor(original, *, development=False):
     return home, settings, previous
 
 
-def deployment_for(original, *, development=False):
-    home, settings, previous = workload_predecessor(original, development=development)
+def deployment_for(original, *, development=False, handoff=False):
+    home, settings, previous = workload_predecessor(
+        original, development=development, destroy_cleanup_update=handoff)
     config = home / "day0.yaml"
     tools = workspace_tools.verify_tools(home)
     for key in list(os.environ):
         if key.startswith(("OKC_", "OKX_", "OK_LAB_", "WP917_")) and key not in (
-                lifecycle_events.RUN_ID, lifecycle_events.RUN_DIR):
+                lifecycle_events.RUN_ID, lifecycle_events.RUN_DIR) and not (
+                    handoff and key == "OKC_INSTALLATION_CONFIRMATION"):
             os.environ.pop(key)
     os.environ.update(OKLAB_WORKSPACE=str(home), OKC_DAY0_CONFIG=str(config),
                       OKC_INVENTORY=str(home / "inventory.yaml"), OKC_CLUSTER=str(home / "cluster.yaml"),
                       OKC_PYTHON=sys.executable,
                       OK_LAB_KUBECTL=str(tools["kubectl"]), OK_LAB_KUSTOMIZE=str(tools["kustomize"]))
     day0.workspace_inputs(settings, home)
+    if handoff:
+        os.environ["OKC_DESTROY_HANDOFF_SOURCE"] = previous.digest
+        return day0.Deployment(destroy_source_release=previous)
     return day0.Deployment(destroy_resume_release=previous)
 
+
+def destroy_from_release(original):
+    """Use a compatible signed engine for a completed upgrade's coordinated teardown."""
+    deployment = deployment_for(original, handoff=True)
+    if (os.environ.get("OKX_RETIRE_WITHOUT_BACKUP") != "1"
+            or os.environ.get("OKX_VERIFY_RESET_BACKUP")
+            or os.environ.get("OKC_INSTALLATION_CONFIRMATION") != "guided-installation/v1"):
+        raise Stop("the release handoff requires the guided teardown and its explicit no-backup policy")
+    lock_path = deployment.directory / "operator.lock"
+    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "a") as lock:
+        if not workspace_tools.owner_controlled(lock_path, stat.S_ISREG):
+            raise Stop("workload operator lock must be an owner-only file")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        provision = day0.read_record(deployment.directory / "demo-provision.json") or {}
+        record = day0.read_record(deployment.work / "upgrade/state.json") or {}
+        if (provision.get("phase") != "done" or record.get("stage") != "closed"
+                or record.get("outcome") != "completed" or not record.get("grantRevocationsSHA")
+                or record.get("clusterUID") != provision["evidence"]["clusterUID"]):
+            raise Stop("the release handoff requires the completed original workload and protected upgrade")
+        path = deployment.directory / "destroy.json"
+        journal = day0.read_record(path)
+        if journal is not None:
+            bind_handoff_checkpoint(deployment, journal)
+            if getattr(deployment, "destroy_checkpoint_release", None) is not None:
+                authorize_cleanup_continuation(deployment, path, journal)
+        else:
+            release_transition.compatible(deployment.destroy_source_release, deployment.runtime)
+        deployment.destroy(deployment.lab)
+
+
+def bind_handoff_checkpoint(deployment, journal):
+    """Authenticate the runtime recorded by the original destroy and keep its journal intact."""
+    coordination = journal.get("coordination") or {}
+    inputs = coordination.get("plan", {}).get("inputs")
+    if not inputs or "originalRuntime" not in inputs:
+        raise Stop("the workload teardown has no authorized signed handoff")
+    recorded = inputs["runtime"]["index_digest"]
+    if recorded != deployment.runtime.digest:
+        if recorded == deployment.destroy_source_release.digest:
+            raise Stop("the cleanup update requires a recorded signed teardown handoff")
+        previous = verified_original_runtime(recorded, deployment.runtime)
+        release_transition.compatible(deployment.destroy_source_release, previous)
+        release_transition.compatible(previous, deployment.runtime, destroy_cleanup_update=True)
+        deployment.destroy_checkpoint_release = previous
+    if deployment.destroy_inputs() != inputs:
+        raise Stop("the recorded teardown uses different authenticated inputs")
+
+
+def cleanup_checkpoint(deployment, journal):
+    plan = journal["coordination"]["plan"]
+    active = journal["coordination"]["active"]
+    reset = day0.read_record(deployment.work / "host-reuse/reset-state.json") or {}
+    if (journal["phase"] not in ("authorized", "reset", "retiring", "retired", "closing")
+            or deployment.destroy_slot(journal)["data"] != active
+            or reset.get("phase") != "released" or reset.get("resetLabelIntent") is not None
+            or (reset.get("destroyRunID"), reset.get("clusterUID"), reset.get("namespaceUID"))
+            != (active["runID"], plan["clusterUID"], plan["namespaceUID"])
+            or {name: host["uid"] for name, host in reset["hosts"].items()} != plan["hosts"]):
+        raise Stop("cleanup continuation requires the original completed native reset and active destroy slot")
+    deployment.check_destroy_guard(active["runID"], withdrawn=True,
+                                   closing=journal if journal["phase"] == "closing" else None)
+
+
+def cleanup_binding(deployment, journal):
+    invocation = lifecycle_events.directory_binding()
+    if invocation is None or lifecycle_events.helper_run() is None:
+        raise Stop("cleanup continuation requires an authenticated CLI invocation")
+    run_id, directory, _ = invocation
+    return directory / "cleanup-continuation.json", {
+        "run_id": run_id, "destroy": day0.plan_digest(journal["coordination"]),
+        "current": release_transition.release_identity(deployment.runtime),
+    }
+
+
+def authorize_cleanup_continuation(deployment, path, journal):
+    cleanup_checkpoint(deployment, journal)
+    before = day0.digest(path.read_bytes())
+    expires = int(day0.time()) + day0.ENROLLMENT_VALIDITY
+    deployment.confirm_destroy_plan(journal["coordination"], resume=True, cleanup_expires=expires)
+    if day0.digest(path.read_bytes()) != before or day0.time() >= expires:
+        raise Stop("the original cleanup checkpoint changed or authorization expired")
+    cleanup_checkpoint(deployment, journal)
+    receipt, inputs = cleanup_binding(deployment, journal)
+    day0.save_record(receipt, {**inputs, "expires": expires}, durable=True)
+
+
+def cleanup_expiry(deployment):
+    journal = day0.read_record(deployment.directory / "destroy.json")
+    path, binding = cleanup_binding(deployment, journal)
+    if not workspace_tools.owner_controlled(path, stat.S_ISREG):
+        raise Stop("the authenticated cleanup continuation has no private authorization")
+    saved = day0.read_record(path)
+    expires = saved.get("expires")
+    if (saved != {**binding, "expires": expires} or type(expires) is not int
+            or not day0.time() < expires <= day0.time() + day0.ENROLLMENT_VALIDITY):
+        raise Stop("the cleanup continuation changed or its authorization expired")
+    return expires
 
 def checkpoint(deployment):
     path = deployment.directory / "destroy.json"

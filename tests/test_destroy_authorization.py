@@ -178,5 +178,112 @@ class BoundDestroy(unittest.TestCase):
             self.flow.destroy_step(run, "delete")
 
 
+class CompletedDirectUpgradeTeardown(unittest.TestCase):
+    def setUp(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.flow = object.__new__(d.Deployment)
+        self.flow.work, self.flow.directory = home, home
+        self.flow.lab = "workload"
+        self.flow.runtime = Runtime(home, "sha256:" + "1" * 64, "2" * 40, "sha256:" + "3" * 64, "4" * 64)
+        self.flow.wp2_mgmt_ca_sha256 = "a" * 64
+        self.cluster_uid = "10000000-0000-4000-8000-000000000001"
+        self.scope = {"api": "https://management.example.test:6443"}
+        self.record = {
+            "stage": "closed", "outcome": "completed", "clusterUID": self.cluster_uid,
+            "runId": "test-run", "mgmtServer": self.scope["api"], "mgmtCA": self.flow.wp2_mgmt_ca_sha256,
+            "startedAt": "2026-01-01T00:00:00Z", "verifiedAt": "2026-01-01T00:01:00Z",
+            "closedAt": "2026-01-01T00:02:00Z", "authorizationPendingUntil": "",
+            "from": "v1.36.6", "target": "v1.36.7",
+        }
+        self.upgrade = home / "upgrade"
+        self.sealed = self.upgrade / "run-test-run"
+        self.sealed.mkdir(parents=True)
+        self.record["runDir"] = str(self.sealed)
+        topology = {"cluster": {"name": self.flow.lab, "namespace": self.flow.lab, "uid": self.cluster_uid}}
+        self.live_grants = []
+        revocations = []
+        self.targets = {}
+        for i, (phase, kind) in enumerate((("kcp", "KubeadmControlPlane"), ("md", "MachineDeployment")), 2):
+            name, uid = kind.lower(), f"10000000-0000-4000-8000-00000000000{i}"
+            grant_name, grant_uid = "okx-grant-" + phase, f"10000000-0000-4000-9000-00000000000{i}"
+            until = "2026-01-01T06:00:00Z"
+            topology[phase] = {"name": name, "uid": uid}
+            self.record.update({phase+"UID": uid, phase+"Name": name, phase+"PatchIntent": f"{uid}:{i}",
+                                phase+"Grant": grant_name, phase+"GrantUID": grant_uid, phase+"GrantEnd": until})
+            grant = {"metadata": {"name": grant_name, "namespace": self.flow.lab, "uid": grant_uid},
+                     "data": {"clusterUID": self.cluster_uid, "targetKind": kind, "targetName": name,
+                              "targetUID": uid, "fromVersion": self.record["from"], "toVersion": self.record["target"],
+                              "notAfter": until}}
+            folder = self.sealed / ("grant-" + phase)
+            folder.mkdir()
+            d.save_record(folder / "grant.json", grant)
+            claimed = copy.deepcopy(grant)
+            claimed["data"]["claim"] = "bound-claim"
+            d.save_record(folder / "grant-live.json", claimed)
+            self.record[phase + "GrantLiveSHA"] = d.digest((folder / "grant-live.json").read_bytes())
+            current = copy.deepcopy(claimed)
+            current["metadata"]["resourceVersion"] = str(i+10)
+            current["data"]["revoked"] = "true"
+            self.live_grants.append(current)
+            revocations.append({"name": grant_name, "uid": grant_uid, "targetUID": uid, "notAfter": until,
+                                "namespace": self.flow.lab, "clusterUID": self.cluster_uid, "revoked": True,
+                                "runId": self.record["runId"], "resourceVersion": str(i+10), "phase": phase})
+            d.save_record(self.sealed / f"patch-{phase}.json",
+                          {"metadata": {"uid": self.cluster_uid, "resourceVersion": str(i)},
+                           "spec": {"topology": {"version": self.record["target"]}}})
+            obj = {"metadata": {"uid": uid}, "spec": {"version": self.record["target"]}}
+            if phase == "md":
+                obj["spec"] = {"template": {"spec": obj["spec"]}}
+            self.targets[name] = obj
+        self.record["topologyScope"] = json.dumps(topology)
+        self.live = {"metadata": {"uid": self.cluster_uid}, "spec": {"topology": {"version": self.record["target"]}}}
+        self.flow.get = self.get
+        for name, value in (("uids-final.json", {}), ("uids-compare.json", {"verdict": "PASS"}),
+                            ("grant-revocations.json", revocations), ("closure-recovery.json", {"pending": []})):
+            d.save_record(self.sealed / name, value)
+        self.record["grantRevocationsSHA"] = d.digest((self.sealed / "grant-revocations.json").read_bytes())
+        self.seal()
+
+    def get(self, resource, *args):
+        if resource == "configmaps":
+            return {"items": self.live_grants}
+        if resource.startswith("clusters."):
+            return self.live
+        return self.targets[resource.split("/")[-1]]
+
+    def seal(self):
+        d.save_record(self.upgrade / "state.json", self.record)
+        d.save_record(self.sealed / "state-final.json", self.record)
+        lines = [f"{d.digest(path.read_bytes())}  ./{path.relative_to(self.sealed)}\n"
+                 for path in sorted(self.sealed.rglob("*")) if path.is_file() and path.name != "SHA256SUMS"]
+        (self.sealed / "SHA256SUMS").write_text("".join(lines))
+
+    def test_completed_upgrade_binds_unchanged_history_and_live_revocations(self):
+        before = (self.upgrade / "state.json").read_bytes()
+        seal = self.flow.retirement_upgrade_history(self.cluster_uid, self.scope, live=True)
+        self.assertEqual(self.flow.retirement_upgrade_history(self.cluster_uid, self.scope), seal)
+        self.assertEqual((self.upgrade / "state.json").read_bytes(), before)
+        self.assertTrue(self.record["kcpPatchIntent"])
+
+    def test_refuses_open_foreign_or_unrevoked_history_and_corrupted_seal(self):
+        for delta, reason in (({"stage": "closure-pending"}, "existing recovery gate"),
+                              ({"clusterUID": "10000000-0000-4000-8000-000000000009"}, "existing recovery gate"),
+                              ({"authorizationPendingUntil": "open"}, "existing recovery gate")):
+            original = self.record.copy()
+            with self.subTest(delta=delta):
+                self.record.update(delta)
+                self.seal()
+                with self.assertRaisesRegex(d.Stop, reason):
+                    self.flow.retirement_upgrade_history(self.cluster_uid, self.scope)
+            self.record = original
+        self.seal()
+        del self.live_grants[0]["data"]["revoked"]
+        with self.assertRaisesRegex(d.Stop, "live upgrade grants differ"):
+            self.flow.retirement_upgrade_history(self.cluster_uid, self.scope, live=True)
+        d.save_record(self.sealed / "uids-final.json", {"tampered": True})
+        with self.assertRaisesRegex(d.Stop, "full seal"):
+            self.flow.retirement_upgrade_history(self.cluster_uid, self.scope)
+
+
 if __name__ == "__main__":
     unittest.main()

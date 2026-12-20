@@ -264,8 +264,9 @@ sys.path.insert(0, sys.argv[1])
 from lifecycle_events import helper_run
 run = helper_run()
 if run is not None:
-    level, step, message = sys.argv[2:]
-    run.emit(level, "WORKLOAD_UPGRADE_PROGRESS", message, step=step)
+    level, step, message, *phase = sys.argv[2:]
+    details = {"upgrade_phase": phase[0]} if phase else None
+    run.emit(level, "WORKLOAD_UPGRADE_PROGRESS", message, step=step, details=details)
 ' "$ROOT/lib" "$@"
 }
 tooling() {
@@ -2434,7 +2435,7 @@ cmd_monitor() {
 # Dispatch existing commands with their own logs and scratch directories, under the
 # same lifecycle lock. Do not interpret their human-facing NEXT lines as state.
 run_step() {
-	local rc started step=${1#cmd_} label=""
+	local rc started step=${1#cmd_} label="" phase=${2:-}
 	case "$step" in
 	prepare) label="Prepare protected upgrade to $TARGET" ;;
 	start) label="Check upgrade gates and apply the approved version change" ;;
@@ -2442,7 +2443,7 @@ run_step() {
 	verify) label="Verify versions, original identities and protection" ;;
 	close) label="Close the verified upgrade and its temporary grants" ;;
 	esac
-	if [ -n "$label" ]; then upgrade_progress WAIT "$step" "$label"; fi
+	if [ -n "$label" ]; then upgrade_progress WAIT "$step" "$label" ${phase:+"$phase"}; fi
 	started=$(date +%s)
 	set +e
 	(
@@ -2459,7 +2460,7 @@ run_step() {
 	rc=$?
 	set -e
 	echo "TIMING step=${1#cmd_} host=${HOST:--} elapsedSeconds=$(($(date +%s) - started)) exit=$rc"
-	if [ "$rc" = 0 ] && [ -n "$label" ]; then upgrade_progress OK "$step" "$label completed."; fi
+	if [ "$rc" = 0 ] && [ -n "$label" ]; then upgrade_progress OK "$step" "$label completed." ${phase:+"$phase"}; fi
 	STEP_RC=$rc
 }
 
@@ -2499,7 +2500,7 @@ cmd_run() {
 	RUN_STARTED=$(date +%s)
 	AUTOMATION_STARTED_AT=$(now)
 	lock; start_log; committed; mgmt_identity; gateway; inventory
-	local st id="" h left selected grace deadline end verified_at
+	local st id="" h left selected grace deadline end verified_at progress_phase
 	if [ -n "$AUTO" ]; then
 		if [ -n "$RAW" ]; then raw_input upgrade "" "$TARGET"; else authorized_input; fi
 		RAW_AUTH_SHA=$(sha "$RAW_AUTH_COPY")
@@ -2517,6 +2518,10 @@ cmd_run() {
 	if [ -z "$AUTO" ] && [ -n "${OKC_DAY0_SCOPE:-}" ] && signed_direct_upgrade; then approve_run; fi
 	while :; do
 		st=$(sget stage) || stop "the upgrade checkpoint is unreadable"
+		case "$st" in
+		md-granted | md-patched) progress_phase=upgrade-workers ;;
+		*) progress_phase=upgrade-control-plane ;;
+		esac
 		# Re-bind before choosing steps, including after reconnecting to a running host.
 		plan
 		if open_run; then
@@ -2548,20 +2553,20 @@ cmd_run() {
 				run_step cmd_prepare
 			else
 				if [ -n "$RAW" ] && [ "$st" = prepared ]; then raw_prepare_backup; fi
-				run_step cmd_start
+				run_step cmd_start "$progress_phase"
 			fi
 			;;
 		kcp-patched | md-patched)
 			if [ "$st" = kcp-patched ]; then left=$(remaining "$P_CPS"); else left=$(remaining "$P_SEQ"); fi
 			if [ -z "$left" ]; then
 				run_wait_idle
-				if [ "$st" = kcp-patched ]; then run_step cmd_start; else run_step cmd_verify; fi
+				if [ "$st" = kcp-patched ]; then run_step cmd_start upgrade-workers; else run_step cmd_verify; fi
 			else
 				# Renew only when needed. The existing command still requires its
 				# exact scoped confirmation and performs its usual grant checks.
 				if { [ "$st" = kcp-patched ] && ! usable_grant KubeadmControlPlane "$P_KCP" "$P_KCP_UID"; } ||
 					{ [ "$st" = md-patched ] && ! usable_grant MachineDeployment "$P_MD" "$P_MD_UID"; }; then
-					run_step cmd_start
+					run_step cmd_start "$progress_phase"
 					case "$STEP_RC" in 3) ;; 0) stop "unexpected stage transition during renewal" ;; *) exit "$STEP_RC" ;; esac
 				fi
 				deadline=$(($(date +%s) + HOST_WAIT))
@@ -2581,7 +2586,7 @@ cmd_run() {
 				done
 				[[ " $left " == *" $selected "* ]] || stop "CAPI selected a host outside this phase"
 				HOST=$selected
-				run_step cmd_host
+				run_step cmd_host "$progress_phase"
 				HOST=""
 			fi
 			;;

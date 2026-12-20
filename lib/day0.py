@@ -909,7 +909,8 @@ class Deployment:
     management_uid = None
     runtime = None
 
-    def __init__(self, *, host_cleanup_release=None, destroy_resume_release=None, transition_config=None):
+    def __init__(self, *, host_cleanup_release=None, destroy_resume_release=None, transition_config=None,
+                 destroy_source_release=None):
         if host_cleanup_release is None:
             release_transition_ready(Path(os.environ["OKLAB_WORKSPACE"]))
         supplied = doc(os.environ["OKC_DAY0_CONFIG"], "deployment") if transition_config is None else transition_config
@@ -920,13 +921,15 @@ class Deployment:
                        "created by make init")
         self.runtime = verified_runtime(ROOT)
         self.destroy_resume_release = destroy_resume_release
+        self.destroy_source_release = destroy_source_release
+        workload_source = destroy_resume_release or destroy_source_release
         if host_cleanup_release is not None and (
                 self.runtime is None or config.get("kind") != "management" or not management_only(config)
                 or not direct_management(config["management"])):
             raise Stop("cross-release host cleanup requires an authenticated direct management workspace")
-        if destroy_resume_release is not None and (self.runtime is None or config.get("kind") != "workload"):
+        if workload_source is not None and (self.runtime is None or config.get("kind") != "workload"):
             raise Stop("destroy continuation requires an authenticated workload workspace")
-        self.artifacts = artifact_selection(config, host_cleanup_release or destroy_resume_release or self.runtime)
+        self.artifacts = artifact_selection(config, host_cleanup_release or workload_source or self.runtime)
         if transition_config is not None and (self.runtime is None or config.get("kind") != "workload"):
             raise Stop("workload release transition requires an authenticated workload workspace")
         if self.runtime is not None and config.get("kind") not in ("management", "workload"):
@@ -1003,7 +1006,7 @@ class Deployment:
                 if getattr(self.runtime, "development_session", None) is not None:
                     if development_session(self.runtime.directory, os.environ, self.management["workspace"]) != self.runtime.development_session:
                         raise Stop("development session changed while binding the management workspace")
-                source_root = destroy_resume_release.directory / "oklab" if destroy_resume_release else ROOT
+                source_root = workload_source.directory / "oklab" if workload_source else ROOT
                 pins, _, artifacts = management_pins(self.management["workspace"], source_root=source_root)
                 if self.management != pins:
                     raise Stop("management pins differ from the management workspace receipt")
@@ -1027,7 +1030,7 @@ class Deployment:
                     or gateway_api.path or gateway_api.query or gateway_api.fragment):
                 raise Stop("gateway contract needs an exact kind API host:port")
             os.environ["OK_LAB_MGMT_CONTRACT"] = str(contract)
-        if host_cleanup_release is None and destroy_resume_release is None and transition_config is None:
+        if host_cleanup_release is None and workload_source is None and transition_config is None:
             self.require_workspace_venv()
         self.k = [os.environ.get("OK_LAB_KUBECTL", "kubectl"), "--kubeconfig", self.kubeconfig,
                   "--context", self.context, "--request-timeout=30s"]
@@ -2231,7 +2234,8 @@ class Deployment:
             return
         if resume and self.runtime is not None and journal.get("coordination"):
             active = lifecycle_events.active()
-            if active is not None and active.operation == "destroy":
+            if (active is not None and active.operation == "destroy"
+                    and getattr(self, "destroy_checkpoint_release", None) is None):
                 self.confirm_destroy_plan(journal["coordination"], resume=True)
                 if read_record(path) != journal:
                     raise Stop("the original teardown checkpoint changed during approval")
@@ -2327,13 +2331,18 @@ class Deployment:
                  "trust": Path(self.known), "topology": self.work / "host-reuse/topology-state.json"}
         if not all(owner_controlled(path, stat.S_ISREG, mask=0o022) for path in files.values()):
             raise Stop("destroy inputs must be original owner-controlled regular files")
-        bound = getattr(self, "destroy_resume_release", None) or self.runtime
+        bound = (getattr(self, "destroy_resume_release", None)
+                 or getattr(self, "destroy_checkpoint_release", None) or self.runtime)
         if bound is not None:
             runtime = {"index_digest": bound.digest, "tree_digest": bound.tree, "engine_commit": bound.commit}
         else:
             runtime = {"engine_commit": run("git", "-C", ROOT, "rev-parse", "HEAD", capture=True).strip()}
-        return {"workspace": str(self.home), "runtime": runtime,
-                "files": {name: digest(path.read_bytes()) for name, path in files.items()}}
+        inputs = {"workspace": str(self.home), "runtime": runtime,
+                  "files": {name: digest(path.read_bytes()) for name, path in files.items()}}
+        if source := getattr(self, "destroy_source_release", None):
+            from release_transition import release_identity
+            inputs["originalRuntime"] = release_identity(source)
+        return inputs
 
     def destroy_backup(self, cluster, scope):
         uid = cluster["metadata"]["uid"]
@@ -2343,7 +2352,7 @@ class Deployment:
             raise Stop("select exactly one compatible destroy backup policy")
         if without_backup:
             return {"disposition": "without-backup", "backupSHA256": None,
-                    "upgradeSealSHA256": self.retirement_upgrade_history(uid, scope)}
+                    "upgradeSealSHA256": self.retirement_upgrade_history(uid, scope, live=True)}
         if not verify:
             backup, seal = self.retirement_recovery({"clusterUID": uid}, scope)
             return {"disposition": "closed-upgrade-backup", "backupSHA256": backup, "upgradeSealSHA256": seal}
@@ -2373,7 +2382,7 @@ class Deployment:
             raise Stop("the reviewed destroy scope changed or expired during authorization")
         return {"phase": "authorized", "coordination": prepared}
 
-    def confirm_destroy_plan(self, prepared, *, resume=False):
+    def confirm_destroy_plan(self, prepared, *, resume=False, cleanup_expires=None):
         plan = prepared["plan"]
         approval = plan["approval"]
         deadline = int(time()) + 300 if resume else approval["expires"]
@@ -2396,6 +2405,12 @@ class Deployment:
                      "prerequisites": ["verified-management-fence", "verified-host-identities"],
                      "expires_at": datetime.fromtimestamp(deadline, timezone.utc)
                          .isoformat(timespec="seconds").replace("+00:00", "Z")}
+        if cleanup_expires is not None:
+            from release_transition import release_identity
+            actual = release_identity(self.runtime)
+            presented["runtime"] = {key: actual[key] for key in ("index_digest", "engine_commit", "tree_digest")}
+            presented["inputs_digest"] = "sha256:" + plan_digest({"original": plan["inputs"], "current": actual})
+            presented["expires_at"] = datetime.fromtimestamp(cleanup_expires, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if plan["recovery"]["backupSHA256"]:
             presented["warnings"].append("Backup SHA-256: " + plan["recovery"]["backupSHA256"])
         if plan.get("auditStop") is not None:
@@ -2527,6 +2542,9 @@ class Deployment:
         return plan
 
     def destroy_deadline(self, plan):
+        if getattr(self, "destroy_checkpoint_release", None) is not None:
+            from destroy_resume import cleanup_expiry
+            return cleanup_expiry(self)
         if getattr(self, "destroy_resume_release", None) is not None:
             from destroy_resume import authorized_expiry
             return authorized_expiry(self)
@@ -2556,7 +2574,7 @@ class Deployment:
                 raise Stop("verified pre-reset backup differs from the original destroy plan")
             scope = self.checked_scope(allow_protected=True, allow_inventory_subset=True)
             if recovery["disposition"] == "without-backup":
-                actual, seal = None, self.retirement_upgrade_history(plan["clusterUID"], scope)
+                actual, seal = None, self.retirement_upgrade_history(plan["clusterUID"], scope, live=True)
             else:
                 actual, seal = self.retirement_recovery(reset, scope)
             if (actual, seal) != (recovery["backupSHA256"], recovery["upgradeSealSHA256"]):
@@ -2755,7 +2773,8 @@ class Deployment:
         idle = {**{key: active[key] for key in ("managementUID", "epoch")}, "phase": "idle"}
         if slot["data"] == active:
             self.verify_destroy_closure(journal)
-            if getattr(self, "destroy_resume_release", None) is not None:
+            if (getattr(self, "destroy_resume_release", None) is not None
+                    or getattr(self, "destroy_checkpoint_release", None) is not None):
                 self.destroy_deadline(journal["coordination"]["plan"])
             if self.destroy_slot(journal) != slot:
                 raise Stop("destroy authority changed during closure")
@@ -5669,7 +5688,7 @@ class Deployment:
             raise Stop("retirement snapshot integrity or workload identity could not be verified")
         return actual, evidence_seal
 
-    def closed_upgrade_evidence(self, record, scope):
+    def closed_upgrade_evidence(self, record, scope, *, direct=False):
         wp2_ca = getattr(self, "wp2_mgmt_ca_sha256", None)
         if (not isinstance(record, dict) or record.get("stage") != "closed"
                 or record.get("outcome") not in ("completed", "abandoned-before-any-version-change")
@@ -5678,7 +5697,8 @@ class Deployment:
                 or not isinstance(record.get("runId"), str)
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", record["runId"])
                 or not wp2_ca or record.get("mgmtServer") != scope["api"] or record.get("mgmtCA") != wp2_ca
-                or any(record.get(key) for key in ("kcpPatchIntent", "mdPatchIntent", "authorizationPendingUntil"))):
+                or record.get("authorizationPendingUntil")
+                or (not direct and any(record.get(key) for key in ("kcpPatchIntent", "mdPatchIntent")))):
             raise Stop("use the existing recovery gate for recorded upgrade evidence")
         try:
             closed = datetime.strptime(record["closedAt"], "%Y-%m-%dT%H:%M:%SZ")
@@ -5705,7 +5725,78 @@ class Deployment:
             raise Stop("the closed upgrade receipt failed its evidence seal")
         return digest(payload)
 
-    def retirement_upgrade_history(self, cluster_uid, scope):
+    def completed_direct_upgrade(self, record, *, live):
+        """Check the signed direct-upgrade evidence without rewriting its version-patch journal."""
+        directory = self.work / "upgrade" / ("run-" + record["runId"])
+        manifest = directory / "SHA256SUMS"
+        verified = set()
+        for line in manifest.read_text().splitlines():
+            checksum, separator, name = line.partition("  ./")
+            path = directory / name
+            if (not separator or not re.fullmatch(r"[a-f0-9]{64}", checksum)
+                    or not name or Path(name).is_absolute() or ".." in Path(name).parts or name in verified
+                    or any(parent.is_symlink() for parent in path.parents if parent.is_relative_to(directory))
+                    or not owner_controlled(path, stat.S_ISREG) or digest(path.read_bytes()) != checksum):
+                raise Stop("completed direct upgrade evidence failed its full seal")
+            verified.add(name)
+        required = {"patch-kcp.json", "patch-md.json", "grant-revocations.json", "uids-final.json", "uids-compare.json"}
+        closures = sorted(name for name in verified if re.fullmatch(r"closure-(?:[0-9]{8}T[0-9]{6}Z|recovery)\.json", name))
+        if (not required <= verified or not closures
+                or read_record(directory / "uids-compare.json").get("verdict") != "PASS"
+                or read_record(directory / closures[-1]).get("pending") != []):
+            raise Stop("completed direct upgrade is missing its patch, identity or revocation evidence")
+        topology = decode_record(record.get("topologyScope", "{}"), "closed upgrade topology")
+        cluster = {"name": self.lab, "namespace": self.lab, "uid": record["clusterUID"]}
+        if topology.get("cluster") != cluster or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", record.get("target", "")):
+            raise Stop("completed direct upgrade refers to a different workload")
+        for phase in ("kcp", "md"):
+            uid, sep, version = record.get(phase + "PatchIntent", "").partition(":")
+            if (not sep or not re.fullmatch(r"[1-9][0-9]*", version) or uid != record.get(phase + "UID")
+                    or topology.get(phase) != {"uid": uid, "name": record.get(phase + "Name")}):
+                raise Stop("completed direct upgrade has an unbound version patch")
+            patch = read_record(directory / f"patch-{phase}.json")
+            if (patch.get("metadata") != {"uid": record["clusterUID"], "resourceVersion": version}
+                    or (phase == "kcp" and patch.get("spec", {}).get("topology", {}).get("version") != record["target"])):
+                raise Stop("completed direct upgrade version patch differs from its original intent")
+        receipt = directory / "grant-revocations.json"
+        revocations = read_record(receipt)
+        if (digest(receipt.read_bytes()) != record.get("grantRevocationsSHA")
+                or not isinstance(revocations, list) or len(revocations) != 2
+                or not all(isinstance(item, dict) for item in revocations)
+                or {item.get("phase") for item in revocations} != {"kcp", "md"}):
+            raise Stop("completed direct upgrade lacks its sealed grant revocations")
+        for item in revocations:
+            phase = item["phase"]
+            if ((item.get("name"), item.get("uid"), item.get("targetUID"), item.get("notAfter")) !=
+                    tuple(record.get(phase + key) for key in ("Grant", "GrantUID", "UID", "GrantEnd"))
+                    or not all(item.get(key) for key in ("name", "uid", "resourceVersion", "targetUID", "notAfter"))
+                    or (item.get("namespace"), item.get("clusterUID"), item.get("runId"), item.get("revoked"))
+                    != (self.lab, record["clusterUID"], record["runId"], True)
+                    or item["revoked"] is not True):
+                raise Stop("a sealed upgrade revocation does not bind the original grant")
+        if live:
+            cluster_object = self.get(f"clusters.cluster.x-k8s.io/{self.lab}", "-n", self.lab)
+            if (cluster_object["metadata"]["uid"] != record["clusterUID"]
+                    or cluster_object["metadata"].get("deletionTimestamp")
+                    or cluster_object["spec"]["topology"]["version"] != record["target"]):
+                raise Stop("live workload identity or version differs from the completed upgrade")
+            for phase, resource in (("kcp", "kubeadmcontrolplanes.controlplane.cluster.x-k8s.io"),
+                                    ("md", "machinedeployments.cluster.x-k8s.io")):
+                obj = self.get(f"{resource}/{record[phase + 'Name']}", "-n", self.lab)
+                spec = obj["spec"] if phase == "kcp" else obj["spec"]["template"]["spec"]
+                if (obj["metadata"]["uid"] != record[phase + "UID"] or obj["metadata"].get("deletionTimestamp")
+                        or spec.get("version") != record["target"]):
+                    raise Stop("live upgrade target identity or version differs from the completed upgrade")
+            with tempfile.TemporaryDirectory(prefix="destroy-upgrade-", dir=self.directory) as tmp:
+                configmaps = Path(tmp) / "configmaps.json"
+                configmaps.write_text(json.dumps(self.get("configmaps", "-n", self.lab)))
+                observed = run(*PYTHON, ROOT / "scripts/upgrade/upgrade_judge.py", "revocation-plan",
+                               configmaps, self.work / "upgrade/state.json", self.lab, "workers",
+                               str(int(time())), capture=True)
+            if json.loads(observed) != revocations:
+                raise Stop("live upgrade grants differ from their sealed revocations")
+
+    def retirement_upgrade_history(self, cluster_uid, scope, *, live=False):
         directory = self.work / "upgrade"
         if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
             raise Stop("retirement upgrade history is not in the original workspace")
@@ -5722,13 +5813,21 @@ class Deployment:
             return None
         verified = {}
         for record in [current, *(read_record(path) for path in archives)]:
-            seal = self.closed_upgrade_evidence(record, scope)
-            run = "run-" + record["runId"]
-            if run in verified:
+            same_completed = (isinstance(record, dict) and record.get("clusterUID") == cluster_uid
+                              and record.get("outcome") == "completed")
+            direct = (same_completed and self.runtime is not None
+                      and getattr(self.runtime, "development_session", None) is None
+                      and record.get("grantRevocationsSHA") and record.get("topologyScope")
+                      and not record.get("snapshot") and not record.get("backupGate"))
+            seal = self.closed_upgrade_evidence(record, scope, direct=direct)
+            run_name = "run-" + record["runId"]
+            if run_name in verified:
                 raise Stop("retirement upgrade history contains duplicate runs")
-            if record["clusterUID"] == cluster_uid and record["outcome"] == "completed":
-                raise Stop("use the existing recovery gate for recorded upgrade evidence")
-            verified[run] = seal
+            if same_completed:
+                if not direct:
+                    raise Stop("use the existing recovery gate for recorded upgrade evidence")
+                self.completed_direct_upgrade(record, live=live and record is current)
+            verified[run_name] = seal
         if runs != verified.keys():
             raise Stop("retirement upgrade history contains an unrecorded run")
         return plan_digest(verified)
@@ -6332,6 +6431,12 @@ def main():
                 raise Stop("resume-management-bootstrap requires the digest of the original release")
             resume_management_bootstrap(sys.argv[2])
             return 0
+        if sys.argv[1:2] == ["destroy-from-release"]:
+            from destroy_resume import destroy_from_release
+            if len(sys.argv) != 3:
+                raise Stop("destroy-from-release requires the authenticated original release")
+            destroy_from_release(sys.argv[2])
+            return 0
         if sys.argv[1:2] == ["resume-destroy"]:
             from destroy_resume import resume
             resume(*sys.argv[2:])
@@ -6543,7 +6648,19 @@ def main():
                 from destroy_resume import workload_predecessor
                 _, _, original_up = workload_predecessor(
                     original_up, development=os.environ.get("OK_INSTALLER_HANDOFF") == DEVELOPMENT_HANDOFF)
-        deployment = Deployment(destroy_resume_release=original_up)
+        original_destroy = os.environ.get("OKC_DESTROY_HANDOFF_SOURCE")
+        if original_destroy:
+            if operation not in ("check-destroy-guard", "check-destroy-step", "check-retirement-scope"):
+                raise Stop("the workload release handoff is available only through the authenticated destroy")
+            from destroy_resume import bind_handoff_checkpoint, workload_predecessor
+            original_home, _, source = workload_predecessor(original_destroy, destroy_cleanup_update=True)
+            if original_home != home:
+                raise Stop("the teardown handoff workspace changed")
+            deployment = Deployment(destroy_source_release=source)
+            journal = read_record(deployment.directory / "destroy.json") or {}
+            bind_handoff_checkpoint(deployment, journal)
+        else:
+            deployment = Deployment(destroy_resume_release=original_up)
         if sealed_trust:
             # Only the sealed engine contract compares its bound trust pin with this value (OK-241 WP-5-R3).
             os.environ["OKC_KNOWN_HOSTS"] = sealed_trust
@@ -6730,6 +6847,8 @@ if __name__ == "__main__":
     operation = sys.argv[1] if len(sys.argv) > 1 else "day0"
     if operation in ("up-from-development", "up-from-release"):
         sys.exit(lifecycle_events.run_entry("up", main))
+    if operation == "destroy-from-release":
+        sys.exit(lifecycle_events.run_entry("destroy", main))
     if operation in (*INTERNAL_OPERATIONS, "check-bootstrap-inputs", "check-host-tools-authorization",
                      "check-destroy-resume-retirement", "check-up-step", "check-up-provision-fence"):
         sys.exit(main())

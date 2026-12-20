@@ -4,7 +4,7 @@
 # real); bin/lab is a fake; ssh is a fake that runs the host-side script in a throw-away container when a local
 # Docker (context $OK_LAB_DOCKER_CONTEXT, default colima) with the image golang:1.26.10 is there, otherwise those
 # tests are skipped. Prints "RESULT: N passed, M failed".
-# shellcheck disable=SC2015,SC2016  # "check && ok || ko": ok/ko always succeed; scripts for the container are quoted on purpose
+# shellcheck disable=SC2015,SC2016,SC1091,SC2329  # "check && ok || ko": ok/ko always succeed; scripts for the container are quoted on purpose
 set -uo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d)
@@ -42,6 +42,35 @@ bash "$H/okx-host-hard-clean.sh" bogus > "$T/o" 2>&1; rc=$?
 [ $rc = 1 ] && grep -q "usage:" "$T/o" && ok "cleanup script: unknown mode is refused" || { ko "cleanup usage"; cat "$T/o"; }
 bash "$H/render-guard-registry.sh" > "$T/o" 2>&1; rc=$?
 [ $rc = 2 ] && grep -q "usage: render-guard-registry.sh" "$T/o" && ok "render-guard-registry: usage" || { ko "render usage"; cat "$T/o"; }
+
+# Exercise the exact route selection and gateway liveness used before cleanup and by verify.
+(
+  OKX_SOURCE_ONLY=1 source "$H/okx-host-hard-clean.sh"
+  ip() {
+    case "$*" in
+      "-4 rule show") printf '%s\n' "$fixture_rules" ;;
+      "-4 route show table main default") echo 'default via 192.0.2.1 dev eth0' ;;
+      "-4 route show table 186 default") echo 'default via 198.51.100.1 dev eth1' ;;
+      "rule") echo '0: from all lookup local' ;;
+      *) return 2 ;;
+    esac
+  }
+  systemctl() { echo active; }
+  ss() { echo 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:*'; }
+  sed() { echo 'mgmt:6443'; }
+  timeout() { return 0; }
+  ping() { [ "$*" = "-I eth1 -c 2 -W 2 -q 198.51.100.1" ] && [ "$reachable" = yes ]; }
+  fixture_rules='32766: from all lookup main'
+  [ "$(default_gateway)" = '192.0.2.1 eth0' ] || exit 1
+  fixture_rules=$'9: from all fwmark 0x200/0xf00 lookup 2004\n1000: from all lookup main suppress_prefixlength 0 proto static\n1010: from all lookup 186 proto static'
+  [ "$(default_gateway)" = '198.51.100.1 eth1' ] || exit 1
+  reachable=yes
+  [ -z "$(net_bad)" ] || exit 1
+  reachable=no
+  [ "$(net_bad)" = 'gateway 198.51.100.1 does not answer' ] || exit 1
+  fixture_rules=$'9: from all fwmark 0x200/0xf00 lookup 186\n1000: from all lookup main suppress_prefixlength 0'
+  [ "$(net_bad)" = 'no usable default gateway' ]
+) && ok "cleanup validates main and policy default gateways and rejects unreachable or inapplicable routes" || ko "cleanup policy routing"
 
 # ---- host-reuse.sh: refusals before anything is read or changed ----------------------------------------------------------
 export OKLAB_WORKSPACE=$T/home; mkdir -p "$OKLAB_WORKSPACE"

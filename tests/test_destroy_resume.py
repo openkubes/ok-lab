@@ -79,6 +79,41 @@ class DestroyResume(unittest.TestCase):
         self.assertFalse((self.home / "destroy-continuation.json").exists())
         self.deployment.destroy.assert_not_called()
 
+    def test_cleanup_reauthorization_is_bound_to_the_run_and_original_reset(self):
+        reset = d.read_record(self.reset)
+        reset.update(cleaned="", hosts={"retired": {"uid": "first-uid"}, "pending": {"uid": "second-uid"}})
+        d.save_record(self.reset, reset)
+        self.journal["phase"] = "authorized"
+        d.save_record(self.journal_path, self.journal)
+        before = self.journal_path.read_bytes()
+        with patch.object(recovery.lifecycle_events, "directory_binding", return_value=("new-run", self.home, None)) as invocation, \
+                patch.object(recovery.lifecycle_events, "helper_run", return_value=object()):
+            recovery.authorize_cleanup_continuation(self.deployment, self.journal_path, self.journal)
+            self.deployment.confirm_destroy_plan.assert_called_once_with(
+                self.journal["coordination"], resume=True, cleanup_expires=3800)
+            self.assertEqual(self.journal_path.read_bytes(), before)
+            self.assertEqual(recovery.cleanup_expiry(self.deployment), 3800)
+            invocation.return_value = ("other-run", self.home, None)
+            with self.assertRaisesRegex(d.Stop, "authorization expired"):
+                recovery.cleanup_expiry(self.deployment)
+            invocation.return_value = ("new-run", self.home, None)
+            with patch.object(d, "time", return_value=3800), self.assertRaises(d.Stop):
+                recovery.cleanup_expiry(self.deployment)
+
+    def test_cleanup_stops_on_a_moved_slot_or_foreign_reset(self):
+        reset = d.read_record(self.reset)
+        reset["hosts"] = {"retired": {"uid": "foreign"}, "pending": {"uid": "second-uid"}}
+        d.save_record(self.reset, reset)
+        with self.assertRaisesRegex(d.Stop, "original completed native reset"):
+            recovery.authorize_cleanup_continuation(self.deployment, self.journal_path, self.journal)
+        reset["hosts"]["retired"]["uid"] = "first-uid"
+        d.save_record(self.reset, reset)
+        self.deployment.destroy_slot.return_value["data"]["epoch"] = "7"
+        with self.assertRaisesRegex(d.Stop, "active destroy slot"):
+            recovery.authorize_cleanup_continuation(self.deployment, self.journal_path, self.journal)
+        self.deployment.confirm_destroy_plan.assert_not_called()
+        self.assertFalse((self.home / "cleanup-continuation.json").exists())
+
     def test_original_journal_digest_is_required(self):
         with self.assertRaisesRegex(d.Stop, "partial destroy journal changed"):
             recovery.resume("source", "0" * 64)

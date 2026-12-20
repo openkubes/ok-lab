@@ -23,15 +23,21 @@ def release_identity(runtime):
             "manifest_sha256": runtime.manifest_sha256}
 
 
-def compatible(previous, current):
+def compatible(previous, current, *, destroy_cleanup_update=False):
     """The transition changes engine source only. Keep the platform and all installed component pins."""
     def manifest(runtime):
         data = json.loads((runtime.directory / "ok-runtime.json").read_bytes())
         return {key: value for key, value in data.items() if key != "oklabCommit"}
 
-    if manifest(previous) != manifest(current) or any(previous.source(path) != current.source(path) for path in (
-            "scripts/mgmt/tools.env", "scripts/mgmt/api-audit-policy.yaml", "scripts/mgmt/kind-up.sh",
-            "lib/requirements.lock")):
+    def pins(runtime):
+        values = runtime.source("scripts/mgmt/tools.env").splitlines()
+        if destroy_cleanup_update:
+            values = [line for line in values if not line.startswith(b"HOST_CLEAN_SHA256=")]
+        return values
+
+    if (manifest(previous) != manifest(current) or pins(previous) != pins(current)
+            or any(previous.source(path) != current.source(path) for path in (
+                "scripts/mgmt/api-audit-policy.yaml", "scripts/mgmt/kind-up.sh", "lib/requirements.lock"))):
         raise day0.Stop("release transition requires identical runtime components, host discovery and security pins")
 
 

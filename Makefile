@@ -56,6 +56,12 @@ up-from-development: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
 up-from-development:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) up-from-development "$$OKC_ORIGINAL_RELEASE"
 
+# Start only the original upgraded workload's coordinated teardown from a compatible signed engine.
+.PHONY: destroy-from-release
+destroy-from-release: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
+destroy-from-release:
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) destroy-from-release "$$OKC_ORIGINAL_RELEASE"
+
 # Resume a receipted, unapplied Production provisioning claim in a compatible signed runtime.
 .PHONY: up-from-release
 up-from-release: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
