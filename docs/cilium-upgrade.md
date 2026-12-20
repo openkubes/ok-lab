@@ -23,6 +23,44 @@ administrator review existing Cilium configuration and RBAC under its original
 ownership model. An additive apply by itself can leave older namespaced RBAC
 grants in place.
 
+## Remediate an existing installation that fails the Secret-access check
+
+1. Select the affected installation and verify the workload TLS endpoint and
+   cluster identity. Export its workload kubeconfig to a private file with
+   `ok kubeconfig --cluster <workload> --output <private-path>`. Use this explicit
+   kubeconfig for all workload API commands. Review whether the cluster uses
+   Cilium TLS interception, Ingress or Gateway API features that rely on Secret
+   synchronization before changing permissions. Resolve those dependencies first.
+2. Use the existing Cilium owner and its established change process. For an
+   OpenKubes ApplyOnce installation, reconcile the narrow manifest differences
+   against live resources as the workload administrator. Preserve the existing
+   ClusterResourceSet, its binding, chart version and image digests. For an
+   existing Helm or GitOps installation, make the equivalent change in that
+   owner's source and reconcile through it. The Helm settings are
+   `tls.secretSync.enabled=false` and
+   `tls.readSecretsOnlyFromSecretsNamespace=true`.
+3. Remove `secrets` from the core API resource list of ClusterRole
+   `cilium-operator`. Preserve the other resources and verbs in that rule.
+   Remove the obsolete `cilium-operator-tlsinterception-secrets` RoleBinding and
+   Role in namespace `cilium-secrets` after confirming their ownership and
+   subjects. Retain the Cilium agent's read-only binding in `cilium-secrets`.
+   Inspect any other grants to the two service accounts, including inherited
+   group, wildcard and name-scoped grants. Remove conflicting grants through
+   the owner of the binding or authorization policy.
+4. Ensure `kube-system/cilium-config` has `enable-policy-secrets-sync` set to
+   `"false"` or absent, `policy-secrets-only-from-secrets-namespace` set to
+   `"true"`, and `policy-secrets-namespace` set to `cilium-secrets`. Reconcile
+   or restart the `kube-system/cilium-operator` Deployment through its existing
+   owner, then wait for the operator and agent rollout status to be healthy.
+   Verify workload connectivity before proceeding.
+5. In the verified named context, rerun
+   `ok upgrade check --cluster <workload> --kubernetes-version <target>`.
+   Confirm the technical result includes `Cilium Secret access verified on the live workload API`.
+   Any remaining Secret-access failure holds the upgrade. A first read-only check
+   can also report that the upgrade's drainer and netcheck fixtures are absent.
+   The supported `ok upgrade run` creates those fixtures under the normal
+   authorization and repeats the Cilium check before upgrade writes.
+
 ## Order
 Cilium first, on Kubernetes v1.36.6 (1.21 also lists 1.36), verified on its own; the Kubernetes upgrade is a
 later, separate gate. Cilium upgrades and rolls back one minor at a time (1.20 ↔ 1.21).

@@ -987,8 +987,16 @@ grep -Eq '^KUBECTL proxy --unix-socket /tmp/oklab-secret-[^ /]+/api\.sock --acce
   grep -Eq '^SECRET_REVIEW byoh:host:ha1:[^ ]+ byoh:hosts system:authenticated get ha1-kubeconfig$' "$rep_calls" &&
   ! grep -Eq '^KUBECTL (.* )?get (secrets?(\.v1)?( -|$)|--raw /api/v1(/namespaces/[^ /]+)?/secrets([?/ ]|$))' "$rep_calls" &&
   ok "Secret check: the access audit lists metadata only and reviews permissions for both Secret names" || ko "Secret audit did not use metadata only"
-! grep '"\$KUBECTL" ' "$HRS" | grep -v -q -- '--request-timeout=30s' && grep -q '"--request-timeout=30s"\]' "$R/lib/byoh_grants.py" &&
-  ok "every kubectl call of the workflow and of the grants tool carries a request timeout" || ko "a kubectl call has no timeout"
+# This line passes the executable to the Python verifier. It does not invoke kubectl.
+cilium_verifier_call='python_source "$ROOT/lib/cilium_secret_access.py" "$KUBECTL" "$WK" ||'
+grep -Fq "$cilium_verifier_call" "$HRS" &&
+  ! grep '"\$KUBECTL" ' "$HRS" | sed 's/^[[:space:]]*//' |
+    grep -vFx "$cilium_verifier_call" | grep -v -q -- '--request-timeout=30s' &&
+  grep -q '"--request-timeout=30s"\]' "$R/lib/byoh_grants.py" &&
+  grep -Fq '"--request-timeout=30s"' "$R/lib/cilium_secret_access.py" &&
+  grep -Fq 'timeout=35,' "$R/lib/cilium_secret_access.py" &&
+  ok "shell kubectl calls, grant checks and Cilium API and subprocess requests are bounded" ||
+  ko "a kubectl call has no timeout"
 # the review's remaining case: a 'kubectl apply' of the watch that is slow and outlives the watch must not land after the
 # revocation and its verification
 writers() { pgrep -f "fake_host_reuse.py grants watch|fake-delayed-kubectl-apply" > /dev/null; }

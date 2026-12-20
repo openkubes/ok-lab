@@ -6,11 +6,13 @@ render, the re-render from the verified chart (when helm and the chart are prese
 """
 import copy
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+from unittest.mock import patch
 
 import yaml
 
@@ -250,6 +252,27 @@ for problem in ("cluster-wide read", "name-scoped read", "wildcard grant", "obso
         check(True, f"effective access fails closed for {problem}")
     else:
         check(False, f"effective access fails closed for {problem}")
+
+bounded_calls = []
+fixture_api = access_fixture()
+
+
+def bounded_kubectl(command, *, input, capture_output, text, timeout):
+    assert command[:4] == ["fixture-kubectl", "--kubeconfig", "isolated-fixture", "--request-timeout=30s"]
+    assert timeout == 35 and capture_output and text
+    args = command[4:]
+    bounded_calls.append(args)
+    response = fixture_api(*args, stdin=json.loads(input) if input is not None else None)
+    return subprocess.CompletedProcess(command, 0, stdout=json.dumps(response), stderr="")
+
+
+with patch.object(access.subprocess, "run", side_effect=bounded_kubectl):
+    # Keep the mock assertions visible to the strict driver's ordinary result accounting.
+    check(access.main("fixture-kubectl", "isolated-fixture") == 0,
+          "bounded workload authorization requests produce a verified verdict")
+check(any("/apis/authorization.k8s.io/v1/subjectaccessreviews" in args for args in bounded_calls)
+      and any("/apis/authorization.k8s.io/v1/selfsubjectrulesreviews" in args for args in bounded_calls),
+      "the bounded client reaches both authorization review APIs")
 
 print(f"RESULT: {PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
