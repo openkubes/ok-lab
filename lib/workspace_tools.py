@@ -197,10 +197,11 @@ def workspace():
     return home
 
 
-def check_makefile(home):
+def check_makefile(home, root=None):
+    root = ROOT if root is None else root
     makefile = home / "Makefile"
     if (makefile.exists() or makefile.is_symlink()) and (
-            not makefile.is_symlink() or makefile.resolve() != ROOT / "Makefile"):
+            not makefile.is_symlink() or makefile.resolve() != root / "Makefile"):
         raise Stop("workspace Makefile does not link to this reviewed checkout")
 
 
@@ -264,6 +265,16 @@ def verify_venv(home, venv=None, *, expected_base=None):
     it sees no system site-packages and runs no .pth or customization code, PyYAML matches its RECORD, and make init
     built it from the current lock. `venv` checks an environment staged by make init before it is published."""
     venv = venv or home / ".venv"
+    if venv.is_symlink() and expected_base is not None:
+        # Only the interpreter of the authenticated release can replace a
+        # workspace-local venv. The link carries no executable dependencies.
+        interpreter = Path(expected_base).resolve(strict=True)
+        prefix = interpreter.parent.parent
+        if (venv.readlink() != prefix or venv.lstat().st_uid != os.getuid() or acl_grants(venv)
+                or prefix.stat().st_mode & 0o222):
+            raise Stop("the workspace Python link must point to the immutable authenticated release")
+        trusted_ancestors(venv)
+        return interpreter
     owner_only_dir(venv)
     settings = venv / "pyvenv.cfg"
     if not owner_controlled(settings, stat.S_ISREG, mask=0o022):
@@ -572,7 +583,8 @@ def roll_back(home, staging, journal, before, missing):
     return []
 
 
-def initialize(home, fetch=download, base=sys.executable, finish=scaffold, interruptions=None, *, artifacts=None):
+def initialize(home, fetch=download, base=sys.executable, finish=scaffold, interruptions=None, *,
+               artifacts=None, shared_runtime=False):
     """make init as one transaction. Everything is downloaded, verified and built in a private staging directory
     first; the new .venv is verified there before it is published. After publication the Day-0 scaffolding runs
     with it and both are verified again. If any step fails or a controlled interruption arrives, every published
@@ -603,7 +615,15 @@ def initialize(home, fetch=download, base=sys.executable, finish=scaffold, inter
             check_makefile(home)   # nothing is written into a workspace of another checkout
             staging = Path(tempfile.mkdtemp(prefix=".init.", dir=home))
             interruptions.checkpoint()
-            built = stage_venv(home, staging, base, **venv_options)
+            venv = home / ".venv"
+            if shared_runtime and not exists(venv):
+                built = staging / "venv"
+                built.symlink_to(Path(base).parent.parent)
+            elif shared_runtime and venv.is_symlink():
+                verify_venv(home, **verify_options)
+                built = None
+            else:
+                built = stage_venv(home, staging, base, **venv_options)
             interruptions.checkpoint()
             if built is not None:
                 verify_venv(home, built, **verify_options)   # before publication
@@ -684,7 +704,8 @@ def main(argv):
         # installation directory, so the packaged bin/python3 launcher symlink cannot misdirect it.
         initialize(home, base=str(release_python) if release_python else sys.executable,
                    interruptions=Interruptions(restore=False),
-                   artifacts=runtime.artifacts if runtime else None)   # shows the Day-0 message on success
+                   artifacts=runtime.artifacts if runtime else None,
+                   shared_runtime=runtime is not None)   # shows the Day-0 message on success
         if runtime is not None and lifecycle_events.active() is not None:
             from day0 import workspace_info
             lifecycle_events.workspace_result(workspace_info(home, runtime))

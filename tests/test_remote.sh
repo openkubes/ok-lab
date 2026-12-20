@@ -210,7 +210,10 @@ ok "positional BYOH manifests, a repeated --byoh and --kind-only --byoh are refu
   export OK_LAB_MGMT_CONTRACT=$T/unused
   guard_lock=$(sed -n 's/^INPLACE_GUARD_LOCK=byoh-guard-\(.*\)\.lock$/\1/p' "$G/scripts/mgmt/tools.env")
   ext_lock=$(sed -n 's/^INPLACE_EXTENSION_LOCK=byoh-extension-\(.*\)\.lock$/\1/p' "$G/scripts/mgmt/tools.env")
-  reset_bundle=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-$guard_lock-$ext_lock-ha1
+  guard_lock=${guard_lock%%-compat-*}
+  bundle_rev=$guard_lock
+  [ "$guard_lock" = "$ext_lock" ] || bundle_rev="$guard_lock-$ext_lock"
+  reset_bundle=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-$bundle_rev-ha1
   guard_bundle=$reset_bundle-bootstrap
   for bundle in "$guard_bundle" "$reset_bundle"; do
     mkdir -p "$bundle/manifest"
@@ -425,7 +428,8 @@ PY
     grep -qx "GUARD_BUNDLE_SHA256=$reset_sha" "$receipt" &&
     grep -qx "PAYLOAD_SHA256=$(sh256 "$FAKE_LOG.archive")" "$receipt" || exit 1
   # Standalone uses the same verified payload path with only the management UID.
-  standalone_bundle=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-$guard_lock-$ext_lock-okx-inplace-system-bootstrap
+  standalone_target=$(sed -n 's/^INPLACE_STANDALONE_TARGET=//p' "$R/scripts/mgmt/tools.env")
+  standalone_bundle=$OKLAB_WORKSPACE/mgmt/artifacts/inplace-$bundle_rev-okx-inplace-system-bootstrap-$standalone_target
   cp -R "$guard_bundle" "$standalone_bundle"
   sed -i.o -e '/^lab:/d' -e '/^hostPool:/d' "$OKC_DAY0_CONFIG"
   unset OKC_INVENTORY
@@ -470,6 +474,10 @@ PYPLAN
 cp "$R/lib/byoh_grants.py" "$G/lib/"; g add lib/byoh_grants.py; g commit -qm "byoh grants"
 cat > "$B/kubectl-fake" <<EOF
 #!/usr/bin/env bash
+if [ "\$#" -eq 7 ] && [ "\$1" = --kubeconfig ] && [ "\$3 \$4 \$5 \$6 \$7" = 'config view --raw -o json' ]; then
+  echo "LOCAL_CONFIG_VIEW \$2" >> "$FAKE_LOG"
+  exec python3 -c 'import json, sys, yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1]))))' "\$2"
+fi
 echo "KUBECTL \$*" >> "$FAKE_LOG"
 case "\$*" in *" auth can-i "*) echo no; exit 1 ;; *" get clusters.cluster.x-k8s.io "*) echo "\${FAKE_CLUSTER_UID:-}" ;; *" get "*" -o jsonpath="*) ;; *" get "*) echo '{"items": []}' ;; *" apply "*) cat > /dev/null ;; esac
 EOF
@@ -528,6 +536,7 @@ EXTENSION_LOCK=$(sed -n 's/^INPLACE_EXTENSION_LOCK=//p' "$G/scripts/mgmt/tools.e
 cp "$R/scripts/mgmt/inplace-up.sh" "$R/scripts/mgmt/$GUARD_LOCK" "$R/scripts/mgmt/$EXTENSION_LOCK" "$G/scripts/mgmt/" 2>/dev/null
 g add -A; g commit -qm "inplace"
 guard_rev=${GUARD_LOCK#byoh-guard-}; guard_rev=${guard_rev%.lock}
+guard_rev=${guard_rev%%-compat-*}
 extension_rev=${EXTENSION_LOCK#byoh-extension-}; extension_rev=${extension_rev%.lock}
 bundle_rev=$guard_rev
 [ "$guard_rev" = "$extension_rev" ] || bundle_rev=$guard_rev-$extension_rev

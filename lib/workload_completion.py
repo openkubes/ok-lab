@@ -178,8 +178,12 @@ def verify_guard_registration(deployment, receipt, scope, uid):
     deployment.register_guard(deployment.lab, verify_only=True)
 
 
-def verify_completed(deployment, operation, *, include_audit=True, continuation=None):
+def verify_completed(deployment, operation, *, include_audit=True, continuation=None,
+                     defer_provision_secret_denials=False):
     """Return False only for a step that can use its existing fresh or interrupted-operation path."""
+    if defer_provision_secret_denials and (include_audit or operation not in ("bootstrap", "reserve", "enroll")
+            or (continuation or {}).get("data", {}).get("operation") != "provision"):
+        raise d.Stop("only the original provisioning continuation can defer its Secret denial check")
     if deployment.kind != "workload" or (operation != "bootstrap" and operation not in RECEIPTS):
         return False
     if operation == "reserve" and os.environ.get("OKX_SCALE_ADDITION"):
@@ -247,6 +251,7 @@ def verify_completed(deployment, operation, *, include_audit=True, continuation=
                         or topology.get("namespaceUID") != scope["namespaceUID"]):
                     raise d.Stop("protected Cluster differs from the completed topology")
                 deployment.verify_guard_denial(deployment.lab, deployment.lab, expected_uids=topology["seenMachines"])
-    deployment.grant("verify-secret-denials", capture=True)
+    if not defer_provision_secret_denials:
+        deployment.grant("verify-secret-denials", capture=True)
     print(f"{operation.upper()} VERIFIED: existing workload {deployment.lab}")
     return True

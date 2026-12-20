@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # In-place components on the management cluster: the BYOH No-Replacement guard and the in-place extension (runs ON the
-# gateway VM as root; pushed by scripts/mgmt/remote.sh inplace). One step per call, in the order of the rollout plan
+# management VM as root; pushed by scripts/mgmt/remote.sh inplace). The standalone bootstrap runs the Guard and
+# the pinned upgrade prerequisites in order. Other calls run one step of the rollout plan
 # (Phase B5/B6 of the BYOH repository's inplace-upgrade-ha1-rollout.md); nothing is retried, rolled back or cleaned up.
 #
 #   inplace-up.sh check TOOLS_ENV LAB        the pushed locks and bundle only: no cluster access
@@ -153,6 +154,10 @@ for name, uid in expected:
 ' "$lab" "$management_uid" "$namespace_uid" <<< "$objects" || stop "bootstrap guard namespace or management identity changed"
   objects=$(k get clusters.cluster.x-k8s.io -A -o name)
   [ -z "$objects" ] || stop "bootstrap guard requires management without workloads"
+  if [ "$lab" = "$NS" ]; then
+    objects=$(k get byohosts.infrastructure.cluster.x-k8s.io,bootstrapkubeconfigs.infrastructure.cluster.x-k8s.io -A -o name)
+    [ -z "$objects" ] || stop "standalone bootstrap requires management without enrollments"
+  fi
   # The pushed registry must be empty and every existing registry must agree.
   objects=$(k get namespace "$NS" --ignore-not-found -o name)
   if [ -n "$objects" ]; then
@@ -370,12 +375,13 @@ enable_gates() {   # enable_gates NAMESPACE DEPLOYMENT REQUIRED OPTIONAL: switch
       *) case " $required " in *" $g "*) stop "$ns/$dep does not list the feature gate $g (this controller cannot update in place)" ;; esac ;;
     esac
   done
-  if [ "$new" = "$old" ]; then log "$ns/$dep: the gates are already enabled ($old)"; return; fi
-  k -n "$ns" patch deployment "$dep" --type=json \
-    -p "[{\"op\":\"test\",\"path\":\"/spec/template/spec/containers/0/args/$idx\",\"value\":\"$old\"},{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/args/$idx\",\"value\":\"$new\"}]"
+  if [ "$new" != "$old" ]; then
+    k -n "$ns" patch deployment "$dep" --type=json \
+      -p "[{\"op\":\"test\",\"path\":\"/spec/template/spec/containers/0/args/$idx\",\"value\":\"$old\"},{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/args/$idx\",\"value\":\"$new\"}]"
+  fi
   k -n "$ns" rollout status deployment "$dep" --timeout=300s
   [ "$(gates_of "$ns" "$dep" | grep '^--feature-gates=')" = "$new" ] || stop "$ns/$dep: the gates were not stored as written"
-  log "$ns/$dep: $new (the controller restarted)"
+  log "$ns/$dep: $new (rollout verified)"
 }
 step_gates() {
   k -n "$NS" rollout status deployment/inplace-extension --timeout=20s > /dev/null || stop "the extension is not available: run the extension step first"
@@ -425,7 +431,7 @@ main() {
       if [ "$step" = bootstrap-guard ]; then
         [ $# = 5 ] || [ $# = 6 ] || stop "bootstrap guard requires its bound identity"
         check "$lab" "$step"; ours
-        # Independently verify the uploaded manifests before installing the guard-only step.
+        # Independently verify the uploaded bundle before applying the empty Guard registry.
         python3 - "$BUNDLE/manifest/40-guard.yaml" <<'REGISTRY'
 import json, re, sys
 [text] = re.findall(r"(?m)^  registry\.json: (.*)$", open(sys.argv[1]).read())
@@ -438,7 +444,7 @@ assert json.loads(text.strip("'")) == {"registrations": []}
 REGISTRY
         bootstrap_guard_scope "$lab" "${@:5}"
         if [ $# = 5 ]; then
-          local existing guard_uid
+          local existing guard_uid record_guard=""
           checkpointed DAY0_GUARD_DEPLOYMENT_UID -n "$NS" get deployment no-replacement-guard
           checkpointed DAY0_GUARD_WEBHOOK_UID get validatingwebhookconfiguration okx-no-replacement-guard
           guard_uid=$(state_value DAY0_GUARD_NAMESPACE_UID)
@@ -455,15 +461,33 @@ REGISTRY
             checkpoint DAY0_GUARD_NAMESPACE_UID "$guard_uid"
           fi
           bootstrap_guard_scope "$lab" "$5" "$guard_uid"
-          step_guard "$lab" "$guard_uid"
+          if [ -f "$STATE" ] && grep -Eq "^STEP=bootstrap-guard\\|lab=$NS\\|utc=[0-9TZ]+\\|guard_lock=$INPLACE_GUARD_LOCK_SHA256\\|extension_lock=$INPLACE_EXTENSION_LOCK_SHA256$" "$STATE"; then
+            [ -n "$(state_value DAY0_GUARD_DEPLOYMENT_UID)" ] && [ -n "$(state_value DAY0_GUARD_WEBHOOK_UID)" ] ||
+              stop "completed standalone Guard is missing its original object identities"
+            guard_available
+            runtime_ok no-replacement-guard "$GUARD_LOCK"
+          else
+            step_guard "$lab" "$guard_uid"
+            record_guard=yes
+          fi
           bootstrap_guard_scope "$lab" "$5" "$guard_uid"
           checkpointed DAY0_GUARD_DEPLOYMENT_UID -n "$NS" get deployment no-replacement-guard
           checkpointed DAY0_GUARD_WEBHOOK_UID get validatingwebhookconfiguration okx-no-replacement-guard
+          if [ -n "$record_guard" ]; then done_step "$step" "$lab"; fi
+          for step in extension gates extensionconfig; do
+            bootstrap_guard_scope "$lab" "$5" "$guard_uid"
+            "step_$step" "$lab"
+            done_step "$step" "$lab"
+          done
+          bootstrap_guard_scope "$lab" "$5" "$guard_uid"
+          checkpointed DAY0_GUARD_DEPLOYMENT_UID -n "$NS" get deployment no-replacement-guard
+          checkpointed DAY0_GUARD_WEBHOOK_UID get validatingwebhookconfiguration okx-no-replacement-guard
+          guard_available
         else
           step_guard "$lab"
           bootstrap_guard_scope "$lab" "${@:5}"
+          done_step "$step" "$lab"
         fi
-        done_step "$step" "$lab"
         return
       fi
       [ $# = 4 ] && [[ "$step" =~ ^(kcp-surge-0|kcp-surge-1|guard|protect|extension|gates|extensionconfig)$ ]] || stop "apply takes TOOLS_ENV LAB kcp-surge-0|kcp-surge-1|guard|protect|extension|gates|extensionconfig"

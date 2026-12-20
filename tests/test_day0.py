@@ -1053,7 +1053,7 @@ class Day0(unittest.TestCase):
     def test_signed_management_bootstrap_presents_one_plan_including_the_collector(self):
         collector = {"sshHost": "192.0.2.50", "sshFingerprint": "SHA256:" + "A" * 43, "path": "/srv/audit"}
         inputs = {"target": {"host": "192.0.2.25", "api": "https://192.0.2.25:6443"},
-                  "guardBundleSHA256": "b" * 64, "auditCollector": collector}
+                  "guardBundleSHA256": "b" * 64, "upgradeComponents": "b1", "auditCollector": collector}
         config = self.path / "day0.yaml"
         config.write_text(json.dumps({"apiAudit": True}))
         policy = d.api_audit.policy_digest({"apiAudit": True})
@@ -1068,8 +1068,54 @@ class Day0(unittest.TestCase):
         plan = self.confirm.call_args.args[0]
         self.assertEqual(plan["operation"], "bootstrap")
         self.assertEqual(plan["scope"]["collector"], collector)
-        self.assertEqual(plan["changes"], ["bootstrap-management", "join-management-audit-collector"])
+        self.assertEqual(plan["changes"], ["bootstrap-management", "prepare-protected-upgrade-components",
+                                           "join-management-audit-collector"])
+        self.assertIn("verify discovery of all three upgrade hooks", plan["warnings"][0])
         self.assertEqual(plan["inputs_digest"], "sha256:" + d.plan_digest(inputs))
+        local = {key: value for key, value in inputs.items() if key != "auditCollector"}
+        env["OKC_DAY0_BOOTSTRAP_INPUTS"], env["OKC_DAY0_DIRECT_PLAN"] = json.dumps(local), d.plan_digest(local)
+        self.confirm.reset_mock()
+        with patch.dict(os.environ, env), patch.object(sys, "argv", argv), \
+                patch.object(d, "bootstrap_inputs", return_value=local), patch.object(d, "verified_runtime", return_value=runtime):
+            self.assertEqual(d.main(), 0)
+        self.confirm.assert_called_once()
+        plan = self.confirm.call_args.args[0]
+        self.assertEqual(plan["changes"], ["bootstrap-management", "prepare-protected-upgrade-components"])
+        self.assertNotIn("collector", plan["scope"])
+        self.assertIn("audit logs on the audited hosts", plan["warnings"][0])
+
+    def test_workload_bootstrap_upgrade_permissions_are_scoped_and_create_only(self):
+        flow = self.mock
+        management = self.path / "mgmt"
+        management.mkdir()
+        flow.management, flow.lab, flow.k = {"workspace": str(self.path)}, LAB, ["kubectl-fixture"]
+        management_scope = {"managementUID": "management", "caSHA256": "a" * 64, "api": "https://192.0.2.1:6443"}
+        scope = {**management_scope, "namespaceUID": "workload"}
+        receipt = {"ready": True, "scope": management_scope,
+                   "bootstrapGuard": {"inputs": {"upgradeComponents": "b1"}}}
+        d.save_record(management / "management.json", receipt)
+        obj = {"kind": "Role", "metadata": {"name": "okx-inplace-extension-kubeconfig", "namespace": LAB},
+               "rules": [{"resources": ["secrets"], "verbs": ["get"], "resourceNames": [f"{LAB}-inplace-drainer"]}]}
+        flow.lockfile.side_effect = [Path("guard.lock"), Path("extension.lock")] * 4
+        flow.scope.return_value = scope
+        with patch("inplace_bundle.upgrade_namespace_permissions", return_value=[obj]), \
+                patch.dict(os.environ, {"OK_LAB_KUSTOMIZE": "/verified/kustomize"}):
+            flow.get.side_effect = [None, obj]
+            d.Deployment.install_upgrade_permissions(flow, scope)
+            self.run.assert_called_once_with("kubectl-fixture", "-n", LAB, "create", "-f", "-",
+                                             input=json.dumps(obj))
+            self.run.reset_mock()
+            flow.get.side_effect = [{**obj, "rules": []}]
+            with self.assertRaisesRegex(d.Stop, "differs from the locked workload"):
+                d.Deployment.install_upgrade_permissions(flow, scope)
+            self.run.assert_not_called()
+            flow.scope.return_value = {**scope, "namespaceUID": "replacement"}
+            with self.assertRaisesRegex(d.Stop, "scope changed"):
+                d.Deployment.install_upgrade_permissions(flow, scope)
+            self.run.assert_not_called()
+            d.save_record(management / "management.json", {**receipt, "bootstrapGuard": {}})
+            d.Deployment.install_upgrade_permissions(flow, scope)
+            self.run.assert_not_called()
 
     def test_fleet_authorization_reuse_expiry_and_drift(self):
         receipt = self.path / "authorization.json"
@@ -1599,7 +1645,7 @@ class Day0(unittest.TestCase):
         observed = {}
         flow.get = Mock(side_effect=lambda resource, *a, **k: observed.get(resource) if k.get("missing")
                         else observed.get(resource, {"items": []}))
-        flow.providers = Mock(side_effect=[d.Stop("interrupted during topology verification"), None, None])
+        flow.providers = Mock(side_effect=[d.Stop("interrupted during topology verification"), None, None, None])
         flow.guard_ready = Mock(return_value={"immutable": True, "data": {"registry.json": '{"registrations":[]}'}})
         inputs = {"managementOnly": True, "guardBundleSHA256": "b" * 64}
         env = {"OKC_DAY0_GUARD_BUNDLE_SHA256": "b" * 64, "OKC_DAY0_DIRECT_PLAN": d.plan_digest(inputs)}
@@ -1676,6 +1722,16 @@ class Day0(unittest.TestCase):
                     return f"resume:{flow.identity()}:{flow.ca}\n"
                 return None
 
+            def undiscovered(*args, **kwargs):
+                if args[-1] == "bootstrap-guard":
+                    raise subprocess.CalledProcessError(1, args, stderr="ExtensionConfig not Discovered")
+                return submit(*args, **kwargs)
+
+            self.run.side_effect = undiscovered
+            with self.assertRaises(subprocess.CalledProcessError):
+                flow.finish_management_bootstrap(original, [], *approved)
+            self.assertEqual(flow.receipt.read_bytes(), original_bytes)
+            self.run.reset_mock()
             self.run.side_effect = submit
             flow.guard_ready.return_value["immutable"] = False
             with self.assertRaisesRegex(d.Stop, "immutable and empty"):
@@ -1949,10 +2005,19 @@ class Day0(unittest.TestCase):
         script = (ROOT / "scripts/host-reuse/host-reuse.sh").read_text()
         provision = script.split("cmd_provision() {", 1)[1].split("scale_snapshot() {", 1)[0]
         self.assertLess(provision.index("day0_scope"), provision.index("handoff_retire"))
-        self.assertIn('day0_scope "$TMPD/objects.json"', provision.split('confirm "PROVISION', 1)[1])
-        final_gate = provision.split("start_watch", 1)[1].split('create -f "$TMPD/intent.json"', 1)[0]
-        self.assertIn('day0_scope "$TMPD/objects.json"', final_gate)
-        self.assertIn('else\n\t\tday0_scope', final_gate)
+        confirmed = provision.split('confirm "PROVISION', 1)[1]
+        create = '\n\tk -n "$LAB" create -f "$TMPD/intent.json"'
+        before_create, after_create = confirmed.split(create, 1)
+        self.assertNotRegex(provision.split(create, 1)[0], r"(?m)^\s*start_watch\b")
+        self.assertTrue(before_create.endswith('\n\t\tday0_scope "$TMPD/objects.json"\n\telse\n\t\tday0_scope\n\tfi'))
+        before_watch, _ = after_create.split("\n\tstart_watch\n", 1)
+        self.assertNotRegex(before_watch, r"(?m)^\s*start_watch\b")
+        self.assertIn('||\n\t\tstop "Cluster create failed or its outcome is uncertain"', before_watch)
+        self.assertIn('||\n\t\tstop "created Cluster differs from the authorized intent; review before continuing"',
+                      before_watch)
+        self.assertIn('[ -n "$CL_UID" ] && [ "$CL_UID" != "$previous" ] || stop', before_watch)
+        self.assertRegex(before_watch, r'\n\tjudge state set "\$PSTATE" phase=applied "clusterUID=\$CL_UID"\n'
+                                       r'(?:\t#[^\n]*\n)*\tday0_scope$')
 
     def test_day0_ssh_excludes_conflicting_global_pins_and_control_socket(self):
         config = self.path / "ssh_config"
@@ -4739,10 +4804,11 @@ class WorkspaceKinds(unittest.TestCase):
         """T-08: under env -i the targets need nothing but the workspace. Missing settings stop with the day0.yaml
         key to set; no message names a variable. Inherited internal inputs are never used."""
         env = self.handed_over()
+        missing_version = "select one target with ok upgrade --kubernetes-version or upgrade.kubernetesVersion in day0.yaml"
         for target, message in (
                 ("reservation-plan", "no reservation authority: set reservation.sha256 in day0.yaml"),
-                ("upgrade-check", "set upgrade.kubernetesVersion in day0.yaml"),
-                ("upgrade-run", "set upgrade.kubernetesVersion in day0.yaml")):
+                ("upgrade-check", missing_version),
+                ("upgrade-run", missing_version)):
             with self.subTest(target=target):
                 result = ORIGINAL_SUBPROCESS(["make", target, f"PYTHON={PY}"], cwd=self.workload, env=env,
                                              text=True, capture_output=True)
@@ -4820,6 +4886,21 @@ class WorkspaceKinds(unittest.TestCase):
         management["reservation"]["authority"] = "authority.json"
         with patch.dict(os.environ), self.assertRaisesRegex(d.Stop, "configures reservation only"):
             d.workspace_inputs({**management, "upgrade": {}}, self.mgmt)
+
+    def test_public_upgrade_selects_a_version_without_changing_workspace_inputs(self):
+        self.handed_over()
+        config = d.doc(self.workload / "day0.yaml", "deployment")
+        with patch.dict(os.environ):
+            d.workspace_inputs(config, self.workload, "run", upgrade_target="v1.36.7")
+            self.assertEqual(os.environ["K8S_VERSION"], "v1.36.7")
+            self.assertNotIn("OKX_APPROVAL_MODE", os.environ)
+            with self.assertRaisesRegex(d.Stop, "version conflicts"):
+                d.workspace_inputs({**config, "upgrade": {"kubernetesVersion": "v1.36.6"}},
+                                   self.workload, "run", upgrade_target="v1.36.7")
+            with self.assertRaisesRegex(d.Stop, "version conflicts"):
+                d.workspace_inputs(config, self.workload, "verify", upgrade_target="v1.36.7")
+            with self.assertRaisesRegex(d.Stop, "must be vX.Y.Z"):
+                d.workspace_inputs(config, self.workload, "run", upgrade_target="v1.36")
 
     # ---- OK-241 WP-5-R1: the same input contract on every entry, and a contained reservation authority ----
 
@@ -6014,7 +6095,7 @@ python_source() { "$PYTHON" -I -B -X pycache_prefix=/dev/null "$DRIVER" "$@"; }
         asked.assert_not_called()
         self.assertEqual(known.read_bytes(), pinned)
 
-    def test_status_reports_audit_coverage_only_from_the_collector(self):
+    def test_status_distinguishes_local_audit_from_collector_coverage(self):
         collector = {"sshHost": "192.0.2.50", "sshFingerprint": "SHA256:" + "A" * 43, "path": "/srv/okx-audit"}
         answers = ["management active 4096 2\n"]
 
@@ -6034,7 +6115,13 @@ python_source() { "$PYTHON" -I -B -X pycache_prefix=/dev/null "$DRIVER" "$@"; }
         fake.audit_collector = lambda: None
         with redirect_stdout(io.StringIO()) as out:
             d.Deployment.print_audit_coverage(fake)
-        self.assertIn("AUDIT COLLECTION NOT CONFIGURED", out.getvalue())
+        self.assertIn("AUDIT LOCAL: Kubernetes API logs are retained on the audited hosts", out.getvalue())
+        self.assertIn("no off-host archive is configured", out.getvalue())
+        self.assertNotIn("AUDIT COVERED", out.getvalue())
+        fake.api_audit_sha256 = None
+        with redirect_stdout(io.StringIO()) as out:
+            d.Deployment.print_audit_coverage(fake)
+        self.assertIn("AUDIT COLLECTION NOT CONFIGURED (apiAudit is off)", out.getvalue())
 
     def test_workspace_settings_belong_to_workspaces_created_by_make_init(self):
         legacy = self.path / "legacy"

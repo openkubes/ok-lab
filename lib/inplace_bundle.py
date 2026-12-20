@@ -591,6 +591,36 @@ def verify_frozen(guard, extension, directory):
     return locks
 
 
+def upgrade_inputs(guard, extension):
+    """Resolve operator tooling in the authenticated runtime, without a source checkout."""
+    from release_runtime import verified_runtime
+    import upgrade_runtime_tools
+    from workspace_tools import Stop as RuntimeStop, verify_tools
+
+    try:
+        runtime = verified_runtime()
+        if runtime is None:
+            raise Stop("upgrade runtime inputs require an authenticated OKLab release")
+        package = runtime.bundle(Path(guard).stem)
+        kubectl = verify_tools(Path(os.environ["OKLAB_WORKSPACE"]))["kubectl"]
+        upgrade_dir = runtime.directory / upgrade_runtime_tools.DIRECTORY
+        jq = upgrade_runtime_tools.verify_tools(upgrade_dir)
+    except RuntimeStop as error:
+        raise Stop(str(error)) from error
+    locks = verify_frozen(guard, extension, package)
+    source = package / ("extension" if mixed_sources(locks) else "guard")
+    required = ("lib.sh", "kubeconfig_identity.py", "host-step.sh", "host_step.py", "preflight.sh",
+                "render_grant.py", "uids.py", "cilium_compat.py", "cilium-compat.json", "etcd-snapshot.sh",
+                "drainer-credential.sh", "negative-tests.sh", "progress.sh", "monitor.sh", "netcheck.sh",
+                "netcheck/workload.yaml", "netcheck/policy.yaml")
+    if not all((source / "hack/inplace" / name).is_file() for name in required):
+        raise Stop("the signed runtime does not include locked upgrade tooling")
+    frozen_sha = sha((package / "frozen-inplace.json").read_bytes())
+    inputs = json.dumps({"frozen": frozen_sha, "upgradeTools": jq}, sort_keys=True, separators=(",", ":")).encode()
+    return {"revision": runtime.commit, "directory": str(source), "toolingDigest": sha(inputs)[7:],
+            "kubectl": str(kubectl), "upgradeTools": str(upgrade_dir)}
+
+
 def freeze(guard, extension, out):
     """Run the same producer checks, with no lab name or live registry inputs."""
     locks = parse_locks(guard, extension)
@@ -609,13 +639,17 @@ def freeze(guard, extension, out):
             inputs.append(("extension", extension_src))
         for name, source in inputs:
             shutil.copytree(Path(source) / "config/inplace", package / name / "config/inplace", symlinks=True)
-        tooling = package / "guard/hack/inplace"
-        (tooling / "netcheck").mkdir(parents=True)
-        for name in ("netcheck.sh", "netcheck/workload.yaml"):
-            source = Path(src) / "hack/inplace" / name
-            if not stat.S_ISREG(source.lstat().st_mode):
-                raise Stop(f"locked networking input is not a regular file: {name}")
-            shutil.copyfile(source, tooling / name)
+        tooling = package / ("extension" if extension_src != src else "guard") / "hack/inplace"
+        shutil.copytree(Path(extension_src) / "hack/inplace", tooling, symlinks=True,
+                        ignore=shutil.ignore_patterns("test", "__pycache__"))
+        if extension_src != src:
+            guard_tooling = package / "guard/hack/inplace"
+            (guard_tooling / "netcheck").mkdir(parents=True)
+            for name in ("netcheck.sh", "netcheck/workload.yaml"):
+                source = Path(src) / "hack/inplace" / name
+                if not stat.S_ISREG(source.lstat().st_mode):
+                    raise Stop(f"locked networking input is not a regular file: {name}")
+                shutil.copyfile(source, guard_tooling / name)
         (package / "reproduction.txt").write_text("\n".join(results) + "\n")
         record = {**frozen_pins(guard, extension, locks), "files": frozen_files(package)}
         (package / "frozen-inplace.json").write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
@@ -654,6 +688,24 @@ def render_frozen(guard, extension, directory, lab, registry, kustomize, package
     check_registry(registry, lab, bootstrap=bootstrap)
     with copied_frozen_sources(directory, locks) as (src, extension_src):
         return render_checked_sources(src, extension_src, lab, registry, locks, kustomize, package_target, bootstrap)
+
+
+def upgrade_namespace_permissions(guard, extension, directory, lab, kustomize):
+    """Select only the existing workload Roles and RoleBindings from the locked overlay."""
+    import yaml
+
+    if lab == SYSTEM_NS:
+        raise Stop("upgrade permissions require a workload namespace")
+    files = render_frozen(guard, extension, directory, lab, b'{"registrations":[]}', kustomize, bootstrap=True)
+    names = {"okx-upgrade-approver", "okx-upgrade-initiator",
+             "okx-inplace-extension", "okx-inplace-extension-kubeconfig"}
+    expected = {(kind, name) for kind in ("Role", "RoleBinding") for name in names}
+    roles = [(kind, name, body) for step in ("40-guard", "60-extension")
+             for kind, name, namespace, body in documents(files[f"manifest/{step}.yaml"].decode())
+             if namespace == lab]
+    if len(roles) != len(expected) or {(kind, name) for kind, name, _ in roles} != expected:
+        raise Stop("locked upgrade overlay differs from its workload permission scope")
+    return [yaml.safe_load(body) for _, _, body in roles]
 
 
 def registry_from_release(guard, extension, lab, registry, live=None):
@@ -800,7 +852,7 @@ def main(argv):
     try:
         if len(argv) in (6, 7) and argv[0] == "build":
             build(*argv[1:])
-        elif len(argv) == 6 and argv[0] == "build-bootstrap-guard":
+        elif len(argv) in (6, 7) and argv[0] == "build-bootstrap-guard":
             build(*argv[1:], bootstrap=True)
         elif len(argv) in (4, 5) and argv[0] == "verify":
             verify(*argv[1:])
@@ -811,6 +863,8 @@ def main(argv):
         elif len(argv) == 4 and argv[0] == "verify-frozen":
             verify_frozen(*argv[1:])
             print(f"frozen in-place inputs {argv[3]} match both locks and the package record")
+        elif len(argv) == 3 and argv[0] == "upgrade-inputs":
+            print(json.dumps(upgrade_inputs(*argv[1:])))
         elif len(argv) == 3 and argv[0] == "inspect":
             inspect(*argv[1:])
         elif len(argv) in (6, 7) and argv[0] == "render-guard-delta":

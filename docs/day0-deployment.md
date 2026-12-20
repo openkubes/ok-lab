@@ -35,6 +35,19 @@ Management and workload workspaces bind to the verified runtime manifest.
 The launcher and OKLab authenticate the release with the OK CLI's current
 trust root before accepting its tools, bundles or reviewed sources.
 
+For a named installation, `ok init` saves configuration without a lifecycle
+approval. Production `ok up`, `ok upgrade run`, and `ok down` each ask once
+when there is work to authorize. The approved plan binds the runtime, target,
+and scope. The engine rechecks that scope before applying each phase. A
+changed scope stops the operation. Read-only status and automatic closure of
+the verified upgrade grants do not ask for approval. An authenticated
+Development Mode session does not prompt.
+
+For CI or a non-interactive operator, pass `--yes` to `ok up`, `ok upgrade run`,
+or `ok down`. The CLI approves only the verified plan for that invocation and
+records the explicit option in the receipt. It stops if the runtime lacks
+this capability or the engine requests a different or additional approval.
+
 ### Verify workload access and networking
 
 From the workload workspace after successful provisioning and with the lifecycle
@@ -354,6 +367,12 @@ assignment are included in the authority and excluded from workload inventories.
 Workload keys name the later workspace directories. Role assignments describe
 inventory membership. The supported topology and replica checks still run from
 each workload's `cluster.yaml`.
+
+The guided CLI accepts the same declaration with `ok init --inventory hosts.yaml`.
+It retains a private digest-bound copy and generates intent from the selected
+workload's role assignments and listener. The single `ok up` approval covers
+the declared management and workload roles. Native Day-0 gates still verify
+each step.
 
 ```sh
 make hosts-plan
@@ -719,10 +738,13 @@ identity, inventory and trust file before remote writes. In fresh mode,
 global BYOH hardening requires zero enrolled hosts and bootstrap requests.
 The same confirmation also authorizes the existing pinned guard installer
 with an empty registry. Bootstrap waits for the guard rollout, serving
-certificate and six fail-closed webhooks. It leaves protection inactive and
-does not install or enable the upgrade extension. The guard bundle uses the
-same pinned release artifact and independent reproduction checks as the
-existing installer.
+certificate and six fail-closed webhooks. Fresh standalone direct management
+also installs the pinned in-place Extension, enables the required CAPI
+feature gates and verifies discovery of all three upgrade hooks under the
+same approval. It serves the package lock for the shipped profile's
+`v1.36.6` to `v1.36.7` upgrade. Workload bootstrap installs the locked upgrade permissions
+in its own namespace. Protection is activated separately by the workload
+lifecycle. Gateway bootstrap retains its separate upgrade administrator step.
 For existing management, the topology gates and global hardening remain
 administrator-provided prerequisites.
 
@@ -944,7 +966,16 @@ control-plane host stores its logs in `/var/log/openkubes/audit`. These paths ar
 root-only and persist across API-server container restarts. For a new management
 bootstrap, archive existing logs outside the active directory before proceeding.
 
-For qualification, begin off-host capture before opening lifecycle operations.
+Local retention is the default in Production and Development Mode. The
+existing Kubernetes API audit policy remains mandatory. The API servers
+must use the pinned audit settings and durable host mounts. Teardown retains
+the underlying workload audit logs and records their checksums. The
+management audit logs are retained with the verified teardown archive on the
+management host. This evidence shares the hosts' failure domains and remains
+subject to the existing log rotation limits.
+
+For qualification that requires independent off-host protection, begin
+off-host capture before opening lifecycle operations.
 Use the existing pinned SSH route and keep the destination outside Git with mode
 0700. For each API server, set `host`, `known_hosts`, `log_path` and `archive` to
 its sealed values. Run the observer independently from a trusted collector:
@@ -967,8 +998,12 @@ and off-host retention on all APIs before relying on the resulting evidence.
 
 ### Off-host collector (management and workload workspaces)
 
-Name the collector in the management `day0.yaml`; workloads join it. A release
-deployment requires both settings:
+Select `ok init --audit-collector` or configure the collector in the management
+profile. The existing `--audit-local` option still runs the collector on a
+separate Linux operator host. Workloads inherit the management audit policy.
+The configured collector, its SSH fingerprint and the archive path are bound
+to the original bootstrap. An existing installation stops if that configuration
+is removed or replaced. A deployment using an independent collector specifies:
 
 ```yaml
 apiAudit: true
@@ -1154,10 +1189,12 @@ exact Cluster UID before running `make protect`. The target verifies that
 the guard denies a server dry-run Machine delete.
 
 Upgrade still requires the approved package lock, compatible Cilium,
-pinned extension and discovered hooks, RuntimeSDK and InPlaceUpdates
-feature gates, a protected namespace and the existing recovery backup,
-quorum, drain and networking gates. The existing in-place installer remains
-the separate administrator step for the extension, controller gates and
+pinned Extension and discovered hooks, RuntimeSDK and InPlaceUpdates
+feature gates, a protected namespace and live datastore, drain and networking
+checks. The signed direct workflow leaves backups outside OpenKubes.
+Legacy upgrade commands retain their existing backup gate. For gateway and
+other independently prepared management, the in-place installer remains
+the separate administrator step for the Extension, controller gates and
 ExtensionConfig. On existing management, supply a `management.gatewayContract`
 when using the pinned HAProxy host-step checks. It names the prepared
 gateway and uses the independently pinned SSH ledger. This setting grants

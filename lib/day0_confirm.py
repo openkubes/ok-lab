@@ -48,7 +48,10 @@ def okay(plan):
         approved = False
     if run is not None:
         if approved and bound:
-            run.authorize(plan_id, plan, development_session=development_session)
+            # This marker describes the CLI input in the receipt. The exact
+            # affirmative input and all plan checks above are still required.
+            explicit_cli = os.environ.get("OKC_CLI_APPROVAL_MODE") == "explicit-cli"
+            run.authorize(plan_id, plan, development_session=development_session, explicit_cli=explicit_cli)
         else:
             run.emit("INFO" if approved else "STOP", "PLAN_AUTHORIZED" if approved else "AUTHORIZATION_DECLINED",
                      "Operator authorized this step." if approved else "Operator authorization was declined.",

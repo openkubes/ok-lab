@@ -18,6 +18,7 @@ import datetime
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -676,6 +677,10 @@ def tool(name, args):
     mode = args[0] if args else ""
     if name == "preflight.sh":
         fails = []
+        if direct := os.environ.get("OKX_DIRECT_CONTROL_PLANES"):
+            log("DIRECT API CHECK " + json.dumps(json.loads(Path(direct).read_bytes()), sort_keys=True))
+            if s["knobs"].get("direct_api_unhealthy"):
+                fails.append("direct workload APIs")
         if s["kcp"]["surge"] != 0:
             fails.append("KCP maxSurge is 0")
         if not ((mode == "v1.36.7" and s["cilium"] == "1.20.5" and not env["OKX_CILIUM_PRERELEASE"])

@@ -15,6 +15,7 @@ SYSTEM = "okx-lifecycle-system"
 SLOT = "lifecycle-operation"
 FENCE = "safety.openkubes.org/management-teardown"
 GUARD = "okx-inplace-system"
+EXTENSION = "inplace-extension"
 OWNED_DEPLOYMENTS = {
     ("kube-system", "coredns"), ("local-path-storage", "local-path-provisioner"),
     ("cert-manager", "cert-manager"), ("cert-manager", "cert-manager-cainjector"),
@@ -103,7 +104,14 @@ def verify_legacy_archive(work, plan):
     return {"verified": True, "token": token, "archive": str(archive)}
 
 
-def workload_empty(get, name, *, partial=False):
+def check_extension_pod(spec, image):
+    if (spec.get("serviceAccountName") != EXTENSION
+            or [(c["name"], c["image"]) for c in spec.get("containers", [])] != [("manager", image)]
+            or spec.get("initContainers") or spec.get("ephemeralContainers")):
+        raise Stop("management in-place Extension differs from its pinned pod specification")
+
+
+def workload_empty(get, name, *, partial=False, extension_image=None):
     for resource in ("clusters.cluster.x-k8s.io", "machines.cluster.x-k8s.io", "machinedeployments.cluster.x-k8s.io",
                      "machinesets.cluster.x-k8s.io", "kubeadmcontrolplanes.controlplane.cluster.x-k8s.io",
                      "kubeadmconfigs.bootstrap.cluster.x-k8s.io",
@@ -128,23 +136,37 @@ def workload_empty(get, name, *, partial=False):
         if meta["name"] not in OWNED_NAMESPACES and (
                 partial or labels.get("byoh.infrastructure.cluster.x-k8s.io/placement-required") != "true"):
             raise Stop(f"unrelated namespace in management: {meta['name']}")
-    parents = {}
+    parents, extension_owners = {}, set()
+    extension_uid = None
     for resource, allowed in (("deployments", OWNED_DEPLOYMENTS), ("daemonsets", OWNED_DAEMONSETS)):
         for item in get(resource, "-A")["items"]:
             meta = item["metadata"]
-            if (meta["namespace"], meta["name"]) not in allowed or meta.get("deletionTimestamp"):
+            identity = meta["namespace"], meta["name"]
+            if (resource == "deployments" and identity == (GUARD, EXTENSION) and not partial
+                    and extension_image and not meta.get("deletionTimestamp")):
+                if item["kind"] != "Deployment" or not meta.get("uid") or not re.fullmatch(
+                        r"ghcr\.io/openkubes/inplace-extension@sha256:[0-9a-f]{64}", extension_image):
+                    raise Stop("invalid management in-place Extension identity or image pin")
+                check_extension_pod(item["spec"]["template"]["spec"], extension_image)
+                extension_uid = meta["uid"]
+                extension_owners.add(extension_uid)
+            elif identity not in allowed or meta.get("deletionTimestamp"):
                 raise Stop(f"unrelated or terminating management workload: {meta['name']}")
             parents[meta["uid"]] = (item["kind"], meta["namespace"], meta["name"])
 
-    def owned(meta, kinds):
-        return any(ref.get("controller") is True and ref.get("kind") in kinds
-                   and parents.get(ref.get("uid")) == (ref["kind"], meta["namespace"], ref["name"])
-                   for ref in meta.get("ownerReferences", []))
+    def owner(meta, kinds):
+        return next((ref["uid"] for ref in meta.get("ownerReferences", [])
+                     if ref.get("controller") is True and ref.get("kind") in kinds
+                     and parents.get(ref.get("uid")) == (ref["kind"], meta["namespace"], ref["name"])), None)
 
     for item in get("replicasets", "-A")["items"]:
         meta = item["metadata"]
-        if not owned(meta, {"Deployment"}):
+        controller = owner(meta, {"Deployment"})
+        if not controller:
             raise Stop(f"unrelated ReplicaSet in management: {meta['name']}")
+        if controller in extension_owners:
+            check_extension_pod(item["spec"]["template"]["spec"], extension_image)
+            extension_owners.add(meta["uid"])
         parents[meta["uid"]] = ("ReplicaSet", meta["namespace"], meta["name"])
     static_pods = {f"{component}-{name}-control-plane" for component in ("etcd", "kube-apiserver",
                                                                          "kube-scheduler", "kube-controller-manager")}
@@ -154,8 +176,11 @@ def workload_empty(get, name, *, partial=False):
                 and pod["spec"].get("nodeName") == f"{name}-control-plane"
                 and meta.get("annotations", {}).get("kubernetes.io/config.mirror")):
             continue
-        if not owned(meta, {"ReplicaSet", "DaemonSet"}):
+        controller = owner(meta, {"ReplicaSet", "DaemonSet"})
+        if not controller:
             raise Stop(f"unrelated or unmanaged Pod in management: {meta['name']}")
+        if controller in extension_owners:
+            check_extension_pod(pod["spec"], extension_image)
     if partial:
         for resource in (f"namespace/{GUARD}", "validatingwebhookconfiguration/okx-no-replacement-guard",
                          "configmap/ok-lab-byoh-rbac"):
@@ -171,6 +196,7 @@ def workload_empty(get, name, *, partial=False):
     registry = get("configmap/" + volume["configMap"]["name"], "-n", GUARD)
     if registry["metadata"].get("deletionTimestamp") or json.loads(registry["data"]["registry.json"]) != {"registrations": []}:
         raise Stop("management Guard still has workload registrations")
+    return extension_uid
 
 
 CATALOG = "reservation-authority"
@@ -318,8 +344,14 @@ def audit_manifest(directory):
                 visit(entry)
             elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                 with os.fdopen(os.open(entry, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
+                    opened = os.fstat(source.fileno())
                     os.fsync(source.fileno())
                     digest = hashlib.file_digest(source, "sha256").hexdigest()
+                    after = os.fstat(source.fileno())
+                    if ((opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) !=
+                            (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+                            or (after.st_size, after.st_mtime_ns) != (opened.st_size, opened.st_mtime_ns)):
+                        raise Stop("audit log changed while its checksum was recorded")
                     files[entry.relative_to(directory).as_posix()] = {"bytes": info.st_size, "sha256": digest}
             else:
                 raise Stop("unexpected entry type in the audit archive")
@@ -327,7 +359,7 @@ def audit_manifest(directory):
 
     visit(directory)
     if "api.ndjson" not in files or not any(entry["bytes"] for entry in files.values()):
-        raise Stop("cannot prove the original management API audit log is present")
+        raise Stop("cannot prove the original API audit log is present")
     return files
 
 
@@ -368,6 +400,8 @@ def teardown(action, work, kubectl, name, api, node, identity, request, *, parti
     paused = partial and bool(node) and partial_container(node, work)
     if node and identity != ("paused" if paused else expected):
         raise Stop("live management UID or CA differs from the completed bootstrap")
+    if node and "auditPolicySHA256" in request and partial_container(node, work):
+        raise Stop("completed management audit writer is unexpectedly paused")
     kube = (kubectl, "--kubeconfig", str(work / "mgmt.kubeconfig"), "--context", f"kind-{name}", "--request-timeout=15s")
 
     def get(resource, *args, missing=False):
@@ -375,7 +409,7 @@ def teardown(action, work, kubectl, name, api, node, identity, request, *, parti
         return json.loads(result) if result or not missing else None
 
     def unused():
-        workload_empty(get, name, partial=partial)
+        extension_uid = workload_empty(get, name, partial=partial, extension_image=request.get("extensionImage"))
         # Inspect only the bootstrap request identifier and the group field, never token material.
         tokens = command(*kube, "get", "secrets", "-n", "kube-system", "--field-selector=type=bootstrap.kubernetes.io/token",
                          "-o", r'jsonpath={range .items[*]}{.metadata.annotations.byoh\.openkubes\.io/bootstrap-request-uid}'
@@ -384,6 +418,9 @@ def teardown(action, work, kubectl, name, api, node, identity, request, *, parti
             request_uid, groups = row.split("|", 1)
             if request_uid or "system:bootstrappers:byoh" in base64.b64decode(groups, validate=True).decode().split(","):
                 raise Stop("management still has BYOH bootstrap credentials")
+        if action != "plan" and extension_uid != request.get("extensionUID"):
+            raise Stop("management in-place Extension identity changed after approval")
+        return extension_uid
 
     def files():
         return {entry: file_identity(work / entry, kind) for entry, kind in STATE.items()}
@@ -400,9 +437,19 @@ def teardown(action, work, kubectl, name, api, node, identity, request, *, parti
     if action == "plan":
         if not node or paused:
             raise Stop("the original management cluster is unavailable; absence cannot be verified")
-        unused()
+        extension_uid = unused()
         value = {"managementUID": uid, "caSHA256": request["caSHA256"], "api": api, "kind": name,
                  "container": node, "slot": gate_state(get, uid), "files": files()}
+        if "extensionImage" in request:
+            value.update(extensionImage=request["extensionImage"], extensionUID=extension_uid)
+        if "auditPolicySHA256" in request:
+            checksum = request["auditPolicySHA256"]
+            if (not re.fullmatch(r"[a-f0-9]{64}", checksum) or not value["files"]["api-audit"]
+                    or not value["files"]["api-audit-policy.yaml"]
+                    or not file_identity(work / "api-audit/api.ndjson", stat.S_ISREG)
+                    or hashlib.sha256((work / "api-audit-policy.yaml").read_bytes()).hexdigest() != checksum):
+                raise Stop("the original local management audit policy or log directory is missing")
+            value["auditPolicySHA256"] = checksum
         if partial:
             if (value["slot"] is not None or not value["files"]["api-audit"]
                     or any(value["files"][entry] for entry in STATE if entry.startswith(("inplace", "40-", "50-")))):
@@ -478,6 +525,8 @@ def teardown(action, work, kubectl, name, api, node, identity, request, *, parti
             or command("docker", "ps", "-a", "--filter", f"label=io.x-k8s.kind.cluster={name}", "--format", "{{.ID}}")
             or command("ss", "-H", "-ltn", f"sport = :{api.rsplit(':', 1)[1]}")):
         raise Stop("management Kind containers or API listener still present; preserve the teardown receipt")
+    if "auditPolicySHA256" in plan:
+        audit_sha = archive_partial_audit(work, archive, plan, can_move=True)
     # Keep the original bootstrap checkpoint until the last move. Fresh bootstraps refuse orphaned state.
     for entry in sorted(STATE, key=lambda entry: entry == "bootstrap.state"):
         kind = STATE[entry]
@@ -487,16 +536,22 @@ def teardown(action, work, kubectl, name, api, node, identity, request, *, parti
             (work / entry).rename(archive / entry)
         elif before is not None or after != expected_file:
             raise Stop(f"management evidence changed during archival: {entry}")
+    if "auditPolicySHA256" in plan and hashlib.sha256(
+            (archive / "api-audit-policy.yaml").read_bytes()).hexdigest() != plan["auditPolicySHA256"]:
+        raise Stop("archived management API audit policy checksum changed")
     sync_directory(work)
     sync_directory(archive)
     result = {"verified": True, "token": token, "archive": str(archive)}
-    if partial:
+    if partial or "auditPolicySHA256" in plan:
         result["auditManifestSHA256"] = audit_sha
     return result
 
 
 if __name__ == "__main__":
     try:
+        if sys.argv[1:] == ["workload-audit-manifest"]:
+            print(encoded(audit_manifest(Path("/var/log/openkubes/audit"))))
+            sys.exit(0)
         mode, root, *args = sys.argv[1:]
         request = json.load(sys.stdin)
         if mode == "verify-legacy-archive" and not args:

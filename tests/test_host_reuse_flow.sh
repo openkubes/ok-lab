@@ -893,6 +893,12 @@ python3 "$FAKE" set ns_label false; python3 "$FAKE" set knobs.dryrun_other_error
 printf '#!/usr/bin/env bash\npython3 "%s" remote "$@"; python3 "%s" set ns_label true\n' "$FAKE" "$FAKE" > "$B/remote"
 hr protect < /dev/null; rc=$?
 [ $rc != 0 ] && grep -q "NOT denied by the guard" "$T/o" && ok "protect: a dry run that fails for another reason is not accepted as the guard's denial" || { ko "protect proof"; cat "$T/o"; }
+sed -E 's/^(INPLACE_GUARD_LOCK=byoh-guard-[0-9a-f]{7,40})(-compat-[0-9a-f]{7,40})?\.lock$/\1-compat-0000000.lock/' \
+  "$R/scripts/mgmt/tools.env" > "$G/scripts/mgmt/tools.env"
+: > "$FAKE_DIR/calls.log"
+bash "$G/scripts/host-reuse/host-reuse.sh" ha1 protect < /dev/null > "$T/o" 2>&1; rc=$?
+[ $rc != 0 ] && grep -q "Guard compatibility filename does not match the pinned Extension" "$T/o" && [ "$(changed)" = 0 ] &&
+  [ "$(calls '^REMOTE ')" = 0 ] && ok "protect: an incompatible Guard lock is refused before any write or bundle operation" || { ko "protect lock pair"; cat "$T/o"; }
 scenario; python3 "$FAKE" set guard.managers '["ok-lab-inplace", "kubectl-client-side-apply"]'; do_reset; rc=$?
 [ $rc = 0 ] && grep -q "adopted by ok-lab-inplace" "$T/o" && [ "$(calls 'KUBECTL apply --server-side --field-manager=ok-lab-inplace --force-conflicts')" = 2 ] && [ "$(st guard.managers)" = '["ok-lab-inplace"]' ] &&
   ok "the state left by an earlier client-side apply is adopted once (same content, forced), then every apply is unforced" || { ko "legacy adoption"; cat "$T/o"; }
@@ -981,8 +987,16 @@ grep -Eq '^KUBECTL proxy --unix-socket /tmp/oklab-secret-[^ /]+/api\.sock --acce
   grep -Eq '^SECRET_REVIEW byoh:host:ha1:[^ ]+ byoh:hosts system:authenticated get ha1-kubeconfig$' "$rep_calls" &&
   ! grep -Eq '^KUBECTL (.* )?get (secrets?(\.v1)?( -|$)|--raw /api/v1(/namespaces/[^ /]+)?/secrets([?/ ]|$))' "$rep_calls" &&
   ok "Secret check: the access audit lists metadata only and reviews permissions for both Secret names" || ko "Secret audit did not use metadata only"
-! grep '"\$KUBECTL" ' "$HRS" | grep -v -q -- '--request-timeout=30s' && grep -q '"--request-timeout=30s"\]' "$R/lib/byoh_grants.py" &&
-  ok "every kubectl call of the workflow and of the grants tool carries a request timeout" || ko "a kubectl call has no timeout"
+# This line passes the executable to the Python verifier. It does not invoke kubectl.
+cilium_verifier_call='python_source "$ROOT/lib/cilium_secret_access.py" "$KUBECTL" "$WK" ||'
+grep -Fq "$cilium_verifier_call" "$HRS" &&
+  ! grep '"\$KUBECTL" ' "$HRS" | sed 's/^[[:space:]]*//' |
+    grep -vFx "$cilium_verifier_call" | grep -v -q -- '--request-timeout=30s' &&
+  grep -q '"--request-timeout=30s"\]' "$R/lib/byoh_grants.py" &&
+  grep -Fq '"--request-timeout=30s"' "$R/lib/cilium_secret_access.py" &&
+  grep -Fq 'timeout=35,' "$R/lib/cilium_secret_access.py" &&
+  ok "shell kubectl calls, grant checks and Cilium API and subprocess requests are bounded" ||
+  ko "a kubectl call has no timeout"
 # the review's remaining case: a 'kubectl apply' of the watch that is slow and outlives the watch must not land after the
 # revocation and its verification
 writers() { pgrep -f "fake_host_reuse.py grants watch|fake-delayed-kubectl-apply" > /dev/null; }
@@ -1221,7 +1235,7 @@ else
   API_PIDS+=($!)
   "$ENVT/kube-apiserver" "--etcd-servers=http://127.0.0.1:$EP" "--cert-dir=$A/certs" "--secure-port=$AP" --bind-address=127.0.0.1 --service-account-issuer=https://t \
     "--service-account-key-file=$A/sa.key" "--service-account-signing-key-file=$A/sa.key" "--token-auth-file=$A/tokens.csv" --authorization-mode=RBAC \
-    --service-cluster-ip-range=10.0.0.0/24 --disable-admission-plugins=ServiceAccount > "$A/api.log" 2>&1 &
+    --advertise-address=127.0.0.1 --allow-privileged=true --service-cluster-ip-range=10.0.0.0/24 --disable-admission-plugins=ServiceAccount > "$A/api.log" 2>&1 &
   API_PIDS+=($!)
   K=(kubectl --request-timeout=10s "--server=https://127.0.0.1:$AP" --insecure-skip-tls-verify --token=tok)
   n=0; until "${K[@]}" get namespace default > /dev/null 2>&1 || [ $n -gt 60 ]; do sleep 1; n=$((n + 1)); done
@@ -1267,6 +1281,9 @@ EOF
     }
     secret_denial_fixture && ok "Secret denial audit refuses group and named permissions on the disposable API server" ||
       { ko "real API server Secret denial audit"; cat "$A/audit.log"; }
+    bash "$R/tests/cilium-secret-access-api-fixture.sh" "$A" "$AP" > "$A/cilium-access.log" 2>&1 &&
+      ok "Cilium Secret access accepts the locked render and fences inherited and cluster-wide rights on the disposable API server" ||
+      { ko "real API server Cilium Secret access fence"; cat "$A/cilium-access.log"; }
     real_label_preconditions() {
       local resource=$1 name=$2 patch=$3 key=$4 expected=$5 stale wrong live
       "${K[@]}" patch "$resource" "$name" --type=json -p "$patch" > "$A/label.out" 2>&1 || return 1

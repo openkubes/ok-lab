@@ -23,15 +23,21 @@ def release_identity(runtime):
             "manifest_sha256": runtime.manifest_sha256}
 
 
-def compatible(previous, current):
+def compatible(previous, current, *, destroy_cleanup_update=False):
     """The transition changes engine source only. Keep the platform and all installed component pins."""
     def manifest(runtime):
         data = json.loads((runtime.directory / "ok-runtime.json").read_bytes())
         return {key: value for key, value in data.items() if key != "oklabCommit"}
 
-    if manifest(previous) != manifest(current) or any(previous.source(path) != current.source(path) for path in (
-            "scripts/mgmt/tools.env", "scripts/mgmt/api-audit-policy.yaml", "scripts/mgmt/kind-up.sh",
-            "lib/requirements.lock")):
+    def pins(runtime):
+        values = runtime.source("scripts/mgmt/tools.env").splitlines()
+        if destroy_cleanup_update:
+            values = [line for line in values if not line.startswith(b"HOST_CLEAN_SHA256=")]
+        return values
+
+    if (manifest(previous) != manifest(current) or pins(previous) != pins(current)
+            or any(previous.source(path) != current.source(path) for path in (
+                "scripts/mgmt/api-audit-policy.yaml", "scripts/mgmt/kind-up.sh", "lib/requirements.lock"))):
         raise day0.Stop("release transition requires identical runtime components, host discovery and security pins")
 
 
@@ -288,15 +294,20 @@ def transition_management(original_index):
         deployment = day0.Deployment(host_cleanup_release=effective)
         _, verify = deployment.resume_completed_management(record, original_release=first or previous,
                                                            original_config=(initial if first else original).encode())
-        deployment.install_audit_collector(verify_only=True)
+        if deployment.audit_collector() is not None:
+            deployment.install_audit_collector(verify_only=True)
         if saved and saved["phase"] == "complete":
             print("RELEASE TRANSITION VERIFIED: existing management workspace binding")
             return
 
         def state():
             try:
-                workload_empty(deployment.get, deployment.tools["KIND_CLUSTER_NAME"])
-                return {"lifecycle_slot": gate_state(deployment.get, inputs["scope"]["managementUID"])}
+                extension_uid = workload_empty(deployment.get, deployment.tools["KIND_CLUSTER_NAME"],
+                                               extension_image=deployment.management_extension_image(record))
+                observed = {"lifecycle_slot": gate_state(deployment.get, inputs["scope"]["managementUID"])}
+                if extension_uid is not None:
+                    observed["extension_uid"] = extension_uid
+                return observed
             except ManagementStop as error:
                 raise day0.Stop(str(error)) from error
 
@@ -308,7 +319,7 @@ def transition_management(original_index):
                 changes=["update-workspace-release-binding", "prepare-target-operator-environment"],
                 protections=["preserve-management-identity", "preserve-networking", "preserve-reservations",
                              "preserve-enrollments", "preserve-audit-archives", "preserve-bootstrap-receipt"],
-                prerequisites=["verified-signed-source-and-target", "verified-management-bootstrap-and-collector",
+                prerequisites=["verified-signed-source-and-target", "verified-management-bootstrap-and-audit-policy",
                                "no-workload-or-enrollment-objects", "no-outstanding-reservations-or-operation"])
             saved = {"phase": "approved", "binding": inputs, "state": observed, "original_config": original,
                      "plan": plan, "plan_id": "sha256:" + day0.plan_digest(plan)}
@@ -321,7 +332,8 @@ def transition_management(original_index):
                     or workspace_phase(home, directory, previous, current, original, updated) != phase):
                 raise day0.Stop("release transition scope changed after authorization")
             verify_history(home, current, record, prefix, known=(previous,))
-            deployment.install_audit_collector(verify_only=True)
+            if deployment.audit_collector() is not None:
+                deployment.install_audit_collector(verify_only=True)
 
         recheck()
         journal = directory / "receipt.json"

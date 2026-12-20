@@ -202,10 +202,44 @@ class ReleaseRuntime(unittest.TestCase):
             workspace_tools.main(["init"])
         self.assertEqual(initialize.call_args.kwargs["artifacts"], runtime.artifacts)
         self.assertEqual(initialize.call_args.kwargs["base"], str(self.python_binary))
+        self.assertTrue(initialize.call_args.kwargs["shared_runtime"])
         self.manifest["complete"] = False
         self.write_manifest()
         with self.assertRaisesRegex(release.Stop, "incomplete"):
             self.verify()
+
+    def test_signed_workspaces_share_only_their_immutable_runtime_python(self):
+        prefix = self.scratch / "packaged-python"
+        binary = prefix / "bin/python3"
+        binary.parent.mkdir(parents=True)
+        binary.touch(mode=0o755)
+        prefix.chmod(0o500)
+        self.addCleanup(prefix.chmod, 0o700)
+        artifacts = self.scratch / "artifacts-fixture"
+        (artifacts / "tools").mkdir(parents=True)
+        (artifacts / "python/wheels").mkdir(parents=True)
+        with (patch.object(workspace_tools, "stage_tools", return_value=({}, {})),
+              patch.object(workspace_tools, "verify_tools"),
+              patch.object(workspace_tools, "stage_venv") as build):
+            for name in ("management", "workload"):
+                home = self.scratch / name
+                for _ in range(2):
+                    interpreter = workspace_tools.initialize(
+                        home, base=str(binary), artifacts=artifacts, shared_runtime=True,
+                        finish=lambda *_: b"")
+                    self.assertEqual(interpreter, binary)
+                    self.assertEqual((home / ".venv").readlink(), prefix)
+                self.assertEqual(list(home.iterdir()), [home / ".venv"])
+            build.assert_not_called()
+        home = self.scratch / "management"
+        archived = home / "original-venv"
+        (home / ".venv").rename(archived)
+        self.assertEqual(workspace_tools.verify_venv(home, archived, expected_base=binary), binary)
+        prefix.chmod(0o700)
+        with self.assertRaisesRegex(release.Stop, "immutable authenticated release"):
+            workspace_tools.verify_venv(home, archived, expected_base=binary)
+        with self.assertRaises(release.Stop):
+            workspace_tools.verify_venv(home, archived)
 
 
 if __name__ == "__main__":

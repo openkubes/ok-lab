@@ -303,15 +303,14 @@ class ActivationReadback(unittest.TestCase):
 
 
 class Configuration(unittest.TestCase):
-    def test_collector_is_validated_and_required_for_a_release(self):
+    def test_optional_collector_is_validated_in_both_modes(self):
         self.assertEqual(ac.collector_config(management()),
                          {"sshHost": "audit.example.test", "sshFingerprint": FINGERPRINT, "path": "/srv/okx-audit"})
         development = management()
         development.pop("audit")
         self.assertIsNone(ac.collector_config(development))
         release = {**development, "artifacts": {"release": {}}}
-        with self.assertRaisesRegex(ac.CollectorError, "release deployment requires apiAudit: true and audit.collector"):
-            ac.collector_config(release)
+        self.assertIsNone(ac.collector_config(release))
         self.assertIsNotNone(ac.collector_config({**management(), "artifacts": {"release": {}}}))
         collector = management()["audit"]["collector"]
         for label, audit, reason in (
@@ -329,15 +328,29 @@ class Configuration(unittest.TestCase):
                 with self.assertRaisesRegex(ac.CollectorError, reason):
                     ac.collector_config(config)
 
-    def test_development_snapshots_preserve_kubernetes_audit_without_an_external_collector(self):
+    def test_authenticated_modes_require_local_kubernetes_audit(self):
         config = {"artifacts": {"release": {}}, "apiAudit": True}
-        self.assertIsNone(ac.collector_config(config, development=True))
-        with self.assertRaisesRegex(ac.CollectorError, "release deployment requires"):
-            ac.collector_config(config)
-        with self.assertRaisesRegex(ac.CollectorError, "require apiAudit: true"):
-            ac.collector_config({**config, "apiAudit": False}, development=True)
-        with self.assertRaisesRegex(ac.CollectorError, "local snapshots"):
-            ac.collector_config(management(), development=True)
+        for development in (False, True):
+            with self.subTest(development=development):
+                self.assertIsNone(ac.collector_config(config, development=development))
+                self.assertIsNotNone(ac.collector_config(management(), development=development))
+                with self.assertRaisesRegex(ac.CollectorError, "require apiAudit: true"):
+                    ac.collector_config({**config, "apiAudit": False}, development=development)
+                with self.assertRaisesRegex(ac.CollectorError, "exactly collector"):
+                    ac.collector_config({**config, "audit": None}, development=development)
+
+    def test_bootstrap_policy_cannot_be_removed_replaced_or_added(self):
+        configured = management()
+        local = {key: value for key, value in configured.items() if key != "audit"}
+        collector = configured["audit"]["collector"]
+        external = {"bootstrapGuard": {"inputs": {"auditCollector": collector}}}
+        self.assertEqual(ac.bound_collector(configured, external), collector)
+        self.assertIsNone(ac.bound_collector(local, {"bootstrapGuard": {"inputs": {}}}))
+        changed = management(audit={"collector": {**collector, "path": "/srv/different"}})
+        for config, receipt in ((local, external), (changed, external),
+                                (configured, {"bootstrapGuard": {"inputs": {}}})):
+            with self.assertRaisesRegex(ac.CollectorError, "original management bootstrap policy"):
+                ac.bound_collector(config, receipt)
 
     def test_the_collector_key_is_restricted_to_the_read_only_command(self):
         self.assertEqual(ac.authorized_key(PUBLIC),

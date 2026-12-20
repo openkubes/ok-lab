@@ -70,7 +70,6 @@ data:
   # is scheduled.
   operator-prometheus-serve-addr: ":9963"
   enable-metrics: "true"
-  enable-policy-secrets-sync: "true"
   policy-secrets-only-from-secrets-namespace: "true"
   policy-secrets-namespace: "cilium-secrets"
 
@@ -480,7 +479,6 @@ rules:
   resources:
   # to check apiserver connectivity
   - namespaces
-  - secrets
   - serviceaccounts
   verbs:
   - get
@@ -758,27 +756,6 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: cilium-operator-tlsinterception-secrets
-  namespace: "cilium-secrets"
-  labels:
-    app.kubernetes.io/part-of: cilium
-    helm.sh/chart: cilium-1.21.0-pre.4
-rules:
-- apiGroups:
-  - ""
-  resources:
-  - secrets
-  verbs:
-  - create
-  - delete
-  - update
-  - patch
-
----
-# Source: cilium/templates/cilium-operator/role.yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
   name: cilium-operator-ztunnel
   namespace: kube-system
   labels:
@@ -843,25 +820,6 @@ roleRef:
 subjects:
 - kind: ServiceAccount
   name: "cilium"
-  namespace: kube-system
-
----
-# Source: cilium/templates/cilium-operator/rolebinding.yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: cilium-operator-tlsinterception-secrets
-  namespace: "cilium-secrets"
-  labels:
-    app.kubernetes.io/part-of: cilium
-    helm.sh/chart: cilium-1.21.0-pre.4
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: cilium-operator-tlsinterception-secrets
-subjects:
-- kind: ServiceAccount
-  name: "cilium-operator"
   namespace: kube-system
 
 ---

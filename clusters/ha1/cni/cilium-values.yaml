@@ -14,3 +14,9 @@ hubble:
   enabled: false
 envoy:
   enabled: false
+
+# The standard BYOH datapath does not use Cilium TLS Secret synchronization.
+tls:
+  secretSync:
+    enabled: false
+  readSecretsOnlyFromSecretsNamespace: true

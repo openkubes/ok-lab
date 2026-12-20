@@ -50,7 +50,7 @@ expected_developer_skip() {
 }
 
 release_dependencies() {
-  local root=$1 mirror=$2 tool file image
+  local root=$1 mirror=$2 tool file image capi byoh
   local missing=0
   local checkout=${OK_LAB_BYOH_REPO:-}
   local artifacts=${OK_LAB_ARTIFACTS:-}
@@ -75,11 +75,15 @@ release_dependencies() {
   if [ -z "$artifacts" ]; then
     echo "REQUIRED: OK_LAB_ARTIFACTS with verified bundles and charts" >&2; missing=1
   else
-    python3 -I "$root/lib/capi_bundle.py" verify "$root/scripts/mgmt/capi-v1.14.4.lock" "$artifacts/capi-v1.14.4" ||
-      { echo "REQUIRED: verified CAPI bundle" >&2; missing=1; }
+    capi=$(sed -n 's/^CAPI_LOCK=\([a-z0-9.-]*\.lock\)$/\1/p' "$root/scripts/mgmt/tools.env")
+    byoh=$(sed -n 's/^BYOH_LOCK=\([a-z0-9.-]*\.lock\)$/\1/p' "$root/scripts/mgmt/tools.env")
+    if [ -z "$capi" ] || ! python3 -I "$root/lib/capi_bundle.py" verify "$root/scripts/mgmt/$capi" "$artifacts/${capi%.lock}"; then
+      echo "REQUIRED: verified CAPI bundle" >&2; missing=1
+    fi
     # This verifier imports capi_bundle from the source tree before the source scan.
-    python3 -B -I "$root/lib/byoh_bundle.py" verify "$root/scripts/mgmt/byoh-15b668d.lock" "$artifacts/byoh-15b668d" ||
-      { echo "REQUIRED: verified BYOH bundle" >&2; missing=1; }
+    if [ -z "$byoh" ] || ! python3 -B -I "$root/lib/byoh_bundle.py" verify "$root/scripts/mgmt/$byoh" "$artifacts/${byoh%.lock}"; then
+      echo "REQUIRED: verified BYOH bundle" >&2; missing=1
+    fi
     for file in cilium-1.20.5.tgz cilium-1.21.0-pre.4.tgz; do
       [ -r "$artifacts/$file" ] || { echo "REQUIRED: $file" >&2; missing=1; }
     done

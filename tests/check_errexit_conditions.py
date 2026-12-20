@@ -42,7 +42,9 @@ REVIEWED = {
         "check_fleet_inputs", "day0_plan", "host_pin", "local_evidence", "remote_host", "scope_digest",
         "verify_transition_inputs"},
     "scripts/host-reuse/retire-enrollment-host.sh": {"no_agent_process"},
-    "scripts/host-reuse/okx-host-hard-clean.sh": {"fw_rollback"},
+    # The gateway lookup reads rules/routes only and returns failure unless it
+    # found a usable gateway. net_bad checks that result and probes connectivity.
+    "scripts/host-reuse/okx-host-hard-clean.sh": {"default_gateway", "fw_rollback"},
     "scripts/host-reuse/okx-host-hard-clean-cli.sh": set(),
     "scripts/host-reuse/render-guard-registry.sh": {"lock"},
     "scripts/host-reuse/backup-gate.sh": set(),

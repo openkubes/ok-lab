@@ -8,6 +8,12 @@ It does not upgrade anything itself: every check, the per-host gate, the typed h
 the tooling's own scripts, run unchanged. The script adds the order of the gates, the binding of a run to its
 cluster, the two upgrade grants and version patches, resume, cleanup and the evidence.
 
+The authenticated direct Day-0 route through `ok upgrade run` presents one
+cluster-wide plan in Production Mode. It still runs the native gate and binds
+each CAPI-selected host patch to the reviewed UID and resourceVersion. Verified
+closure revokes the original grants without a separate prompt. The individual
+manual Make targets below retain their own confirmation behavior.
+
 ## Targets
 
 | Target | What it does | Phrase |
@@ -117,6 +123,21 @@ rules. Record the containerd versions and the etcd, CoreDNS and Cilium
 images before and after qualification and compare them to the baseline.
 
 ## What a run is bound to
+
+The direct-management path requires locked BYOH tooling that provides the direct
+API health gate. It matches every live control-plane Node to its approved
+address, checks the authenticated workload listener, and checks each control
+plane directly using the same CA and workload identity. The upgrade journal
+binds the endpoint health mode and backend set. Gateway-based runs use their
+existing HAProxy gate. A lock with older BYOH tooling still blocks
+direct-management writes at B-1.
+
+Installer-authenticated OKLab uses the operator tooling from the frozen
+in-place bundle. The extension lock selects the operator tooling and the
+package manifests. The signed runtime, lock digests and frozen file manifest
+must agree. Development source workflows continue to verify the locked Git
+tree. Run 8 qualification requires rebuilding the affected bundle with the
+approved direct-capable pin.
 
 When a run begins it records the Cluster UID, the UIDs of the KubeadmControlPlane and MachineDeployment, every host
 with the UIDs of its ByoHost, ByoMachine and Machine, the management server and CA, the tooling commit with a digest

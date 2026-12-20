@@ -56,6 +56,18 @@ up-from-development: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
 up-from-development:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) up-from-development "$$OKC_ORIGINAL_RELEASE"
 
+# Start only the original upgraded workload's coordinated teardown from a compatible signed engine.
+.PHONY: destroy-from-release
+destroy-from-release: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
+destroy-from-release:
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) destroy-from-release "$$OKC_ORIGINAL_RELEASE"
+
+# Resume a receipted, unapplied Production provisioning claim in a compatible signed runtime.
+.PHONY: up-from-release
+up-from-release: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
+up-from-release:
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) up-from-release "$$OKC_ORIGINAL_RELEASE"
+
 # Run through the verified destination release. The source remains bound until authorized.
 .PHONY: transition-release
 transition-release: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
@@ -84,9 +96,10 @@ reconcile-legacy-audit:
 workspace-info:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) workspace-info
 
-.PHONY: installation-info installation-authority
-installation-info installation-authority: export OKC_INSTALLATION_PROFILE = $(INSTALLATION_PROFILE)
-installation-info installation-authority:
+.PHONY: installation-info installation-authority installation-add installation-validate installation-retired
+installation-info installation-authority installation-add installation-validate installation-retired: export OKC_INSTALLATION_PROFILE = $(INSTALLATION_PROFILE)
+installation-retired: export OKC_INSTALLATION_ORIGINAL = $(ORIGINAL_RELEASE)
+installation-info installation-authority installation-add installation-validate installation-retired:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) $@
 
 retire-enrollments: export OKX_RETIRE_WITHOUT_BACKUP = $(RETIRE_WITHOUT_BACKUP)
@@ -130,7 +143,7 @@ help-recovery:
 scale-in:
 	@echo 'STOP: scale-in is not available in this release (OK-241: post-GA)' >&2; exit 1
 
-day0_targets := kubeconfig network-check hosts-plan hosts-prepare commission authorize scale-out destroy recover up bootstrap enroll provision-plan protected-scale-plan demo-commission reservation-plan reserve provision scale register-guard protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard
+day0_targets := kubeconfig network-check hosts-plan hosts-prepare commission authorize scale-out destroy recover up bootstrap enroll provision-plan protected-scale-plan demo-commission reservation-plan reserve provision scale register-guard protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard pivot-plan
 day0_upgrades := upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover
 .PHONY: $(day0_targets) $(day0_upgrades)
 # Operator-facing settings that a management or workload workspace refuses (OK-241 WP-5): Day-0 learns which of them
@@ -157,6 +170,7 @@ authorize: export OKC_AUTHORIZE_WORKLOAD = $(WORKLOAD)
 lifecycle-status: export OKC_INSTALLATION_PROFILE = $(INSTALLATION_PROFILE)
 reset native-reset hard-reset: export OKX_VERIFY_RESET_BACKUP = $(VERIFY_RESET_BACKUP)
 $(day0_upgrades): export OKX_NETCHECK_CONCURRENCY = $(or $(NETCHECK_CONCURRENCY),1)
+upgrade upgrade-check upgrade-run: export OKC_UPGRADE_TARGET_VERSION = $(if $(filter command line,$(origin UPGRADE_TARGET_VERSION)),$(UPGRADE_TARGET_VERSION))
 upgrade-run: export OKX_APPROVAL_MODE = $(APPROVAL_MODE)
 upgrade-run: export OKX_RAW_AUTH = $(RUN_AUTH)
 upgrade-run: export OKX_VERIFICATION_PROFILE = $(VERIFICATION_PROFILE)

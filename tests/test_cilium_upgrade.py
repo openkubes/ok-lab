@@ -6,17 +6,20 @@ render, the re-render from the verified chart (when helm and the chart are prese
 """
 import copy
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+from unittest.mock import patch
 
 import yaml
 
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(R, "lib"))
 import cilium_ownership as co  # noqa: E402
+import cilium_secret_access as access  # noqa: E402
 
 ART = os.path.expanduser(os.environ.get("OK_LAB_ARTIFACTS", ""))
 D = os.path.join(R, "clusters", "ha1", "cni")
@@ -64,7 +67,7 @@ check(all(sha(os.path.join(R, p)) == h for p, h in files.items()), "every locked
       str({p: sha(os.path.join(R, p)) for p in files}))
 old_files = {r[1]: r[2] for r in old_rows if r[0] == "file"}
 check(files.get("clusters/ha1/cni/cilium-values.yaml") == old_files["clusters/ha1/cni/cilium-values.yaml"],
-      "the 1.20.5 values stay unchanged and are the base of the 1.21 render (compatibility settings preserved)")
+      "the same locked 1.20.5 values are the base of the 1.21 render")
 check(meta["helm_render"].endswith(f"-f clusters/ha1/cni/cilium-values.yaml -f clusters/ha1/cni/cilium-{V}/upgrade-values.yaml")
       and meta["helm_render_preflight"] == meta["helm_render"] + f" -f clusters/ha1/cni/cilium-{V}/preflight-values.yaml",
       "render commands: base values, then the upgrade pins (and the pre-pull switch for the pre-flight)")
@@ -100,6 +103,27 @@ check(ds["spec"]["updateStrategy"] == {"type": "RollingUpdate", "rollingUpdate":
 ident = lambda t: sorted((d["kind"], d["metadata"].get("namespace", ""), d["metadata"]["name"]) for d in yaml.safe_load_all(t) if d)  # noqa: E731
 check(ident(render) == ident(old_render), "same object set as the 1.20.5 render: nothing to prune on upgrade or rollback")
 check(not any(d["kind"] == "Secret" for d in docs), "no Secrets in the render (deterministic, no keys in Git)")
+base_docs, _ = config(old_render)
+cm = yaml.safe_load(rd(os.path.join(D, "cilium-configmap.yaml")))
+check(cm["data"] == {"cilium.yaml": old_render}, "ApplyOnce payload is exactly the locked bootstrap render")
+for manifest, data in ((base_docs, old_cfg), (docs, cfg)):
+    check(data.get("enable-policy-secrets-sync") in (None, "false")
+          and data.get("policy-secrets-only-from-secrets-namespace") == "true",
+          "Cilium TLS Secret sync is disabled and agent policy Secret reads are scoped")
+    roles = {(o["kind"], o["metadata"].get("namespace"), o["metadata"]["name"]): o["rules"]
+             for o in manifest if o["kind"] in {"Role", "ClusterRole"}}
+    bindings = [o for o in manifest if o["kind"] in {"RoleBinding", "ClusterRoleBinding"}]
+    secret_rules = []
+    for binding in bindings:
+        ns = binding["metadata"].get("namespace")
+        role = binding["roleRef"]
+        for rule in roles[(role["kind"], ns if role["kind"] == "Role" else None, role["name"])]:
+            if "secrets" in rule["resources"] or "*" in rule["resources"]:
+                secret_rules.append((ns, binding["subjects"], sorted(rule["verbs"])))
+    check(secret_rules == [("cilium-secrets", [{"kind": "ServiceAccount", "name": "cilium",
+                                               "namespace": "kube-system"}], ["get", "list", "watch"])],
+          "only the Cilium agent can read Secrets, and only through the dedicated namespaced binding")
+
 pdocs = [d for d in yaml.safe_load_all(preflight) if d]
 check({d["kind"] for d in pdocs if d["kind"] in ("DaemonSet", "Deployment")} and
       all(d["metadata"]["name"].startswith("cilium-pre-flight") for d in pdocs if d["kind"] in ("DaemonSet", "Deployment")),
@@ -169,6 +193,86 @@ cases = {
 for name, res in cases.items():
     check(not passes(res), f"ownership refuses {name}")
 check(not co.selects({}, cluster["metadata"]["labels"]) and not co.selects(None, {}), "an empty selector selects nothing (CAPI)")
+
+
+# Model only the authenticated Kubernetes review responses. Negative cases exercise
+# effective authorization, including permissions absent from the bundled roles.
+def access_fixture(problem=None):
+    reads = 0
+
+    def api(*args, stdin=None):
+        nonlocal reads
+        if args == ("get", "--raw", "/api/v1/namespaces"):
+            reads += 1
+            names = ["kube-system", "cilium-secrets", "application"]
+            if problem == "scope changed" and reads > 1:
+                names.append("new-namespace")
+            return {"apiVersion": "v1", "kind": "NamespaceList", "metadata": {},
+                    "items": [{"metadata": {"name": name, "uid": name}} for name in names]}
+        if args[0] == "get":
+            resource, account = args[1:3]
+            return {"apiVersion": "apps/v1", "kind": {"daemonset": "DaemonSet", "deployment": "Deployment"}[resource],
+                    "metadata": {"name": account, "namespace": "kube-system", "uid": account,
+                                 "resourceVersion": "1", "generation": 1},
+                    "spec": {"template": {"spec": {"serviceAccountName":
+                            "unexpected" if problem == "wrong service account" else account}}}}
+        assert args[-2:] == ("-f", "-")
+        assert "secrets" not in args  # no Secret content or metadata query
+        if stdin["kind"] == "SubjectAccessReview":
+            assert stdin["spec"]["groups"] == access.GROUPS
+            unsafe = problem == "cluster-wide read" and stdin["spec"]["user"].endswith(":cilium-operator")
+            return {**stdin, "status": {"allowed": unsafe}}
+        assert args[0] == "--as"
+        assert [args[args.index("--as-group") + i] for i in (1, 3, 5)] == access.GROUPS
+        ns = stdin["spec"]["namespace"]
+        agent = args[1].endswith(":cilium")
+        rule = {"apiGroups": [""], "resources": ["secrets"], "verbs": ["get", "list", "watch"]}
+        rules = [rule] if agent and ns == "cilium-secrets" else []
+        if ns == "application" and problem == "name-scoped read":
+            rules.append({**rule, "verbs": ["get"], "resourceNames": ["one-secret"]})
+        if ns == "application" and problem == "wildcard grant":
+            rules.append({"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]})
+        if ns == "cilium-secrets" and not agent and problem == "obsolete operator write role":
+            rules.append({**rule, "verbs": ["create", "patch"]})
+        if problem == "malformed review":
+            rules.append({"apiGroups": "invalid"})
+        return {"apiVersion": access.AUTH, "kind": "SelfSubjectRulesReview",
+                "status": {"incomplete": problem == "incomplete rules", "resourceRules": rules}}
+
+    return api
+
+
+access.verify(access_fixture())
+check(True, "effective access accepts the hardened workload and its scoped agent read role")
+for problem in ("cluster-wide read", "name-scoped read", "wildcard grant", "obsolete operator write role",
+                "wrong service account", "scope changed", "incomplete rules", "malformed review"):
+    try:
+        access.verify(access_fixture(problem))
+    except access.Unverified:
+        check(True, f"effective access fails closed for {problem}")
+    else:
+        check(False, f"effective access fails closed for {problem}")
+
+bounded_calls = []
+fixture_api = access_fixture()
+
+
+def bounded_kubectl(command, *, input, capture_output, text, timeout):
+    assert command[:4] == ["fixture-kubectl", "--kubeconfig", "isolated-fixture", "--request-timeout=30s"]
+    assert timeout == 35 and capture_output and text
+    args = command[4:]
+    bounded_calls.append(args)
+    response = fixture_api(*args, stdin=json.loads(input) if input is not None else None)
+    return subprocess.CompletedProcess(command, 0, stdout=json.dumps(response), stderr="")
+
+
+with patch.object(access.subprocess, "run", side_effect=bounded_kubectl):
+    # Keep the mock assertions visible to the strict driver's ordinary result accounting.
+    check(access.main("fixture-kubectl", "isolated-fixture") == 0,
+          "bounded workload authorization requests produce a verified verdict")
+check(any("/apis/authorization.k8s.io/v1/subjectaccessreviews" in args for args in bounded_calls)
+      and any("/apis/authorization.k8s.io/v1/selfsubjectrulesreviews" in args for args in bounded_calls),
+      "the bounded client reaches both authorization review APIs")
 
 print(f"RESULT: {PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

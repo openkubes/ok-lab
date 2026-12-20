@@ -1,0 +1,11 @@
+# Canonical B-1 extension. OCI provenance and both independent binaries verified.
+meta source_repo openkubes/ok-baremetal-byoh
+meta source_commit c5c977ab0473bd695af448a881a8f16fc6a0e118
+meta source_tree c7264c22bfb12e2f2f3f3cec960be720147dc3a4
+meta build_provenance REPRODUCED
+
+base golang docker.io/library/golang:1.26.10 sha256:cfa27959837144bf4649802ba38e59daffd0dd2a7994aa83daaf113285b0f551
+base distroless gcr.io/distroless/static:nonroot sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+
+image ghcr.io/openkubes/inplace-extension:git-c5c977ab0473 sha256:8a0e3471dbe8b3308b47fa65edf76cdb7d1c39db1d870de8b7e89fc0facc6884 sha256:00ffa901978c9d7cd46de85400fb15c5331401440c37ddf20dd33512bb52ad33 sha256:d9c4da9df4acc87ac456e0dd4560379dd03e392a22ba4abee1b9b1e512392a71 reproduced
+binary /inplace-extension 9b4772e52c22d54d8d0f4b339065c59b2f24fde24c20c222c55628e67f766bc5

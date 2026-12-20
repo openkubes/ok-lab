@@ -84,6 +84,11 @@ def installed_cli(executing_release, env, *arguments):
         completed = subprocess.run([str(verifier), "installer", *arguments], env=verifier_env,
                                    capture_output=True, check=True, text=True, timeout=90)
         record = json.loads(completed.stdout)
+    except subprocess.CalledProcessError as error:
+        if not development:
+            raise Stop(f"could not authenticate the runtime with the installed OK CLI at {installed}. "
+                       "Check that this path selects the published CLI and rerun the installer with --upgrade if needed.") from error
+        raise Stop("could not authenticate the runtime with the installed OK CLI") from error
     except (subprocess.SubprocessError, ValueError) as error:
         raise Stop("could not authenticate the runtime with the installed OK CLI") from error
     return record
@@ -108,7 +113,7 @@ def development_session(release, env, *related):
 def authorization_matches(runtime, proof):
     session = getattr(runtime, "development_session", None)
     if session is None:
-        return proof.get("method") == "interactive" and "development_session" not in proof
+        return proof.get("method") in ("interactive", "explicit-cli") and "development_session" not in proof
     return proof.get("method") == "development-session" and proof.get("development_session") == session
 
 
