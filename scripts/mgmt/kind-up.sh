@@ -552,7 +552,8 @@ day0_discover() {
 
 up() {   # MODE=up (kind + CAPI [+ BYOH]) or MODE=kind (kind only)
   local tools_env=${1:?usage: kind-up.sh up|kind TOOLS_ENV [...]} byoh=0 step exc="" exc_sha="" exc_exp="" pos=() installed day0="" live audit=""
-  local direct="" api="" bind sans
+  local direct="" api="" bind sans MANAGEMENT_ETCD_IMAGE="" MANAGEMENT_ETCD_AMD64=""
+  local etcd_pin etcd_manifest etcd_tag=""
   shift
   [ -z "${OK_LAB_CLUSTERCTL_EXCEPTION:-}" ] || stop "OK_LAB_CLUSTERCTL_EXCEPTION is not used: exceptions are explicit arguments only"
   while [ $# -gt 0 ]; do
@@ -575,6 +576,15 @@ up() {   # MODE=up (kind + CAPI [+ BYOH]) or MODE=kind (kind only)
   [ "$MODE" = up ] || [ "$byoh" = 0 ] || stop "kind only takes no --byoh"
   [ -z "$audit" ] || [ -n "$day0" ] || stop "API auditing requires Day-0 bootstrap"
   load_env "$tools_env"
+  etcd_pin=$MANAGEMENT_ETCD_IMAGE
+  etcd_manifest=$MANAGEMENT_ETCD_AMD64
+  if [ -n "$etcd_pin$etcd_manifest" ]; then
+    [[ "$etcd_pin" =~ ^registry\.k8s\.io/etcd:([0-9]+\.[0-9]+\.[0-9]+-[0-9]+)@sha256:[a-f0-9]{64}$ ]] ||
+      stop "management etcd requires a version and verified image digest"
+    etcd_tag=${BASH_REMATCH[1]}
+    [[ "$etcd_manifest" =~ ^sha256:[a-f0-9]{64}$ ]] ||
+      stop "management etcd requires its verified linux/amd64 manifest digest"
+  fi
   if [ -n "$direct" ]; then
     [ "${locked_direct_plan:-}" = "$direct" ] || stop "direct management requires the host-locked installation path"
     [ -n "$day0" ] && [ "$MODE" = up ] && [ "$byoh" = 1 ] && [ "$CLUSTERCTL_SOURCE" = bundle ] ||
@@ -694,14 +704,46 @@ EOF
               hostPath: /var/log/openkubes/audit
               mountPath: /var/log/openkubes/audit
               pathType: Directory
-    extraMounts:
+EOF
+      state_set DAY0_API_AUDIT_SHA256 "$audit"
+    fi
+    if [ -n "$etcd_pin" ]; then
+      local etcd_patch="$WORK/etcd+json.json" patch_stage
+      [ ! -e "$etcd_patch" ] || [ -f "$etcd_patch" ] || stop "management etcd patch is not a regular file"
+      [ ! -L "$etcd_patch" ] || stop "management etcd patch must not be a symlink"
+      patch_stage=$(mktemp "$WORK/etcd-patch.XXXXXXXX")
+      printf '[{"op":"test","path":"/spec/containers/0/name","value":"etcd"},{"op":"replace","path":"/spec/containers/0/image","value":"%s"}]\n' \
+        "$etcd_pin" > "$patch_stage"
+      mv -f "$patch_stage" "$etcd_patch"
+      cat >> "$WORK/kind.yaml" <<EOF
+        etcd:
+          local:
+            imageRepository: registry.k8s.io
+            imageTag: "$etcd_tag"
+      - |
+        kind: InitConfiguration
+        patches:
+          directory: /etc/kubernetes/openkubes-patches
+EOF
+    fi
+    if [ -n "$audit" ] || [ -n "$etcd_pin" ]; then
+      echo '    extraMounts:' >> "$WORK/kind.yaml"
+    fi
+    if [ -n "$etcd_pin" ]; then
+      cat >> "$WORK/kind.yaml" <<EOF
+      - hostPath: "$etcd_patch"
+        containerPath: /etc/kubernetes/openkubes-patches/etcd+json.json
+        readOnly: true
+EOF
+    fi
+    if [ -n "$audit" ]; then
+      cat >> "$WORK/kind.yaml" <<EOF
       - hostPath: "$AUDIT_POLICY"
         containerPath: /etc/kubernetes/audit/policy.yaml
         readOnly: true
       - hostPath: "$AUDIT_LOG_DIR"
         containerPath: /var/log/openkubes/audit
 EOF
-      state_set DAY0_API_AUDIT_SHA256 "$audit"
     fi
     log "creating kind $KIND_CLUSTER_NAME ($KIND_NODE_IMAGE) on $api"
     state_set CLUSTER "$KIND_CLUSTER_NAME"   # recorded before creation: a half-created cluster is still ours to reset
@@ -723,6 +765,18 @@ EOF
       stop "management API at $api is not TLS ready"
   else
     ensure_gateway_ready
+  fi
+  if [ -n "$etcd_pin" ]; then
+    local observed_etcd etcd_image etcd_id etcd_ready
+    observed_etcd=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n kube-system --request-timeout=15s \
+      get "pod/etcd-$KIND_CLUSTER_NAME-control-plane" \
+      -o 'jsonpath={.spec.containers[?(@.name=="etcd")].image}{" "}{.status.containerStatuses[?(@.name=="etcd")].imageID}{" "}{.status.containerStatuses[?(@.name=="etcd")].ready}') ||
+      stop "cannot verify the running management etcd image"
+    read -r etcd_image etcd_id etcd_ready <<< "$observed_etcd"
+    if [ "$etcd_image" != "$etcd_pin" ] || [ "$etcd_ready" != true ] ||
+       { [ "${etcd_id##*@}" != "$etcd_manifest" ] && [ "${etcd_id##*@}" != "${etcd_pin##*@}" ]; }; then
+      stop "management etcd does not match the ready digest-pinned image"
+    fi
   fi
   if [ "$MODE" = kind ]; then
     trap - ERR
