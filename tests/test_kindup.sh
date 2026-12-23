@@ -46,6 +46,7 @@ case "$*" in
       "${FAKE_API:-https://172.16.0.10:6444}" "${FAKE_CA:-Q0E=}" ;;
   *"config view"*) echo "${FAKE_API:-https://172.16.0.10:6444}" ;;
   *"get --raw=/readyz"*) echo ok ;;
+  *"get pod/etcd-"*) printf '%s\n' "${FAKE_ETCD_OBSERVED:-}" ;;
   *"get namespaces"*)
     if [ -f "$FAKE_STATE/namespaces" ]; then cat "$FAKE_STATE/namespaces"
     else echo '{"items":[{"metadata":{"name":"kube-system","uid":"11111111-1111-1111-1111-111111111111"}}]}'; fi ;;
@@ -73,7 +74,9 @@ cat > "$B/clusterctl" <<EOF
 L=$T/log S=$T/state
 echo "clusterctl \$*" >> "\$L"
 echo "CCENV HOME=\${HOME:-} XDG=\${XDG_CONFIG_HOME:-} PROXY=\${HTTPS_PROXY:-}|\${HTTP_PROXY:-}|\${https_proxy:-}|\${http_proxy:-} NO_PROXY=\${NO_PROXY:-} GOPROXY=\${GOPROXY:-} TOKEN=\${GITHUB_TOKEN:-none} EXP=\${EXP_MACHINE_POOL:-unset}" >> "\$L"
-[ -z "\${HOME:-}" ] || echo "CCDIR \$(cd "\$HOME" 2>/dev/null && find . | sort | tr '\n' ' ')" >> "\$L"
+case "\${HOME:-}" in
+  "$T"/*) echo "CCDIR \$(cd "\$HOME" 2>/dev/null && find . | sort | tr '\n' ' ')" >> "\$L" ;;
+esac
 if [ -e "\$S/try_download" ]; then   # a provider resolution that would reach out to GitHub
   /usr/bin/curl -sS --max-time 5 -o /dev/null https://github.com/kubernetes-sigs/cluster-api/releases/latest 2>> "\$L"; echo "DOWNLOAD rc=\$?" >> "\$L"; exit 1
 fi
@@ -203,6 +206,30 @@ ku up "$T/noevict.env" > "$T/o" 2>&1 && ko "missing eviction setting accepted" |
 FAKE_WATCHES=30208 ku up "$T/tools.env" > "$T/o" 2>&1 && ko "low inotify limits accepted" ||
   { grep -q "remote.sh reconfigure" "$T/o" && pre && ok "inotify limits below 524288/512 stop the bootstrap before any download" || { ko "inotify"; cat "$T/o"; }; }
 FAKE_INSTANCES=128 ku up "$T/tools.env" > "$T/o" 2>&1 && ko "low inotify instances accepted" || { pre && ok "max_user_instances is checked as well" || ko "instances"; }
+
+# ---- management etcd lock ------------------------------------------------------------------------------------------
+pin=registry.k8s.io/etcd:3.6.18-0@sha256:476376559da943bafe3b507f7066837a7d8e056bac011e81ccea36b1629055e3
+pindigest=sha256:6aee574ec50a20b8fc7833c41ffd364423870c328fe70c9d152af150640e0950
+cp "$T/tools.env" "$T/etcd.env"
+printf 'MANAGEMENT_ETCD_IMAGE=%s\nMANAGEMENT_ETCD_AMD64=%s\n' "$pin" "$pindigest" >> "$T/etcd.env"
+sed 's/^MANAGEMENT_ETCD_IMAGE=.*/MANAGEMENT_ETCD_IMAGE=registry.k8s.io\/etcd:3.6.18-0/' "$T/etcd.env" > "$T/etcd-tag.env"
+ku kind "$T/etcd-tag.env" > "$T/o" 2>&1 && ko "tag-only etcd accepted" ||
+  { grep -q 'management etcd requires a version and verified image digest' "$T/o" && pre &&
+     ok "tag-only management etcd fails before bootstrap" || { ko "etcd tag"; cat "$T/o"; }; }
+sed '/^MANAGEMENT_ETCD_IMAGE=/d' "$T/etcd.env" > "$T/etcd-missing-image.env"
+ku kind "$T/etcd-missing-image.env" > "$T/o" 2>&1 && ko "manifest-only etcd accepted" ||
+  { grep -q 'management etcd requires a version and verified image digest' "$T/o" && pre &&
+     ok "management etcd needs both image and manifest digests" || { ko "partial etcd lock"; cat "$T/o"; }; }
+FAKE_ETCD_OBSERVED="$pin registry.k8s.io/etcd@$pindigest true" ku kind "$T/etcd.env" > "$T/o" 2>&1 &&
+  python3 -c 'import json,sys; patch=json.load(open(sys.argv[1])); assert patch[0]["value"]=="etcd" and patch[1]["value"]==sys.argv[2]' "$T/work/etcd+json.json" "$pin" &&
+  grep -Fq 'imageTag: "3.6.18-0"' "$T/work/kind.yaml" &&
+  grep -Fq 'containerPath: /etc/kubernetes/openkubes-patches/etcd+json.json' "$T/work/kind.yaml" &&
+  ok "fresh management bootstrap pins etcd and verifies its platform digest" || { ko "etcd lock"; cat "$T/o"; }
+FAKE_ETCD_OBSERVED="$pin registry.k8s.io/etcd@sha256:$(hx wrong-etcd) true" ku kind "$T/etcd.env" > "$T/o" 2>&1 &&
+  ko "management etcd accepted a wrong running digest" ||
+  { grep -q 'management etcd does not match' "$T/o" && ! grep -q 'kind create' "$FAKE_LOG" &&
+     ok "management resume stops on etcd digest drift without recreating the cluster" || { ko "etcd drift"; cat "$T/o"; }; }
+kind delete cluster --name ok-lab-mgmt; rm -rf "$T/work" "$FAKE_STATE/providers"
 
 # ---- creation, API binding, resume ----------------------------------------------------------------------------------
 FAKE_DOCKER_PORT=0.0.0.0:6444 ku up "$T/tools.env" > "$T/o" 2>&1 && ko "API published on all interfaces accepted" ||
