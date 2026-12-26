@@ -5556,10 +5556,9 @@ class Deployment:
                 return uid
 
             # The native provision step has already obtained approval for this bounded fixture.
-            result = workload_access.qualify(self, kube, scratch, None, lambda _: revalidate(),
-                                             revalidate, save_record, expected=expected)
-        if result["nodes"] != {name: claim["nodeUID"] for name, claim in claims.items()}:
-            raise Stop("qualified Node UIDs differ from the original topology claims")
+            result = workload_access.qualify(self, kube, scratch, None, lambda _: revalidate(), revalidate, save_record,
+                                             expected=expected,
+                                             expected_uids={name: claim["nodeUID"] for name, claim in claims.items()})
         save_record(outcome_path.with_name("network.json"), result, durable=True)
 
     def workload_access(self, operation, lab):

@@ -793,7 +793,7 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
         for config in configs:
             config.setdefault("files", []).append({"path": BOOTSTRAP_SCRIPT, "owner": "root:root",
                                                    "permissions": "0600", "content": content})
-            config.setdefault("preKubeadmCommands", []).insert(0, f"/usr/bin/python3 -I {BOOTSTRAP_SCRIPT}")
+            config.setdefault("preKubeadmCommands", []).append(f"/usr/bin/python3 -I {BOOTSTRAP_SCRIPT}")
         plan["pinNodeIP"] = True
 
     # Reuse the HA CRS and its pinned datapath. Bind this instance to one run and namespace.

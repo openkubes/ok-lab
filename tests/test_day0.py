@@ -6935,17 +6935,19 @@ class WorkloadAccess(unittest.TestCase):
             (scratch / "netcheck/workload.yaml").write_text("kind: Namespace\n")
             return "pinned-byoh"
 
-        for existing in (True, False):
-            with self.subTest(existing=existing), tempfile.TemporaryDirectory(dir=self.scratch) as root:
+        for existing, replaced in ((True, False), (False, False), (False, True)):
+            with self.subTest(existing=existing, replaced=replaced), tempfile.TemporaryDirectory(dir=self.scratch) as root:
                 approval = Mock(side_effect=d.Stop("authorization declined"))
                 with (patch.object(self.access, "read_probe_files", side_effect=probe_files),
                       patch.object(self.access, "node_set", return_value={"node": "uid"}),
                       patch.object(self.access, "check_cilium"),
                       patch.object(self.access, "capture", return_value="{}" if existing else "") as call):
-                    with self.assertRaisesRegex(d.Stop, "already exists" if existing else "declined"):
+                    error = "already exists" if existing else "Node UIDs differ" if replaced else "declined"
+                    with self.assertRaisesRegex(d.Stop, error):
                         self.access.qualify(self.deployment, ("kubectl",), Path(root), "egress.example.test:443",
-                                            approval, lambda: self.UID, d.save_record)
-                self.assertEqual(approval.call_count, int(not existing))
+                                            approval, lambda: self.UID, d.save_record,
+                                            expected_uids={"node": "previous-uid"} if replaced else None)
+                self.assertEqual(approval.call_count, int(not existing and not replaced))
                 self.assertEqual(call.call_count, 1)
                 self.assertEqual(call.call_args.args[0][1], "get")
 

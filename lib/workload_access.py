@@ -194,7 +194,7 @@ def clean_fixture(workload, run_id, uid):
         sleep(2)
 
 
-def qualify(deployment, kube, scratch, destination, approve, current_scope, save, *, expected=None):
+def qualify(deployment, kube, scratch, destination, approve, current_scope, save, *, expected=None, expected_uids=None):
     def workload(*args, **kwargs):
         return capture((*kube, *args), **kwargs)
 
@@ -204,6 +204,8 @@ def qualify(deployment, kube, scratch, destination, approve, current_scope, save
     if fixture_namespace(workload) is not None:
         raise Stop(f"namespace {NAMESPACE} already exists: preserve it for review")
     nodes = node_set(workload)
+    if expected_uids is not None and nodes != expected_uids:
+        raise Stop("workload Node UIDs differ from the approved topology claims")
     if expected is not None:
         workload_network.check_node_paths(workload, expected)
     cilium = check_cilium(workload, nodes)
