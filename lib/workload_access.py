@@ -236,6 +236,7 @@ def qualify(deployment, kube, scratch, destination, approve, current_scope, save
             record["stage"] = "Cilium peer reachability"
             persist()
             workload_network.check_cilium_peers(workload, cilium)
+            current_scope()
         record["stage"] = "create fixture"
         persist()
         created = json.loads(workload("create", "-f", "-", "-o", "json", body=namespace))

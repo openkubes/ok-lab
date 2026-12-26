@@ -6966,6 +6966,23 @@ class WorkloadAccess(unittest.TestCase):
         self.assertEqual(deletion.kwargs["body"]["preconditions"], {"uid": "original", "resourceVersion": "9"})
         self.assertEqual(workload.call_count, 3)
 
+    def test_expired_provision_scope_after_peer_wait_cannot_create_fixture(self):
+        scratch = self.scratch / "fixture"
+        scratch.mkdir()
+        (scratch / "netcheck").mkdir()
+        (scratch / "netcheck/workload.yaml").write_text("kind: Namespace\nmetadata: {labels: {}}\n")
+        verify_scope = Mock(side_effect=[self.UID, d.Stop("approval expired")])
+        network = self.access.workload_network
+        with (patch.object(self.access, "read_probe_files", return_value="pinned-byoh"),
+              patch.object(self.access, "node_set", return_value={"worker": "uid"}),
+              patch.object(self.access, "check_cilium"), patch.object(self.access, "capture", return_value="") as capture,
+              patch.object(network, "check_node_paths"), patch.object(network, "check_cilium_peers"),
+              redirect_stdout(StringIO())):
+            with self.assertRaisesRegex(d.Stop, "approval expired"):
+                self.access.qualify(self.deployment, ("kubectl",), scratch, None, Mock(), verify_scope, d.save_record,
+                                    expected={"worker": "192.0.2.2"})
+        self.assertTrue(all(call.args[0][1] == "get" for call in capture.call_args_list))
+
     def test_egress_requires_yaml_and_does_not_accept_urls_or_shell(self):
         self.assertEqual(self.access.network_destination({"egressHost": "egress.example.test"}),
                          "egress.example.test:443")

@@ -5547,6 +5547,10 @@ class Deployment:
                     "--cache-dir", str(scratch / "kubectl-cache"))
 
             def revalidate():
+                if contract.get("unifiedUp"):
+                    from workload_up import verify_child
+
+                    verify_child("provision", os.environ["OKC_DAY0_SCOPE"])
                 self.check_demo_slot()
                 if (read_record(state_path) != state
                         or self.checked_scope(allow_inventory_subset=True) != scope
@@ -5556,7 +5560,7 @@ class Deployment:
                 return uid
 
             # The native provision step has already obtained approval for this bounded fixture.
-            result = workload_access.qualify(self, kube, scratch, None, lambda _: revalidate(), revalidate, save_record,
+            result = workload_access.qualify(self, kube, scratch, None, lambda _: None, revalidate, save_record,
                                              expected=expected,
                                              expected_uids={name: claim["nodeUID"] for name, claim in claims.items()})
         save_record(outcome_path.with_name("network.json"), result, durable=True)
