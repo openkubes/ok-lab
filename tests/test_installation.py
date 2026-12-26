@@ -207,6 +207,8 @@ class InstallationTest(unittest.TestCase):
         plan["listeners"]["demo"] = [{"host": "10.40.0.30", "port": 6443}]
         plan["workloads"]["another"] = {"spare-1": "control-plane", "spare-2": "worker"}
         plan["listeners"]["another"] = [{"host": "192.0.2.21", "port": 6443}]
+        plan["workloads"]["reserved-workers"] = {"spare-3": "worker"}
+        plan["listeners"]["reserved-workers"] = [{"host": "192.0.2.23", "port": 6443}]
         raw = json.dumps(plan).encode()
         checksum = d.digest(raw)
         inventory = self.home / f"hosts-{checksum}.yaml"
@@ -239,14 +241,18 @@ class InstallationTest(unittest.TestCase):
 
     def test_inventory_refuses_service_cidr_listener_before_writing_management_inputs(self):
         _, plan = installation.management_inputs(self.data, self.runtime)
-        plan["listeners"]["demo"] = [{"host": "10.96.0.30", "port": 6443}]
-        raw = json.dumps(plan)
-        checksum = d.digest(raw.encode())
-        d.publish_file(self.home / f"hosts-{checksum}.yaml", raw)
-        d.save_record(self.path, {**self.data, "inventory_sha256": "sha256:" + checksum})
-        with self.assertRaisesRegex(d.Stop, "overlaps the workload services network"):
-            installation.scaffold(self.path, self.management, self.runtime, None, None)
-        self.assertEqual(list(self.management.iterdir()), [])
+        plan["hosts"]["other-cp"] = {"private_ip": "192.0.2.14", "ssh_fingerprint": "SHA256:" + "E" * 43}
+        plan["workloads"]["other"] = {"other-cp": "control-plane"}
+        plan["listeners"]["other"] = [{"host": "192.0.2.14", "port": 6443}]
+        for name in ("demo", "other"):
+            with self.subTest(name=name), patch.dict(plan["listeners"], {name: [{"host": "10.96.0.30", "port": 6443}]}):
+                raw = json.dumps(plan)
+                checksum = d.digest(raw.encode())
+                d.publish_file(self.home / f"hosts-{checksum}.yaml", raw)
+                d.save_record(self.path, {**self.data, "inventory_sha256": "sha256:" + checksum})
+                with self.assertRaisesRegex(d.Stop, f"{name}: .* overlaps the workload services network"):
+                    installation.scaffold(self.path, self.management, self.runtime, None, None)
+                self.assertEqual(list(self.management.iterdir()), [])
 
     def test_verified_teardown_precedes_historical_host_comparison(self):
         installation.scaffold(self.path, self.management, self.runtime, None, None)

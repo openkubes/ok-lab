@@ -62,16 +62,23 @@ def inventory_plan(path, data):
             if key in endpoints or key[0] in addresses:
                 raise d.Stop("workload API listeners must be unique and separate from management and audit")
             endpoints.add(key)
-    name = data["name"]
-    endpoint = inventory_endpoint(plan, name)
-    control_planes = [plan["hosts"][host]["private_ip"]
-                      for host, role in plan["workloads"][name].items() if role == "control-plane"]
-    if len(control_planes) == 1 and endpoint["host"] != control_planes[0]:
+    primary = data["name"]
+    primary_endpoint = inventory_endpoint(plan, primary)
+    for name, members in sorted(plan["workloads"].items()):
+        if name != primary and name not in plan["listeners"]:
+            continue
+        control_planes = [plan["hosts"][host]["private_ip"]
+                          for host, role in members.items() if role == "control-plane"]
+        if len(control_planes) != 1:
+            continue
+        endpoint = primary_endpoint if name == primary else plan["listeners"][name][0]
+        if endpoint["host"] == control_planes[0]:
+            continue
         try:
             private_workload_vip(endpoint, control_planes[0], {host["private_ip"] for host in plan["hosts"].values()},
                                  default_workload_intent()["spec"]["clusterNetwork"])
         except InputError as exc:
-            raise d.Stop(str(exc)) from None
+            raise d.Stop(f"{name}: {exc}") from None
     return plan
 
 
