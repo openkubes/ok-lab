@@ -248,6 +248,23 @@ def reservation_endpoint(row):
     return address(row["host"], "authority listener address"), row["port"]
 
 
+def private_workload_vip(endpoint, peer, host_addresses):
+    """Validate an opt-in singleton frontend without changing direct endpoints."""
+    if endpoint["host"] == peer:
+        return None
+    try:
+        vip = ipaddress.IPv4Address(endpoint["host"])
+    except ValueError:
+        raise InputError("a separate singleton workload endpoint must be a private IPv4 address on TCP 6443") from None
+    if (endpoint["port"] != 6443
+            or not any(vip in ipaddress.IPv4Network(cidr)
+                       for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))):
+        raise InputError("a separate singleton workload endpoint must be a private IPv4 address on TCP 6443")
+    if str(vip) in host_addresses:
+        raise InputError("the separate workload endpoint must differ from all inventoried host addresses")
+    return vip
+
+
 def reservation_catalog(authority):
     """Validate the immutable asset and listener catalog."""
     if not isinstance(authority, dict) or set(authority) != {"assets", "listeners"}:

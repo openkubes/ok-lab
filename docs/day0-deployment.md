@@ -374,6 +374,10 @@ workload's role assignments and listener. The single `ok up` approval covers
 the declared management and workload roles. Native Day-0 gates still verify
 each step.
 
+For fresh single-control-plane installations with a compatible runtime, the
+[optional private workload API endpoint](byoh-private-workload-api.md) uses this
+same listener declaration.
+
 ```sh
 make hosts-plan
 make hosts-prepare

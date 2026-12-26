@@ -827,6 +827,17 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
             if not plan.get("placement"):
                 raise ValueError("the shared lifecycle requires explicit host placement")
             plan["providerPlacement"] = True
+            if scope["controlPlaneReplicas"] == 1:
+                peer = singleton_api_peer(plan)
+                if peer is not None:
+                    config = control_plane["spec"]["template"]["spec"]["kubeadmConfigSpec"]
+                    local_endpoint = config.setdefault("initConfiguration", {}).setdefault("localAPIEndpoint", {})
+                    local_endpoint["advertiseAddress"] = peer
+                    api_server = config.setdefault("clusterConfiguration", {}).setdefault("apiServer", {})
+                    sans = api_server.setdefault("certSANs", [])
+                    for address in (scope["apiEndpoint"]["host"], peer):
+                        if address not in sans:
+                            sans.append(address)
             for obj in plan["profile"]:
                 if obj["kind"] == "ByoMachineTemplate":
                     selector = obj["spec"]["template"]["spec"]["selector"]["matchLabels"]
@@ -870,6 +881,27 @@ def topology_config(config_file, api, ca_sha):
         raise ValueError("management context server or embedded CA differs from its independent pin")
 
 
+def singleton_api_peer(plan):
+    """Return the enrolled control-plane IPv4 for a separate, private listener."""
+    endpoint = plan["scope"]["apiEndpoint"]
+    control_planes = [host["address"] for host in plan["eligible"].values() if host["roles"] == ["control-plane"]]
+    if len(control_planes) != 1 or endpoint["port"] != 6443:
+        raise ValueError("the singleton requires one selected control plane and a workload endpoint on TCP 6443")
+    [peer] = control_planes
+    if endpoint["host"] == peer:
+        return None
+
+    sys.path.insert(0, str(ROOT / "lib"))
+    from provision_inputs import private_workload_vip
+
+    vip = private_workload_vip(endpoint, peer, {host["address"] for host in plan["hosts"].values()})
+    for field in ("pods", "services"):
+        if any(vip in ipaddress.IPv4Network(cidr)
+               for cidr in plan["scope"]["clusterNetwork"][field]["cidrBlocks"]):
+            raise ValueError(f"the separate workload endpoint overlaps the workload {field} network")
+    return peer
+
+
 def cmd_topology_target(plan_file, config_file, api, ca_sha, *, resume=False):
     import socket
     from urllib.parse import urlsplit
@@ -879,16 +911,23 @@ def cmd_topology_target(plan_file, config_file, api, ca_sha, *, resume=False):
     ep = plan["scope"]["apiEndpoint"]
     if plan.get("providerPlacement"):
         if plan["scope"]["controlPlaneReplicas"] == 1:
-            control_planes = [host for host in plan["eligible"].values() if host["roles"] == ["control-plane"]]
-            if len(control_planes) != 1 or ep != {"host": control_planes[0]["address"], "port": 6443}:
-                raise ValueError("the workload endpoint must be the selected singleton control-plane address on TCP 6443")
-            if resume:
-                return  # The existing singleton may be serving.
+            peer = singleton_api_peer(plan)
+            if peer is not None and ep["host"] == urlsplit(api).hostname:
+                raise ValueError("the separate workload endpoint must differ from the management API")
+            if resume and peer is None:
+                return  # Preserve the direct singleton's existing continuation.
             try:
                 with socket.create_connection((ep["host"], ep["port"]), timeout=5):
-                    raise ValueError("the reserved direct endpoint is already serving")
+                    if not resume:
+                        raise ValueError("the reserved workload endpoint is already serving on TCP 6443")
             except ConnectionRefusedError:
-                return
+                pass  # The path responds before the workload API has started.
+            except OSError as exc:
+                if peer is None:
+                    raise
+                raise ValueError(f"cannot reach the reserved workload endpoint {ep['host']}:6443; "
+                                 "check the private frontend, TCP forwarding and return path") from exc
+            return
 
         # A reserved HA frontend must be independent of the selected BYOH machines.
         def addresses(host):

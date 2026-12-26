@@ -8,7 +8,7 @@ from pathlib import Path
 
 import day0 as d
 import lifecycle_events
-from provision_inputs import reservation_endpoint
+from provision_inputs import InputError, private_workload_vip, reservation_endpoint
 import workspace_tools as tools
 import yaml
 from release_runtime import verified_original_runtime, verified_runtime
@@ -62,7 +62,15 @@ def inventory_plan(path, data):
             if key in endpoints or key[0] in addresses:
                 raise d.Stop("workload API listeners must be unique and separate from management and audit")
             endpoints.add(key)
-    inventory_endpoint(plan, data["name"])
+    name = data["name"]
+    endpoint = inventory_endpoint(plan, name)
+    control_planes = [plan["hosts"][host]["private_ip"]
+                      for host, role in plan["workloads"][name].items() if role == "control-plane"]
+    if len(control_planes) == 1:
+        try:
+            private_workload_vip(endpoint, control_planes[0], {host["private_ip"] for host in plan["hosts"].values()})
+        except InputError as exc:
+            raise d.Stop(str(exc)) from None
     return plan
 
 

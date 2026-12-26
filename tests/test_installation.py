@@ -191,7 +191,7 @@ class InstallationTest(unittest.TestCase):
             current = d.host_preparation.read_plan(declaration)
             for group, values in original.items():
                 self.assertEqual(current[group], {**values, **inventory[group]})
-            inventory["listeners"]["second"][0]["host"] = "192.0.2.11"
+            inventory["listeners"]["second"][0]["host"] = "10.40.0.40"
             bind()
             with self.assertRaisesRegex(d.Stop, "listener.*differs|listeners.*differs|overlaps"):
                 installation.operation("installation-add")
@@ -204,6 +204,7 @@ class InstallationTest(unittest.TestCase):
                                             "asset_id": f"baremetal/spare-{i}"}
                               for i in range(8)})
         plan["workloads"]["demo"]["spare-0"] = "worker"
+        plan["listeners"]["demo"] = [{"host": "10.40.0.30", "port": 6443}]
         plan["workloads"]["another"] = {"spare-1": "control-plane", "spare-2": "worker"}
         plan["listeners"]["another"] = [{"host": "192.0.2.21", "port": 6443}]
         raw = json.dumps(plan).encode()
@@ -220,6 +221,7 @@ class InstallationTest(unittest.TestCase):
                  for i, (name, spec) in enumerate(plan["hosts"].items(), 1)}
         authority, pools = d.host_preparation.outputs(prepared_plan, facts)
         self.assertIn("baremetal/spare-7", authority["assets"])
+        self.assertIn(plan["listeners"]["demo"], authority["listeners"].values())
         self.assertEqual(set(pools["demo"]), {"demo-cp", "demo-worker", "spare-0"})
         self.assertEqual(set(pools["another"]), {"spare-1", "spare-2"})
         config["reservation"] = {"authority": "authority.json", "sha256": "d" * 64}
@@ -229,6 +231,8 @@ class InstallationTest(unittest.TestCase):
                 patch.object(installation, "authority", return_value=config["reservation"]):
             _, intent, _ = installation.workload_inputs(self.data, self.management, self.runtime)
         self.assertEqual(intent["spec"]["topology"]["workers"]["machineDeployments"][0]["replicas"], 2)
+        variables = {field["name"]: field["value"] for field in intent["spec"]["topology"]["variables"]}
+        self.assertEqual(variables["apiEndpoint"], {"host": "10.40.0.30", "port": 6443})
         inventory.write_bytes(raw + b"\n")
         with self.assertRaisesRegex(d.Stop, "differs from its installation profile"):
             installation.scaffold(self.path, self.management, self.runtime, config, None)
