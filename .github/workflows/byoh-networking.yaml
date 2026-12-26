@@ -59,6 +59,7 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)
+          TMPDIR=$(mktemp -d /tmp/ok-byoh-fixtures.XXXXXXXX)
           export TMPDIR
+          trap 'rm -rf -- "$TMPDIR"' EXIT
           timeout --kill-after=5s 430s python -W error::ResourceWarning tests/test_day0.py
