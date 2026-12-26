@@ -165,6 +165,7 @@ import http.server
 from pathlib import Path
 import os
 import signal
+import socketserver
 import sys
 
 assert sys.argv[2:] == ["-n", "fixture", "port-forward", "--address", "127.0.0.1", "pod/echo", ":8080"]
@@ -174,12 +175,12 @@ class Server(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"echo")
-server = http.server.HTTPServer(("127.0.0.1", 0), Server)
+server = socketserver.TCPServer(("127.0.0.1", 0), Server)
 def done(*args):
     Path(sys.argv[1]).write_text(str(os.getpid()))
     sys.exit(0)
 signal.signal(signal.SIGTERM, done)
-print(f"Forwarding from 127.0.0.1:{server.server_port} -> 8080", flush=True)
+print(f"Forwarding from 127.0.0.1:{server.server_address[1]} -> 8080", flush=True)
 server.serve_forever()
 """.lstrip())
             exited = Path(directory) / "exited"

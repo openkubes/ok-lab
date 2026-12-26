@@ -5512,10 +5512,14 @@ class Deployment:
 
     def qualify_provision_network(self, plan_path, checkpoint_path, outcome_path):
         state_path = self.work / "host-reuse/topology-state.json"
+        plan_path, outcome_path = Path(plan_path), Path(outcome_path)
+        owner_only_dir(plan_path.parent)
+        if outcome_path != plan_path.with_name("outcome.json"):
+            raise Stop("network qualification must use the native provisioning scratch directory")
         state = read_record(state_path) or {}
         contract, _ = day0_contract(os.environ["OKC_DAY0_SCOPE"])
-        plan = read_record(Path(plan_path)) or {}
-        outcome = read_record(Path(outcome_path)) or {}
+        plan = read_record(plan_path) or {}
+        outcome = read_record(outcome_path) or {}
         uid = state.get("clusterUID")
         if (Path(checkpoint_path) != state_path or state.get("phase") != "applied" or not uid
                 or contract.get("operation") != "provision" or contract["namespace"] != self.lab
@@ -5532,7 +5536,8 @@ class Deployment:
         if scope["namespaceUID"] != contract["namespaceUID"] or scope["managementUID"] != contract["managementUID"]:
             raise Stop("network qualification namespace or management identity changed")
         self.demo = contract.get("demoAuthority")
-        self.check_demo_slot()
+        if self.demo:
+            self.demo_provision_handoff(plan_path, checkpoint_path)
         raw, context = workload_access.verified_credential(self, plan["scope"], uid)
         with tempfile.TemporaryDirectory(prefix="provision-network-", dir=self.directory) as directory:
             scratch = Path(directory)
@@ -5555,7 +5560,7 @@ class Deployment:
                                              revalidate, save_record, expected=expected)
         if result["nodes"] != {name: claim["nodeUID"] for name, claim in claims.items()}:
             raise Stop("qualified Node UIDs differ from the original topology claims")
-        save_record(Path(outcome_path).with_name("network.json"), result, durable=True)
+        save_record(outcome_path.with_name("network.json"), result, durable=True)
 
     def workload_access(self, operation, lab):
         if lab != self.lab:
