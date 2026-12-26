@@ -182,6 +182,9 @@ class Approval:
                          .replace("+00:00", "Z")}
         if "provision" in steps:
             self.plan["warnings"].append("Network qualification creates and removes a temporary restricted probe namespace in this workload.")
+            if self.d.local_path_storage:
+                self.plan["warnings"].append("Install and verify Rancher local-path storage on the workload. Volumes "
+                                             "are node-local and their data is removed by a guarded host reset.")
         if continuation is not None:
             if (self.slot != continuation["slot"] or self.cluster != continuation["cluster_uid"]
                     or self.host_pins != self.original_pins):

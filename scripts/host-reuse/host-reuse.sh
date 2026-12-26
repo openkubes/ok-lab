@@ -2022,6 +2022,24 @@ provision_finish() {
 		cp "$TMPD/network.json" "$LOGD/network.json"
 		evidence+=(network.json)
 	fi
+	local local_path
+	local_path=$(jq -r '.localPathSHA256 // empty' "$TMPD/plan.json")
+	if [ -n "$local_path" ]; then
+		printf '%s\n' "== Install and verify BYOH local-path storage"
+		day0_scope
+		topology_objects
+		topology_early || stop "the original workload TLS API is unavailable for storage qualification"
+		if jq -e 'has("unifiedUp")' "$DAY0_SCOPE" >/dev/null; then
+			python_source "$ROOT/lib/day0.py" check-up-step provision "$DAY0_SCOPE" ||
+				stop "unified up authorization does not cover workload storage qualification"
+		fi
+		python_source "$ROOT/lib/local_path_storage.py" "$KUBECTL" "$WK" "$CL_UID" "$local_path" > "$TMPD/local-path.json" ||
+			stop "local-path Deployment or PVC qualification failed; provisioning is incomplete"
+		day0_scope
+		jq --slurpfile storage "$TMPD/local-path.json" '. + {localPath: $storage[0]}' "$TMPD/outcome.json" > "$TMPD/outcome-storage.json"
+		mv "$TMPD/outcome-storage.json" "$TMPD/outcome.json"
+		printf '%s\n' "PASS local-path provisioner available, qualification PVC bound, volume I/O verified and fixture reclaimed"
+	fi
 	cp "$TMPD/outcome.json" "$LOGD/outcome.json"
 	(cd "$LOGD" && shasum -a 256 "${evidence[@]}" > SHA256SUMS)
 	judge state set "$PSTATE" phase=done

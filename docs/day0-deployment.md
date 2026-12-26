@@ -617,6 +617,34 @@ stops on any difference. A missing or incomplete receipt stops `make init`
 before it writes any file. Configurations without `kind` keep their previous
 behavior.
 
+### Local storage for a fresh BYOH workload
+
+Fresh workload provisioning installs Rancher Local Path Provisioner v0.0.39
+from the manifest embedded in the runtime. Allow the workload nodes to pull
+the pinned provisioner and BusyBox helper images from Docker Hub. The upstream
+helper needs workload Pod admission that permits its provisioner-managed
+host-path mount. The installer leaves Pod Security and admission policy intact.
+
+Provisioning waits for the controller, uses a disposable PVC and a scheduled
+consumer to check binding and volume writes and reads, then verifies reclaim.
+It promotes `local-path` only if no default was configured. Existing classes
+remain intact. An existing, independently managed Rancher provisioner is a
+configuration conflict and is preserved. Set `localPathStorage: false` in the
+workload's `day0.yaml` before bootstrap when choosing a different storage
+provider or managing Rancher yourself. The guided CLI exposes the equivalent
+`ok init --no-local-path` or `"local_path_storage": false` profile option.
+This stage applies only to initial workload provisioning and its continuation.
+If it fails, inspect the Deployment and events in `local-path-storage`, resolve
+the failure, then resume the same approved operation. A retry leaves existing
+objects intact and reclaims any leftover qualification resources for that run.
+
+Volumes are non-replicated and tied to the selected node. The provisioner
+uses the `Delete` reclaim policy. It places data under the BYOH-owned kubelet
+data directory in a subdirectory scoped to the workload Cluster UID. The
+existing guarded host reset removes that directory as Kubernetes state. Back
+up important data before teardown. Local-path storage does not add a backup or
+replication service.
+
 The standalone Guard system namespace, Deployment and webhook are each
 created exactly once, and the UID returned by each CREATE is recorded on the
 management host before the installer waits for it. If a standalone run stops,

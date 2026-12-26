@@ -1,5 +1,6 @@
 """Offline BYOH multihomed bootstrap and workload path regression fixtures."""
 
+from itertools import permutations
 import json
 from pathlib import Path
 import subprocess
@@ -21,8 +22,9 @@ WORKER = "192.0.2.11"
 UPLINK = "198.51.100.10"
 
 
-def nic(ip, *, name="peer", up=True):
-    return {"ifname": name, "flags": ["UP"] if up else [], "addr_info": [{"local": ip, "scope": "global"}]}
+def nic(*addresses, name="peer", up=True):
+    return {"ifname": name, "flags": ["UP"] if up else [], "addr_info": [
+        {"local": ip, "scope": "global"} for ip in addresses]}
 
 
 def node(name, ip):
@@ -40,6 +42,26 @@ class NodeIPBootstrap(unittest.TestCase):
             self.assertTrue(bootstrap.assigned_ipv4(interfaces, CP))
             self.assertFalse(bootstrap.assigned_ipv4(interfaces, WORKER))
         self.assertFalse(bootstrap.assigned_ipv4([nic(CP, up=False)], CP))
+
+    def test_inventory_remains_authoritative_across_interface_and_address_order(self):
+        separate_networks = (nic(UPLINK, name="uplink"), nic("203.0.113.8", name="storage"),
+                             nic("198.51.100.8", name="management"))
+        for addresses in ((CP, "192.0.2.20", "2001:db8::10"), ("2001:db8::10", "192.0.2.20", CP)):
+            for interfaces in permutations((*separate_networks, nic(*addresses))):
+                result = subprocess.CompletedProcess("ip", 0, stdout=json.dumps(interfaces))
+                with (patch.object(bootstrap.Path, "is_file", return_value=False),
+                      patch.object(bootstrap.subprocess, "run", return_value=result) as lookup):
+                    bootstrap.validate_host(CP)
+                    lookup.assert_called_once_with(("ip", "-j", "-4", "address", "show", "up"),
+                                                   capture_output=True, text=True, timeout=5, check=True)
+                    config = {"kind": "JoinConfiguration", "apiVersion": "kubeadm.k8s.io/v1beta4"}
+                    bootstrap.set_node_ip([config], "JoinConfiguration", CP)
+                    self.assertEqual(config["nodeRegistration"]["kubeletExtraArgs"], [{"name": "node-ip", "value": CP}])
+        result = subprocess.CompletedProcess("ip", 0, stdout=json.dumps(
+            [*separate_networks, nic("192.0.2.20", "2001:db8::10")]))
+        with patch.object(bootstrap.subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(ValueError, "inventory peer IP .* is not assigned"):
+                bootstrap.validate_host(CP)
 
     def test_rejects_an_invalid_or_missing_address(self):
         for ip in ("peer.example.test", "0.0.0.0", "127.0.0.1", "fe80::1", "169.254.1.1", "224.1.1.1"):

@@ -4,6 +4,27 @@ The v1.2.0 BYOH bootstrap used the private inventory address for enrollment and 
 
 The installer verifies the IPv4 from `private_ip` over the existing pinned root SSH session. It stages that address in the selected host's agent state and uses a CAPI pre-kubeadm command to set `nodeRegistration.kubeletExtraArgs` in the host's init or join configuration. kubeadm writes the flag to its normal persistent kubelet environment file. Inventory still provides one private IPv4 per host. Ubuntu cloud images include `python3-yaml` through cloud-init. Enrollment checks it explicitly on minimal images.
 
+### Hosts with multiple interfaces and addresses
+
+The inventory IPv4 can be on any up interface, including a secondary IPv4 on
+a NIC. The check matches the exact address across all up interfaces. NIC
+names, listing order, address order and the default route do not determine
+`--node-ip`. The kubelet keeps the same configuration across restarts. If the
+address disappears before bootstrap or a conflicting kubelet argument is
+detected, provisioning stops. Kubernetes and Cilium must then advertise the
+inventoried peer IPv4 for readiness to pass.
+
+Management, Kubernetes peer traffic, storage and the default route can use
+different interfaces when the host routes, firewalls and Cilium configuration
+permit the required traffic. Setting `--node-ip` configures the advertised node
+address. It leaves interface configuration, routing and service endpoints to
+their existing configuration. Local-path storage uses the node's disk.
+
+Guests can have IPv6 addresses alongside their inventoried IPv4. BYOH
+provisions an IPv4 cluster in that case. IPv6-only inventory, IPv6 pod or
+Service networks and Kubernetes Dual Stack require a separate qualification
+and implementation workstream.
+
 The provisioning gate compares Kubernetes and Cilium addresses to inventory, checks API-to-kubelet health, waits for Cilium peer health and runs the pinned networking fixture on each node. The fixture checks the pod and Service matrix, DNS over UDP and TCP, and kubectl logs, exec and port-forward. It uses a restricted temporary namespace and verifies cleanup before sealing success. The private evidence includes the failed stage if a check stops. Follow the diagnostic and continue the original authorized run. Verify ownership before removing any probe namespace left by an interrupted process.
 
 ## Founder acceptance after approval

@@ -66,6 +66,10 @@ class InstallationTest(unittest.TestCase):
             workload = d.doc(self.workload / "day0.yaml", "workload")
             self.assertEqual(workload["management"], pins)
             self.assertEqual(workload["reservation"], {"sha256": checksum})
+            self.assertNotIn("localPathStorage", workload)
+            opt_out, *_ = installation.workload_inputs({**self.data, "local_path_storage": False},
+                                                        self.management, self.runtime)
+            self.assertIs(opt_out["localPathStorage"], False)
             intent = d.doc(self.workload / "cluster.yaml", "Cluster")
             self.assertEqual(intent["metadata"], {"name": "demo", "namespace": "demo"})
             self.assertEqual(intent["spec"]["topology"]["controlPlane"]["replicas"], 1)

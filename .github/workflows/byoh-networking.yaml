@@ -29,7 +29,7 @@ jobs:
           python-version: "3.12"
       - name: Install locked fixture dependency
         run: python -m pip install --require-hashes -r lib/requirements.lock
-      - name: Run bootstrap, enrollment and readiness regressions
+      - name: Run bootstrap, enrollment, storage and readiness regressions
         if: matrix.suite == 'networking'
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -37,9 +37,10 @@ jobs:
           TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)
           export TMPDIR
           python -W error::ResourceWarning tests/test_byoh_networking.py
+          python -W error::ResourceWarning tests/test_local_path_storage.py
           python -W error::ResourceWarning tests/test_topology_provision.py
           python -W error::ResourceWarning -m unittest discover -s tests -p test_parallel_enrollment.py
-      - name: Validate single and dual NICs in a disposable Linux network namespace
+      - name: Validate IPv4 selection on single and multi-NIC Linux guests
         if: runner.os == 'Linux' && matrix.suite == 'networking'
         run: |
           sudo timeout --kill-after=3s 30s unshare --net bash -se -- "$(command -v python)" "$PWD/lib/byoh_node_ip.py" <<'BASH'
@@ -53,6 +54,17 @@ jobs:
           ip addr add 198.51.100.2/24 dev uplink
           ip link set uplink up
           ip route add default dev uplink
+          "$python" -I "$checker" check 192.0.2.2
+          ip link add storage type veth peer name storage-other
+          ip addr add 203.0.113.2/24 dev storage
+          ip link set storage up
+          ip link add mgmt type veth peer name mgmt-other
+          ip addr add 10.240.0.2/24 dev mgmt
+          ip link set mgmt up
+          ip addr del 192.0.2.2/24 dev peer
+          ip addr add 192.0.2.20/24 dev peer
+          ip -6 addr add 2001:db8::2/64 dev peer nodad
+          ip addr add 192.0.2.2/24 dev peer
           "$python" -I "$checker" check 192.0.2.2
           if rejected=$("$python" -I "$checker" check 192.0.2.3 2>&1); then
             echo "Unassigned inventory address was accepted" >&2
