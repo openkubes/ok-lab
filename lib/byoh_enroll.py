@@ -51,10 +51,6 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
-# This helper is also invoked directly by the enrollment CLI with python -I.
-sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from byoh_node_ip import PEER_FILE, peer_ipv4
-
 INFRA = "infrastructure.cluster.x-k8s.io"
 MANAGED = {"app.kubernetes.io/managed-by": "ok-lab-byoh-enroll"}
 GROUP = "byoh:hosts"
@@ -416,6 +412,8 @@ def put(path, data, want, mode, *, authorized=None):
 
 
 def check_peer_ip():
+    from byoh_node_ip import peer_ipv4
+
     peer = peer_ipv4(arguments().address)
     script = read(os.path.join(os.path.dirname(__file__), "byoh_node_ip.py"))
     ssh(f"/usr/bin/python3 -I - check {peer}", script, binary=True)
@@ -423,6 +421,8 @@ def check_peer_ip():
 
 def pin_peer_ip(authorized):
     """Stage the address in agent state before the authenticated host starts bootstrap."""
+    from byoh_node_ip import PEER_FILE, peer_ipv4
+
     data = (peer_ipv4(arguments().address) + "\n").encode()
     want = hashlib.sha256(data).hexdigest()
     state = ssh(f"test ! -L {STATE} || exit 1; if test -L {PEER_FILE} || test -e {PEER_FILE}; then "

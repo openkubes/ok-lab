@@ -74,7 +74,7 @@ jobs:
           }
           case "$TEST_SUITE" in
             engine)
-              run_fixtures tests/test_day0.py -v -c ArtifactSource Day0 DeploymentDirectory
+              run_fixtures tests/test_day0.py -v -c ArtifactSource Day0 DeploymentDirectory ReleaseRuntime
               ;;
             workspace)
               run_fixtures tests/test_day0.py -v -c WorkspaceInit WorkspaceKinds
