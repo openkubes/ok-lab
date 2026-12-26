@@ -51,9 +51,11 @@ class ParallelEnrollment(unittest.TestCase):
 
         with (patch.object(d.enroll, "host_facts", side_effect=facts),
               patch.object(d.enroll, "check_host", side_effect=check),
+              patch.object(d.enroll, "check_peer_ip") as check_peer_ip,
               patch.object(d, "authorize_fleet", return_value={"receipt": "fixture"}) as authorize,
               patch.object(d, "enroll_one", side_effect=enrollment)):
             flow.enroll_fleet(scope, lambda: scope, home / "enroll-authorization.json", flow.hosts)
         authorize.assert_called_once()
+        self.assertEqual(check_peer_ip.call_count, len(flow.hosts))
         flow.grant.assert_called_once_with("verify")
         self.assertIsNone(d.enroll.host_arguments.get())

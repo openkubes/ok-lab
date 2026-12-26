@@ -94,6 +94,11 @@ def provisioning_evidence(deployment, state, *, applied=False):
     names = {"plan.json", "intent.json", "profile.json", "cni.json", "hostmap.json"}
     if not applied:
         names.add("outcome.json")
+        plan = log / "plan.json"
+        if not d.owner_controlled(plan, stat.S_ISREG, mask=0o022):
+            raise d.Stop("completed provisioning has no trusted plan")
+        if d.decode_record(plan.read_text(), plan.name).get("pinNodeIP") is True:
+            names.add("network.json")
     manifest = log / "SHA256SUMS"
     if not d.owner_controlled(manifest, stat.S_ISREG, mask=0o022):
         raise d.Stop("completed provisioning has no trusted evidence manifest")
@@ -163,6 +168,13 @@ def verify_provisioning(deployment, receipt, scope):
             raise d.Stop("the original workload topology is not ready") from error
         if outcome != json.loads((log / "outcome.json").read_bytes()):
             raise d.Stop("the workload Machine, claim or Node UIDs differ from completed provisioning")
+        if plan.get("pinNodeIP") is True:
+            qualified = d.read_record(log / "network.json") or {}
+            expected = {name: plan["eligible"][name]["address"] for name in outcome["claims"]}
+            if (qualified.get("clusterUID") != uid or qualified.get("result") != "PASS"
+                    or qualified.get("cleanup") != "verified" or qualified.get("internalIPs") != expected
+                    or qualified.get("nodes") != {name: claim["nodeUID"] for name, claim in outcome["claims"].items()}):
+                raise d.Stop("completed BYOH provisioning requires matching networking and fixture cleanup evidence")
         if scope.get("apiAuditSHA256"):
             pods = json.loads(d.workload_access.capture(
                 (*kube, "get", "pods", "-n", "kube-system", "-l", "component=kube-apiserver", "-o", "json")))

@@ -411,6 +411,30 @@ def put(path, data, want, mode, *, authorized=None):
         raise Stop(f"{path} on {arguments().host} has sha256 {got[:16]}, not {want[:16]}")
 
 
+def check_peer_ip():
+    from byoh_node_ip import peer_ipv4
+
+    peer = peer_ipv4(arguments().address)
+    script = read(os.path.join(os.path.dirname(__file__), "byoh_node_ip.py"))
+    ssh(f"/usr/bin/python3 -I - check {peer}", script, binary=True)
+
+
+def pin_peer_ip(authorized):
+    """Stage the address in agent state before the authenticated host starts bootstrap."""
+    from byoh_node_ip import PEER_FILE, peer_ipv4
+
+    data = (peer_ipv4(arguments().address) + "\n").encode()
+    want = hashlib.sha256(data).hexdigest()
+    state = ssh(f"test ! -L {STATE} || exit 1; if test -L {PEER_FILE} || test -e {PEER_FILE}; then "
+                f"test ! -L {PEER_FILE} && test -f {PEER_FILE} && "
+                f"test \"$(stat -c '%u:%a' {PEER_FILE})\" = 0:600 && "
+                f"sha256sum {PEER_FILE}; else echo missing; fi").split()
+    if state == ["missing"]:
+        put(str(PEER_FILE), data, want, "600", authorized=authorized)
+    elif not state or state[0] != want:
+        raise Stop(f"{arguments().host}: staged BYOH peer IP differs from inventory {arguments().address}")
+
+
 def stage_files(*, resume=False, authorized=None):
     agent = read(os.path.join(arguments().agent_dir, "byoh-hostagent-linux-amd64"))
     unit = read(os.path.join(arguments().agent_dir, "packaging/byoh-hostagent/byoh-hostagent.service"))
@@ -423,6 +447,8 @@ def stage_files(*, resume=False, authorized=None):
             put(path, data, want[path], mode, **({"authorized": authorized} if authorized is not None else {}))
         elif facts["sha256"].get(path) != want[path]:
             raise Stop(f"{path} differs from the staged file")
+    if getattr(arguments(), "day0", False):
+        pin_peer_ip(authorized)
     guard, check = mutation_fence(authorized)
     command = f"systemctl daemon-reload && test \"$(systemctl is-enabled {SERVICE} 2>/dev/null)\" = disabled"
     ssh(f"set -eu\n{guard}{check}{command}" if guard else command)

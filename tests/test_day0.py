@@ -6935,17 +6935,19 @@ class WorkloadAccess(unittest.TestCase):
             (scratch / "netcheck/workload.yaml").write_text("kind: Namespace\n")
             return "pinned-byoh"
 
-        for existing in (True, False):
-            with self.subTest(existing=existing), tempfile.TemporaryDirectory(dir=self.scratch) as root:
+        for existing, replaced in ((True, False), (False, False), (False, True)):
+            with self.subTest(existing=existing, replaced=replaced), tempfile.TemporaryDirectory(dir=self.scratch) as root:
                 approval = Mock(side_effect=d.Stop("authorization declined"))
                 with (patch.object(self.access, "read_probe_files", side_effect=probe_files),
                       patch.object(self.access, "node_set", return_value={"node": "uid"}),
                       patch.object(self.access, "check_cilium"),
                       patch.object(self.access, "capture", return_value="{}" if existing else "") as call):
-                    with self.assertRaisesRegex(d.Stop, "already exists" if existing else "declined"):
+                    error = "already exists" if existing else "Node UIDs differ" if replaced else "declined"
+                    with self.assertRaisesRegex(d.Stop, error):
                         self.access.qualify(self.deployment, ("kubectl",), Path(root), "egress.example.test:443",
-                                            approval, lambda: self.UID, d.save_record)
-                self.assertEqual(approval.call_count, int(not existing))
+                                            approval, lambda: self.UID, d.save_record,
+                                            expected_uids={"node": "previous-uid"} if replaced else None)
+                self.assertEqual(approval.call_count, int(not existing and not replaced))
                 self.assertEqual(call.call_count, 1)
                 self.assertEqual(call.call_args.args[0][1], "get")
 
@@ -6963,6 +6965,23 @@ class WorkloadAccess(unittest.TestCase):
         self.assertEqual(deletion.args[:2], ("delete", "--raw"))
         self.assertEqual(deletion.kwargs["body"]["preconditions"], {"uid": "original", "resourceVersion": "9"})
         self.assertEqual(workload.call_count, 3)
+
+    def test_expired_provision_scope_after_peer_wait_cannot_create_fixture(self):
+        scratch = self.scratch / "fixture"
+        scratch.mkdir()
+        (scratch / "netcheck").mkdir()
+        (scratch / "netcheck/workload.yaml").write_text("kind: Namespace\nmetadata: {labels: {}}\n")
+        verify_scope = Mock(side_effect=[self.UID, d.Stop("approval expired")])
+        network = self.access.workload_network
+        with (patch.object(self.access, "read_probe_files", return_value="pinned-byoh"),
+              patch.object(self.access, "node_set", return_value={"worker": "uid"}),
+              patch.object(self.access, "check_cilium"), patch.object(self.access, "capture", return_value="") as capture,
+              patch.object(network, "check_node_paths"), patch.object(network, "check_cilium_peers"),
+              redirect_stdout(StringIO())):
+            with self.assertRaisesRegex(d.Stop, "approval expired"):
+                self.access.qualify(self.deployment, ("kubectl",), scratch, None, Mock(), verify_scope, d.save_record,
+                                    expected={"worker": "192.0.2.2"})
+        self.assertTrue(all(call.args[0][1] == "get" for call in capture.call_args_list))
 
     def test_egress_requires_yaml_and_does_not_accept_urls_or_shell(self):
         self.assertEqual(self.access.network_destination({"egressHost": "egress.example.test"}),
@@ -6982,8 +7001,9 @@ class WorkloadAccess(unittest.TestCase):
             ]))
             return "pinned-byoh"
 
-        for count in (1, 2, 4):
-            with self.subTest(nodes=count), tempfile.TemporaryDirectory(dir=self.scratch) as root:
+        for count, strict, failed in ((1, False, False), (2, False, False), (4, False, False),
+                                      (1, True, False), (2, True, False), (2, True, True)):
+            with self.subTest(nodes=count, strict=strict, failed=failed), tempfile.TemporaryDirectory(dir=self.scratch) as root:
                 names = [f"node-{number}" for number in range(count)]
                 nodes = {name: f"node-uid-{name}" for name in names}
                 pods = {"items": []}
@@ -7023,24 +7043,43 @@ class WorkloadAccess(unittest.TestCase):
                     return ""
 
                 def approve(plan):
-                    self.assertIn("egress.example.test:443", plan)
+                    if not strict:
+                        self.assertIn("egress.example.test:443", plan)
                     events.append("confirmed")
 
+                expected = {name: f"192.0.2.{10 + index}" for index, name in enumerate(names)} if strict else None
+                network = self.access.workload_network
+                error = d.Stop("cross-node DNS TCP failed") if failed else None
                 with (patch.object(self.access, "read_probe_files", side_effect=probe_files),
                       patch.object(self.access, "node_set", return_value=nodes),
                       patch.object(self.access, "check_cilium"), patch.object(self.access, "capture", side_effect=read),
+                      patch.object(network, "check_node_paths") as paths, patch.object(network, "check_cilium_peers") as peers,
+                      patch.object(network, "run_matrix", return_value="\n".join([*rows, f"RESULT: {len(rows)}/{len(rows)} passed"])),
+                      patch.object(network, "check_dns", return_value=2 * (count - 1), side_effect=error),
+                      patch.object(network, "check_port_forward") as port_forward,
                       redirect_stdout(StringIO()) as output):
-                    self.access.qualify(self.deployment, ("kubectl",), Path(root), "egress.example.test:443",
-                                        approve, lambda: self.UID, d.save_record)
+                    args = (self.deployment, ("kubectl",), Path(root), None if strict else "egress.example.test:443",
+                            approve, lambda: self.UID, d.save_record)
+                    if failed:
+                        with self.assertRaisesRegex(d.Stop, "cross-node DNS TCP"):
+                            self.access.qualify(*args, expected=expected)
+                    else:
+                        self.access.qualify(*args, expected=expected)
                 self.assertFalse(state)
                 receipt = Path(output.getvalue().splitlines()[0].split(": ", 1)[1])
                 evidence = d.read_record(receipt)
                 self.assertNotIn(self.KEY, receipt.read_text())
                 self.assertEqual(evidence["matrixPassed"], 2 * count * (count + 2))
                 self.assertEqual(evidence["crossNodeProbes"], 2 * count * (count - 1))
-                self.assertCountEqual(evidence["egressNodes"], names)
+                self.assertCountEqual(evidence.get("egressNodes", []), [] if strict else names)
                 self.assertEqual(evidence["cleanup"], "verified")
-                self.assertEqual(evidence["result"], "PASS")
+                self.assertEqual(evidence["result"], "FAIL" if failed else "PASS")
+                if strict:
+                    self.assertEqual(paths.call_count, 1 if failed else 2)
+                    peers.assert_called_once()
+                    self.assertEqual(port_forward.call_count, 0 if failed else count)
+                    if not failed:
+                        self.assertEqual(evidence["runtimeAccess"], ["logs", "exec", "port-forward"])
 
 
 def load_tests(loader, tests, _pattern):
