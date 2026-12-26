@@ -759,7 +759,7 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
     import yaml
 
     sys.path.insert(0, str(ROOT / "lib"))
-    from provision_inputs import PROFILE, read_documents, single_object, provision_plan
+    from provision_inputs import PROFILE, read_documents, single_object, provision_plan, singleton_api_peer
 
     path = Path(directory)
     cluster = single_object(read_documents(Path(cluster_file)), "Cluster")
@@ -828,7 +828,7 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
                 raise ValueError("the shared lifecycle requires explicit host placement")
             plan["providerPlacement"] = True
             if scope["controlPlaneReplicas"] == 1:
-                peer = singleton_api_peer(plan)
+                peer = singleton_api_peer(scope, plan["hosts"])
                 if peer is not None:
                     config = control_plane["spec"]["template"]["spec"]["kubeadmConfigSpec"]
                     local_endpoint = config.setdefault("initConfiguration", {}).setdefault("localAPIEndpoint", {})
@@ -881,27 +881,6 @@ def topology_config(config_file, api, ca_sha):
         raise ValueError("management context server or embedded CA differs from its independent pin")
 
 
-def singleton_api_peer(plan):
-    """Return the enrolled control-plane IPv4 for a separate, private listener."""
-    endpoint = plan["scope"]["apiEndpoint"]
-    control_planes = [host["address"] for host in plan["eligible"].values() if host["roles"] == ["control-plane"]]
-    if len(control_planes) != 1 or endpoint["port"] != 6443:
-        raise ValueError("the singleton requires one selected control plane and a workload endpoint on TCP 6443")
-    [peer] = control_planes
-    if endpoint["host"] == peer:
-        return None
-
-    sys.path.insert(0, str(ROOT / "lib"))
-    from provision_inputs import private_workload_vip
-
-    vip = private_workload_vip(endpoint, peer, {host["address"] for host in plan["hosts"].values()})
-    for field in ("pods", "services"):
-        if any(vip in ipaddress.IPv4Network(cidr)
-               for cidr in plan["scope"]["clusterNetwork"][field]["cidrBlocks"]):
-            raise ValueError(f"the separate workload endpoint overlaps the workload {field} network")
-    return peer
-
-
 def cmd_topology_target(plan_file, config_file, api, ca_sha, *, resume=False):
     import socket
     from urllib.parse import urlsplit
@@ -911,9 +890,10 @@ def cmd_topology_target(plan_file, config_file, api, ca_sha, *, resume=False):
     ep = plan["scope"]["apiEndpoint"]
     if plan.get("providerPlacement"):
         if plan["scope"]["controlPlaneReplicas"] == 1:
-            peer = singleton_api_peer(plan)
-            if peer is not None and ep["host"] == urlsplit(api).hostname:
-                raise ValueError("the separate workload endpoint must differ from the management API")
+            sys.path.insert(0, str(ROOT / "lib"))
+            from provision_inputs import singleton_api_peer
+
+            peer = singleton_api_peer(plan["scope"], plan["hosts"], api)
             if resume and peer is None:
                 return  # Preserve the direct singleton's existing continuation.
             try:

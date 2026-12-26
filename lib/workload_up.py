@@ -17,6 +17,7 @@ import tempfile
 
 import day0 as d
 import lifecycle_events
+from provision_inputs import InputError, singleton_api_peer
 from release_runtime import authorization_matches, verified_runtime
 import workload_completion as completed
 from workload_completion import RECEIPTS, verify_completed
@@ -135,6 +136,11 @@ class Approval:
         target = intent["scope"]
         if (target["namespace"], target["name"], target["hostPool"]) != (self.d.lab, self.d.lab, self.d.pool):
             raise d.Stop("unified workload intent is outside the administrator handoff")
+        if "provision" in steps and target["controlPlaneReplicas"] == 1:
+            try:
+                singleton_api_peer(target, intent["hosts"], self.d.api)
+            except InputError as exc:
+                raise d.Stop(str(exc)) from None
         intent["hosts"] = self.d.hosts
         authority, _ = self.d.reservation_authority()
         assets, endpoint = d.reservation_keys(intent, authority, lambda address: d.enroll.pinned_fingerprint(

@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import sys
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -248,7 +249,7 @@ def reservation_endpoint(row):
     return address(row["host"], "authority listener address"), row["port"]
 
 
-def private_workload_vip(endpoint, peer, host_addresses):
+def private_workload_vip(endpoint, peer, host_addresses, cluster_network):
     """Validate an opt-in singleton frontend without changing direct endpoints."""
     if endpoint["host"] == peer:
         return None
@@ -262,7 +263,25 @@ def private_workload_vip(endpoint, peer, host_addresses):
         raise InputError("a separate singleton workload endpoint must be a private IPv4 address on TCP 6443")
     if str(vip) in host_addresses:
         raise InputError("the separate workload endpoint must differ from all inventoried host addresses")
+    for field in ("pods", "services"):
+        if any(vip in ipaddress.ip_network(cidr) for cidr in cluster_network.get(field, {}).get("cidrBlocks", [])):
+            raise InputError(f"the separate workload endpoint overlaps the workload {field} network")
     return vip
+
+
+def singleton_api_peer(scope, hosts, management_api=None):
+    """Return the enrolled control-plane IPv4 for a separate, private listener."""
+    endpoint = scope["apiEndpoint"]
+    control_planes = [host["address"] for host in hosts.values()
+                      if host["eligible"] and host["roles"] == ["control-plane"]]
+    if len(control_planes) != 1 or endpoint["port"] != 6443:
+        raise InputError("the singleton requires one selected control plane and a workload endpoint on TCP 6443")
+    [peer] = control_planes
+    vip = private_workload_vip(endpoint, peer, {host["address"] for host in hosts.values()},
+                               scope.get("clusterNetwork", {}))
+    if vip is not None and management_api and str(vip) == urlsplit(management_api).hostname:
+        raise InputError("the separate workload endpoint must differ from the management API")
+    return peer if vip is not None else None
 
 
 def reservation_catalog(authority):

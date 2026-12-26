@@ -66,9 +66,10 @@ def inventory_plan(path, data):
     endpoint = inventory_endpoint(plan, name)
     control_planes = [plan["hosts"][host]["private_ip"]
                       for host, role in plan["workloads"][name].items() if role == "control-plane"]
-    if len(control_planes) == 1:
+    if len(control_planes) == 1 and endpoint["host"] != control_planes[0]:
         try:
-            private_workload_vip(endpoint, control_planes[0], {host["private_ip"] for host in plan["hosts"].values()})
+            private_workload_vip(endpoint, control_planes[0], {host["private_ip"] for host in plan["hosts"].values()},
+                                 default_workload_intent()["spec"]["clusterNetwork"])
         except InputError as exc:
             raise d.Stop(str(exc)) from None
     return plan
@@ -172,6 +173,10 @@ def authority(home, data, pins):
     return {"authority": str(path.relative_to(home)), "sha256": checksum}
 
 
+def default_workload_intent():
+    return d.doc(d.ROOT / "docs/examples/day0-cluster.yaml", "Cluster")
+
+
 def workload_inputs(data, management, runtime):
     pins, audit, artifacts = d.management_pins(management)
     approved = authority(management, data, pins)
@@ -184,7 +189,7 @@ def workload_inputs(data, management, runtime):
               "retirement": {"withoutBackup": data["destroy_without_backup"]}}
     if data.get("local_path_storage") is False:
         config["localPathStorage"] = False
-    cluster = d.doc(d.ROOT / "docs/examples/day0-cluster.yaml", "Cluster")
+    cluster = default_workload_intent()
     cluster["metadata"] = {"name": name, "namespace": name}
     topology = cluster["spec"]["topology"]
     replicas, workers = 1, 1

@@ -237,6 +237,17 @@ class InstallationTest(unittest.TestCase):
         with self.assertRaisesRegex(d.Stop, "differs from its installation profile"):
             installation.scaffold(self.path, self.management, self.runtime, config, None)
 
+    def test_inventory_refuses_service_cidr_listener_before_writing_management_inputs(self):
+        _, plan = installation.management_inputs(self.data, self.runtime)
+        plan["listeners"]["demo"] = [{"host": "10.96.0.30", "port": 6443}]
+        raw = json.dumps(plan)
+        checksum = d.digest(raw.encode())
+        d.publish_file(self.home / f"hosts-{checksum}.yaml", raw)
+        d.save_record(self.path, {**self.data, "inventory_sha256": "sha256:" + checksum})
+        with self.assertRaisesRegex(d.Stop, "overlaps the workload services network"):
+            installation.scaffold(self.path, self.management, self.runtime, None, None)
+        self.assertEqual(list(self.management.iterdir()), [])
+
     def test_verified_teardown_precedes_historical_host_comparison(self):
         installation.scaffold(self.path, self.management, self.runtime, None, None)
         declaration = self.management / "hosts.yaml"

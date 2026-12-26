@@ -121,7 +121,7 @@ class TopologyProvision(unittest.TestCase):
     def test_demo_direct_endpoint_requires_singleton_and_refused_port(self):
         with tempfile.TemporaryDirectory() as directory:
             plan_path = Path(directory) / "plan.json"
-            hosts = {"cp": {"roles": ["control-plane"], "address": "192.0.2.12"}}
+            hosts = {"cp": {"eligible": True, "roles": ["control-plane"], "address": "192.0.2.12"}}
             plan = {"providerPlacement": True,
                     "scope": {"apiEndpoint": {"host": "192.0.2.12", "port": 6443}, "controlPlaneReplicas": 1},
                     "eligible": hosts, "hosts": hosts}
@@ -171,8 +171,8 @@ class TopologyProvision(unittest.TestCase):
                                          [address, "192.0.2.11"])
 
     def test_singleton_private_endpoint_requires_reserved_private_paths_to_be_reachable(self):
-        hosts = {"cp": {"roles": ["control-plane"], "address": "192.0.2.11"},
-                 "worker": {"roles": ["worker"], "address": "10.40.0.12"}}
+        hosts = {"cp": {"eligible": True, "roles": ["control-plane"], "address": "192.0.2.11"},
+                 "worker": {"eligible": True, "roles": ["worker"], "address": "10.40.0.12"}}
         endpoint = {"host": "10.40.0.30", "port": 6443}
         plan = {"providerPlacement": True, "eligible": hosts, "hosts": hosts, "scope": {
             "apiEndpoint": endpoint, "controlPlaneReplicas": 1,
