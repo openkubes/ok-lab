@@ -802,6 +802,10 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
         obj["metadata"] = {"name": resource_name, "namespace": scope["namespace"]}
     crs["spec"]["resources"] = [{"kind": "ConfigMap", "name": resource_name}]
     if mode == "provision":
+        if contract.get("localPathStorage") is True:
+            from local_path_storage import MANIFEST_SHA256
+
+            plan["localPathSHA256"] = MANIFEST_SHA256
         if contract.get("demoAuthority"):
             if not plan.get("placement"):
                 raise ValueError("the shared lifecycle requires explicit host placement")
@@ -929,6 +933,7 @@ def cmd_day0_scope(contract_file, plan_file, config_file, namespaces_file, objec
             or scope["namespace"] != plan["scope"]["namespace"]
             or scope["cluster"] != plan["scope"]["name"]
             or scope.get("apiAuditSHA256") != plan.get("apiAuditSHA256")
+            or (scope.get("localPathStorage") is True) != ("localPathSHA256" in plan)
             or scope["hashes"] != {"inventory": sha(os.environ["OKC_INVENTORY"]),
                                    "intent": sha(os.environ["OKC_CLUSTER"]),
                                    "knownHosts": sha(pins["KNOWN_HOSTS"])}):

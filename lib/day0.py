@@ -442,7 +442,7 @@ WORKSPACE_INPUTS = ("WP917_DEMO", "WP917_ADMIN_BINDING", "WP917_ADMIN_BINDING_SH
                     "OKX_CHECK_SCALE_CLOSURE", "OKX_RAW_AUTH", "OKX_VERIFICATION_PROFILE", "OKX_APPLICATION_URL",
                     "OKX_APPLICATION_BODY_SHA256", "OKC_AGENT_DIR", "OK_LAB_BYOH_REPO", "OK_LAB_MGMT_CONTRACT",
                     "OK_LAB_GW_VIA", "OKX_SCALE_TARGET_INVENTORY")
-WORKSPACE_KEYS = ("reservation", "administrator", "retirement", "reset", "upgrade", "networkCheck")
+WORKSPACE_KEYS = ("reservation", "administrator", "retirement", "reset", "upgrade", "networkCheck", "localPathStorage")
 
 
 def flag(value, label):
@@ -917,7 +917,8 @@ class Deployment:
         config = object_at(supplied, "deployment",
                            "kind", "lab", "hostPool", "management", "apiAudit", "artifacts", "audit", *WORKSPACE_KEYS)
         if config.get("kind") not in ("management", "workload") and set(WORKSPACE_KEYS) & config.keys():
-            raise Stop("reservation, administrator, retirement, reset, upgrade and networkCheck settings belong to workspaces "
+            raise Stop("reservation, administrator, retirement, reset, upgrade, networkCheck and localPathStorage "
+                       "settings belong to workspaces "
                        "created by make init")
         self.runtime = verified_runtime(ROOT)
         self.destroy_resume_release = destroy_resume_release
@@ -936,6 +937,9 @@ class Deployment:
             raise Stop("release execution requires a standalone management or workload workspace")
         self.network = config.get("networkCheck", {})
         self.kind = config.get("kind")
+        self.local_path_storage = config.get("localPathStorage", True)
+        if type(self.local_path_storage) is not bool or ("localPathStorage" in config and self.kind != "workload"):
+            raise Stop("localPathStorage must be true or false and belongs to the workload workspace")
         self.api_audit_sha256 = api_audit.policy_digest(config)
         self.management_only = management_only(config)
         if "audit" in config and not self.management_only:
@@ -5850,6 +5854,8 @@ class Deployment:
         }
         if operation in ("provision", "scale", "handoff-check"):
             data["operation"] = operation
+            if operation == "provision" and self.kind == "workload" and self.local_path_storage:
+                data["localPathStorage"] = True
             if scope.get("apiAuditSHA256"):
                 data["apiAuditSHA256"] = scope["apiAuditSHA256"]
             data["hashes"] = {key: digest(Path(path).read_bytes()) for key, path in (

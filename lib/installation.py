@@ -29,6 +29,8 @@ def profile(path, runtime):
         raise d.Stop("choose a dedicated cluster name of at most 31 characters")
     if data["destroy_without_backup"] is not True:
         raise d.Stop("this fresh installation requires an explicit retirement choice for teardown without a backup")
+    if type(data.get("local_path_storage", True)) is not bool:
+        raise d.Stop("local_path_storage must be true or false")
     return data
 
 
@@ -172,6 +174,8 @@ def workload_inputs(data, management, runtime):
     config = {"kind": "workload", "lab": name, "hostPool": name, "apiAudit": audit, "management": pins,
               "artifacts": artifacts, "reservation": {"sha256": approved["sha256"]},
               "retirement": {"withoutBackup": data["destroy_without_backup"]}}
+    if data.get("local_path_storage") is False:
+        config["localPathStorage"] = False
     cluster = d.doc(d.ROOT / "docs/examples/day0-cluster.yaml", "Cluster")
     cluster["metadata"] = {"name": name, "namespace": name}
     topology = cluster["spec"]["topology"]

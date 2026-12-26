@@ -31,6 +31,14 @@ Cilium 1.20.5 render as its embedded YAML payload. The chart licenses were
 verified in the archives identified by the checked-in chart locks. See the
 included Apache-2.0 license text.
 
+## Rancher Local Path Provisioner
+
+`clusters/byoh/local-path/v0.0.39.yaml` adapts the Apache-2.0 manifest in
+Rancher Local Path Provisioner at commit `21f7208e29e88c314e9bf29829860c44831bd57d`.
+The original file has SHA-256 `6e588dc255fea9799e13e5d34336fbd84fe1d9a9700acf61c6dd6138cc754103`.
+The runtime pins the provisioner and helper OCI image indexes by digest and
+sets a Cluster-UID-scoped local data directory.
+
 ## AI-assisted development
 
 Some contributions were developed with assistance from OpenAI Codex and

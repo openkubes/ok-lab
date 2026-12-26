@@ -180,6 +180,9 @@ class Approval:
                      "prerequisites": ["verified-administrator-handoff", "verified-management-and-reservation-authority"],
                      "expires_at": datetime.fromtimestamp(self.expires, timezone.utc).isoformat(timespec="seconds")
                          .replace("+00:00", "Z")}
+        if "provision" in steps and self.d.local_path_storage:
+            self.plan["warnings"].append("Install and verify Rancher local-path storage on the workload. Volumes "
+                                         "are node-local and their data is removed by a guarded host reset.")
         if continuation is not None:
             if (self.slot != continuation["slot"] or self.cluster != continuation["cluster_uid"]
                     or self.host_pins != self.original_pins):

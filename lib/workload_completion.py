@@ -161,7 +161,16 @@ def verify_provisioning(deployment, receipt, scope):
                                          nodes, addons, path, read_only=True)
         except SystemExit as error:
             raise d.Stop("the original workload topology is not ready") from error
-        if outcome != json.loads((log / "outcome.json").read_bytes()):
+        saved = json.loads((log / "outcome.json").read_bytes())
+        storage = saved.pop("localPath", None)
+        if "localPathSHA256" in plan:
+            if (not storage or storage.get("manifestSHA256") != plan["localPathSHA256"]
+                    or storage.get("clusterUID") != uid
+                    or not all(storage.get(key) for key in ("deploymentUID", "storageClassUID", "pvcUID", "pvUID", "node"))):
+                raise d.Stop("completed provisioning lacks its bound local-path PVC qualification")
+        elif storage is not None:
+            raise d.Stop("completed provisioning contains unexpected storage evidence")
+        if outcome != saved:
             raise d.Stop("the workload Machine, claim or Node UIDs differ from completed provisioning")
         if scope.get("apiAuditSHA256"):
             pods = json.loads(d.workload_access.capture(
