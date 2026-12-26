@@ -1993,6 +1993,7 @@ provision_cilium_access() {
 
 provision_finish() {
 	local started
+	local -a evidence=(plan.json intent.json profile.json cni.json hostmap.json outcome.json)
 	started=$(date +%s)
 	topology_wait "initial control plane and TLS workload API, eligible for early Cilium" topology_early
 	topology_wait "authorized topology, host claims, Kubernetes, etcd, Cilium, kube-proxy and CoreDNS readiness" topology_ready
@@ -2008,11 +2009,42 @@ provision_finish() {
 			topology_early && topology_ready || stop "topology changed after grant closure"
 		provision_cilium_access
 	fi
+	if jq -e '.pinNodeIP == true' "$TMPD/plan.json" >/dev/null; then
+		day0_scope
+		if jq -e 'has("unifiedUp")' "$DAY0_SCOPE" >/dev/null; then
+			python_source "$ROOT/lib/day0.py" check-up-step provision "$DAY0_SCOPE" ||
+				stop "unified up authorization does not cover workload networking qualification"
+		fi
+		say "Verifying private node IPs and Kubernetes workload networking"
+		python_source "$ROOT/lib/day0.py" qualify-provision-network "$TMPD/plan.json" "$PSTATE" "$TMPD/outcome.json" ||
+			stop "workload networking verification failed; see the failing probe and preserve the original provisioning checkpoint"
+		day0_scope
+		cp "$TMPD/network.json" "$LOGD/network.json"
+		evidence+=(network.json)
+	fi
+	local local_path
+	local_path=$(jq -r '.localPathSHA256 // empty' "$TMPD/plan.json")
+	if [ -n "$local_path" ]; then
+		printf '%s\n' "== Install and verify BYOH local-path storage"
+		day0_scope
+		topology_objects
+		topology_early || stop "the original workload TLS API is unavailable for storage qualification"
+		if jq -e 'has("unifiedUp")' "$DAY0_SCOPE" >/dev/null; then
+			python_source "$ROOT/lib/day0.py" check-up-step provision "$DAY0_SCOPE" ||
+				stop "unified up authorization does not cover workload storage qualification"
+		fi
+		python_source "$ROOT/lib/local_path_storage.py" "$KUBECTL" "$WK" "$CL_UID" "$local_path" > "$TMPD/local-path.json" ||
+			stop "local-path Deployment or PVC qualification failed; provisioning is incomplete"
+		day0_scope
+		jq --slurpfile storage "$TMPD/local-path.json" '. + {localPath: $storage[0]}' "$TMPD/outcome.json" > "$TMPD/outcome-storage.json"
+		mv "$TMPD/outcome-storage.json" "$TMPD/outcome.json"
+		printf '%s\n' "PASS local-path provisioner available, qualification PVC bound, volume I/O verified and fixture reclaimed"
+	fi
 	cp "$TMPD/outcome.json" "$LOGD/outcome.json"
-	(cd "$LOGD" && shasum -a 256 plan.json intent.json profile.json cni.json hostmap.json outcome.json > SHA256SUMS)
+	(cd "$LOGD" && shasum -a 256 "${evidence[@]}" > SHA256SUMS)
 	judge state set "$PSTATE" phase=done
 	if [ -n "$RAW" ]; then raw_receipt "$CL_UID" provision write; raw_event operational_end provision; raw_provision_journals; fi
-	echo "PROVISION PASS (lab readiness): $LAB/$CLUSTER_NAME UID $CL_UID. Protection and networking qualification remain separate."
+	echo "PROVISION PASS: $LAB/$CLUSTER_NAME UID $CL_UID. Protection is verified separately."
 }
 
 provision_resume_evidence() {
@@ -2077,7 +2109,7 @@ provision_resume() {
 		python_source "$ROOT/lib/day0.py" check-up-step provision "$DAY0_SCOPE" ||
 			stop "unified up authorization does not cover this provisioning continuation"
 	elif [ -n "${DAY0_SCOPE:-}" ]; then
-		python_source "$ROOT/lib/day0_confirm.py" "Resume the recorded provisioning of $LAB/$CLUSTER_NAME." ||
+		python_source "$ROOT/lib/day0_confirm.py" "Resume the recorded provisioning of $LAB/$CLUSTER_NAME, including creation and removal of the temporary networking fixture." ||
 			stop "not confirmed; nothing further was changed"
 	else
 		confirm "RESUME PROVISION $LAB/$CLUSTER_NAME $CL_UID $(pget intentSHA256)"
@@ -2180,7 +2212,7 @@ cmd_provision() {
 		python_source "$ROOT/lib/day0.py" check-up-step provision "$DAY0_SCOPE" ||
 			stop "unified up authorization does not cover this provisioning step"
 	elif [ -n "${DAY0_SCOPE:-}" ]; then
-		python_source "$ROOT/lib/day0_confirm.py" "Provision $LAB/$CLUSTER_NAME using the verified topology and host eligibility shown above." ||
+		python_source "$ROOT/lib/day0_confirm.py" "Provision $LAB/$CLUSTER_NAME using the verified topology and host eligibility shown above. The workload networking check creates and removes a temporary fixture." ||
 			stop "not confirmed; nothing further was changed"
 	else
 		confirm "PROVISION $LAB/$CLUSTER_NAME $approved"

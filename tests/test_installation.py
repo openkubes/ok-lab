@@ -66,6 +66,10 @@ class InstallationTest(unittest.TestCase):
             workload = d.doc(self.workload / "day0.yaml", "workload")
             self.assertEqual(workload["management"], pins)
             self.assertEqual(workload["reservation"], {"sha256": checksum})
+            self.assertNotIn("localPathStorage", workload)
+            opt_out, *_ = installation.workload_inputs({**self.data, "local_path_storage": False},
+                                                        self.management, self.runtime)
+            self.assertIs(opt_out["localPathStorage"], False)
             intent = d.doc(self.workload / "cluster.yaml", "Cluster")
             self.assertEqual(intent["metadata"], {"name": "demo", "namespace": "demo"})
             self.assertEqual(intent["spec"]["topology"]["controlPlane"]["replicas"], 1)
@@ -187,7 +191,7 @@ class InstallationTest(unittest.TestCase):
             current = d.host_preparation.read_plan(declaration)
             for group, values in original.items():
                 self.assertEqual(current[group], {**values, **inventory[group]})
-            inventory["listeners"]["second"][0]["host"] = "192.0.2.11"
+            inventory["listeners"]["second"][0]["host"] = "10.40.0.40"
             bind()
             with self.assertRaisesRegex(d.Stop, "listener.*differs|listeners.*differs|overlaps"):
                 installation.operation("installation-add")
@@ -200,8 +204,11 @@ class InstallationTest(unittest.TestCase):
                                             "asset_id": f"baremetal/spare-{i}"}
                               for i in range(8)})
         plan["workloads"]["demo"]["spare-0"] = "worker"
+        plan["listeners"]["demo"] = [{"host": "10.40.0.30", "port": 6443}]
         plan["workloads"]["another"] = {"spare-1": "control-plane", "spare-2": "worker"}
         plan["listeners"]["another"] = [{"host": "192.0.2.21", "port": 6443}]
+        plan["workloads"]["reserved-workers"] = {"spare-3": "worker"}
+        plan["listeners"]["reserved-workers"] = [{"host": "192.0.2.23", "port": 6443}]
         raw = json.dumps(plan).encode()
         checksum = d.digest(raw)
         inventory = self.home / f"hosts-{checksum}.yaml"
@@ -216,6 +223,7 @@ class InstallationTest(unittest.TestCase):
                  for i, (name, spec) in enumerate(plan["hosts"].items(), 1)}
         authority, pools = d.host_preparation.outputs(prepared_plan, facts)
         self.assertIn("baremetal/spare-7", authority["assets"])
+        self.assertIn(plan["listeners"]["demo"], authority["listeners"].values())
         self.assertEqual(set(pools["demo"]), {"demo-cp", "demo-worker", "spare-0"})
         self.assertEqual(set(pools["another"]), {"spare-1", "spare-2"})
         config["reservation"] = {"authority": "authority.json", "sha256": "d" * 64}
@@ -225,9 +233,26 @@ class InstallationTest(unittest.TestCase):
                 patch.object(installation, "authority", return_value=config["reservation"]):
             _, intent, _ = installation.workload_inputs(self.data, self.management, self.runtime)
         self.assertEqual(intent["spec"]["topology"]["workers"]["machineDeployments"][0]["replicas"], 2)
+        variables = {field["name"]: field["value"] for field in intent["spec"]["topology"]["variables"]}
+        self.assertEqual(variables["apiEndpoint"], {"host": "10.40.0.30", "port": 6443})
         inventory.write_bytes(raw + b"\n")
         with self.assertRaisesRegex(d.Stop, "differs from its installation profile"):
             installation.scaffold(self.path, self.management, self.runtime, config, None)
+
+    def test_inventory_refuses_service_cidr_listener_before_writing_management_inputs(self):
+        _, plan = installation.management_inputs(self.data, self.runtime)
+        plan["hosts"]["other-cp"] = {"private_ip": "192.0.2.14", "ssh_fingerprint": "SHA256:" + "E" * 43}
+        plan["workloads"]["other"] = {"other-cp": "control-plane"}
+        plan["listeners"]["other"] = [{"host": "192.0.2.14", "port": 6443}]
+        for name in ("demo", "other"):
+            with self.subTest(name=name), patch.dict(plan["listeners"], {name: [{"host": "10.96.0.30", "port": 6443}]}):
+                raw = json.dumps(plan)
+                checksum = d.digest(raw.encode())
+                d.publish_file(self.home / f"hosts-{checksum}.yaml", raw)
+                d.save_record(self.path, {**self.data, "inventory_sha256": "sha256:" + checksum})
+                with self.assertRaisesRegex(d.Stop, f"{name}: .* overlaps the workload services network"):
+                    installation.scaffold(self.path, self.management, self.runtime, None, None)
+                self.assertEqual(list(self.management.iterdir()), [])
 
     def test_verified_teardown_precedes_historical_host_comparison(self):
         installation.scaffold(self.path, self.management, self.runtime, None, None)

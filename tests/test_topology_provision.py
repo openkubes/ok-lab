@@ -91,7 +91,10 @@ class TopologyProvision(unittest.TestCase):
     def test_actual_provision_renderer_reuses_bound_audit_policy(self):
         import api_audit
 
-        inventory = self.save("audit-inventory", self.inventory)
+        inventory = copy.deepcopy(self.inventory)
+        for index, host in enumerate(inventory.values(), 1):
+            host["private_ip"] = f"192.0.2.{index}"
+        inventory = self.save("audit-inventory", inventory)
         cluster = self.save("audit-cluster", self.cluster)
         contract = {"apiAuditSHA256": api_audit.policy_digest({"apiAudit": True})}
         with patch.dict(os.environ, {"OKC_DAY0_SCOPE": "fixture-contract"}), \
@@ -103,6 +106,14 @@ class TopologyProvision(unittest.TestCase):
             [control_plane] = [obj for obj in plan["profile"] if obj["kind"] == "KubeadmControlPlaneTemplate"]
             spec = control_plane["spec"]["template"]["spec"]["kubeadmConfigSpec"]
             self.assertEqual(spec["files"][0]["content"], api_audit.POLICY.read_text())
+            self.assertTrue(plan["pinNodeIP"])
+            [worker] = [obj for obj in plan["profile"] if obj["kind"] == "KubeadmConfigTemplate"]
+            for config in (spec, worker["spec"]["template"]["spec"]):
+                self.assertEqual(config["preKubeadmCommands"][-1],
+                                 "/usr/bin/python3 -I /run/kubeadm/ok-byoh-node-ip.py")
+                self.assertIn({"path": "/run/kubeadm/ok-byoh-node-ip.py", "owner": "root:root",
+                               "permissions": "0600", "content": (ROOT / "lib/byoh_node_ip.py").read_text()},
+                              config["files"])
             contract["apiAuditSHA256"] = "0" * 64
             with self.assertRaisesRegex(ValueError, "policy differs"):
                 judge["cmd_topology_inputs"](inventory, cluster, self.temp)
@@ -110,9 +121,10 @@ class TopologyProvision(unittest.TestCase):
     def test_demo_direct_endpoint_requires_singleton_and_refused_port(self):
         with tempfile.TemporaryDirectory() as directory:
             plan_path = Path(directory) / "plan.json"
+            hosts = {"cp": {"eligible": True, "roles": ["control-plane"], "address": "192.0.2.12"}}
             plan = {"providerPlacement": True,
                     "scope": {"apiEndpoint": {"host": "192.0.2.12", "port": 6443}, "controlPlaneReplicas": 1},
-                    "eligible": {"cp": {"roles": ["control-plane"], "address": "192.0.2.12"}}}
+                    "eligible": hosts, "hosts": hosts}
             plan_path.write_text(json.dumps(plan))
             with patch.dict(judge["cmd_topology_target"].__globals__, {"topology_config": lambda *_: None}):
                 with patch("socket.create_connection", side_effect=ConnectionRefusedError):
@@ -126,6 +138,82 @@ class TopologyProvision(unittest.TestCase):
                 with patch("socket.create_connection") as connect, self.assertRaisesRegex(ValueError, "singleton"):
                     judge["cmd_topology_target"](plan_path, "fixture", "api", "CA")
                 connect.assert_not_called()
+
+    def test_singleton_private_endpoint_renders_kubeadm_without_replacing_peer_identity(self):
+        cluster = fixture.intent(1, (("workers", 1),), NAME, NS)
+        cluster["spec"]["clusterNetwork"] = self.cluster["spec"]["clusterNetwork"]
+        endpoint = cluster["spec"]["topology"]["variables"][1]["value"]
+        hosts = self.save("vip-inventory", {
+            "cp": fixture.host(1, "control-plane", selected=True, private_ip="192.0.2.11"),
+            "worker": fixture.host(2, "worker", selected=True, private_ip="192.0.2.12"),
+        })
+        contract = {"demoAuthority": {"uid": "fixture"}}
+        with patch.dict(os.environ, {"OKC_DAY0_SCOPE": "fixture-contract"}), \
+                patch.dict(judge["cmd_topology_inputs"].__globals__, {"day0_contract": lambda _: (contract, None)}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            for address in ("192.0.2.11", "10.40.0.30"):
+                with self.subTest(address=address):
+                    endpoint.update(host=address, port=6443)
+                    judge["cmd_topology_inputs"](hosts, self.save("vip-cluster", cluster), self.temp)
+                    plan = json.loads((self.temp / "plan.json").read_text())
+                    [control_plane] = [obj for obj in plan["profile"] if obj["kind"] == "KubeadmControlPlaneTemplate"]
+                    config = control_plane["spec"]["template"]["spec"]["kubeadmConfigSpec"]
+                    self.assertTrue(plan["pinNodeIP"])
+                    self.assertEqual(plan["eligible"]["cp"]["address"], "192.0.2.11")
+                    self.assertEqual(plan["scope"]["apiEndpoint"], endpoint)
+                    if address == "192.0.2.11":
+                        self.assertNotIn("initConfiguration", config)
+                        self.assertNotIn("clusterConfiguration", config)
+                    else:
+                        self.assertEqual(config["initConfiguration"]["localAPIEndpoint"]["advertiseAddress"],
+                                         "192.0.2.11")
+                        self.assertEqual(config["clusterConfiguration"]["apiServer"]["certSANs"],
+                                         [address, "192.0.2.11"])
+
+    def test_singleton_private_endpoint_requires_reserved_private_paths_to_be_reachable(self):
+        hosts = {"cp": {"eligible": True, "roles": ["control-plane"], "address": "192.0.2.11"},
+                 "worker": {"eligible": True, "roles": ["worker"], "address": "10.40.0.12"}}
+        endpoint = {"host": "10.40.0.30", "port": 6443}
+        plan = {"providerPlacement": True, "eligible": hosts, "hosts": hosts, "scope": {
+            "apiEndpoint": endpoint, "controlPlaneReplicas": 1,
+            "clusterNetwork": {"pods": {"cidrBlocks": ["10.240.0.0/16"]},
+                               "services": {"cidrBlocks": ["10.96.0.0/12"]}},
+        }}
+        target = judge["cmd_topology_target"]
+        management = "https://10.40.0.2:6443"
+        with patch.dict(target.__globals__, {"topology_config": lambda *_: None}), \
+                patch("socket.create_connection") as connect:
+            path = self.save("api-vip-target", plan)
+            connect.side_effect = ConnectionRefusedError
+            target(path, "fixture", management, "CA")
+            connect.assert_called_once_with(("10.40.0.30", 6443), timeout=5)
+
+            connect.side_effect = TimeoutError
+            for resume in (False, True):
+                with self.assertRaisesRegex(ValueError, "check the private frontend"):
+                    target(path, "fixture", management, "CA", resume=resume)
+
+            connect.side_effect = None
+            with self.assertRaisesRegex(ValueError, "already serving"):
+                target(path, "fixture", management, "CA")
+            target(path, "fixture", management, "CA", resume=True)
+
+            for host, port, diagnostic in (
+                ("10.40.0.2", 6443, "management API"),
+                ("10.40.0.12", 6443, "inventoried host"),
+                ("10.240.0.30", 6443, "pods network"),
+                ("10.96.0.30", 6443, "services network"),
+                ("198.51.100.30", 6443, "private IPv4"),
+                ("fd00::30", 6443, "private IPv4"),
+                ("api.example.test", 6443, "private IPv4"),
+                ("10.40.0.30", 7443, "TCP 6443"),
+            ):
+                with self.subTest(host=host, port=port):
+                    endpoint.update(host=host, port=port)
+                    connect.reset_mock()
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        target(self.save("api-vip-target", plan), "fixture", management, "CA")
+                    connect.assert_not_called()
 
     def test_native_ha_requires_a_reachable_external_endpoint(self):
         plan = {"providerPlacement": True,
@@ -864,9 +952,11 @@ cmp "$HRDIR/topology-state.json" "$INPUTS/completed-state.json"
 
     def test_native_resume_reuses_the_generation_in_the_renderer(self):
         inventory = copy.deepcopy(self.inventory)
-        for host in inventory.values():
-            host["selected"] = True
+        for index, (name, host) in enumerate(inventory.items(), 1):
+            host["selected"] = name == "cp-1" or name.startswith("worker-")
+            host["private_ip"] = f"192.0.2.{index}"
         inventory_path = self.save("native-inventory", inventory)
+        self.cluster["spec"]["topology"]["variables"][1]["value"] = {"host": "10.40.0.30", "port": 6443}
         cluster = self.save("native-intent", self.cluster)
         rendered = self.temp / "rerendered"
         rendered.mkdir()
@@ -1518,6 +1608,23 @@ k() {
         with self.assertRaises(ValueError):
             judge["cmd_topology_ready"](*args, read_only=True)
         self.assertEqual(state.read_bytes(), before)
+
+    def test_ready_node_with_wrong_inventory_ip_cannot_pass_topology_gate(self):
+        for index, host in enumerate(self.inventory.values(), 1):
+            host["private_ip"] = f"192.0.2.{index}"
+        self.intents()
+        items, nodes, addons = self.snapshot()
+        self.plan["pinNodeIP"] = True
+        self.save("plan.json", self.plan)
+        for node in nodes:
+            peer = self.plan["eligible"][node["metadata"]["name"]]["address"]
+            node["status"]["addresses"] = [{"type": "InternalIP", "address": peer}]
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.ready(items, nodes, addons)
+        self.assertEqual(len(json.loads(output.getvalue())["claims"]), 3)
+        nodes[-1]["status"]["addresses"][0]["address"] = "203.0.113.99"
+        with self.assertRaisesRegex(ValueError, "Kubernetes InternalIP.*differs from inventory"):
+            self.ready(items, nodes, addons)
 
     def test_readiness_rejects_unsafe_claims_and_addons(self):
         items, nodes, addons = self.snapshot()

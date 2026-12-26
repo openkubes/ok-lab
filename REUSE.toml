@@ -7,6 +7,12 @@ SPDX-FileCopyrightText = "2026 Kubernauts GmbH"
 SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
+path = ["clusters/byoh/local-path/v0.0.39.yaml"]
+precedence = "override"
+SPDX-FileCopyrightText = ["Rancher Local Path Provisioner contributors", "2026 Kubernauts GmbH"]
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
 path = [
   "clusters/ha1/cni/cilium.yaml",
   "clusters/ha1/cni/cilium-configmap.yaml",

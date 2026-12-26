@@ -94,6 +94,7 @@ class UnifiedUp(unittest.TestCase):
         workload.pool = "pool"
         workload.hosts = {"cp": {"role": "control-plane", "address": "192.0.2.11"}}
         workload.management = {"workspace": str(self.home)}
+        workload.api = "https://10.40.0.10:6443"
         workload.kubeconfig = str(self.home / "management.kubeconfig")
         workload.known = str(self.home / "known_hosts")
         workload.inventory = self.home / "inventory.yaml"
@@ -117,17 +118,29 @@ class UnifiedUp(unittest.TestCase):
         for path in paths.values():
             path.write_text("{}\n")
         target = {"namespace": "example", "name": "example", "hostPool": "pool",
+                  "controlPlaneReplicas": 1,
                   "apiEndpoint": {"host": "192.0.2.11", "port": 6443}}
+        intent = {"scope": target, "hosts": {"cp": {"eligible": True, "roles": ["control-plane"],
+                                                      "address": "192.0.2.11"}}}
         env = {"WP917_ADMIN_BINDING": str(paths["handoff.json"]), "OKX_RESERVATION_AUTHORITY": str(paths["authority.json"]),
                "OKC_CLUSTER": str(paths["cluster.yaml"])}
         with patch.dict(os.environ, env), patch.object(up, "guard_delegation", return_value=guard), \
                 patch.object(events, "active", return_value=SimpleNamespace(plan_id="original-plan")), \
                 patch.object(up.Approval, "prepared_trust", return_value=(b"pin", b"pin")), \
-                patch.object(d, "provision_plan", return_value={"scope": target}), \
-                patch.object(d, "reservation_keys", return_value=({"cp": "asset"}, "listener")):
+                patch.object(d, "provision_plan", side_effect=lambda *_: {**intent}), \
+                patch.object(d, "reservation_keys", return_value=({"cp": "asset"}, "listener")) as reserve:
             with self.assertRaisesRegex(d.Stop, "administrator must authorize"):
                 up.Approval(workload, ["register-guard"], self.home)
             auth["workloads"]["example"]["upGuard"] = guard
+            with patch.dict(target, {"apiEndpoint": {"host": "10.96.0.30", "port": 6443},
+                                     "clusterNetwork": {"services": {"cidrBlocks": ["10.96.0.0/12"]}}}):
+                with self.assertRaisesRegex(d.Stop, "overlaps the workload services network"):
+                    up.Approval(workload, ["provision", "register-guard"], self.home)
+                reserve.assert_not_called()
+            with patch.dict(target, {"apiEndpoint": {"host": "10.40.0.10", "port": 6443}}):
+                with self.assertRaisesRegex(d.Stop, "must differ from the management API"):
+                    up.Approval(workload, ["provision", "register-guard"], self.home)
+                reserve.assert_not_called()
             Path(workload.known).write_bytes(b"pin")
             enrollment = {"slot": slot, "receipt": {"data": {"runID": "original-enrollment"}}}
             resumed = up.Approval(workload, ["enroll"], self.home, enrollment=enrollment)

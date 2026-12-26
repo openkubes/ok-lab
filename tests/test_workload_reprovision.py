@@ -101,8 +101,10 @@ class ReprovisionCycle(unittest.TestCase):
         self.enterContext(patch.object(up, "verify_completed", side_effect=lambda _, step, **kw: step in self.done))
         self.enterContext(patch.object(up.Approval, "prepared_trust", return_value=(b"pin", b"pin")))
         self.enterContext(patch.object(reprovision, "compatible"))
-        self.enterContext(patch.object(d, "provision_plan", return_value={"scope": {"name": "example",
-            "namespace": "example", "hostPool": "pool", "apiEndpoint": {"host": "192.0.2.11", "port": 6443}}}))
+        plan = {"scope": {"name": "example", "namespace": "example", "hostPool": "pool",
+                          "controlPlaneReplicas": 1, "apiEndpoint": {"host": "192.0.2.11", "port": 6443}},
+                "hosts": {"cp": {"roles": ["control-plane"], "eligible": True, "address": "192.0.2.11"}}}
+        self.enterContext(patch.object(d, "provision_plan", side_effect=lambda *args: deepcopy(plan)))
         self.enterContext(patch.object(d, "reservation_keys", return_value=({"cp": "asset"}, "listener")))
         self.engine.hosts = {"cp": {"role": "control-plane", "address": "192.0.2.11"}}
 

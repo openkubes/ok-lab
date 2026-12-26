@@ -21,6 +21,7 @@ from inplace_bundle import parse_lock
 from provision_inputs import address, object_at
 from upgrade_judge import Refused, cmd_netcheck, cmd_netpods, ready
 from workspace_tools import owner_controlled, owner_only_dir, private_dir
+import workload_network
 
 NAMESPACE = "okx-netcheck"
 RUN_LABEL = "ok-lab.kubernauts.io/network-check"
@@ -161,6 +162,7 @@ def check_cilium(workload, nodes):
     for pod in pods:
         workload("-n", "kube-system", "exec", metadata(pod)["name"], "-c", "cilium-agent", "--",
                  "cilium-dbg", "status", "--require-k8s-connectivity")
+    return pods
 
 
 def fixture_namespace(workload):
@@ -192,7 +194,7 @@ def clean_fixture(workload, run_id, uid):
         sleep(2)
 
 
-def qualify(deployment, kube, scratch, destination, approve, current_scope, save):
+def qualify(deployment, kube, scratch, destination, approve, current_scope, save, *, expected=None, expected_uids=None):
     def workload(*args, **kwargs):
         return capture((*kube, *args), **kwargs)
 
@@ -202,9 +204,13 @@ def qualify(deployment, kube, scratch, destination, approve, current_scope, save
     if fixture_namespace(workload) is not None:
         raise Stop(f"namespace {NAMESPACE} already exists: preserve it for review")
     nodes = node_set(workload)
-    check_cilium(workload, nodes)
-    approve(f"Qualify {deployment.lab}: create and remove namespace {NAMESPACE} on {len(nodes)} Nodes, "
-            f"and test TCP egress from each Node to {destination}.")
+    if expected_uids is not None and nodes != expected_uids:
+        raise Stop("workload Node UIDs differ from the approved topology claims")
+    if expected is not None:
+        workload_network.check_node_paths(workload, expected)
+    cilium = check_cilium(workload, nodes)
+    summary = f"Qualify {deployment.lab}: create and remove namespace {NAMESPACE} on {len(nodes)} Nodes"
+    approve(summary + (f", and test TCP egress from each Node to {destination}." if destination else "."))
     cluster_uid = current_scope()
     if node_set(workload) != nodes:
         raise Stop("workload Nodes changed during approval")
@@ -226,6 +232,13 @@ def qualify(deployment, kube, scratch, destination, approve, current_scope, save
     namespace["metadata"]["labels"][RUN_LABEL] = run_id
     persist()
     try:
+        if expected is not None:
+            record["stage"] = "Cilium peer reachability"
+            persist()
+            workload_network.check_cilium_peers(workload, cilium)
+            current_scope()
+        record["stage"] = "create fixture"
+        persist()
         created = json.loads(workload("create", "-f", "-", "-o", "json", body=namespace))
         uid = metadata(created)["uid"]
         record["fixtureUID"] = uid
@@ -263,19 +276,39 @@ def qualify(deployment, kube, scratch, destination, approve, current_scope, save
         )
         output = scratch / "matrix.txt"
         timeout = 60 + 10 * len(nodes) * (len(nodes) + 2)
-        output.write_text(capture(("/bin/bash", scratch / "netcheck.sh", "open"),
-                                  timeout=timeout, env=SYSTEM_ENV))
+        if expected is None:
+            output.write_text(capture(("/bin/bash", scratch / "netcheck.sh", "open"),
+                                      timeout=timeout, env=SYSTEM_ENV))
+        else:
+            output.write_text(workload_network.run_matrix(scratch / "netcheck.sh", SYSTEM_ENV, timeout))
         try:
             cmd_netcheck(output, "open", node_csv, report=False)
         except Refused as error:
             raise Stop(str(error)) from None
         record["matrixPassed"] = 2 * len(nodes) * (len(nodes) + 2)
         record["crossNodeProbes"] = 2 * len(nodes) * (len(nodes) - 1)
-        record["stage"] = "Pod egress"
+        if expected is not None:
+            record["stage"] = "DNS over UDP and TCP"
+            persist()
+            clients = [pod for pod in fixture_pods if metadata(pod)["labels"].get("role") == "allowed"]
+            record["crossNodeDNSProbes"] = workload_network.check_dns(workload, NAMESPACE, clients)
+            record["stage"] = "kubectl logs and port-forward"
+            persist()
+            for pod in fixture_pods:
+                if metadata(pod)["labels"].get("app") == "echo":
+                    name = metadata(pod)["name"]
+                    try:
+                        workload("-n", NAMESPACE, "logs", name, "--tail=1", timeout=12)
+                    except subprocess.SubprocessError:
+                        raise Stop(f"kubectl logs failed for {name}; check the API-to-kubelet path.") from None
+                    workload_network.check_port_forward(kube, NAMESPACE, name)
+            record["runtimeAccess"] = ["logs", "exec", "port-forward"]
+            record["internalIPs"] = expected
+        record["stage"] = "Pod egress" if destination else "final scope check"
         persist()
         record["egressNodes"] = []
         for pod in fixture_pods:
-            if metadata(pod)["labels"].get("role") == "allowed":
+            if destination and metadata(pod)["labels"].get("role") == "allowed":
                 workload("-n", NAMESPACE, "exec", metadata(pod)["name"], "--",
                          "/agnhost", "connect", "--timeout=3s", destination)
                 record["egressNodes"].append(pod["spec"]["nodeName"])
@@ -283,6 +316,8 @@ def qualify(deployment, kube, scratch, destination, approve, current_scope, save
         current_scope()
         if node_set(workload) != nodes:
             raise Stop("workload Nodes changed during the networking checks")
+        if expected is not None:
+            workload_network.check_node_paths(workload, expected)
     finally:
         try:
             clean_fixture(workload, run_id, uid)
@@ -294,5 +329,6 @@ def qualify(deployment, kube, scratch, destination, approve, current_scope, save
     record.update(result="PASS", stage="complete")
     persist()
     print(f"NETWORK CHECK PASS: {deployment.lab}, {record['matrixPassed']} matrix probes, "
-          f"{record['crossNodeProbes']} cross-Node probes, TCP egress and Cilium on {len(nodes)} Nodes, "
+          f"{record['crossNodeProbes']} cross-Node probes, Cilium on {len(nodes)} Nodes, "
           "TLS API ready, fixture removed.")
+    return record

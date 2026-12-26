@@ -759,7 +759,7 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
     import yaml
 
     sys.path.insert(0, str(ROOT / "lib"))
-    from provision_inputs import PROFILE, read_documents, single_object, provision_plan
+    from provision_inputs import PROFILE, read_documents, single_object, provision_plan, singleton_api_peer
 
     path = Path(directory)
     cluster = single_object(read_documents(Path(cluster_file)), "Cluster")
@@ -778,6 +778,23 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
         raise ValueError("WP2 requires disjoint effective host selectors; live overlapping eligibility is disabled")
     plan["eligible"] = eligible
     plan["topology"] = cluster["spec"]["topology"]
+    if contract:
+        from byoh_node_ip import BOOTSTRAP_SCRIPT, peer_ipv4
+
+        for name, host in eligible.items():
+            try:
+                peer_ipv4(host["address"])
+            except ValueError as exc:
+                raise ValueError(f"{name}: inventory private_ip must be a usable IPv4 address ({exc})") from None
+        worker = next(obj for obj in plan["profile"] if obj["kind"] == "KubeadmConfigTemplate")
+        configs = (control_plane["spec"]["template"]["spec"]["kubeadmConfigSpec"],
+                   worker["spec"]["template"]["spec"])
+        content = (ROOT / "lib/byoh_node_ip.py").read_text()
+        for config in configs:
+            config.setdefault("files", []).append({"path": BOOTSTRAP_SCRIPT, "owner": "root:root",
+                                                   "permissions": "0600", "content": content})
+            config.setdefault("preKubeadmCommands", []).append(f"/usr/bin/python3 -I {BOOTSTRAP_SCRIPT}")
+        plan["pinNodeIP"] = True
 
     # Reuse the HA CRS and its pinned datapath. Bind this instance to one run and namespace.
     addons = ROOT / "clusters/ha1"
@@ -802,10 +819,25 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
         obj["metadata"] = {"name": resource_name, "namespace": scope["namespace"]}
     crs["spec"]["resources"] = [{"kind": "ConfigMap", "name": resource_name}]
     if mode == "provision":
+        if contract.get("localPathStorage") is True:
+            from local_path_storage import MANIFEST_SHA256
+
+            plan["localPathSHA256"] = MANIFEST_SHA256
         if contract.get("demoAuthority"):
             if not plan.get("placement"):
                 raise ValueError("the shared lifecycle requires explicit host placement")
             plan["providerPlacement"] = True
+            if scope["controlPlaneReplicas"] == 1:
+                peer = singleton_api_peer(scope, plan["hosts"])
+                if peer is not None:
+                    config = control_plane["spec"]["template"]["spec"]["kubeadmConfigSpec"]
+                    local_endpoint = config.setdefault("initConfiguration", {}).setdefault("localAPIEndpoint", {})
+                    local_endpoint["advertiseAddress"] = peer
+                    api_server = config.setdefault("clusterConfiguration", {}).setdefault("apiServer", {})
+                    sans = api_server.setdefault("certSANs", [])
+                    for address in (scope["apiEndpoint"]["host"], peer):
+                        if address not in sans:
+                            sans.append(address)
             for obj in plan["profile"]:
                 if obj["kind"] == "ByoMachineTemplate":
                     selector = obj["spec"]["template"]["spec"]["selector"]["matchLabels"]
@@ -858,16 +890,24 @@ def cmd_topology_target(plan_file, config_file, api, ca_sha, *, resume=False):
     ep = plan["scope"]["apiEndpoint"]
     if plan.get("providerPlacement"):
         if plan["scope"]["controlPlaneReplicas"] == 1:
-            control_planes = [host for host in plan["eligible"].values() if host["roles"] == ["control-plane"]]
-            if len(control_planes) != 1 or ep != {"host": control_planes[0]["address"], "port": 6443}:
-                raise ValueError("the workload endpoint must be the selected singleton control-plane address on TCP 6443")
-            if resume:
-                return  # The existing singleton may be serving.
+            sys.path.insert(0, str(ROOT / "lib"))
+            from provision_inputs import singleton_api_peer
+
+            peer = singleton_api_peer(plan["scope"], plan["hosts"], api)
+            if resume and peer is None:
+                return  # Preserve the direct singleton's existing continuation.
             try:
                 with socket.create_connection((ep["host"], ep["port"]), timeout=5):
-                    raise ValueError("the reserved direct endpoint is already serving")
+                    if not resume:
+                        raise ValueError("the reserved workload endpoint is already serving on TCP 6443")
             except ConnectionRefusedError:
-                return
+                pass  # The path responds before the workload API has started.
+            except OSError as exc:
+                if peer is None:
+                    raise
+                raise ValueError(f"cannot reach the reserved workload endpoint {ep['host']}:6443; "
+                                 "check the private frontend, TCP forwarding and return path") from exc
+            return
 
         # A reserved HA frontend must be independent of the selected BYOH machines.
         def addresses(host):
@@ -929,6 +969,7 @@ def cmd_day0_scope(contract_file, plan_file, config_file, namespaces_file, objec
             or scope["namespace"] != plan["scope"]["namespace"]
             or scope["cluster"] != plan["scope"]["name"]
             or scope.get("apiAuditSHA256") != plan.get("apiAuditSHA256")
+            or (scope.get("localPathStorage") is True) != ("localPathSHA256" in plan)
             or scope["hashes"] != {"inventory": sha(os.environ["OKC_INVENTORY"]),
                                    "intent": sha(os.environ["OKC_CLUSTER"]),
                                    "knownHosts": sha(pins["KNOWN_HOSTS"])}):
@@ -1494,6 +1535,12 @@ def cmd_topology_ready(plan_file, objects_file, hosts_file, uid, nodes_file, cni
                 or info["kubeletVersion"] != scope["version"]
                 or info["containerRuntimeVersion"] != f"containerd://{plan['containerd']}"):
             raise ValueError("workload Node disagrees with claimed identity or pinned versions")
+        address = plan["eligible"][name]["address"]
+        advertised = [item["address"] for item in node["status"].get("addresses", [])
+                      if item["type"] == "InternalIP"]
+        if plan.get("pinNodeIP") and advertised != [address]:
+            raise ValueError(f"{name}: Kubernetes InternalIP {advertised!r} differs from inventory {address}. "
+                             "Check the BYOH bootstrap node-ip and guest peer interface.")
         roles[group] += 1
         claims[name] = {"byoHostUID": md(host)["uid"], "byoMachineUID": md(bm)["uid"],
                         "machineUID": md(machine)["uid"], "nodeUID": md(node)["uid"], "group": group}
