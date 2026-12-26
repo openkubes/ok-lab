@@ -8,11 +8,16 @@ permissions:
 
 jobs:
   fixtures:
-    name: BYOH networking (${{ matrix.os }})
+    name: BYOH ${{ matrix.suite }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        include:
+          - {os: macos-15, suite: networking}
+          - {os: ubuntu-24.04, suite: networking}
+          - {os: ubuntu-24.04, suite: engine}
+          - {os: ubuntu-24.04, suite: workspace}
+          - {os: ubuntu-24.04, suite: continuation}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     steps:
@@ -25,6 +30,7 @@ jobs:
       - name: Install locked fixture dependency
         run: python -m pip install --require-hashes -r lib/requirements.lock
       - name: Run bootstrap, enrollment and readiness regressions
+        if: matrix.suite == 'networking'
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
@@ -34,7 +40,7 @@ jobs:
           python -W error::ResourceWarning tests/test_topology_provision.py
           python -W error::ResourceWarning -m unittest discover -s tests -p test_parallel_enrollment.py
       - name: Validate single and dual NICs in a disposable Linux network namespace
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.suite == 'networking'
         run: |
           sudo timeout --kill-after=3s 30s unshare --net bash -se -- "$(command -v python)" "$PWD/lib/byoh_node_ip.py" <<'BASH'
           python=$1
@@ -55,11 +61,28 @@ jobs:
           grep -F 'inventory peer IP 192.0.2.3 is not assigned' <<< "$rejected"
           BASH
       - name: Run guided BYOH and existing lifecycle regressions
-        if: runner.os == 'Linux'
+        if: matrix.suite != 'networking'
         env:
           PYTHONDONTWRITEBYTECODE: "1"
+          TEST_SUITE: ${{ matrix.suite }}
         run: |
           TMPDIR=$(mktemp -d /tmp/ok-byoh-fixtures.XXXXXXXX)
           export TMPDIR
           trap 'rm -rf -- "$TMPDIR"' EXIT
-          timeout --kill-after=5s 430s python -W error::ResourceWarning tests/test_day0.py
+          run_fixtures() {
+            timeout --signal=INT --kill-after=15s 530s python -u -W error::ResourceWarning "$@"
+          }
+          case "$TEST_SUITE" in
+            engine)
+              run_fixtures tests/test_day0.py -v -c ArtifactSource Day0 DeploymentDirectory
+              ;;
+            workspace)
+              run_fixtures tests/test_day0.py -v -c WorkspaceInit WorkspaceKinds
+              ;;
+            continuation)
+              cd tests
+              run_fixtures -m unittest -v -c test_day0.WorkloadAccess test_destroy_resume test_retire_enrollments \
+                test_workload_completion test_workload_resume test_workload_up
+              ;;
+            *) exit 2 ;;
+          esac
