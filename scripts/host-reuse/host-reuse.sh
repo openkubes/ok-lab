@@ -2008,6 +2008,18 @@ provision_finish() {
 			topology_early && topology_ready || stop "topology changed after grant closure"
 		provision_cilium_access
 	fi
+	local local_path
+	local_path=$(jq -r '.localPathSHA256 // empty' "$TMPD/plan.json")
+	if [ -n "$local_path" ]; then
+		printf '%s\n' "== Install and verify BYOH local-path storage"
+		day0_scope
+		python_source "$ROOT/lib/local_path_storage.py" "$KUBECTL" "$WK" "$CL_UID" "$local_path" > "$TMPD/local-path.json" ||
+			stop "local-path Deployment or PVC qualification failed; provisioning is incomplete"
+		day0_scope
+		jq --slurpfile storage "$TMPD/local-path.json" '. + {localPath: $storage[0]}' "$TMPD/outcome.json" > "$TMPD/outcome-storage.json"
+		mv "$TMPD/outcome-storage.json" "$TMPD/outcome.json"
+		printf '%s\n' "PASS local-path provisioner available, qualification PVC bound, volume I/O verified and fixture reclaimed"
+	fi
 	cp "$TMPD/outcome.json" "$LOGD/outcome.json"
 	(cd "$LOGD" && shasum -a 256 plan.json intent.json profile.json cni.json hostmap.json outcome.json > SHA256SUMS)
 	judge state set "$PSTATE" phase=done

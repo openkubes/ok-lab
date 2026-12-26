@@ -140,6 +140,7 @@ run_test clusterctl_real bash "$R/tests/test_clusterctl_real.sh"
 step "lifecycle integration"
 run_test host_reuse_lock python3 -W error::ResourceWarning "$R/tests/test_host_reuse_lock.py"
 run_test installation python3 -W error::ResourceWarning "$R/tests/test_installation.py"
+run_test local_path_storage python3 -W error::ResourceWarning "$R/tests/test_local_path_storage.py"
 run_test release_runtime python3 -W error::ResourceWarning "$R/tests/test_release_runtime.py"
 run_test pivot_preflight python3 -W error::ResourceWarning "$R/tests/test_pivot.py"
 for suite in host_reuse host_reuse_flow upgrade; do
