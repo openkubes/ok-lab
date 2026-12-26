@@ -778,6 +778,23 @@ def cmd_topology_inputs(inventory_file, cluster_file, directory, mode="provision
         raise ValueError("WP2 requires disjoint effective host selectors; live overlapping eligibility is disabled")
     plan["eligible"] = eligible
     plan["topology"] = cluster["spec"]["topology"]
+    if contract:
+        from byoh_node_ip import BOOTSTRAP_SCRIPT, peer_ipv4
+
+        for name, host in eligible.items():
+            try:
+                peer_ipv4(host["address"])
+            except ValueError as exc:
+                raise ValueError(f"{name}: inventory private_ip must be a usable IPv4 address ({exc})") from None
+        worker = next(obj for obj in plan["profile"] if obj["kind"] == "KubeadmConfigTemplate")
+        configs = (control_plane["spec"]["template"]["spec"]["kubeadmConfigSpec"],
+                   worker["spec"]["template"]["spec"])
+        content = (ROOT / "lib/byoh_node_ip.py").read_text()
+        for config in configs:
+            config.setdefault("files", []).append({"path": BOOTSTRAP_SCRIPT, "owner": "root:root",
+                                                   "permissions": "0600", "content": content})
+            config.setdefault("preKubeadmCommands", []).insert(0, f"/usr/bin/python3 -I {BOOTSTRAP_SCRIPT}")
+        plan["pinNodeIP"] = True
 
     # Reuse the HA CRS and its pinned datapath. Bind this instance to one run and namespace.
     addons = ROOT / "clusters/ha1"
@@ -1494,6 +1511,12 @@ def cmd_topology_ready(plan_file, objects_file, hosts_file, uid, nodes_file, cni
                 or info["kubeletVersion"] != scope["version"]
                 or info["containerRuntimeVersion"] != f"containerd://{plan['containerd']}"):
             raise ValueError("workload Node disagrees with claimed identity or pinned versions")
+        address = plan["eligible"][name]["address"]
+        advertised = [item["address"] for item in node["status"].get("addresses", [])
+                      if item["type"] == "InternalIP"]
+        if plan.get("pinNodeIP") and advertised != [address]:
+            raise ValueError(f"{name}: Kubernetes InternalIP {advertised!r} differs from inventory {address}. "
+                             "Check the BYOH bootstrap node-ip and guest peer interface.")
         roles[group] += 1
         claims[name] = {"byoHostUID": md(host)["uid"], "byoMachineUID": md(bm)["uid"],
                         "machineUID": md(machine)["uid"], "nodeUID": md(node)["uid"], "group": group}

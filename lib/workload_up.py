@@ -180,6 +180,8 @@ class Approval:
                      "prerequisites": ["verified-administrator-handoff", "verified-management-and-reservation-authority"],
                      "expires_at": datetime.fromtimestamp(self.expires, timezone.utc).isoformat(timespec="seconds")
                          .replace("+00:00", "Z")}
+        if "provision" in steps:
+            self.plan["warnings"].append("Network qualification creates and removes a temporary restricted probe namespace in this workload.")
         if continuation is not None:
             if (self.slot != continuation["slot"] or self.cluster != continuation["cluster_uid"]
                     or self.host_pins != self.original_pins):

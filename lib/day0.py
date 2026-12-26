@@ -575,7 +575,7 @@ WORKSPACE_FILES = {"OKC_DAY0_CONFIG": ("day0.yaml",), "OKC_INVENTORY": ("invento
 # again, and those must still match the hashes and digests that Day-0 authorized before it started the engine.
 INTERNAL_OPERATIONS = ("demo-authorize-host", "check-provision-resume", "check-destroy-guard", "check-destroy-step",
                        "check-retirement-scope", "check-reset-guard-scope",
-                       "check-bootstrap-guard-scope")
+                       "check-bootstrap-guard-scope", "qualify-provision-network")
 
 
 def contained(home, path, label):
@@ -5272,6 +5272,8 @@ class Deployment:
                     enroll.check_host(enroll.host_facts(), failures)
                     if failures:
                         raise Stop("; ".join(failures))
+                if not (record and record.get("complete")):
+                    enroll.check_peer_ip()
                 return record
 
         with ThreadPoolExecutor(max_workers=4) as readers:
@@ -5508,6 +5510,53 @@ class Deployment:
             self.host_reuse(operation, scope, {"OKC_KNOWN_HOSTS": str(known)}, current, host,
                             upgrade=upgrade, placement=hosts if recorded is not None else None, cluster_uid=cluster_uid)
 
+    def qualify_provision_network(self, plan_path, checkpoint_path, outcome_path):
+        state_path = self.work / "host-reuse/topology-state.json"
+        state = read_record(state_path) or {}
+        contract, _ = day0_contract(os.environ["OKC_DAY0_SCOPE"])
+        plan = read_record(Path(plan_path)) or {}
+        outcome = read_record(Path(outcome_path)) or {}
+        uid = state.get("clusterUID")
+        if (Path(checkpoint_path) != state_path or state.get("phase") != "applied" or not uid
+                or contract.get("operation") != "provision" or contract["namespace"] != self.lab
+                or plan.get("pinNodeIP") is not True or plan["runId"] != state.get("runId")
+                or outcome.get("clusterUID") != uid or not outcome.get("claims")):
+            raise Stop("network qualification requires the active, UID-bound BYOH provisioning checkpoint")
+        claims = outcome["claims"]
+        if any(claim["byoHostUID"] != contract["hostUIDs"].get(name) for name, claim in claims.items()):
+            raise Stop("network qualification hosts differ from the original enrollment authority")
+        expected = {name: plan["eligible"][name]["address"] for name in claims}
+        if any(name not in self.hosts or self.hosts[name]["address"] != ip for name, ip in expected.items()):
+            raise Stop("network qualification addresses differ from inventory")
+        scope = self.checked_scope(allow_inventory_subset=True)
+        if scope["namespaceUID"] != contract["namespaceUID"] or scope["managementUID"] != contract["managementUID"]:
+            raise Stop("network qualification namespace or management identity changed")
+        self.demo = contract.get("demoAuthority")
+        self.check_demo_slot()
+        raw, context = workload_access.verified_credential(self, plan["scope"], uid)
+        with tempfile.TemporaryDirectory(prefix="provision-network-", dir=self.directory) as directory:
+            scratch = Path(directory)
+            credential = scratch / "kubeconfig"
+            credential.write_bytes(raw)  # day0 runs with umask 077
+            kube = (self.k[0], "--kubeconfig", str(credential), "--context", context, "--request-timeout=30s",
+                    "--cache-dir", str(scratch / "kubectl-cache"))
+
+            def revalidate():
+                self.check_demo_slot()
+                if (read_record(state_path) != state
+                        or self.checked_scope(allow_inventory_subset=True) != scope
+                        or workload_access.verified_credential(self, plan["scope"], uid) != (raw, context)
+                        or workload_access.capture((*kube, "get", "--raw=/readyz")).strip() != "ok"):
+                    raise Stop("workload identity, credentials or lifecycle scope changed during network qualification")
+                return uid
+
+            # The native provision step has already obtained approval for this bounded fixture.
+            result = workload_access.qualify(self, kube, scratch, None, lambda _: revalidate(),
+                                             revalidate, save_record, expected=expected)
+        if result["nodes"] != {name: claim["nodeUID"] for name, claim in claims.items()}:
+            raise Stop("qualified Node UIDs differ from the original topology claims")
+        save_record(Path(outcome_path).with_name("network.json"), result, durable=True)
+
     def workload_access(self, operation, lab):
         if lab != self.lab:
             raise Stop("workload access differs from the Day-0 workspace")
@@ -5574,7 +5623,9 @@ class Deployment:
                 command = shlex.join((self.k[0], "--kubeconfig", str(final), "--context", context, "get", "nodes"))
                 print(f"WORKLOAD KUBECONFIG VERIFIED: {lab}\n{final}\n{command}")
             else:
-                workload_access.qualify(self, kube, scratch, destination, confirm, current_scope, save_record)
+                hosts, _, _ = self.lifecycle_hosts(scope.get("hosts", self.hosts))
+                workload_access.qualify(self, kube, scratch, destination, confirm, current_scope, save_record,
+                                         expected={name: host["address"] for name, host in hosts.items()})
 
     def retirement_plan(self, lab, selection, *, inspect=False):
         if lab != self.lab:
@@ -6633,7 +6684,7 @@ def main():
         repair = operation == "check-provision-resume" and len(sys.argv) > 4
         if repair and not os.environ.get("OKC_INTERNAL_UP_FD"):
             raise Stop("placement recovery requires the bound workload continuation plan")
-        if operation in ("demo-authorize-host", "check-provision-resume") and os.environ.get("OKC_INTERNAL_UP_FD"):
+        if operation in ("demo-authorize-host", "check-provision-resume", "qualify-provision-network") and os.environ.get("OKC_INTERNAL_UP_FD"):
             from workload_up import verify_child
             if not sealed_trust:
                 raise Stop("the sealed provisioning SSH snapshot is missing")
@@ -6671,6 +6722,9 @@ def main():
             return 0
         if operation == "check-provision-resume":
             deployment.check_provision_resume(*sys.argv[2:])
+            return 0
+        if operation == "qualify-provision-network":
+            deployment.qualify_provision_network(*sys.argv[2:])
             return 0
         if operation == "check-destroy-guard":
             run_id, action = sys.argv[2:]
