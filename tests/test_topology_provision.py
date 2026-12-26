@@ -109,7 +109,7 @@ class TopologyProvision(unittest.TestCase):
             self.assertTrue(plan["pinNodeIP"])
             [worker] = [obj for obj in plan["profile"] if obj["kind"] == "KubeadmConfigTemplate"]
             for config in (spec, worker["spec"]["template"]["spec"]):
-                self.assertEqual(config["preKubeadmCommands"][0],
+                self.assertEqual(config["preKubeadmCommands"][-1],
                                  "/usr/bin/python3 -I /run/kubeadm/ok-byoh-node-ip.py")
                 self.assertIn({"path": "/run/kubeadm/ok-byoh-node-ip.py", "owner": "root:root",
                                "permissions": "0600", "content": (ROOT / "lib/byoh_node_ip.py").read_text()},
