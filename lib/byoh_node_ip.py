@@ -42,7 +42,18 @@ def set_node_ip(documents, kind, ip):
     registrations = [doc for doc in documents if doc and doc.get("kind") == kind]
     if len(registrations) != 1 or registrations[0].get("apiVersion") != "kubeadm.k8s.io/v1beta4":
         raise ValueError(f"expected exactly one kubeadm v1beta4 {kind}")
-    registration = registrations[0].setdefault("nodeRegistration", {})
+    config = registrations[0]
+    # The API server and stacked etcd need this machine's address, independent
+    # of the shared controlPlaneEndpoint and kubelet's node-ip.
+    control = config if kind == "InitConfiguration" else config.get("controlPlane")
+    if control is not None:
+        if not isinstance(control, dict):
+            raise ValueError("invalid kubeadm controlPlane")
+        endpoint = control.setdefault("localAPIEndpoint", {})
+        if not isinstance(endpoint, dict) or endpoint.get("advertiseAddress") not in (None, "", ip):
+            raise ValueError("kubeadm localAPIEndpoint conflicts with the enrolled peer address")
+        endpoint["advertiseAddress"] = ip
+    registration = config.setdefault("nodeRegistration", {})
     if not isinstance(registration, dict):
         raise ValueError("invalid kubeadm nodeRegistration")
     args = registration.setdefault("kubeletExtraArgs", [])
