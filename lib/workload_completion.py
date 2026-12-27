@@ -37,6 +37,8 @@ def protection_state(deployment, namespace, *, abort_run=None):
 def require_idle_slot(deployment, scope, uid, active, operation, *, continuation=None):
     namespace = "okx-lifecycle-system"
     slot = deployment.get("configmap/lifecycle-operation", "-n", namespace)
+    if (continuation or {}).get("abort_run"):
+        slot = deployment.provision_predecessor(slot, continuation["abort_run"])
     meta, data = slot["metadata"], slot["data"]
     old_epoch, epoch = active.get("epoch", ""), data.get("epoch", "")
     idle = data == {"managementUID": scope["managementUID"], "phase": "idle", "epoch": epoch}

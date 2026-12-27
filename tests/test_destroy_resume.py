@@ -114,6 +114,30 @@ class DestroyResume(unittest.TestCase):
         self.deployment.confirm_destroy_plan.assert_not_called()
         self.assertFalse((self.home / "cleanup-continuation.json").exists())
 
+    def test_completed_interrupted_handoff_only_verifies_the_same_idle_epoch(self):
+        f = self.deployment
+        f.destroy_checkpoint_release = object()
+        self.journal["phase"] = "done"
+        self.journal["coordination"]["plan"]["interrupted"] = {"machines": {"uid": {}}}
+        active = self.journal["coordination"]["active"]
+        active.update(managementUID="management", epoch="4")
+        d.save_record(self.journal_path, self.journal)
+        d.save_record(f.directory / "demo-provision.json", {"phase": "active"})
+        before = self.journal_path.read_bytes()
+        f.destroy_slot.return_value = {"data": {"managementUID": "management", "epoch": "4", "phase": "idle"}}
+        with patch.dict(os.environ, {"OKX_RETIRE_WITHOUT_BACKUP": "1", "OKX_VERIFY_RESET_BACKUP": "",
+                                     "OKC_INSTALLATION_CONFIRMATION": "interrupted-workload/v1"}), \
+                patch.object(recovery, "bind_handoff_checkpoint"):
+            for _ in range(2):
+                recovery.destroy_from_release("source")
+            self.assertEqual(f.verify_destroy_closure.call_count, 2)
+            f.destroy_slot.return_value["data"]["epoch"] = "5"
+            with self.assertRaisesRegex(d.Stop, "original idle epoch"):
+                recovery.destroy_from_release("source")
+        self.assertEqual(self.journal_path.read_bytes(), before)
+        f.destroy.assert_not_called()
+        f.confirm_destroy_plan.assert_not_called()
+
     def test_original_journal_digest_is_required(self):
         with self.assertRaisesRegex(d.Stop, "partial destroy journal changed"):
             recovery.resume("source", "0" * 64)
