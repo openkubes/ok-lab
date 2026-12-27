@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -115,11 +116,49 @@ def report_progress(operation):
 PYTHON = (sys.executable, "-I", *workspace_tools.SOURCE_ONLY)
 
 
+def wait_for_provision(args, kwargs):
+    """Keep the sealed scope and authorization FDs alive through the engine EXIT trap.
+
+    subprocess.run kills its child on KeyboardInterrupt. The guided CLI already
+    signals the recipe group and bounds its lifetime. Forward a direct signal
+    too, without interrupting the wait or killing a running revocation.
+    """
+    interrupted = False
+    process = None
+
+    def stop(signum, frame):
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            if process is not None:
+                process.terminate()
+
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        for sig in previous:
+            signal.signal(sig, stop)
+        if interrupted:
+            raise KeyboardInterrupt
+        process = subprocess.Popen(args, text=True, **kwargs)
+        if interrupted:
+            process.terminate()
+        status = process.wait()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    if interrupted or status in (130, -signal.SIGINT, -signal.SIGTERM):
+        raise KeyboardInterrupt
+    if status:
+        raise subprocess.CalledProcessError(status, args)
+
+
 def run(*args, capture=False, progress=None, **kwargs):
     if progress is not None:
         with report_progress(progress):
             return run(*args, capture=capture, **kwargs)
     lifecycle_events.child_process(kwargs)
+    if args == (ROOT / "scripts/host-reuse/host-reuse.sh", "provision") and not capture:
+        return wait_for_provision(args, kwargs)
     return subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE if capture else None, **kwargs).stdout
 
 
@@ -395,8 +434,20 @@ def valid_enrollment_authorization(receipt, plan):
     return sealed_enrollment_authorization(receipt, plan) and receipt["issued"] <= time() < receipt["expires"]
 
 
-def check_host_tools_authorization(lab, host, address, machine_id, expected_digest):
-    deployment = Deployment()
+R3_RELEASE = "sha256:258db3923657c28d9baf0fc9cfffdeda939852573685772dbf8c6493c7f31aeb"
+CLEANUP_TRANSITION = ("09675b926810a1cb9a21b775afbbb2d9edc30bc5339e085c73d201c532467180->"
+                      "b9ded8aeed3806e6cc748ae2eae7b101915e127f4afd5e4eca361cc04ba17e68")
+
+
+def check_host_tools_authorization(lab, host, address, machine_id, expected_digest, original=None):
+    if original is not None:
+        from destroy_resume import workload_predecessor
+        if original != R3_RELEASE:
+            raise Stop("unexpected enrollment predecessor")
+        _, _, previous = workload_predecessor(original)
+        deployment = Deployment(destroy_resume_release=previous)
+    else:
+        deployment = Deployment()
     path = deployment.directory / "enroll-authorization.json"
     receipt = read_record(path)
     check_scope = deployment.checked_scope
@@ -404,7 +455,23 @@ def check_host_tools_authorization(lab, host, address, machine_id, expected_dige
         path = deployment.directory / "protected-scale-enrollment.json"
         receipt = read_record(path)
         check_scope = deployment.protected_scale_enrollment_scope
+    transition = False
+    if not receipt or plan_digest(receipt) != expected_digest:
+        path = deployment.directory / "cleanup-enrollment.json"
+        receipt = read_record(path)
+        check_scope = deployment.checked_scope
+        transition = True
     plan = receipt["plan"] if receipt else {}
+    if original is not None and not transition:
+        raise Stop("cross-release enrollment requires the cleanup transition receipt")
+    if transition:
+        claim = deployment.enrollment_continuation()
+        if (not deployment.runtime or deployment.runtime.development_session is not None
+                or not claim or claim["receipt"]["phase"] != "active"
+                or plan.get("transition") != CLEANUP_TRANSITION
+                or plan.get("release") != deployment.runtime.digest
+                or plan.get("slot") != claim["receipt"]):
+            raise Stop("cleanup transition requires the approved signed enrollment and active claim")
     if (not valid_enrollment_authorization(receipt, plan) or plan_digest(receipt) != expected_digest
             or plan["lab"] != lab or deployment.lab != lab
             or deployment.known != str(deployment.home / "known_hosts")
@@ -415,7 +482,7 @@ def check_host_tools_authorization(lab, host, address, machine_id, expected_dige
             or check_scope() != plan["scope"]
             or read_record(path) != receipt or not valid_enrollment_authorization(receipt, plan)):
         raise Stop("host tools are outside the current Day-0 fleet authorization")
-    print(receipt["expires"])
+    print(str(receipt["expires"]) + (":transition" if transition else ""))
 
 
 # OK-241 WP-5: the operator-facing Make settings. The Makefile reports those the operator set (on the command line
@@ -2217,10 +2284,9 @@ class Deployment:
         provision = read_record(self.directory / "demo-provision.json")
         resume = journal is not None
         if journal is None and provision and provision.get("phase") != "done":
-            # v1.1.0 does not abort an unfinished provisioning: nothing is changed here. The supported way is the
-            # regular continuation (ok up), then the regular coordinated destroy.
-            raise Stop(f"the provisioning of {lab} is not complete, so it is not torn down; nothing was changed. "
-                       "Finish it with ok up (it continues from the first open step), then run ok down")
+            if (provision.get("phase") != "active" or not getattr(self, "runtime", None)
+                    or not os.path.isfile(self.work / "unified-up-run.json")):
+                raise Stop(f"the provisioning of {lab} is not complete, so it is not torn down; nothing was changed")
         if journal is None and provision:
             journal = self.authorize_destroy(provision)
             save_record(path, journal, durable=True)
@@ -2324,8 +2390,9 @@ class Deployment:
                 or not re.fullmatch(r"[a-f0-9]{32}", active.get("runID", ""))
                 or active != {"managementUID": plan["managementUID"], "epoch": epoch, "phase": "active",
                               "operation": "destroy", "runID": active["runID"], "planSHA256": plan_digest(plan)}
-                or before["data"] != {"managementUID": plan["managementUID"], "phase": "idle",
-                                      "epoch": str(int(epoch) - 1)} or plan["lab"] != self.lab):
+                or before["data"] != plan.get("interrupted", {}).get("slot", {
+                    "managementUID": plan["managementUID"], "phase": "idle", "epoch": str(int(epoch) - 1)})
+                or before["data"]["epoch"] != str(int(epoch) - 1) or plan["lab"] != self.lab):
             raise Stop("original destroy authority changed; preserve its checkpoint")
         return slot
 
@@ -2409,12 +2476,18 @@ class Deployment:
                      "prerequisites": ["verified-management-fence", "verified-host-identities"],
                      "expires_at": datetime.fromtimestamp(deadline, timezone.utc)
                          .isoformat(timespec="seconds").replace("+00:00", "Z")}
+        if "interrupted" in plan:
+            presented["changes"][0] = "retire-interrupted-provisioning-claim"
+            presented["warnings"].append("Abort incomplete provisioning after verifying the original active claim. "
+                                          "Only the named workload will be reset.")
         if cleanup_expires is not None:
             from release_transition import release_identity
             actual = release_identity(self.runtime)
             presented["runtime"] = {key: actual[key] for key in ("index_digest", "engine_commit", "tree_digest")}
             presented["inputs_digest"] = "sha256:" + plan_digest({"original": plan["inputs"], "current": actual})
             presented["expires_at"] = datetime.fromtimestamp(cleanup_expires, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            presented["warnings"].append("Use the signed recovery helper as root on the listed hosts only. "
+                                         "Preserve installed pins and record verification for unallocated hosts.")
         if plan["recovery"]["backupSHA256"]:
             presented["warnings"].append("Backup SHA-256: " + plan["recovery"]["backupSHA256"])
         if plan.get("auditStop") is not None:
@@ -2423,16 +2496,88 @@ class Deployment:
             presented["warnings"].append("Continue only the original authorized teardown from its recorded checkpoint.")
         confirm(presented)
 
+    def provision_predecessor(self, slot, run_id):
+        """Replay the historical provision proof only under its exact successor claim."""
+        if slot["data"].get("operation") != "destroy":
+            return slot
+        journal = read_record(self.directory / "destroy.json") or {}
+        coordination = journal.get("coordination", {})
+        if (not getattr(self, "destroy_checkpoint_release", None)
+                or journal.get("phase") != "authorized" or not run_id
+                or coordination.get("active") != slot["data"] or slot["data"]["runID"] != run_id
+                or not coordination["plan"].get("interrupted")
+                or os.path.lexists(self.work / "host-reuse/reset-state.json")
+                or self.destroy_slot(journal) != slot):
+            raise Stop("cannot revalidate the original provision under this destroy claim")
+        return coordination["before"]
+
+    def interrupted_destroy(self, provision, host_uids, cluster_uid, run_id):
+        """Prove the failed run on its own active slot before asking for a new destroy approval."""
+        import workload_up
+        from host_reuse_judge import interrupted_machines
+
+        if (not self.runtime or self.runtime.development_session is not None
+                or os.environ.get("OKX_RETIRE_WITHOUT_BACKUP") != "1"
+                or self.audit_collector() is not None or not self.api_audit_sha256
+                or any(os.path.lexists(self.directory / name) for name in
+                       ("demo-protect.json", "guard-registration-plan.json", "protected-scale.json"))
+                or os.path.lexists(self.work / "upgrade/state.json")):
+            raise Stop("interrupted teardown requires the original host-local, without-backup provisioning scope")
+        record = read_record(self.work / workload_up.RUN_RECORD)
+        with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
+            proof = workload_up.observe(self, record["run_id"], Path(tmp), recover_secret_access=True, abort_run=run_id)
+        if (not cluster_uid or proof.get("cluster_uid") != cluster_uid or not proof["evidence"]["result.json"]
+                or proof["original_plan"] != record["plan_id"] or set(host_uids) != set(self.hosts)
+                or proof["slot"]["data"] != provision["data"]):
+            raise Stop("the original interrupted provisioning proof changed")
+        state = read_record(self.work / "host-reuse/topology-state.json")
+        epoch = self.interrupted_fence(state, host_uids)
+        objects = self.get(f"machines.cluster.x-k8s.io,byomachines.{enroll.INFRA},{BYOHOST}", "-n", self.lab)
+        machines = interrupted_machines(objects["items"], self.lab, host_uids)
+        if not any(row["node"] and self.hosts[row["host"]]["role"] == "control-plane" for row in machines.values()):
+            raise Stop("the original control plane has not joined")
+        if set(machines) != set(state["seenMachines"]):
+            raise Stop("interrupted Machine inventory changed since provisioning")
+        return {"slot": provision["data"], "proof": plan_digest(proof), "machines": machines,
+                "topologySHA256": proof["topology_sha256"], "revocationEpoch": epoch}
+
+    def interrupted_fence(self, state, host_uids):
+        group = state.get("watchGroup")
+        if any(state.get(key) for key in ("watchPid", "watchGroup", "watchId", "watchHost")):
+            if (not re.fullmatch(r"[1-9][0-9]+", group or "") or state.get("watchPid") != group
+                    or state.get("watchHost") != os.uname().nodename
+                    or not re.fullmatch(r"[.]watch[.][a-zA-Z0-9]+", state.get("watchId", ""))
+                    or subprocess.run(["pgrep", "-g", group], stdout=subprocess.DEVNULL).returncode != 1):
+                raise Stop("cannot prove the recorded grant writer has stopped")
+        if subprocess.run(["pgrep", "-f", r"[b]yoh_grants[.]py watch([[:space:]]|$)"],
+                          stdout=subprocess.DEVNULL).returncode != 1:
+            raise Stop("cannot exclude another grant writer")
+        epochs = set()
+        for host in sorted(host_uids):
+            role = self.get(f"role/byoh-host-{host}", "-n", self.lab)
+            if role["metadata"].get("deletionTimestamp") or any(
+                    {"secrets", "*"} & set(rule["resources"]) for rule in role["rules"]):
+                raise Stop("interrupted provisioning still has temporary Secret permissions")
+            epochs.add(role["metadata"].get("annotations", {}).get(grants.REVOKED))
+        if len(epochs) != 1 or not re.fullmatch(r"[0-9]+-[0-9]+", next(iter(epochs)) or ""):
+            raise Stop("a common host revocation fence is required")
+        self.grant("verify-secret-denials", capture=True)
+        return epochs.pop()
+
     def prepare_destroy(self, provision, run_id, approval=None):
-        if (not provision or provision["phase"] != "done"
+        if (not provision or provision["phase"] not in ("active", "done") or (provision["phase"] == "active" and not approval)
                 or os.path.lexists(self.work / "host-reuse/reset-state.json")):
             raise Stop("coordinated destroy requires the completed original provision and no earlier reset")
         scope = self.checked_scope(allow_protected=True, allow_inventory_subset=True)
         hosts, host_uids, cluster_uid = self.lifecycle_hosts(scope["hosts"])
         recorded = self.recorded_reservations()
-        provision_reservations = provision["evidence"]["reservations"]
+        abort = None
+        if provision["phase"] == "active":
+            abort = self.interrupted_destroy(provision, host_uids, cluster_uid, run_id)
+        evidence = read_record(self.directory / "demo-enroll.json")["evidence"] if abort else provision["evidence"]
+        provision_reservations = evidence["reservations"]
         if (not host_uids or self.enrolled_host_uids(self.known, hosts) != host_uids
-                or provision["evidence"]["clusterUID"] != cluster_uid
+                or (not abort and evidence["clusterUID"] != cluster_uid)
                 or not provision_reservations or not provision_reservations.items() <= recorded.items()):
             raise Stop("destroy target differs from the original provision")
         cluster = self.get(f"clusters.cluster.x-k8s.io/{self.lab}", "-n", self.lab)
@@ -2442,7 +2587,8 @@ class Deployment:
         deployment, registry = self.guard_ready(deployment_snapshot=True, verify_serving=True)
         original = registry_entries(registry["data"]["registry.json"])
         if (registry.get("immutable") is not True
-                or original.get(self.lab) != {"namespace": self.lab, "clusterName": self.lab, "clusterUID": cluster_uid}):
+                or (self.lab in original or any(entry["clusterUID"] == cluster_uid for entry in original.values())
+                    if abort else original.get(self.lab) != {"namespace": self.lab, "clusterName": self.lab, "clusterUID": cluster_uid})):
             raise Stop("the original immutable Guard registry and target registration are required")
         strategy = deployment["spec"].get("strategy", {})
         unavailable = strategy.get("rollingUpdate", {}).get("maxUnavailable")
@@ -2461,10 +2607,15 @@ class Deployment:
                 "registry": original, "registryUID": registry["metadata"]["uid"],
                 "registryName": registry["metadata"]["name"], "siblings": siblings}
         before = self.get("configmap/lifecycle-operation", "-n", "okx-lifecycle-system")
+        if abort:
+            before = self.provision_predecessor(before, run_id)
         epoch = before["data"].get("epoch", "")
         if (before["metadata"].get("uid") != provision["uid"] or not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch)
-                or before["data"] != {"managementUID": scope["managementUID"], "phase": "idle", "epoch": epoch}):
+                or before["data"] != (abort["slot"] if abort else
+                                     {"managementUID": scope["managementUID"], "phase": "idle", "epoch": epoch})):
             raise Stop("the original lifecycle slot is not idle; preserve the destroy checkpoint")
+        if abort:
+            plan["interrupted"] = abort
         if approval is not None:
             plan["approval"] = approval
             plan["inputs"] = self.destroy_inputs()
@@ -2488,6 +2639,15 @@ class Deployment:
         for name, host in sorted(plan["hostIdentities"].items()):
             if host["roles"] != ["control-plane"]:
                 continue
+            if "interrupted" in plan:
+                joined = {row["node"] for row in plan["interrupted"]["machines"].values()}
+                if name not in joined:
+                    # An unjoined peer may never have started an API server.
+                    # If a log exists it still has to pass the normal manifest checks.
+                    check = "test -e /var/log/openkubes/audit/api.ndjson || test -L /var/log/openkubes/audit/api.ndjson"
+                    if self.admin_ssh(host["address"], self.known,
+                                      f"if {check}; then echo present; else echo absent; fi", timeout=30).strip() == "absent":
+                        continue
             result = json.loads(self.admin_ssh(host["address"], self.known, command, timeout=180))
             if not isinstance(result, dict) or "api.ndjson" not in result or not any(row["bytes"] > 0 for row in result.values()):
                 raise Stop("local workload audit logs are missing")
@@ -2567,6 +2727,10 @@ class Deployment:
         journal = read_record(self.directory / "destroy.json")
         if step not in phases or journal["phase"] != phases[step]:
             raise Stop("destroy step is outside the authorized lifecycle phase")
+        if step in ("reset", "delete") and "interrupted" in plan:
+            state = read_record(self.work / "host-reuse/topology-state.json")
+            if self.interrupted_fence(state, plan["hosts"]) != plan["interrupted"]["revocationEpoch"]:
+                raise Stop("interrupted provisioning grant fence changed before reset")
         if step == "delete":
             reset = read_record(self.work / "host-reuse/reset-state.json")
             recovery = plan["recovery"]
@@ -5250,11 +5414,28 @@ class Deployment:
         if {obj["metadata"]["name"] for obj in existing} - allowed_hosts.keys():
             raise Stop("the Day-0 namespace contains foreign or excluded ByoHosts")
 
+        up = getattr(self, "up", None)
+        transition = (up is not None and getattr(up, "plan", {}).get("scope", {}).get("cleanup_transition")
+                      == CLEANUP_TRANSITION and path.name == "enroll-authorization.json")
+        original_path = path
+        if transition:
+            path = self.directory / "cleanup-enrollment.json"
+
         def current_plan():
             if scope_check() != scope:
                 raise Stop("enrollment fleet or management scope changed")
-            return {"lab": self.lab, "scope": scope, "trust": digest(Path(self.known).read_bytes()),
-                    "tools": digest((MGMT / "tools.env").read_bytes()), "agent": [agent, unit]}
+            current = {"lab": self.lab, "scope": scope, "trust": digest(Path(self.known).read_bytes()),
+                       "tools": digest((MGMT / "tools.env").read_bytes()), "agent": [agent, unit]}
+            if transition:
+                up.require("enroll")
+                self.check_demo_slot()
+                prior = read_record(original_path)
+                if (prior is not None and not sealed_enrollment_authorization(prior, current)) or (
+                        self.destroy_resume_release is not None and not prior):
+                    raise Stop("original enrollment authorization differs from the verified cohort")
+                current.update(transition=CLEANUP_TRANSITION, release=self.runtime.digest,
+                               slot={"phase": "active", **self.demo})
+            return current
 
         fleet = sorted(scope["hosts"].items())
         plan = current_plan()
@@ -5285,7 +5466,6 @@ class Deployment:
         pending = any(not (record and record.get("complete")) for record in records)
         if current_plan() != plan:
             raise Stop("enrollment plan changed during verification")
-        up = getattr(self, "up", None)
         authorization = authorize_fleet(path, plan, up=up) if pending else None
         authorization_digest = plan_digest(authorization) if pending else None
 
@@ -5662,7 +5842,8 @@ class Deployment:
         if (not reset or reset.get("phase") != "released" or not reset.get("cleaned")
                 or reset.get("native", {}).get("namespaceUID") != scope["namespaceUID"]
                 or set(reset["hosts"]) != set(hosts) or not topology
-                or topology.get("phase") != "done" or topology.get("clusterUID") != reset["clusterUID"]):
+                or topology.get("phase") != ("applied" if (approved_destroy or {}).get("interrupted") else "done")
+                or topology.get("clusterUID") != reset["clusterUID"]):
             raise Stop("retirement requires the completed, cleaned native reset of this generation")
         targets = self.get(f"clusters.cluster.x-k8s.io,{BYOHOST}", "-n", lab)["items"]
         if any(obj["kind"] != "ByoHost" for obj in targets):
@@ -5945,10 +6126,19 @@ class Deployment:
                 if (operation not in ("hard-reset", "reset-recover") or data["namespaceUID"] != plan["namespaceUID"]
                         or cluster_uid != plan["clusterUID"] or host_uids != plan["hosts"]):
                     raise Stop("native reset differs from the original destroy scope")
+                if "interrupted" in plan:
+                    data["interrupted"] = plan["interrupted"]
                 data["destroyGuard"] = {"deploymentUID": plan["guardUID"], "registryUID": plan["registryUID"],
                                         "registryName": plan["registryName"], "specSHA256": plan["guardSpecSHA256"]}
                 if "approval" in plan and operation == "hard-reset":
                     data["destroyRecovery"] = plan["recovery"]
+                    # The released hosts retain the original installation's signed helper.
+                    source = getattr(self, "destroy_source_release", None)
+                    if source and getattr(self, "destroy_checkpoint_release", None):
+                        helper = "scripts/host-reuse/okx-host-hard-clean.sh"
+                        original = digest(source.source(helper))
+                        if original != digest(self.runtime.source(helper)):
+                            data["installedCleanupSHA256"] = original
         up = getattr(self, "up", None)
         if up is not None:
             data["unifiedUp"] = up.run.plan_id
@@ -6215,8 +6405,10 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
                 run(deployment.remote, "host-tools-explicit", name, identity["address"], identity["machineID"])
             else:
                 authorized()
+                previous = getattr(deployment, "destroy_resume_release", None)
                 run(deployment.remote, "host-tools-day0", deployment.lab, name, identity["address"],
-                    identity["machineID"], authorization_digest)
+                    identity["machineID"], authorization_digest,
+                    *([previous.digest] if previous and deployment.runtime.development_session is None else []))
                 authorized()
             enroll.stage_files(resume=True, **({"authorized": authorized} if authorized is not None else {}))
             checked_scope()
@@ -6585,7 +6777,7 @@ def main():
                                           state={"management_discovery": discovery}, changes=changes,
                                           protections=protections, prerequisites=prerequisites)
             return 0
-        if len(sys.argv) == 7 and sys.argv[1] == "check-host-tools-authorization":
+        if len(sys.argv) in (7, 8) and sys.argv[1] == "check-host-tools-authorization":
             check_host_tools_authorization(*sys.argv[2:])
             return 0
         # Always the kubectl and kustomize that make init installed from their tools.env pins (OK-241 WP-4, T-08):

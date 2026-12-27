@@ -77,7 +77,7 @@ def destroy_from_release(original):
     deployment = deployment_for(original, handoff=True)
     if (os.environ.get("OKX_RETIRE_WITHOUT_BACKUP") != "1"
             or os.environ.get("OKX_VERIFY_RESET_BACKUP")
-            or os.environ.get("OKC_INSTALLATION_CONFIRMATION") != "guided-installation/v1"):
+            or os.environ.get("OKC_INSTALLATION_CONFIRMATION") not in ("guided-installation/v1", "interrupted-workload/v1")):
         raise Stop("the release handoff requires the guided teardown and its explicit no-backup policy")
     lock_path = deployment.directory / "operator.lock"
     with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "a") as lock:
@@ -86,7 +86,12 @@ def destroy_from_release(original):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         provision = day0.read_record(deployment.directory / "demo-provision.json") or {}
         record = day0.read_record(deployment.work / "upgrade/state.json") or {}
-        if (provision.get("phase") != "done" or record.get("stage") != "closed"
+        # An active provision must pass the original approval, UID, slot,
+        # artifact, enrollment and grant checks in Deployment.prepare_destroy.
+        interrupted = provision.get("phase") == "active" and not record
+        if interrupted != (os.environ["OKC_INSTALLATION_CONFIRMATION"] == "interrupted-workload/v1"):
+            raise Stop("signed teardown scope does not match the recorded provisioning state")
+        if not interrupted and (provision.get("phase") != "done" or record.get("stage") != "closed"
                 or record.get("outcome") != "completed" or not record.get("grantRevocationsSHA")
                 or record.get("clusterUID") != provision["evidence"]["clusterUID"]):
             raise Stop("the release handoff requires the completed original workload and protected upgrade")
@@ -95,6 +100,14 @@ def destroy_from_release(original):
         if journal is not None:
             bind_handoff_checkpoint(deployment, journal)
             if getattr(deployment, "destroy_checkpoint_release", None) is not None:
+                if interrupted and journal["phase"] == "done":
+                    active = journal["coordination"]["active"]
+                    idle = {"managementUID": active["managementUID"], "epoch": active["epoch"], "phase": "idle"}
+                    if deployment.destroy_slot(journal)["data"] != idle:
+                        raise Stop("completed destroy no longer owns the original idle epoch")
+                    deployment.verify_destroy_closure(journal)
+                    print(f"DESTROYED: {deployment.lab}. Verified the original completed teardown.")
+                    return
                 authorize_cleanup_continuation(deployment, path, journal)
         else:
             release_transition.compatible(deployment.destroy_source_release, deployment.runtime)
@@ -122,7 +135,22 @@ def bind_handoff_checkpoint(deployment, journal):
 def cleanup_checkpoint(deployment, journal):
     plan = journal["coordination"]["plan"]
     active = journal["coordination"]["active"]
-    reset = day0.read_record(deployment.work / "host-reuse/reset-state.json") or {}
+    reset_path = deployment.work / "host-reuse/reset-state.json"
+    if (journal["phase"] == "authorized" and plan.get("interrupted")
+            and not os.path.lexists(reset_path)):
+        # No reset was started. Rebuild the entire approved scope, including the
+        # original receipt, grants and live assignments, before and after consent.
+        run_id = active["runID"]
+        provision = day0.read_record(deployment.directory / "demo-provision.json") or {}
+        if (provision.get("phase") != "active" or not plan.get("approval")
+                or plan["recovery"]["disposition"] != "without-backup"
+                or deployment.destroy_authority(run_id) != plan
+                or deployment.prepare_destroy(provision, run_id, plan["approval"]) != journal["coordination"]
+                or deployment.destroy_slot(journal)["data"] != active):
+            raise Stop("interrupted destroy checkpoint or original scope changed")
+        deployment.check_destroy_guard(run_id)
+        return
+    reset = day0.read_record(reset_path) or {}
     if (journal["phase"] not in ("authorized", "reset", "retiring", "retired", "closing")
             or deployment.destroy_slot(journal)["data"] != active
             or reset.get("phase") != "released" or reset.get("resetLabelIntent") is not None

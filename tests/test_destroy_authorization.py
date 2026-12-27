@@ -84,6 +84,140 @@ class BoundDestroy(unittest.TestCase):
         self.slot["data"] = after.copy()
         return copy.deepcopy(self.slot)
 
+    def interrupted(self):
+        import workload_up
+        f = self.flow
+        f.hosts = self.scope["hosts"]
+        f.api_audit_sha256 = "a" * 64
+        f.audit_collector = lambda: None
+        self.slot["data"].update(phase="active", operation="provision", runID="a" * 32, planSHA256="1" * 64)
+        self.provision = {"phase": "active", "uid": "slot", "data": self.slot["data"].copy()}
+        d.save_record(f.directory / "demo-provision.json", self.provision)
+        d.save_record(f.directory / "demo-enroll.json", {"evidence": {"reservations": {"asset-cp": "asset-id"}}})
+        d.save_record(f.work / workload_up.RUN_RECORD, {"run_id": "original", "plan_id": "original-plan"})
+        state = f.work / "host-reuse/topology-state.json"
+        d.save_record(state, {"phase": "applied", "seenMachines": ["machine"], "clusterUID": self.cluster_uid})
+        self.proof = {"cluster_uid": self.cluster_uid, "slot": self.slot, "original_plan": "original-plan",
+                      "topology_sha256": d.digest(state.read_bytes()), "evidence": {"result.json": "receipt"}}
+        self.enterContext(patch.object(workload_up, "observe", return_value=self.proof))
+        self.enterContext(patch.object(d.subprocess, "run", return_value=Mock(returncode=1)))
+        f.guard_ready.return_value[1]["data"]["registry.json"] = '{"registrations":[]}'
+        f.grant = Mock()
+        self.role = {"metadata": {"annotations": {d.grants.REVOKED: "100-10"}}, "rules": []}
+        def obj(kind, name, uid, spec):
+            return {"kind": kind, "metadata": {"name": name, "uid": uid, "namespace": f.lab}, "spec": spec}
+        self.machine = obj("Machine", "m", "machine", {"clusterName": f.lab, "providerID": "provider",
+            "infrastructureRef": {"kind": "ByoMachine", "apiGroup": "infrastructure.cluster.x-k8s.io", "name": "b"}})
+        self.machine["status"] = {"phase": "Running", "nodeRef": {"name": "cp"}}
+        byo = obj("ByoMachine", "b", "byo", {"providerID": "provider"})
+        byo["metadata"]["ownerReferences"] = [{"kind": "Machine", "name": "m", "uid": "machine", "controller": True}]
+        self.host = obj("ByoHost", "cp", "host-uid", {"byoMachineRef": {"name": "b", "uid": "byo"}})
+        original = f.get
+        def get(key, *args, **kwargs):
+            if key.startswith("machines."):
+                return {"items": [self.machine, byo, self.host]}
+            if key.startswith("role/"):
+                return self.role
+            return original(key, *args, **kwargs)
+        f.get = get
+
+    def test_abort_revalidates_and_transfers_active_slot_without_idle_window(self):
+        self.interrupted()
+        f = self.flow
+        f.reservation_slot = self.claim
+        with patch.object(d, "okay", return_value=True) as approval:
+            j = f.authorize_destroy(self.provision)
+        path = f.directory / "destroy.json"
+        d.save_record(path, j)
+        f.claim_destroy(path, j, self.provision)
+        self.assertEqual(self.slot["data"]["operation"], "destroy")
+        self.assertEqual(self.slot["data"]["epoch"], "3")
+        self.assertEqual(j["coordination"]["before"]["data"]["operation"], "provision")
+        self.assertIn("retire-interrupted-provisioning-claim", approval.call_args.args[0]["changes"])
+        self.assertEqual(d.read_record(f.directory / "demo-provision.json")["phase"], "active")
+        f.grant.assert_called_with("verify-secret-denials", capture=True)
+
+    def reauthorize_fixture(self):
+        import destroy_resume as recovery
+        self.interrupted()
+        f = self.flow
+        self.proof["slot"] = copy.deepcopy(self.slot)
+        f.destroy_source_release = Runtime(f.home, "sha256:" + "5"*64, "6"*40, "sha256:" + "7"*64, "8"*64)
+        f.reservation_slot = self.claim
+        with patch.object(d, "okay", return_value=True):
+            journal = f.authorize_destroy(self.provision)
+        path = f.directory / "destroy.json"
+        d.save_record(path, journal)
+        f.claim_destroy(path, journal, self.provision)
+        previous = f.runtime
+        f.runtime = Runtime(f.home, "sha256:" + "9"*64, "a"*40, "sha256:" + "b"*64, "c"*64)
+        with patch.object(recovery, "verified_original_runtime", return_value=previous), patch.object(
+                recovery.release_transition, "compatible") as compatible:
+            recovery.bind_handoff_checkpoint(f, journal)
+            self.assertEqual(compatible.call_count, 2)
+        self.clock.return_value = 5000  # Old consent has expired.
+        f.reservation_slot = Mock(side_effect=AssertionError("must never reacquire"))
+        return recovery, path, journal
+
+    def test_pre_reset_continuation_is_repeatable_and_requires_fresh_consent(self):
+        recovery, path, journal = self.reauthorize_fixture()
+        f = self.flow
+        original, slot = path.read_bytes(), copy.deepcopy(self.slot)
+        for invocation in ("first", "retry"):
+            directory = f.home / invocation
+            directory.mkdir()
+            with patch.object(recovery.lifecycle_events, "directory_binding", return_value=(invocation, directory, None)), \
+                    patch.object(recovery.lifecycle_events, "helper_run", return_value=object()), \
+                    patch.object(d, "okay", return_value=True) as consent:
+                recovery.authorize_cleanup_continuation(f, path, journal)
+                consent.assert_called_once()
+                self.assertEqual(consent.call_args.args[0]["runtime"]["index_digest"], f.runtime.digest)
+                self.assertEqual(f.destroy_step(slot["data"]["runID"], "reset"), 6800)
+                f.claim_destroy(path, journal, self.provision)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(self.slot, slot)
+                f.reservation_slot.assert_not_called()
+
+    def test_pre_reset_continuation_refuses_drift_and_decline(self):
+        recovery, path, journal = self.reauthorize_fixture()
+        f = self.flow
+        original = path.read_bytes()
+        for target, key, value in ((self.slot["data"], "epoch", "42"),
+                                   (self.host["metadata"], "uid", "foreign"),
+                                   (self.role["metadata"]["annotations"], d.grants.REVOKED, "999-1"),
+                                   (self.reservations["asset-cp"], "uid", "foreign"),
+                                   (self.proof["evidence"], "result.json", "other")):
+            with patch.dict(target, {key: value}), patch.object(d, "okay") as prompt:
+                with self.assertRaises((ValueError, d.Stop)):
+                    recovery.authorize_cleanup_continuation(f, path, journal)
+                prompt.assert_not_called()
+        with patch.object(d, "okay", return_value=False), self.assertRaisesRegex(d.Stop, "declined"):
+            recovery.authorize_cleanup_continuation(f, path, journal)
+        with patch.object(d, "okay", side_effect=lambda _: self.slot["data"].update(epoch="42") or True), \
+                self.assertRaises(d.Stop):
+            recovery.authorize_cleanup_continuation(f, path, journal)
+        self.assertEqual(path.read_bytes(), original)
+        f.reservation_slot.assert_not_called()
+
+    def test_abort_refuses_changed_machine_receipt_guard_grants_or_slot(self):
+        self.interrupted()
+        for target, key, value in ((self.host["spec"]["byoMachineRef"], "uid", "foreign"),
+                                   (self.machine["metadata"], "uid", "replaced"),
+                                   (self.proof["evidence"], "result.json", None),
+                                   (self.role, "rules", [{"resources": ["secrets"]}]),
+                                   (self.slot["data"], "epoch", "42"),
+                                   (self.flow.guard_ready.return_value[1], "immutable", False)):
+            with self.subTest(key=key), patch.dict(target, {key: value}), patch.object(d, "okay") as prompt:
+                with self.assertRaises((ValueError, d.Stop)):
+                    self.flow.authorize_destroy(self.provision)
+                prompt.assert_not_called()
+
+    def test_abort_does_not_ignore_existing_watch(self):
+        self.interrupted()
+        with patch.object(d.subprocess, "run", return_value=Mock(returncode=0)):
+            with self.assertRaisesRegex(d.Stop, "grant writer"):
+                self.flow.authorize_destroy(self.provision)
+
     def test_one_bound_approval_covers_the_original_plan_and_lifecycle_steps(self):
         calls = []
         self.flow.reservation_slot = self.claim
@@ -283,6 +417,48 @@ class CompletedDirectUpgradeTeardown(unittest.TestCase):
         d.save_record(self.sealed / "uids-final.json", {"tampered": True})
         with self.assertRaisesRegex(d.Stop, "full seal"):
             self.flow.retirement_upgrade_history(self.cluster_uid, self.scope)
+
+
+
+
+class InterruptedAssignments(unittest.TestCase):
+    def test_partial_cohort_and_identity_drift(self):
+        from host_reuse_judge import interrupted_machines
+
+        hosts = {name: "uid-" + name for name in ("cp1", "cp2", "cp3", "worker")}
+        items = []
+
+        def obj(kind, name, uid):
+            row = dict(kind=kind, metadata=dict(namespace="lab", name=name, uid=uid), spec={})
+            items.append(row)
+            return row
+
+        for name, uid in hosts.items():
+            host = obj("ByoHost", name, uid)
+            if name == "cp2":
+                continue
+            host["spec"]["byoMachineRef"] = dict(name=name, uid="byo-" + name)
+            machine = obj("Machine", name, "m-" + name)
+            machine["spec"].update(clusterName="lab", infrastructureRef=dict(
+                kind="ByoMachine", name=name, apiGroup="infrastructure.cluster.x-k8s.io"))
+            byo = obj("ByoMachine", name, "byo-" + name)
+            byo["metadata"]["ownerReferences"] = [dict(kind="Machine", name=name, uid="m-" + name, controller=True)]
+            machine["status"] = dict(phase="Provisioning")
+            if name != "cp3":
+                machine["status"] = dict(phase="Running", nodeRef=dict(name=name))
+                machine["spec"]["providerID"] = byo["spec"]["providerID"] = "byo://" + name
+        proof = interrupted_machines(items, "lab", hosts)
+        self.assertEqual(set(proof), {"m-cp1", "m-cp3", "m-worker"})
+        self.assertIsNone(proof["m-cp3"]["node"])
+        for row, key, value in (
+                (host["spec"]["byoMachineRef"], "uid", "changed"),
+                (byo["metadata"]["ownerReferences"][0], "uid", "changed"),
+                (machine["status"]["nodeRef"], "name", "cp2"),
+                (machine["spec"], "clusterName", "sibling"),
+                (host["spec"], "resetRequested", True),
+                (host["metadata"], "uid", "changed")):
+            with patch.dict(row, {key: value}), self.assertRaises(ValueError):
+                interrupted_machines(items, "lab", hosts)
 
 
 if __name__ == "__main__":

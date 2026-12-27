@@ -127,8 +127,8 @@ class Approval:
         # entries. Bind the newly observed registry in this plan and retain the original serving Guard identity.
         if (previous is not None or continuation is not None or enrollment is not None) and delegated:
             delegated = {**delegated, "registryUID": self.guard["registryUID"], "registryName": self.guard["registryName"]}
-        if "register-guard" in steps and (delegated != self.guard
-                                          or self.d.lab in self.guard["registry"]):
+        if ("register-guard" in steps or (enrollment is not None and getattr(self.d, "destroy_resume_release", None))) and (
+                delegated != self.guard or self.d.lab in self.guard["registry"]):
             raise d.Stop("management administrator must authorize this workload's registration with the current Guard")
         self.host_pins, self.audit_pins = self.prepared_trust()
         inventory = d.doc(self.d.inventory, "inventory")
@@ -186,6 +186,10 @@ class Approval:
                      "prerequisites": ["verified-administrator-handoff", "verified-management-and-reservation-authority"],
                      "expires_at": datetime.fromtimestamp(self.expires, timezone.utc).isoformat(timespec="seconds")
                          .replace("+00:00", "Z")}
+        if "enroll" in steps and getattr(self.d.runtime, "development_session", None) is None:
+            self.plan["scope"]["cleanup_transition"] = d.CLEANUP_TRANSITION
+            self.plan["warnings"].append("Allow only the verified v1.2.3 cleanup helper and checksum to transition "
+                                         "on the listed workload hosts: " + d.CLEANUP_TRANSITION)
         if "provision" in steps:
             self.plan["warnings"].append("Network qualification creates and removes a temporary restricted probe namespace in this workload.")
             if self.d.local_path_storage:
@@ -473,7 +477,8 @@ def original_run(deployment, run_id, *, allow_missing_result=False, explicit_pre
     plan_id = "sha256:" + d.plan_digest(payload)
     changes = plan.get("changes") or []
     verified = changes[:changes.index("provision")] if "provision" in changes else None
-    runtime = getattr(deployment, "destroy_resume_release", None) or deployment.runtime
+    runtime = (getattr(deployment, "destroy_resume_release", None)
+               or getattr(deployment, "destroy_source_release", None) or deployment.runtime)
     if (verified is None or not events or not stream.endswith(b"\n")
             or any(row["run_id"] != run_id or row["operation"] != "up" or row["workspace"] != deployment.home.name
                    or row["sequence"] != index for index, row in enumerate(events, 1))
@@ -552,7 +557,7 @@ def unpublished_hosts(deployment):
     return hosts
 
 
-def observe(deployment, run_id, scratch, *, recover_secret_access=False, explicit_preapply=False):
+def observe(deployment, run_id, scratch, *, recover_secret_access=False, explicit_preapply=False, abort_run=None):
     """Read-only proof that provisioning stopped on this workspace's active claim; nothing is healed here."""
     from host_reuse_judge import cmd_topology_provision_resume, cmd_topology_resume_records
 
@@ -571,6 +576,8 @@ def observe(deployment, run_id, scratch, *, recover_secret_access=False, explici
     if unreceipted and not applied:
         raise d.Stop("provisioning without a terminal receipt requires its original applied topology checkpoint")
     slot = deployment.get(SLOT, "-n", SYSTEM)
+    if abort_run:
+        slot = deployment.provision_predecessor(slot, abort_run)
     meta, data = slot["metadata"], slot["data"]
     reservation = deployment.reservation_plan(deployment.lab, require_bound=True)
     observed = {"uid": meta["uid"], "data": data}
@@ -603,9 +610,11 @@ def observe(deployment, run_id, scratch, *, recover_secret_access=False, explici
     has_watcher = state and any(state.get(key) for key in ("watchPid", "watchGroup", "watchId", "watchHost"))
     recovery = (recover_secret_access and applied
                 and (grant_state == "unclear" or (unreceipted and grant_state == "" and not has_watcher)))
+    if abort_run:
+        observed["abort_run"] = abort_run
     for step in ("bootstrap", "reserve", "enroll"):
         if not completed.verify_completed(deployment, step, include_audit=False, continuation=observed,
-                                          defer_provision_secret_denials=recovery):
+                                          defer_provision_secret_denials=recovery, **({"abort_run": abort_run} if abort_run else {})):
             raise d.Stop(f"the original {step} completion cannot be verified")
 
     base = {"run_id": run_id, "original_plan": original["plan_id"], "evidence": evidence, "slot": slot,
@@ -692,6 +701,32 @@ def continue_provisioning(deployment, *, explicit_preapply=False):
         perform(approval)
 
 
+def resume_r3_enrollment(deployment):
+    """Finish only the existing enrollment. Leave the installation bound to its signed R3 runtime."""
+    enrollment = deployment.enrollment_continuation()
+    if (not enrollment or enrollment["receipt"]["phase"] not in ("active", "verified")
+            or remaining(deployment, enrollment)[:1] != ["enroll"]
+            or not d.read_record(deployment.directory / "enroll-authorization.json")):
+        raise d.Stop("R3 requires its original enrollment claim, authorization and completed reservation prefix")
+    with tempfile.TemporaryDirectory(prefix="workload-up-", dir=deployment.work) as directory:
+        approval = Approval(deployment, ["enroll"], Path(directory), enrollment=enrollment)
+        if (approval.plan["scope"].get("cleanup_transition") != d.CLEANUP_TRANSITION
+                or deployment.lab in approval.guard["registry"]):
+            raise d.Stop("cannot transition an unverified or protected enrollment")
+        approval.plan["summary"] = f"Resume only the original enrollment of {deployment.lab}. Stop before provisioning."
+        d.confirm(approval.plan)
+        approval.authorized()
+        deployment.up = approval
+        approval.step = "enroll"
+        approval.require("enroll")
+        if deployment.enrollment_continuation() != enrollment or remaining(deployment, enrollment)[:1] != ["enroll"]:
+            raise d.Stop("original enrollment changed during authorization")
+        # Keep the original up-run pointer. This enrollment-only handoff has its
+        # own lifecycle evidence and cannot become a provisioning predecessor.
+        perform(approval)
+        print("Enrollment verified. Continue with ok up in the original installation context.")
+
+
 def resume_cross_release(original, *, development=False):
     from destroy_resume import deployment_for
 
@@ -702,6 +737,9 @@ def resume_cross_release(original, *, development=False):
             raise d.Stop("workload operator lock must be an owner-only file")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         claim = d.read_record(deployment.directory / "demo-provision.json") or {}
+        if not claim and not development and original == d.R3_RELEASE:
+            resume_r3_enrollment(deployment)
+            return
         if claim.get("phase") != "active":
             raise d.Stop("cross-release recovery requires the original active provisioning claim")
         continue_provisioning(deployment, explicit_preapply=not development)

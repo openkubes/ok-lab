@@ -720,11 +720,18 @@ ok = n.get("kind") == "vm" and re.fullmatch(r"[0-9a-f]{32}", mid) and re.fullmat
 print(n["private_ip"], mid) if ok else print("")' "$TMPD/nodes.json" "$1"
 }
 host_tools_install_at() {
-  local host=$1 addr=$2 mid=$3 authorized_until=${4:-0} script guard="" check=""
+  local host=$1 addr=$2 mid=$3 authorized_until=${4:-0} script guard="" check="" transition=""
   [[ "$host" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ && "$addr" =~ ^[a-zA-Z0-9.:][a-zA-Z0-9.:-]*$ && "$mid" =~ ^[0-9a-f]{32}$ ]] ||
     stop "invalid explicit host-tools identity"
   need_pinned "$addr"
   if [ "$authorized_until" != 0 ]; then
+    if [[ "$authorized_until" == *:transition ]]; then
+      authorized_until=${authorized_until%:transition}
+      transition=$(cat "$ROOT/scripts/mgmt/cleanup_transition.py") || stop "cannot load the signed helper transition"
+      transition="/usr/bin/python3 -I -B - '$host' '$mid' '$authorized_until' <<'OKX_TRANSITION'
+$transition
+OKX_TRANSITION"
+    fi
     guard=$(cat "$ROOT/scripts/mgmt/day0-remote-expiry.sh") || stop "cannot load Day-0 target expiry check"
     check="day0_before_write $authorized_until || exit 1;"
   fi
@@ -736,6 +743,7 @@ $check t=\$(mktemp -d); trap 'rm -rf \"\$t\"' EXIT; $check tar -C \"\$t\" -xf -;
 printf '%s  %s\\n' ${HOST_TOOLS_SUMS[0]} ${HOST_TOOLS[0]} ${HOST_TOOLS_SUMS[1]} ${HOST_TOOLS[1]} ${HOST_TOOLS_SUMS[2]} ${HOST_TOOLS[2]} ${HOST_TOOLS_SUMS[3]} ${HOST_TOOLS[3]} | sha256sum -c --quiet -
 $check printf 'OKX_EXPECT_HOSTNAME=%s\\nOKX_EXPECT_MACHINE_ID=%s\\nOKX_SCRIPT_SHA256=%s\\n' '$host' '$mid' ${HOST_TOOLS_SUMS[1]} > env
 if [ '$authorized_until' != 0 ]; then
+  $transition
   verify_existing() {
     [ ! -L \"\$3\" ] || return 1
     [ ! -e \"\$3\" ] || { [ \"\$(stat -c '%F %a %U:%G' -- \"\$3\")\" = \"regular file \$2 root:root\" ] && cmp -s -- \"\$1\" \"\$3\"; }
@@ -781,18 +789,18 @@ cmd_host_tools_explicit() {
   host_tools_verify_at "$@"
 }
 cmd_host_tools_day0() {
-  [ "$#" = 5 ] && [ -n "${OKC_DAY0_CONFIG:-}" ] || stop "Day-0 fleet authorization required"
+  { [ "$#" = 5 ] || [ "$#" = 6 ]; } && [ -n "${OKC_DAY0_CONFIG:-}" ] || stop "Day-0 fleet authorization required"
   host_tools_local
   source_integrity scripts/mgmt/remote.sh scripts/mgmt/tools.env scripts/mgmt/day0-remote-expiry.sh \
-    lib/day0.py "${HOST_TOOLS[@]/#/scripts/host-reuse/}"
+    lib/day0.py scripts/mgmt/cleanup_transition.py "${HOST_TOOLS[@]/#/scripts/host-reuse/}"
   local expires
   expires=$(python_source "$ROOT/lib/day0.py" check-host-tools-authorization "$@") ||
     stop "host tools require the verified Day-0 fleet authorization"
-  [[ "$expires" =~ ^[1-9][0-9]{0,11}$ ]] || stop "invalid Day-0 authorization expiry"
+  [[ "$expires" =~ ^[1-9][0-9]{0,11}(:transition)?$ ]] || stop "invalid Day-0 authorization expiry"
   host_tools_verify_at "$2" "$3" "$4" && return
   expires=$(python_source "$ROOT/lib/day0.py" check-host-tools-authorization "$@") ||
     stop "Day-0 fleet authorization changed before installation"
-  [[ "$expires" =~ ^[1-9][0-9]{0,11}$ ]] || stop "invalid Day-0 authorization expiry"
+  [[ "$expires" =~ ^[1-9][0-9]{0,11}(:transition)?$ ]] || stop "invalid Day-0 authorization expiry"
   host_tools_install_at "$2" "$3" "$4" "$expires"
   host_tools_verify_at "$2" "$3" "$4"
 }
@@ -800,7 +808,7 @@ cmd_host_tools_day0() {
 # scripts, the configuration. host_tools_facts_cmd prints it on the host, host_tools_expected is the wanted text.
 # scripts/host-reuse/host-reuse.sh checks the same text at the point of use (tests keep the two in step).
 host_tools_facts_cmd() {
-  echo "hostname; cat /etc/machine-id; cd /usr/local/lib/okx-host-hard-clean && stat -c '%F %a %U:%G %n' /usr/local/bin/okx-host-hard-clean ${HOST_TOOLS[1]} ${HOST_TOOLS[2]} ${HOST_TOOLS[3]} /etc/okx-host-hard-clean.env && sha256sum /usr/local/bin/okx-host-hard-clean ${HOST_TOOLS[1]} ${HOST_TOOLS[2]} ${HOST_TOOLS[3]} | cut -d' ' -f1 && sort /etc/okx-host-hard-clean.env"
+  echo "hostname; cat /etc/machine-id; test ! -L /etc/.okx-cleanup-transition && test ! -e /etc/.okx-cleanup-transition && test ! -L /usr/local/lib/okx-host-hard-clean && cd /usr/local/lib/okx-host-hard-clean && stat -c '%F %a %U:%G %n' /usr/local/bin/okx-host-hard-clean ${HOST_TOOLS[1]} ${HOST_TOOLS[2]} ${HOST_TOOLS[3]} /etc/okx-host-hard-clean.env && sha256sum /usr/local/bin/okx-host-hard-clean ${HOST_TOOLS[1]} ${HOST_TOOLS[2]} ${HOST_TOOLS[3]} | cut -d' ' -f1 && sort /etc/okx-host-hard-clean.env"
 }
 host_tools_expected() {   # HOST MACHINE_ID
   printf '%s\n' "$1" "$2" "regular file 755 root:root /usr/local/bin/okx-host-hard-clean" "regular file 644 root:root ${HOST_TOOLS[1]}" \
@@ -816,7 +824,12 @@ host_tools_verify() {   # read-only
 host_tools_verify_at() {
   local host=$1 addr=$2 mid=$3 got
   need_pinned "$addr"
-  got=$(ssh -n "${SSH_OPTS[@]}" "root@$addr" "$(host_tools_facts_cmd)" 2>/dev/null) || got="UNREADABLE"
+  local env_hash
+  env_hash=$(printf 'OKX_EXPECT_HOSTNAME=%s\nOKX_EXPECT_MACHINE_ID=%s\nOKX_SCRIPT_SHA256=%s\n' \
+    "$host" "$mid" "${HOST_TOOLS_SUMS[1]}" | shasum -a 256 | cut -d' ' -f1) || return 1
+  [[ "$env_hash" =~ ^[a-f0-9]{64}$ ]] || return 1
+  got=$(ssh -n "${SSH_OPTS[@]}" "root@$addr" \
+    "[ ! -e /etc/.okx-cleanup-transition ] && [ ! -L /etc/.okx-cleanup-transition ] || exit 1; echo '$env_hash  /etc/okx-host-hard-clean.env' | sha256sum --quiet -c - || exit 1; $(host_tools_facts_cmd)" 2>/dev/null) || got="UNREADABLE"
   if [ "$got" = "$(host_tools_expected "$host" "$mid")" ]; then echo "HOST-TOOLS VERIFY PASS $host"; else echo "HOST-TOOLS VERIFY FAIL $host (run: remote.sh host-tools <lab> $host install)"; return 1; fi
 }
 cmd_host_tools() {

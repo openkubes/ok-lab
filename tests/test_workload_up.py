@@ -29,6 +29,105 @@ class UnifiedUp(unittest.TestCase):
         self.deployment.home = self.deployment.work = self.deployment.directory = self.home
         self.deployment.runtime = SimpleNamespace(digest="sha256:" + "a" * 64, tree="sha256:" + "b" * 64, commit="c" * 40)
 
+    def test_r3_enrollment_recovery_limits_approval_and_rechecks_claim(self):
+        deployment = self.deployment
+        claim = {"receipt": {"phase": "active"}}
+        deployment.enrollment_continuation.return_value = claim
+        with patch.object(up, "remaining", return_value=["enroll", "provision"]) as remaining, \
+                patch.object(d, "read_record", return_value={"original": True}), \
+                patch.object(up, "Approval") as factory, patch.object(d, "confirm") as confirm, \
+                patch.object(up, "perform") as perform:
+            approval = factory.return_value
+            approval.plan = {"scope": {"cleanup_transition": d.CLEANUP_TRANSITION}}
+            approval.guard = {"registry": {}}
+            confirm.side_effect = d.Stop("declined")
+            with self.assertRaisesRegex(d.Stop, "declined"):
+                up.resume_r3_enrollment(deployment)
+            perform.assert_not_called()
+            confirm.side_effect = None
+            up.resume_r3_enrollment(deployment)
+            self.assertEqual(factory.call_args.args[1], ["enroll"])
+            self.assertEqual(factory.call_args.kwargs["enrollment"], claim)
+            approval.require.assert_called_once_with("enroll")
+            perform.assert_called_once_with(approval)
+            with patch.object(deployment, "enrollment_continuation", side_effect=[claim, None]):
+                with self.assertRaisesRegex(d.Stop, "changed during authorization"):
+                    up.resume_r3_enrollment(deployment)
+            approval.guard["registry"]["example"] = {}
+            with self.assertRaises(d.Stop):
+                up.resume_r3_enrollment(deployment)
+            remaining.return_value = ["reserve", "enroll"]
+            with self.assertRaises(d.Stop):
+                up.resume_r3_enrollment(deployment)
+            deployment.enrollment_continuation.return_value = None
+            with self.assertRaises(d.Stop):
+                up.resume_r3_enrollment(deployment)
+            perform.assert_called_once()
+
+    def test_six_argument_day0_child_keeps_workspace_and_release_interpreter(self):
+        import subprocess
+        shell = (d.MGMT / "remote.sh").read_text()
+        functions = shell[shell.index("SOURCE_ONLY=("):shell.index("python3() {")]
+        functions += shell[shell.index("cmd_host_tools_day0()"):shell.index("# What a correct installation")]
+        lib = self.home / "lib"
+        lib.mkdir()
+        (lib / "day0.py").write_text("""
+import os, sys
+from pathlib import Path
+assert sys.flags.isolated and Path(sys.executable).resolve() == Path(os.environ["OKC_PYTHON"]).resolve()
+assert Path.cwd() == Path(os.environ["OKLAB_WORKSPACE"])
+assert Path(os.environ["OKC_DAY0_CONFIG"]) == Path.cwd() / "day0.yaml"
+assert sys.argv[1:] == ["check-host-tools-authorization", "example", "cp", "192.0.2.2", "id", "receipt", os.environ["PREVIOUS"]]
+print("9999999999:transition")
+""")
+        harness = functions + """
+set -eu
+ROOT=$PWD
+host_tools_local(){ :; }
+source_integrity(){ :; }
+host_tools_verify_at(){ [ -f installed ]; }
+host_tools_install_at(){ test "$4" = 9999999999:transition && touch installed; }
+stop(){ exit 1; }
+cmd_host_tools_day0 example cp 192.0.2.2 id receipt "$PREVIOUS"
+"""
+        subprocess.run(["bash", "-c", harness], check=True, timeout=10, cwd=self.home,
+                       env=dict(os.environ, OKC_PYTHON=sys.executable, OKLAB_WORKSPACE=str(self.home),
+                                OKC_DAY0_CONFIG=str(self.home / "day0.yaml"), PREVIOUS=d.R3_RELEASE))
+        self.assertTrue((self.home / "installed").exists())
+
+    def test_signed_cleanup_enrollment_requires_active_exact_receipt(self):
+        flow = self.deployment
+        flow.known = str(self.home / "known_hosts")
+        Path(flow.known).write_bytes(b"pin")
+        flow.runtime.development_session = None
+        slot = {"phase": "active", "uid": "id", "data": {"runID": "run"}}
+        flow.enrollment_continuation.return_value = {"receipt": slot}
+        scope = {"hosts": {"cp": {"address": "192.0.2.2", "machineID": "id"}}}
+        flow.checked_scope.return_value = scope
+        plan = dict(scope=scope, lab=flow.lab, trust=d.digest(b"pin"), release=flow.runtime.digest,
+                    transition=d.CLEANUP_TRANSITION, slot=slot, tools=d.digest((d.MGMT / "tools.env").read_bytes()))
+        receipt = dict(plan=plan, digest=d.plan_digest(plan), issued=10, expires=10 + d.ENROLLMENT_VALIDITY)
+        d.save_record(self.home / "cleanup-enrollment.json", receipt)
+        args = (flow.lab, "cp", "192.0.2.2", "id", d.plan_digest(receipt))
+        with patch.object(d, "Deployment", return_value=flow), patch.object(d, "time", return_value=11) as clock, \
+                patch("builtins.print") as seen:
+            d.check_host_tools_authorization(*args)
+            seen.assert_called_once_with(str(receipt["expires"]) + ":transition")
+            with patch("destroy_resume.workload_predecessor", return_value=(None, None, "bound")) as predecessor:
+                d.check_host_tools_authorization(*args, d.R3_RELEASE)
+                predecessor.assert_called_once_with(d.R3_RELEASE)
+                d.Deployment.assert_called_with(destroy_resume_release="bound")
+                with self.assertRaises(d.Stop):
+                    d.check_host_tools_authorization(*args, flow.runtime.digest)
+            for invalid in (None, {"receipt": {**slot, "uid": "other"}}, {"receipt": {**slot, "phase": "done"}}):
+                flow.enrollment_continuation.return_value = invalid
+                with self.assertRaises(d.Stop):
+                    d.check_host_tools_authorization(*args)
+            flow.enrollment_continuation.return_value = {"receipt": slot}
+            clock.return_value = receipt["expires"]
+            with self.assertRaises(d.Stop):
+                d.check_host_tools_authorization(*args)
+
     def rows(self):
         return [json.loads(line) for line in (self.run_dir / events.STREAM).read_text().splitlines()]
 
@@ -143,7 +242,14 @@ class UnifiedUp(unittest.TestCase):
                 reserve.assert_not_called()
             Path(workload.known).write_bytes(b"pin")
             enrollment = {"slot": slot, "receipt": {"data": {"runID": "original-enrollment"}}}
+            workload.destroy_resume_release = SimpleNamespace(digest=d.R3_RELEASE)
+            with patch.dict(auth["workloads"]["example"], {"upGuard": None}):
+                with self.assertRaisesRegex(d.Stop, "administrator must authorize"):
+                    up.Approval(workload, ["enroll"], self.home, enrollment=enrollment)
             resumed = up.Approval(workload, ["enroll"], self.home, enrollment=enrollment)
+            self.assertEqual(resumed.bound_inputs["workspace_release"], d.R3_RELEASE)
+            self.assertEqual(resumed.plan["scope"]["cleanup_transition"], d.CLEANUP_TRANSITION)
+            workload.destroy_resume_release = None
             self.assertIn("verified-original-enrollment-claim", resumed.plan["prerequisites"])
             self.assertNotIn("verified-original-approval-and-active-provisioning-slot", resumed.plan["prerequisites"])
             approval = up.Approval(workload, ["register-guard"], self.home)

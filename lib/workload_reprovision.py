@@ -59,6 +59,11 @@ class PreviousGeneration:
         origin = (executing if source_identity["index_digest"] == executing.digest
                   else verified_original_runtime(source_identity["index_digest"], executing))
         compatible(origin, executing)
+        legacy = self.plan.get("interrupted") and self.plan["inputs"].get("originalRuntime")
+        bound = origin
+        if legacy:
+            bound = verified_original_runtime(legacy["index_digest"], executing)
+            compatible(bound, origin)
         link = self.source / "Makefile"
         if not d.owner_controlled(link, stat.S_ISLNK, mask=0) or source_identity != identity(origin):
             raise d.Stop("the previous destroy is not bound to its authenticated release")
@@ -66,15 +71,17 @@ class PreviousGeneration:
                        "inventory": self.source / "inventory.yaml", "trust": self.source / "known_hosts",
                        "topology": self.evidence(self.host_reuse, "topology-state.json")}
         files = {key: file_digest(path) for key, path in self.inputs.items()}
-        if (link.resolve(strict=True) != origin.directory / "oklab/Makefile"
+        if (link.resolve(strict=True) != bound.directory / "oklab/Makefile"
                 or files["configuration"] != self.plan["inputs"]["files"]["configuration"]):
             if self.source != self.d.home:
                 raise d.Stop("the previous destroy is not bound to its authenticated release")
             from release_transition import original_workload_config
-            configuration = original_workload_config(self.d, origin, self.plan["inputs"]["files"]["configuration"],
+            configuration = original_workload_config(self.d, bound, self.plan["inputs"]["files"]["configuration"],
                                                      pending=transitioning)
             files["configuration"] = d.digest(configuration)
         original = {"workspace": str(self.source), "runtime": source_identity, "files": files}
+        if legacy:
+            original["originalRuntime"] = release_identity(bound)
         if original != self.plan["inputs"] or self.plan.get("approval", {}).get("role") != "workload-operator":
             raise d.Stop("the original coordinated destroy inputs changed")
         self.reset = d.read_record(self.evidence(self.host_reuse, "reset-state.json"))
@@ -98,7 +105,8 @@ class PreviousGeneration:
                 or set(self.journal["removedEnrollments"]) != self.plan["hosts"].keys()
                 or set(self.reset["hosts"]) != self.plan["hosts"].keys()
                 or self.plan.get("auditStop") is not None and not self.journal.get("auditStopped")
-                or topology["phase"] != "done" or topology["clusterUID"] != self.cluster_uid
+                or topology["phase"] != ("applied" if self.plan.get("interrupted") else "done")
+                or topology["clusterUID"] != self.cluster_uid
                 or topology["namespaceUID"] != self.namespace_uid or not targets
                 or len(targets) != len(self.reset["native"]["artifacts"])
                 or {(x["kind"], x["name"], x["uid"]) for x in targets.values()} != {

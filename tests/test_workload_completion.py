@@ -55,6 +55,20 @@ class WorkloadCompletion(unittest.TestCase):
         return {"managementUID": "management-uid", "phase": "active", "epoch": str(epoch), "operation": operation,
                 "runID": "1" * 32, "planSHA256": "a" * 64}
 
+    def test_recheck_bootstrap_only_for_bound_interrupted_destroy(self):
+        (self.flow.directory / "demo-protect.json").unlink()
+        self.ns["metadata"]["labels"].clear()
+        active = self.active("destroy", 4)
+        self.save("destroy", {"phase": "authorized", "coordination": {
+            "active": active, "plan": {"interrupted": {"slot": self.active("provision", 3)}}}})
+        for other in (None, "2" * 32):
+            with self.assertRaises(d.Stop):
+                replay.verify_completed(self.flow, "bootstrap", abort_run=other)
+        self.assertTrue(replay.verify_completed(self.flow, "bootstrap", abort_run=active["runID"]))
+        self.ns["metadata"]["labels"][replay.PROTECTED] = "true"
+        with self.assertRaises(d.Stop):
+            replay.verify_completed(self.flow, "bootstrap", abort_run=active["runID"])
+
     def test_six_completed_steps_against_the_protected_namespace(self):
         flow = self.flow
         before = {p: p.read_bytes() for p in flow.home.rglob("*") if p.is_file()}
