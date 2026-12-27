@@ -404,7 +404,7 @@ topology_interlock() {
 		if [ "$name/$state" = topology/applied ] && bound_destroy &&
 			jq -e '.interrupted.machines | length > 0' "$DAY0_RESET_SCOPE" >/dev/null; then
 			demo_slot
-			( PSTATE="$HRDIR/topology-state.json"; require_no_old_watch ) || stop "grant writer still active"
+			PSTATE="$HRDIR/topology-state.json" require_no_old_watch
 			continue
 		fi
 		[ -z "$state" ] || [ "$state" = "done" ] || stop "$name operation is incomplete ($state)"
@@ -807,10 +807,49 @@ cmd_shims() {
 }
 
 # ---- reset ----------------------------------------------------------------------------------------------------------
+# Only after reset-pre matched every live host and Machine to the sealed claim.
+interrupted_host_check() {
+	local h=$1 allocation
+	allocation=$(jq -er --arg h "$h" '
+		select(.hostUIDs[$h] and .interrupted.machines)
+		| [.interrupted.machines[] | select(.host == $h)]
+		| if length == 0 then "unclaimed" elif length != 1 then error("duplicate claim")
+		  elif .[0].node == null then "partial" elif .[0].node == $h then "joined"
+		  else error("foreign node") end' "$DAY0_RESET_SCOPE") || stop "cannot classify $h"
+	# SSH uses -n. Pass only the fixed classification above to the pinned host.
+	node "$h" "allocation=$allocation;"'
+		set -eu
+		units=$(systemctl list-units --no-legend --plain --state=active,activating,deactivating "okx-inplace-*")
+		[ -z "$units" ] || exit 1
+		okx-host-hard-clean plan >/dev/null
+		status=0
+		state=$(systemctl is-active containerd) || status=$?
+		case "$allocation/$state/$status" in
+		unclaimed/inactive/[34]|partial/inactive/[34])
+			# A missing tool alone never proves absence. Require the complete
+			# clean-host verifier and reject residual runtime or shim processes.
+			if pgrep -x "containerd|containerd-shim|kubelet" >/dev/null; then exit 1; else [ "$?" = 1 ] || exit 1; fi
+			okx-host-hard-clean verify >/dev/null
+			;;
+		partial/active/0|joined/active/0)
+			report=$(bash /usr/local/lib/okx-host-hard-clean/okx-shim-identify.sh)
+			printf "%s\n" "$report" | grep -q "^INVENTORY " || exit 1
+			if printf "%s\n" "$report" | grep -E "^(UNKNOWN|AMBIGUOUS|CANDIDATE)" ; then exit 1; else [ "$?" = 1 ] || exit 1; fi
+			;;
+		*) exit 1 ;;
+		esac
+	' || stop "$h ($allocation) failed runtime, shim or clean-host verification"
+	echo "PASS $h: verified $allocation host and reset preflight"
+}
+
 host_reset_checks() {   # read-only, on every host
 	local h out
 	for h in $HOSTS; do
 		host_ready "$h"
+		if bound_destroy && jq -e 'has("interrupted")' "$DAY0_RESET_SCOPE" >/dev/null; then
+			interrupted_host_check "$h"
+			continue
+		fi
 		out=$(node "$h" "systemctl list-units --no-legend --plain --state=active,activating,deactivating 'okx-inplace-*' | wc -l; bash /usr/local/lib/okx-host-hard-clean/okx-shim-identify.sh | grep -c -E '^(CANDIDATE|AMBIGUOUS|UNKNOWN)' || true; okx-host-hard-clean plan > /dev/null 2>&1 && echo plan-ok || echo plan-failed" | tr -d ' ' | tr '\n' ' ') || stop "the checks could not run on $h"
 		[ "$out" = "0 0 plan-ok " ] || stop "$h is not ready for a reset (active upgrade units, leftover or unclear shims, plan: $out): see 'make shims' and 'okx-host-hard-clean plan' on the host"
 		echo "PASS $h: identity, complete pinned tool, no upgrade unit, no leftover shim, plan ok"
@@ -1204,6 +1243,9 @@ for i in json.load(open(sys.argv[1]))["items"]:
 	cmp -s "$TMPD/hostmap.json" "$TMPD/hostmap2.json" || stop "the attachment of the hosts changed during the preparation: the Cluster was NOT deleted"
 	reset_scope opened
 	echo
+	if bound_destroy && jq -e 'has("interrupted")' "$DAY0_RESET_SCOPE" >/dev/null; then
+		host_reset_checks
+	fi
 	echo "POINT OF NO RETURN: delete of Cluster $LAB, bound to its UID $cuid"
 	destroy_confirmation delete "DELETE CLUSTER $LAB"
 	day0_reset_scope > /dev/null

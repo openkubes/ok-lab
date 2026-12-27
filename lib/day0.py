@@ -2427,6 +2427,21 @@ class Deployment:
             presented["warnings"].append("Continue only the original authorized teardown from its recorded checkpoint.")
         confirm(presented)
 
+    def provision_predecessor(self, slot, run_id):
+        """Replay the historical provision proof only under its exact successor claim."""
+        if slot["data"].get("operation") != "destroy":
+            return slot
+        journal = read_record(self.directory / "destroy.json") or {}
+        coordination = journal.get("coordination", {})
+        if (not getattr(self, "destroy_checkpoint_release", None)
+                or journal.get("phase") != "authorized" or not run_id
+                or coordination.get("active") != slot["data"] or slot["data"]["runID"] != run_id
+                or not coordination["plan"].get("interrupted")
+                or os.path.lexists(self.work / "host-reuse/reset-state.json")
+                or self.destroy_slot(journal) != slot):
+            raise Stop("cannot revalidate the original provision under this destroy claim")
+        return coordination["before"]
+
     def interrupted_destroy(self, provision, host_uids, cluster_uid, run_id):
         """Prove the failed run on its own active slot before asking for a new destroy approval."""
         import workload_up
@@ -2523,6 +2538,8 @@ class Deployment:
                 "registry": original, "registryUID": registry["metadata"]["uid"],
                 "registryName": registry["metadata"]["name"], "siblings": siblings}
         before = self.get("configmap/lifecycle-operation", "-n", "okx-lifecycle-system")
+        if abort:
+            before = self.provision_predecessor(before, run_id)
         epoch = before["data"].get("epoch", "")
         if (before["metadata"].get("uid") != provision["uid"] or not re.fullmatch(r"0|[1-9][0-9]{0,15}", epoch)
                 or before["data"] != (abort["slot"] if abort else

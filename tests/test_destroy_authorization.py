@@ -137,6 +137,68 @@ class BoundDestroy(unittest.TestCase):
         self.assertEqual(d.read_record(f.directory / "demo-provision.json")["phase"], "active")
         f.grant.assert_called_with("verify-secret-denials", capture=True)
 
+    def reauthorize_fixture(self):
+        import destroy_resume as recovery
+        self.interrupted()
+        f = self.flow
+        self.proof["slot"] = copy.deepcopy(self.slot)
+        f.destroy_source_release = Runtime(f.home, "sha256:" + "5"*64, "6"*40, "sha256:" + "7"*64, "8"*64)
+        f.reservation_slot = self.claim
+        with patch.object(d, "okay", return_value=True):
+            journal = f.authorize_destroy(self.provision)
+        path = f.directory / "destroy.json"
+        d.save_record(path, journal)
+        f.claim_destroy(path, journal, self.provision)
+        previous = f.runtime
+        f.runtime = Runtime(f.home, "sha256:" + "9"*64, "a"*40, "sha256:" + "b"*64, "c"*64)
+        with patch.object(recovery, "verified_original_runtime", return_value=previous), patch.object(
+                recovery.release_transition, "compatible") as compatible:
+            recovery.bind_handoff_checkpoint(f, journal)
+            self.assertEqual(compatible.call_count, 2)
+        self.clock.return_value = 5000  # Old consent has expired.
+        f.reservation_slot = Mock(side_effect=AssertionError("must never reacquire"))
+        return recovery, path, journal
+
+    def test_pre_reset_continuation_is_repeatable_and_requires_fresh_consent(self):
+        recovery, path, journal = self.reauthorize_fixture()
+        f = self.flow
+        original, slot = path.read_bytes(), copy.deepcopy(self.slot)
+        for invocation in ("first", "retry"):
+            directory = f.home / invocation
+            directory.mkdir()
+            with patch.object(recovery.lifecycle_events, "directory_binding", return_value=(invocation, directory, None)), \
+                    patch.object(recovery.lifecycle_events, "helper_run", return_value=object()), \
+                    patch.object(d, "okay", return_value=True) as consent:
+                recovery.authorize_cleanup_continuation(f, path, journal)
+                consent.assert_called_once()
+                self.assertEqual(consent.call_args.args[0]["runtime"]["index_digest"], f.runtime.digest)
+                self.assertEqual(f.destroy_step(slot["data"]["runID"], "reset"), 6800)
+                f.claim_destroy(path, journal, self.provision)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(self.slot, slot)
+                f.reservation_slot.assert_not_called()
+
+    def test_pre_reset_continuation_refuses_drift_and_decline(self):
+        recovery, path, journal = self.reauthorize_fixture()
+        f = self.flow
+        original = path.read_bytes()
+        for target, key, value in ((self.slot["data"], "epoch", "42"),
+                                   (self.host["metadata"], "uid", "foreign"),
+                                   (self.role["metadata"]["annotations"], d.grants.REVOKED, "999-1"),
+                                   (self.reservations["asset-cp"], "uid", "foreign"),
+                                   (self.proof["evidence"], "result.json", "other")):
+            with patch.dict(target, {key: value}), patch.object(d, "okay") as prompt:
+                with self.assertRaises((ValueError, d.Stop)):
+                    recovery.authorize_cleanup_continuation(f, path, journal)
+                prompt.assert_not_called()
+        with patch.object(d, "okay", return_value=False), self.assertRaisesRegex(d.Stop, "declined"):
+            recovery.authorize_cleanup_continuation(f, path, journal)
+        with patch.object(d, "okay", side_effect=lambda _: self.slot["data"].update(epoch="42") or True), \
+                self.assertRaises(d.Stop):
+            recovery.authorize_cleanup_continuation(f, path, journal)
+        self.assertEqual(path.read_bytes(), original)
+        f.reservation_slot.assert_not_called()
+
     def test_abort_refuses_changed_machine_receipt_guard_grants_or_slot(self):
         self.interrupted()
         for target, key, value in ((self.host["spec"]["byoMachineRef"], "uid", "foreign"),

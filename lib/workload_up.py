@@ -572,6 +572,8 @@ def observe(deployment, run_id, scratch, *, recover_secret_access=False, explici
     if unreceipted and not applied:
         raise d.Stop("provisioning without a terminal receipt requires its original applied topology checkpoint")
     slot = deployment.get(SLOT, "-n", SYSTEM)
+    if abort_run:
+        slot = deployment.provision_predecessor(slot, abort_run)
     meta, data = slot["metadata"], slot["data"]
     reservation = deployment.reservation_plan(deployment.lab, require_bound=True)
     observed = {"uid": meta["uid"], "data": data}
@@ -604,6 +606,8 @@ def observe(deployment, run_id, scratch, *, recover_secret_access=False, explici
     has_watcher = state and any(state.get(key) for key in ("watchPid", "watchGroup", "watchId", "watchHost"))
     recovery = (recover_secret_access and applied
                 and (grant_state == "unclear" or (unreceipted and grant_state == "" and not has_watcher)))
+    if abort_run:
+        observed["abort_run"] = abort_run
     for step in ("bootstrap", "reserve", "enroll"):
         if not completed.verify_completed(deployment, step, include_audit=False, continuation=observed,
                                           defer_provision_secret_denials=recovery, **({"abort_run": abort_run} if abort_run else {})):
