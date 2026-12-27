@@ -26,7 +26,7 @@ case "$1 $2" in
   "get clusters") cat "$FAKE_STATE/clusters" ;;
   "create cluster") [ -z "${FAKE_KIND_FAIL:-}" ] || exit 1
     while [ $# -gt 0 ]; do case "$1" in --name) n=$2 ;; --kubeconfig) k=$2 ;; esac; shift; done
-    echo "$n" >> "$FAKE_STATE/clusters"; echo "server: ${FAKE_API:-https://172.16.0.10:6444}" > "$k"
+    echo "$n" >> "$FAKE_STATE/clusters"; echo "server: ${FAKE_API:-https://172.16.0.10:6444}" > "$k"; rm -f "$FAKE_STATE/kcp_image"
     [ -n "${FAKE_NO_REORDER:-}" ] || touch "$FAKE_STATE/fw_bad"   # Docker puts its FORWARD jumps first again
     if [ -n "${FAKE_HOLD_KIND:-}" ]; then
       printf '%s %s\n' "$PPID" "$$" > "$FAKE_STATE/kind-writer"
@@ -41,6 +41,10 @@ cat > "$B/kubectl" <<'EOF'
 #!/usr/bin/env bash
 echo "kubectl $*" >> "$FAKE_LOG"
 case "$*" in
+  *"get deployment/capi-kubeadm-control-plane-controller-manager"*)
+    printf 'manager=%s ' "$(cat "$FAKE_STATE/kcp_image" 2>/dev/null || echo "$FAKE_KCP_UPSTREAM")" ;;
+  *"patch deployment/capi-kubeadm-control-plane-controller-manager --type=json -p"*)
+    python3 -c 'import json,sys; p=json.loads(sys.argv[1]); assert [o["op"] for o in p]==["test","test","replace"]; print(p[2]["value"])' "${!#}" > "$FAKE_STATE/kcp_image" ;;
   *"config view"*"--minify --raw -o json"*)
     printf '{"clusters":[{"cluster":{"server":"%s","certificate-authority-data":"%s"}}]}\n' \
       "${FAKE_API:-https://172.16.0.10:6444}" "${FAKE_CA:-Q0E=}" ;;
@@ -163,13 +167,31 @@ printf 'LOCK_SHA256=%s\nCLUSTERCTL_BUILD_PROVENANCE=ATTESTED\nSLSA_BUILD_PROVENA
 good_images() {   # the kind node and the pods report exactly the locked images
   local i r ns; : > "$FAKE_STATE/imageids"; rm -f "$FAKE_STATE"/pods.*
   for i in $IMGS; do r=${i%:*} ns=${i##*:}; echo "$r sha256:$(hx "c$r")" >> "$FAKE_STATE/imageids"
-    [ "$ns" = - ] || echo "$r ${r%:*}@sha256:$(hx "a$r")" >> "$FAKE_STATE/pods.$ns"; done
+    [ "$ns" = - ] || [ "$ns" = capi-kubeadm-control-plane-system ] || echo "$r ${r%:*}@sha256:$(hx "a$r")" >> "$FAKE_STATE/pods.$ns"; done
+  echo "$KREF@$KA $KCF" >> "$FAKE_STATE/imageids"; echo "$KREF@$KA $KREF@$KA" > "$FAKE_STATE/pods.capi-kubeadm-control-plane-system"
+  echo "$KREF@$KA" > "$FAKE_STATE/specs.capi-kubeadm-control-plane-system"
   echo "$BREF@$BA $BCF" >> "$FAKE_STATE/imageids"; echo "$BREF@$BA $BREF@$BA" > "$FAKE_STATE/pods.byoh-system"
   echo "$BREF@$BA" > "$FAKE_STATE/specs.byoh-system"
 }
 { cat "$T/common.env"; printf 'CLUSTERCTL_SOURCE=bundle\nCLUSTERCTL_BUILD_PROVENANCE=ATTESTED\nCAPI_LOCK=capi-v1.14.4.lock\nCAPI_LOCK_SHA256=%s\n' "$LOCK_SHA"; } > "$T/tools.env"
 { cat "$T/common.env"; printf 'CLUSTERCTL_SOURCE=github\nCLUSTERCTL_SHA256=%s\nCLUSTERCTL_PROVENANCE=UNVERIFIED\n' "$(s clusterctl)"; } > "$T/unverified.env"
 export OK_LAB_CAPI_BUNDLE=$BUN OK_LAB_CAPI_LOCK=$LOCK
+# ---- fake A1 KCP bundle + lock (K1): replaces only the KCP image of the upstream install ------------------------------
+KC=f3e2cc065a87aab34958abb56599c62f9379944c KREF=ghcr.io/openkubes/kubeadm-control-plane-controller
+KA=sha256:$(hx kcp-amd64) KCF=sha256:$(hx kcp-config)
+export FAKE_KCP_UPSTREAM=registry.k8s.io/cluster-api/kubeadm-control-plane-controller:v1.14.4
+mkkcp() {   # mkkcp DIR LOCK [BUILD_PROVENANCE] [CAPI_VERSION] [IMAGE_REF]: a consistent KCP bundle and lock
+  local d=$1 l=$2 prov=${3:-REPRODUCED} ver=${4:-v1.14.4} ref=${5:-$KREF:git-${KC:0:12}}
+  rm -rf "$d"; mkdir -p "$d"
+  { printf 'meta source_repo openkubes/cluster-api\nmeta source_branch openkubes/release-1.15\nmeta source_commit %s\nmeta source_tree %s\nmeta capi_version %s\nmeta ldflags_b64 eA==\nmeta build_provenance %s\n' "$KC" "$(hx tree | cut -c1-40)" "$ver" "$prov"
+    echo "image $ref sha256:$(hx kcp-index) $KA $KCF reproduced"; echo "binary /manager $(hx kcp-manager)"; } > "$l"
+  echo "$KREF@$KA" > "$d/IMAGE"
+  printf 'LOCK_SHA256=%s\nKCP_BUILD_PROVENANCE=%s\n' "$(shasum -a 256 "$l" | cut -d' ' -f1)" "$prov" > "$d/PROVENANCE.txt"
+  (cd "$d" && shasum -a 256 IMAGE) > "$d/SHA256SUMS"
+}
+mkkcp "$T/kcp-bundle" "$T/kcp.lock"; KCP_SHA=$(shasum -a 256 "$T/kcp.lock" | cut -d' ' -f1)
+printf 'KCP_A1_LOCK=kcp-a1-%s.lock\nKCP_A1_LOCK_SHA256=%s\n' "${KC:0:12}" "$KCP_SHA" >> "$T/tools.env"
+export OK_LAB_KCP_BUNDLE=$T/kcp-bundle OK_LAB_KCP_LOCK=$T/kcp.lock
 # ---- fake BYOH bundle + lock (--byoh, Gate B9.2) ------------------------------------------------------------------------
 BC=15b668d4ced7fae2ee78b9175f23cf23c031f90a BREF=ghcr.io/openkubes/byoh-controller
 BA=sha256:$(hx byoh-amd64) BCF=sha256:$(hx byoh-config)
@@ -384,7 +406,7 @@ assert 'CLUSTERCTL_DISABLE_VERSIONCHECK: "true"' in s and "http" not in s.replac
 PYY
 n=0; for i in $IMGS; do r=${i%:*}; grep -q "docker exec ok-lab-mgmt-control-plane crictl pull ${r%:*}@sha256:$(hx "a$r")" "$FAKE_LOG" &&
   grep -q "ctr -n k8s.io images tag --force ${r%:*}@sha256:$(hx "a$r") $r" "$FAKE_LOG" && n=$((n + 1)); done
-[ "$n" = 7 ] && [ "$(grep -n 'crictl pull' "$FAKE_LOG" | tail -1 | cut -d: -f1)" -lt "$(grep -n '^clusterctl .*init' "$FAKE_LOG" | cut -d: -f1)" ] &&
+[ "$n" = 7 ] && [ "$(grep -n 'crictl pull' "$FAKE_LOG" | grep -vF "$KREF@" | tail -1 | cut -d: -f1)" -lt "$(grep -n '^clusterctl .*init' "$FAKE_LOG" | cut -d: -f1)" ] &&
   ok "all 7 locked images are pulled into the kind node by their linux/amd64 digest and tagged before clusterctl init" || { ko "preload ($n/7)"; cat "$FAKE_LOG"; }
 grep -q "clusterctl installed from the CAPI bundle" "$T/o" && ! grep -q "releases/download" "$T/o" && ok "clusterctl is installed from the bundle, never downloaded" || ko "bundle install"
 # a pod that is still terminating after the rollout is waited for, never judged (B1 on ha1 needed a second run for this)
@@ -397,6 +419,45 @@ good_images
 ku up "$T/tools.env" > "$T/o" 2>&1 && [ "$(st)" = capi ] && ! grep -q "clusterctl .*init" "$FAKE_LOG" &&
   grep -qE "^CLUSTERCTL_PROVENANCE=VERIFIED\|build=ATTESTED\|lock=$LOCK_SHA\|utc=[0-9TZ]+$" "$T/work/bootstrap.state" && grep -q "all 6 CAPI/cert-manager containers run the verified images" "$T/o" &&
   ok "resume after the fix: providers kept, runtime images verified, then VERIFIED (build ATTESTED) recorded and step capi" || { ko "verified"; cat "$T/o"; }
+# ---- K1: the A1 KCP image -------------------------------------------------------------------------------------------
+[ "$(cat "$FAKE_STATE/kcp_image")" = "$KREF@$KA" ] &&
+  grep -qE "^KCP_A1_PROVENANCE=VERIFIED\|build=REPRODUCED\|lock=$KCP_SHA\|source=$KC\|utc=[0-9TZ]+$" "$T/work/bootstrap.state" &&
+  grep -q "KCP bundle matches lock $KCP_SHA" "$T/o" && grep -q "KCP: the A1 image is already set" "$T/o" &&
+  ok "K1: the KCP manager runs the A1 image by digest, recorded as REPRODUCED; a resumed run only verifies it" || { ko "kcp a1"; cat "$T/o"; }
+kind delete cluster --name ok-lab-mgmt; rm -rf "$T/work" "$FAKE_STATE/providers"
+ku up "$T/tools.env" > "$T/o" 2>&1 && [ "$(st)" = capi ] &&
+  grep -q "docker exec ok-lab-mgmt-control-plane crictl pull $KREF@$KA" "$FAKE_LOG" &&
+  grep -qF "patch deployment/capi-kubeadm-control-plane-controller-manager --type=json -p [{\"op\":\"test\",\"path\":\"/spec/template/spec/containers/0/name\",\"value\":\"manager\"},{\"op\":\"test\",\"path\":\"/spec/template/spec/containers/0/image\",\"value\":\"$FAKE_KCP_UPSTREAM\"},{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/image\",\"value\":\"$KREF@$KA\"}]" "$FAKE_LOG" &&
+  [ "$(grep -n 'patch deployment/capi-kubeadm-control-plane' "$FAKE_LOG" | cut -d: -f1)" -gt "$(grep -n '^clusterctl .*init' "$FAKE_LOG" | cut -d: -f1)" ] &&
+  grep -q "kubectl .*-n capi-kubeadm-control-plane-system rollout status deployment/capi-kubeadm-control-plane-controller-manager" "$FAKE_LOG" &&
+  ok "K1: after the upstream init the A1 image is pulled by digest and set by a JSON patch that tests the upstream image, then rolled out" || { ko "kcp patch"; cat "$T/o"; grep -E 'kcp|control-plane' "$FAKE_LOG"; }
+kind delete cluster --name ok-lab-mgmt; rm -rf "$T/work" "$FAKE_STATE/providers"
+echo "$FAKE_KCP_UPSTREAM" > "$FAKE_STATE/specs.capi-kubeadm-control-plane-system"
+ku up "$T/tools.env" > "$T/o" 2>&1 && ko "KCP running the upstream image accepted" ||
+  { grep -q "does not specify the A1 image" "$T/o" && [ "$(st)" = kind ] && ! grep -q '^KCP_A1_PROVENANCE\|^CLUSTERCTL_PROVENANCE' "$T/work/bootstrap.state" &&
+    ok "K1: a KCP pod that still specifies the upstream image stops the run unclassified" || { ko "kcp upstream runtime"; cat "$T/o"; }; }
+good_images; echo "$KREF@$KA $KREF@sha256:$(hx other)" > "$FAKE_STATE/pods.capi-kubeadm-control-plane-system"
+ku up "$T/tools.env" > "$T/o" 2>&1 && ko "KCP running another digest accepted" ||
+  { grep -q "not the verified A1 digest" "$T/o" && [ "$(st)" = kind ] && ok "K1: a KCP container running another digest is refused" || { ko "kcp digest"; cat "$T/o"; }; }
+good_images; kind delete cluster --name ok-lab-mgmt; rm -rf "$T/work" "$FAKE_STATE/providers"
+FAKE_KCP_UPSTREAM=docker.io/evil/kcp:latest ku up "$T/tools.env" > "$T/o" 2>&1 && ko "foreign KCP Deployment image patched" ||
+  { grep -q "runs neither the upstream image of the CAPI lock nor the A1 image" "$T/o" && ! grep -q "patch deployment" "$FAKE_LOG" && [ "$(st)" = kind ] &&
+    ok "K1: a KCP Deployment with an unknown image is never patched" || { ko "kcp foreign"; cat "$T/o"; }; }
+kind delete cluster --name ok-lab-mgmt; rm -rf "$T/work" "$FAKE_STATE/providers"
+grep -v '^KCP_A1_LOCK_SHA256' "$T/tools.env" > "$T/b.env"; bad "a bundle install without the A1 KCP pin" "must pin KCP_A1_LOCK_SHA256" "$T/b.env"
+sed 's/^KCP_A1_LOCK_SHA256=.*/KCP_A1_LOCK_SHA256=0000000000000000000000000000000000000000000000000000000000000000/' "$T/tools.env" > "$T/b.env"
+bad "a KCP lock other than the one tools.env pins" "does not match KCP_A1_LOCK_SHA256" "$T/b.env"
+kcpbad() {   # kcpbad NAME MESSAGE MKKCP-ARGS...: a consistent but refused KCP bundle and lock, pinned in tools.env
+  mkkcp "$T/kcp-x" "$T/kcp-x.lock" "${@:3}"
+  { grep -v '^KCP_A1_LOCK' "$T/tools.env"; printf 'KCP_A1_LOCK=kcp-a1-x.lock\nKCP_A1_LOCK_SHA256=%s\n' "$(shasum -a 256 "$T/kcp-x.lock" | cut -d' ' -f1)"; } > "$T/b.env"
+  OK_LAB_KCP_BUNDLE=$T/kcp-x OK_LAB_KCP_LOCK=$T/kcp-x.lock bad "$1" "$2" "$T/b.env"
+}
+kcpbad "a KCP lock that is not REPRODUCED" "is not installable (REPRODUCED only)" CI-PUBLISHED
+kcpbad "a KCP lock for another CAPI version" "KCP lock and CAPI_VERSION disagree" REPRODUCED v1.14.5
+kcpbad "a KCP image from another repository" "unexpected image source" REPRODUCED v1.14.4 ghcr.io/evil/kcp:git-${KC:0:12}
+cp -Rp "$T/kcp-bundle" "$T/kcp-y"; echo "$KREF@sha256:$(hx other)" > "$T/kcp-y/IMAGE"
+OK_LAB_KCP_BUNDLE=$T/kcp-y bad "a KCP bundle naming another image" "KCP bundle does not name" "$T/tools.env"
+OK_LAB_KCP_BUNDLE=$T/nonexistent bad "a missing KCP bundle" "KCP bundle $T/nonexistent missing" "$T/tools.env"
 echo "quay.io/jetstack/cert-manager-controller:v1.21.3 docker.io/evil/thing@sha256:$(hx x)" > "$FAKE_STATE/pods.cert-manager"
 kind delete cluster --name ok-lab-mgmt; rm -rf "$T/work" "$FAKE_STATE/providers"
 ku up "$T/tools.env" > "$T/o" 2>&1 && ko "foreign runtime digest accepted" || { grep -q "runtime image mismatch" "$T/o" && ok "runtime: a cert-manager container from another repository/digest is refused" || { ko "runtime cm"; cat "$T/o"; }; }
@@ -658,6 +719,8 @@ cp "$LOCK" "$workspace_a/capi.lock"
 cp "$T/byoh.lock" "$workspace_a/byoh.lock"
 cp -R "$BUN" "$workspace_a/capi-bundle"
 cp -R "$T/byoh-bundle" "$workspace_a/byoh-bundle"
+cp "$T/kcp.lock" "$workspace_a/kcp.lock"
+cp -R "$T/kcp-bundle" "$workspace_a/kcp-bundle"
 cp "$R/scripts/mgmt/api-audit-policy.yaml" "$workspace_a/api-audit-policy.yaml"
 cp -R "$workspace_a/." "$workspace_b/"
 printf '# a different approved workspace\n' >> "$workspace_b/tools.env"

@@ -1510,7 +1510,7 @@ class Day0(unittest.TestCase):
             d.Deployment.bootstrap(self.mock)
         self.confirm.assert_not_called()
         self.assertEqual([call.args for call in self.mock.bundle.call_args_list],
-                         [("capi_bundle", "CAPI_LOCK"), ("byoh_bundle", "BYOH_LOCK")])
+                         [("capi_bundle", "CAPI_LOCK"), ("kcp_bundle", "KCP_A1_LOCK"), ("byoh_bundle", "BYOH_LOCK")])
         self.assertEqual([call.args for call in self.run.call_args_list][:3],
                          [("fake-remote", "bootstrap-discover"), ("fake-remote", "bootstrap", "--byoh", "--day0-scope", "fresh"),
                           ("fake-remote", "kubeconfig")])
@@ -1781,6 +1781,7 @@ class Day0(unittest.TestCase):
         flow.mode = "existing"
         flow.lockfile = lambda name: d.MGMT / {
             "CAPI_LOCK": "capi-v1.15.1.lock", "BYOH_LOCK": "byoh-7c8b292bde1e.lock",
+            "KCP_A1_LOCK": "kcp-a1-f3e2cc065a87.lock",
         }[name]
         roles = [
             ("capi-controller-manager", "cluster-api", "CoreProvider", "cluster-api-controller", "cap-core"),
@@ -1793,6 +1794,8 @@ class Day0(unittest.TestCase):
                   if line.startswith("image ")]
         byoh = next(line.split() for line in flow.lockfile("BYOH_LOCK").read_text().splitlines()
                     if line.startswith("image "))
+        kcp_a1 = next(line.split() for line in flow.lockfile("KCP_A1_LOCK").read_text().splitlines()
+                      if line.startswith("image "))
         objects, pods = [], {}
         for name, provider, role, component, namespace in roles + [
                 ("byoh-controller-manager", None, None, None, "byoh-system")]:
@@ -1801,6 +1804,9 @@ class Day0(unittest.TestCase):
                                 "providerName": provider, "type": role, "version": "v1.15.1"})
                 [entry] = [row for row in locked if row[1].rsplit("/", 1)[1].startswith(component + ":")]
                 image = entry[1]
+                if role == "ControlPlaneProvider":   # K1: the KCP runs the A1 image of the KCP lock
+                    upstream_kcp, entry = image, kcp_a1
+                    image = entry[1].rsplit(":", 1)[0] + "@" + entry[3]
             else:
                 entry = byoh
                 image = entry[1].rsplit(":", 1)[0] + "@" + entry[3]
@@ -1833,6 +1839,17 @@ class Day0(unittest.TestCase):
             return {"items": objects}
         flow.get = get
         self.assertEqual(len(flow.providers(require_gates=True)), 2)
+        kcp_dep = next(obj for obj in objects if obj["metadata"].get("name") == "capi-kubeadm-control-plane-controller-manager")
+        kcp_pod, kcp_manager = pods["cap-kcp"], kcp_dep["spec"]["template"]["spec"]["containers"][0]
+        a1_image = kcp_manager["image"]
+        kcp_manager["image"] = upstream_kcp
+        with self.assertRaisesRegex(d.Stop, "deployment template differs from the lock"):
+            flow.providers(require_gates=True)
+        kcp_manager["image"] = a1_image
+        kcp_pod["status"]["containerStatuses"][0]["imageID"] = "sha256:" + "0" * 64
+        with self.assertRaisesRegex(d.Stop, "differs from the pinned running image"):
+            flow.providers(require_gates=True)
+        kcp_pod["status"]["containerStatuses"][0]["imageID"] = kcp_a1[3]
         for mutate in ("stale pod", "manual mode", "unavailable replicas", "stale generation", "wrong digest"):
             with self.subTest(mutate=mutate):
                 dep, pod = copy.deepcopy(byoh_dep), copy.deepcopy(pods["byoh-system"])

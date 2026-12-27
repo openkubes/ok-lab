@@ -1570,6 +1570,17 @@ class Deployment:
                     or running["image"] not in allowed or running["imageID"].split("@")[-1].split("://")[-1] not in ids):
                 raise Stop("BYOH controller differs from the pinned running image")
 
+    def kcp_a1_pin(self):
+        """K1: the KubeadmControlPlane controller runs only the A1 image of the KCP lock, never the upstream one"""
+        lock = self.lockfile("KCP_A1_LOCK").read_text().splitlines()
+        [(_, source, index, manifest, config, policy)] = [line.split() for line in lock if line.startswith("image ")]
+        meta = dict(line.split()[1:3] for line in lock if line.startswith("meta "))
+        if (policy != "reproduced" or meta.get("build_provenance") != "REPRODUCED"
+                or source != "ghcr.io/openkubes/kubeadm-control-plane-controller:git-" + meta.get("source_commit", "")[:12]):
+            raise Stop("the pinned KubeadmControlPlane controller lock is not a reproduced A1 lock")
+        repo = source.rsplit(":", 1)[0]
+        return source, {source, repo + "@" + index, repo + "@" + manifest}, (index, manifest, config), meta["capi_version"]
+
     def providers(self, *, require_gates, scale_actors=None):
         namespace, byoh_ref, _, _ = self.byoh_pin()
         snapshot = self.get("providers.clusterctl.cluster.x-k8s.io,deployments", "-A")["items"]
@@ -1618,6 +1629,10 @@ class Deployment:
             [tag] = [value for value in images if value.rsplit("/", 1)[1].startswith(component + ":")]
             allowed = {tag, *(tag.rsplit(":", 1)[0] + "@" + value for value in images[tag][:2])}
             ids = images[tag]
+            if component == "kubeadm-control-plane-controller":
+                _, allowed, ids, kcp_version = self.kcp_a1_pin()
+                if kcp_version != capi_version:
+                    raise Stop(f"the A1 KubeadmControlPlane controller lock is for CAPI {kcp_version}, the CAPI lock for {capi_version}")
             [manager] = [container for container in dep["spec"]["template"]["spec"]["containers"]
                          if container["name"] == "manager"]
             actor_key = {"cluster-api-controller": "BYOH_SCALE_CAPI_USER",
@@ -3283,6 +3298,7 @@ class Deployment:
                 if fresh_intent is None and (discovered == "fresh" or audit_args):
                     fresh_intent = bootstrap_inputs()
                 self.bundle("capi_bundle", "CAPI_LOCK")
+                self.bundle("kcp_bundle", "KCP_A1_LOCK")
                 self.bundle("byoh_bundle", "BYOH_LOCK")
                 options = {}
                 if fresh_intent is not None:

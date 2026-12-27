@@ -98,6 +98,12 @@ printf 'kind: Deployment\nmetadata:\n  name: byoh-controller-manager\n  namespac
   echo "file manifest/byoh-components.yaml $(sh256 "$BYB/manifest/byoh-components.yaml")"; } > "$G/scripts/mgmt/byoh-15b668d.lock"
 printf 'LOCK_SHA256=%s\nBYOH_BUILD_PROVENANCE=REPRODUCED\n' "$(sh256 "$G/scripts/mgmt/byoh-15b668d.lock")" > "$BYB/PROVENANCE.txt"
 (cd "$BYB" && shasum -a 256 manifest/byoh-components.yaml) > "$BYB/SHA256SUMS"
+# A1 KCP bundle (K1): the committed lock of the scratch repository and a bundle naming exactly its image
+cp "$R/lib/kcp_bundle.py" "$G/lib/"
+KLOCK=$(sed -n 's/^KCP_A1_LOCK=//p' "$G/scripts/mgmt/tools.env"); KCB=$OKLAB_WORKSPACE/mgmt/artifacts/${KLOCK%.lock}; mkdir -p "$KCB"
+awk '$1 == "image" { split($2, r, ":"); print r[1] ":" r[2] "@" $4 }' "$G/scripts/mgmt/$KLOCK" | sed 's/:git-[0-9a-f]*@/@/' > "$KCB/IMAGE"
+printf 'LOCK_SHA256=%s\nKCP_BUILD_PROVENANCE=REPRODUCED\n' "$(sh256 "$G/scripts/mgmt/$KLOCK")" > "$KCB/PROVENANCE.txt"
+(cd "$KCB" && shasum -a 256 IMAGE) > "$KCB/SHA256SUMS"
 # the scratch tools.env pins the fake lock, whatever controller revision the repository pins
 sed -i.o -e "s/^BYOH_LOCK=.*/BYOH_LOCK=byoh-15b668d.lock/" -e "s/^BYOH_LOCK_SHA256=.*/BYOH_LOCK_SHA256=$(sh256 "$G/scripts/mgmt/byoh-15b668d.lock")/" "$G/scripts/mgmt/tools.env"; rm -f "$G/scripts/mgmt/tools.env.o"
 g init -q && g add -A && g commit -qm scratch || { echo "FAIL | scratch repository"; exit 1; }
@@ -147,6 +153,16 @@ grep -q "SCP .*scripts/mgmt/capi-v1.15.1.lock root@192.168.99.1:/root/ok-lab/cap
   grep -qx "CAPI_LOCK=scripts/mgmt/capi-v1.15.1.lock" "$EVB" && grep -qx "CAPI_LOCK_SHA256=$(sh256 "$G/scripts/mgmt/capi-v1.15.1.lock")" "$EVB" &&
   grep -qx "CAPI_BUNDLE_SHA256SUMS=$(sh256 "$CB/SHA256SUMS")" "$EVB" &&
   ok "bundle mode: the locally verified bundle and its committed lock are pushed before kind-up runs; evidence names lock and bundle" || { ko "bundle push"; cat "$T/o" "$FAKE_LOG" "$EVB"; }
+grep -q "SCP .*scripts/mgmt/$KLOCK root@192.168.99.1:/root/ok-lab/kcp.lock" "$FAKE_LOG" && grep -q "SSH .*rm -rf /root/ok-lab/kcp-bundle" "$FAKE_LOG" &&
+  grep -q "SCP .* -r $KCB root@192.168.99.1:/root/ok-lab/kcp-bundle" "$FAKE_LOG" && grep -q "== A1 KCP bundle: $KCB" "$T/o" &&
+  [ "$(grep -n 'kcp-bundle$' "$FAKE_LOG" | tail -1 | cut -d: -f1)" -lt "$(grep -n 'kind-up.sh up' "$FAKE_LOG" | cut -d: -f1)" ] &&
+  grep -qx "KCP_A1_LOCK=scripts/mgmt/$KLOCK" "$EVB" && grep -qx "KCP_A1_LOCK_SHA256=$(sh256 "$G/scripts/mgmt/$KLOCK")" "$EVB" &&
+  ok "K1: the verified A1 KCP bundle and its committed lock are pushed with the CAPI bundle before kind-up runs; evidence names the lock" || { ko "kcp push"; cat "$T/o" "$EVB"; }
+echo "# edit" >> "$KCB/IMAGE"
+: > "$FAKE_LOG"; echo "BOOTSTRAP ok-lab-mgmt" | remote bootstrap > "$T/o" 2>&1
+grep -q "KCP bundle not ready" "$T/o" && ! grep -qE "kind-up.sh|^SCP" "$FAKE_LOG" &&
+  ok "K1: a KCP bundle that does not name the locked image is refused before anything is pushed" || { ko "kcp tampered"; cat "$T/o"; }
+sed -i.o '$d' "$KCB/IMAGE"; rm -f "$KCB/IMAGE.o"
 : > "$FAKE_LOG"; echo "BOOTSTRAP ok-lab-mgmt EXCEPTION EXC-1" | remote bootstrap --clusterctl-exception EXC-1 > "$T/o" 2>&1
 grep -q "no clusterctl exception is needed" "$T/o" && ! grep -qE "kind-up.sh|^SCP" "$FAKE_LOG" && ok "bundle mode refuses a clusterctl exception before any copy" || { ko "bundle exc"; cat "$T/o"; }
 echo x >> "$CB/repo/cluster-api/v1.15.1/core-components.yaml"
