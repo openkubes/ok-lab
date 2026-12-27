@@ -204,6 +204,19 @@ on_exit() {
 }
 trap on_exit EXIT
 trap 'exit 130' INT TERM
+# protection: none (OK-272 B02), set only by day0.py for a workload without the Guard. The grant flow, its fence and
+# its closure stay; the Guard denial proofs are replaced by the proof that the namespace is unlabelled.
+UNPROTECTED=""
+case "${OKX_PROTECTION:-}" in
+"") ;;
+none) [ -n "${OKC_DAY0_SCOPE:-}" ] || stop "protection: none requires the Day-0 scope"; UNPROTECTED=1 ;;
+*) stop "OKX_PROTECTION must be empty or none" ;;
+esac
+unprotected() {
+	k get namespace "$LAB" -o json | jq -e '.metadata.labels["safety.openkubes.org/in-place-only"] == null' > /dev/null ||
+		stop "protection: none requires the unlabelled namespace $LAB"
+	pass "protection: none: namespace $LAB is unlabelled; no Guard denial proofs"
+}
 
 # One lifecycle operation per lab. Each tool takes its own lock first and then looks at the other one's, so of two
 # starting at the same moment at least one stops. A host-reuse run that has begun and is not finished owns the lab.
@@ -678,6 +691,10 @@ tool() {
 		if [ -n "$DIRECT_CONTROL_PLANES" ]; then dependencies+=(hack/inplace/direct-api-health.sh); fi
 		pinned_use "${dependencies[@]}"
 	fi
+	if [ -n "$UNPROTECTED" ] && [ "$name" = preflight.sh ]; then
+		grep -Fxq '# OKX_PROTECTION: v1' "$HI/preflight.sh" ||
+			stop "the pinned BYOH preflight cannot check a protection: none workload; nothing was changed"
+	fi
 	local runner=(bash)
 	if [ "$name" = host-step.sh ] && [ "${1:-}" = approve ]; then
 		# shellcheck disable=SC2016
@@ -685,7 +702,7 @@ tool() {
 	fi
 	PATH="$tooling_path" MGMT_KUBECONFIG=$KC MGMT_CONTEXT=$KCTX MGMT_SERVER=$MGMT_SERVER MGMT_CA_SHA256=$MGMT_CA_SHA256 NS=$LAB CLUSTER=$LAB CLUSTER_UID=$P_UID \
 		GW_SSH=${GW_SSH:-} OKX_DIRECT_CONTROL_PLANES=$DIRECT_CONTROL_PLANES OKX_CILIUM_PRERELEASE=$CILIUM DOCKER_CONTEXT=${OK_LAB_DOCKER_CONTEXT:-colima} \
-		SEQUENCE=${SEQUENCE:-} UIDS_BASELINE=${UIDS_BASELINE:-} ETCD_MEMBERS=${ETCD_MEMBERS:-} \
+		SEQUENCE=${SEQUENCE:-} UIDS_BASELINE=${UIDS_BASELINE:-} ETCD_MEMBERS=${ETCD_MEMBERS:-} OKX_PROTECTION=${UNPROTECTED:+none} \
 		SSH_CMD=${SSH_CMD:-} SCP_CMD=${SCP_CMD:-} SCP_HOST=${SCP_HOST:-} "${runner[@]}" "$HI/$name" "$@"
 }
 # the workload cluster, reached only through the kubeconfig Secret controlled by the KubeadmControlPlane of the
@@ -917,8 +934,13 @@ record_fixtures() {
 day0_inplace_prerequisites() {
 	[ -n "${OKC_DAY0_SCOPE:-}" ] || return 0
 	local crd hooks controller namespace flag args gate
-	k get namespace "$LAB" -o json | jq -e '.metadata.labels["safety.openkubes.org/in-place-only"] == "true"' > /dev/null ||
-		{ echo "activate Day-0 workload protection separately with make protect LAB=$LAB"; return 1; }
+	if [ -n "$UNPROTECTED" ]; then
+		k get namespace "$LAB" -o json | jq -e '.metadata.labels["safety.openkubes.org/in-place-only"] == null' > /dev/null ||
+			{ echo "a protection: none workload requires its unlabelled namespace"; return 1; }
+	else
+		k get namespace "$LAB" -o json | jq -e '.metadata.labels["safety.openkubes.org/in-place-only"] == "true"' > /dev/null ||
+			{ echo "activate Day-0 workload protection separately with make protect LAB=$LAB"; return 1; }
+	fi
 	components >/dev/null ||
 		{ echo "install the pinned Day-0 guard and extension with the existing administrator installer"; return 1; }
 	crd=$(k -n "$GUARD_NS" get extensionconfig okx-inplace-extension -o json) || return 1
@@ -1064,9 +1086,11 @@ gates() {   # PHASE
 		op_backup
 		return
 	fi
-	tool negative-tests.sh > "$TMPD/negative.txt" 2>&1 || { tail -5 "$TMPD/negative.txt"; stop "the No-Replacement guard does not deny every case: no version change"; }
-	grep -q -E '^RESULT: [1-9][0-9]* denied by the guard, 0 not$' "$TMPD/negative.txt" || { tail -3 "$TMPD/negative.txt"; stop "negative-tests.sh reported no denied case"; }
-	keep "$TMPD/negative.txt" "$RUN/negative-$phase.txt"; pass "guard: $(tail -1 "$TMPD/negative.txt")"
+	if [ -n "$UNPROTECTED" ]; then unprotected; else
+		tool negative-tests.sh > "$TMPD/negative.txt" 2>&1 || { tail -5 "$TMPD/negative.txt"; stop "the No-Replacement guard does not deny every case: no version change"; }
+		grep -q -E '^RESULT: [1-9][0-9]* denied by the guard, 0 not$' "$TMPD/negative.txt" || { tail -3 "$TMPD/negative.txt"; stop "negative-tests.sh reported no denied case"; }
+		keep "$TMPD/negative.txt" "$RUN/negative-$phase.txt"; pass "guard: $(tail -1 "$TMPD/negative.txt")"
+	fi
 	if [ -n "$OP" ] && [ -n "$(sget operationalNetwork)" ]; then op_check_fingerprint; fi
 	network_window
 	local network_state=""
@@ -1563,6 +1587,7 @@ version_patch() {   # RESOURCE NAME UID JSONPATH PATCH-SPEC SHORT
 # cluster is checked before the run goes on.
 recover() {   # KIND NAME UID SHORT
 	local kind=$1 name=$2 uid=$3 short=$4 intent patch_uid rc=0
+	[ -z "$UNPROTECTED" ] || stop "$kind $name is at $TARGET, but a lost patch response cannot be attributed without the Guard; resolve manually. Nothing was changed"
 	intent=$(sget "${short}PatchIntent")
 	[ -n "$intent" ] && [ "${intent%%:*}" = "$uid" ] || stop "$kind $name is at $TARGET, but this run recorded no patch of it: a change from outside the run. Nothing is continued"
 	if patch_rejection "$short" > /dev/null; then stop "the recorded $kind version patch was rejected; the change cannot be attributed to this run"; fi
@@ -1602,10 +1627,16 @@ open_window() {
 	cilium_notice
 	if [ -z "$RAW" ]; then readiness; fi
 	if [ ${#BLOCKERS[@]} -gt 0 ]; then printf 'BLOCKER %s\n' "${BLOCKERS[@]}"; echo "NOT READY: ${#BLOCKERS[@]} blocker(s): nothing was changed (make upgrade-check LAB=$LAB K8S_VERSION=$TARGET)"; exit 2; fi
-	say "the guard denies every replacement and bypass attempt (negative-tests.sh, server dry runs)"
-	if [ -z "$RAW$OP" ]; then tool negative-tests.sh || stop "the No-Replacement guard does not deny every case: no upgrade"; fi
+	if [ -n "$UNPROTECTED" ]; then say "protection: none"; unprotected; else
+		say "the guard denies every replacement and bypass attempt (negative-tests.sh, server dry runs)"
+		if [ -z "$RAW$OP" ]; then tool negative-tests.sh || stop "the No-Replacement guard does not deny every case: no upgrade"; fi
+	fi
 	say "window"
 	echo "This opens the upgrade window of Cluster $LAB (UID $P_UID): $FROM -> $TARGET."
+	if [ -n "$UNPROTECTED" ]; then
+		echo "Protection: none. The grant is an authorization record checked by this run, not enforced by the API server."
+		echo "Cluster API may replace Machines where the in-place extension declines, except the singleton control plane, which is in-place only."
+	fi
 	if signed_direct_upgrade; then
 		echo "It tests workload connectivity and etcd health before claiming the grant for $P_KCP (valid $WINDOW h)."
 	else
@@ -1964,8 +1995,10 @@ with open(sys.argv[2]) as source:
 	out=$(components) || stop "in-place components: $(cat "$TMPD/jerr")"; echo "$out"
 	[ -z "$RAW" ] || return 0
 	[ "$1" != live ] || return 0
-	tool negative-tests.sh > "$TMPD/negative.txt" 2>&1 && grep -q -E '^RESULT: [1-9][0-9]* denied by the guard, 0 not$' "$TMPD/negative.txt" || { cat "$TMPD/negative.txt"; stop "the No-Replacement guard does not deny every case"; }
-	keep "$TMPD/negative.txt" "$evidence/negative-final$suffix.txt"; tail -1 "$evidence/negative-final$suffix.txt"
+	if [ -n "$UNPROTECTED" ]; then unprotected; else
+		tool negative-tests.sh > "$TMPD/negative.txt" 2>&1 && grep -q -E '^RESULT: [1-9][0-9]* denied by the guard, 0 not$' "$TMPD/negative.txt" || { cat "$TMPD/negative.txt"; stop "the No-Replacement guard does not deny every case"; }
+		keep "$TMPD/negative.txt" "$evidence/negative-final$suffix.txt"; tail -1 "$evidence/negative-final$suffix.txt"
+	fi
 	if [ "$1" = full ]; then
 		say "connectivity"
 		network policy policy-final
@@ -2037,7 +2070,7 @@ manual_closure_binding() {
 	workload_uid=$(jget "$TMPD/closure-workload.json" metadata.uid)
 	[ -n "$workload_uid" ] && [ "$workload_uid" = "$(sget workloadKubeSystemUID)" ] ||
 		stop "workload identity differs from the verified run"
-	for evidence in netcheck-policy-final.txt uids-final.json uids-compare.json verify-final.txt negative-final.txt; do
+	for evidence in netcheck-policy-final.txt uids-final.json uids-compare.json verify-final.txt $([ -n "$UNPROTECTED" ] || echo negative-final.txt); do
 		[ -s "$RUN/$evidence" ] && [ ! -L "$RUN/$evidence" ] &&
 			digest=$(sha "$RUN/$evidence") && [[ "$digest" =~ ^[a-f0-9]{64}$ ]] ||
 			stop "original FULL verification evidence is missing or unreadable ($evidence)"
@@ -2324,7 +2357,11 @@ for p in json.load(open(sys.argv[1]))["pending"]: print("  %s (%s, %s) until %s"
 	pass "no grant of Cluster UID $P_UID is usable any more"
 	if [ "$outcome" = abandoned-before-any-version-change ]; then plan; bind_state; abandon_gate; fi
 	seal "$outcome"
-	echo "CLOSED ($outcome). Evidence: $RUN (SHA256SUMS). KubeadmControlPlane maxSurge stays 0: the guard denies raising it while $LAB is protected."
+	if [ -n "$UNPROTECTED" ]; then
+		echo "CLOSED ($outcome). Evidence: $RUN (SHA256SUMS). Protection: none: KubeadmControlPlane maxSurge is not guarded."
+	else
+		echo "CLOSED ($outcome). Evidence: $RUN (SHA256SUMS). KubeadmControlPlane maxSurge stays 0: the guard denies raising it while $LAB is protected."
+	fi
 }
 # Explicit administrative operation. No RUN_AUTH, grant or rollout dispatch.
 cmd_close_recover() {
@@ -2451,7 +2488,7 @@ cmd_monitor() {
 run_step() {
 	local rc started step=${1#cmd_} label="" phase=${2:-}
 	case "$step" in
-	prepare) label="Prepare protected upgrade to $TARGET" ;;
+	prepare) label="Prepare protected upgrade to $TARGET"; [ -z "$UNPROTECTED" ] || label="Prepare upgrade to $TARGET (protection: none)" ;;
 	start) label="Check upgrade gates and apply the approved version change" ;;
 	host) label="Upgrade and verify $HOST at $TARGET" ;;
 	verify) label="Verify versions, original identities and protection" ;;

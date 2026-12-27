@@ -152,6 +152,32 @@ class LifecycleRun(unittest.TestCase):
         self.assertEqual({row["plan_id"] for row in rows[1:]}, {projected["plan_id"]})
         self.assertEqual(rows[-1]["details"]["result"]["plan_id"], projected["plan_id"])
 
+    def test_upgrade_plan_names_the_guard_only_when_the_workload_has_it(self):
+        # OK-272 B02: protection: none states plainly what is not enforced.
+        import upgrade_run_approval as approval
+        scope, plan = self.home / "scope.json", self.home / "candidate.json"
+        scope.write_text(json.dumps({"cluster": "workload", "managementUID": "management",
+                                     "namespaceUID": "namespace"}))
+        plan.write_text(json.dumps({
+            "clusterUID": "cluster", "target": "v1.36.7", "cilium": "", "windowHours": "6",
+            "kcp": {"name": "cp", "version": "v1.36.6"}, "md": {"name": "workers", "version": "v1.36.6"},
+            "controlPlanes": ["host"], "workers": [],
+            "hosts": {"host": {"role": "control-plane", "byoHostUID": "host-uid", "machineUID": "machine-uid"}},
+        }))
+        projected = {}
+        for mode in ("", "none"):
+            with patch.dict(os.environ, {"OKX_PROTECTION": mode}), \
+                    patch.object(approval, "verified_runtime",
+                                 return_value=Runtime(Path("/"), "index", "commit", "tree", "manifest", None)), \
+                    patch.object(approval.lifecycle_events, "helper_run", return_value=object()), \
+                    patch.object(approval, "okay", side_effect=lambda value: projected.setdefault(mode, value)):
+                approval.approve_upgrade(self.home, scope, plan, "none")
+        self.assertEqual(projected[""]["protections"][0], "no-replacement-guard")
+        self.assertEqual(projected["none"]["protections"], projected[""]["protections"][1:])
+        self.assertEqual(projected["none"]["warnings"][:-1], projected[""]["warnings"])
+        self.assertIn("not enforced by the API server", projected["none"]["warnings"][-1])
+        self.assertIn("singleton control plane, which is in-place only", projected["none"]["warnings"][-1])
+
     def test_native_upgrade_confirmation_is_reused_only_for_the_original_scope(self):
         source = (ROOT / "scripts/upgrade/upgrade.sh").read_text()
         functions = ("confirm", "run_approval_scope", "require_run_approval", "run_approval_state", "approve_run")

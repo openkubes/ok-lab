@@ -388,10 +388,14 @@ def operation(name):
         binding = record(home, home / "admin" / f"{data['name']}.json")
         journal = record(workload, day0 / "destroy.json")
         provision = record(workload, day0 / "demo-protect.json")
+        unprotected = (record(workload, day0 / d.PROTECTION_RECORD) or {}).get("mode") == "none"
+        provisioned = (record(workload, day0 / "demo-provision.json") or {}).get("phase") == "done"
         if journal:
             result["workload"] = "removed" if journal.get("phase") == "done" else "tearing-down"
         elif provision and provision.get("phase") == "done":
             result["workload"] = "protected"
+        elif unprotected and provisioned:
+            result["workload"] = "ready"   # protection: none (OK-272 B02): provisioned without the Guard
         elif record(workload, directory / "unified-up-run.json"):
             result["workload"] = "installing"
         elif binding and admin == {"sha256": d.plan_digest(binding)}:
@@ -401,7 +405,7 @@ def operation(name):
             slot_uid = binding["slotUID"]
         else:
             result["workload"] = "configured"
-        if result["workload"] in ("protected", "tearing-down"):
+        if result["workload"] in ("protected", "ready", "tearing-down"):
             original = record(workload, day0 / "demo-provision.json") or {}
             evidence = original.get("evidence", {})
             reservation = record(workload, day0 / "reservation-operation.json") or {}
@@ -463,9 +467,14 @@ def verify_status(deployment):
         namespace = deployment.get(f"namespace/{deployment.lab}")["metadata"]
         registration = d.read_record(deployment.directory / "guard-registration-plan.json") or {}
         topology = d.read_record(deployment.work / "host-reuse/topology-state.json") or {}
-        if (not completed.protection_state(deployment, namespace) or not topology.get("clusterUID")
-                or not completed.verify_completed(deployment, "provision", include_audit=False)):
-            raise d.Stop("the original workload is no longer ready with Guard protection")
-        completed.verify_guard_registration(deployment, registration, scope, topology["clusterUID"])
+        if deployment.protection() == "none":
+            if (completed.protection_state(deployment, namespace) or not topology.get("clusterUID")
+                    or not completed.verify_completed(deployment, "provision", include_audit=False)):
+                raise d.Stop("the original workload is no longer ready without Guard protection")
+        else:
+            if (not completed.protection_state(deployment, namespace) or not topology.get("clusterUID")
+                    or not completed.verify_completed(deployment, "provision", include_audit=False)):
+                raise d.Stop("the original workload is no longer ready with Guard protection")
+            completed.verify_guard_registration(deployment, registration, scope, topology["clusterUID"])
     if deployment.audit_collector() is not None and not deployment.install_audit_collector(check_only=True):
         raise d.Stop("the audit collector join is not verified")

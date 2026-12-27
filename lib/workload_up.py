@@ -34,6 +34,7 @@ LABELS = {
     "register-guard": "Register the verified Cluster UID with the shared Guard.",
     "protect": "Verify and enable No-Replacement protection.",
 }
+GUARD_STAGES = ("register-guard", "protect")
 EPOCH_STAGES = {"reserve", "enroll", "provision", "register-guard", "protect"}
 SYSTEM = "okx-lifecycle-system"
 SLOT = "configmap/lifecycle-operation"
@@ -59,6 +60,13 @@ def guard_delegation(deployment):
             "registry": d.registry_entries(registry["data"]["registry.json"])}
 
 
+def stages(deployment):
+    """The lifecycle stages of this workload: without the Guard (protection: none) it is neither registered nor
+    protected (OK-272 B02)."""
+    unprotected = deployment.protection() == "none"
+    return tuple(step for step in STAGES if not (unprotected and step in GUARD_STAGES))
+
+
 def private_bytes(path, *, missing=False):
     if missing and not os.path.lexists(path):
         return None
@@ -76,9 +84,9 @@ def remaining(deployment, enrollment=None):
                     "management.json", "demo-namespace.json", "destroy.json", "reservation-release.json",
                     *(f"{value}.json" for value in RECEIPTS.values())))):
             raise d.Stop("bootstrap is unresolved or the namespace has no original receipt; use its recovery path")
-        return [step for step in STAGES if step != "audit-collector" or deployment.audit_collector() is not None]
+        return [step for step in stages(deployment) if step != "audit-collector" or deployment.audit_collector() is not None]
     pending = []
-    for step in STAGES[1:]:
+    for step in stages(deployment)[1:]:
         if step == "audit-collector":
             complete = ("provision" not in pending and deployment.install_audit_collector(check_only=True))
             if deployment.audit_collector() is None:
@@ -190,6 +198,11 @@ class Approval:
             self.plan["scope"]["cleanup_transition"] = d.CLEANUP_TRANSITION
             self.plan["warnings"].append("Allow only the verified v1.2.3 cleanup helper and checksum to transition "
                                          "on the listed workload hosts: " + d.CLEANUP_TRANSITION)
+        if self.d.protection() == "none":
+            self.plan["summary"] = f"Bring workload {self.d.lab} up on {len(self.d.hosts)} authorized hosts without the Guard."
+            self.plan["warnings"].append("Protection: none. The No-Replacement Guard is not enabled for this workload; "
+                                         "Cluster API may replace Machines. Set protection: guard before the first "
+                                         "step to enable it (recommended for production HA).")
         if "provision" in steps:
             self.plan["warnings"].append("Network qualification creates and removes a temporary restricted probe namespace in this workload.")
             if self.d.local_path_storage:
@@ -386,7 +399,9 @@ def execute(deployment, previous_workspace=None):
     previous, pending = reprovision.candidate(deployment, previous_workspace)
     snapshot = previous.snapshot(pending) if previous else None
     enrollment = deployment.enrollment_continuation() if previous is None else None
-    steps = ([reprovision.STEP, *[step for step in STAGES
+    if previous and deployment.protection_setting is None:
+        raise d.Stop("a reprovisioned workload states its protection in day0.yaml (protection: guard or none)")
+    steps = ([reprovision.STEP, *[step for step in stages(deployment)
                                  if step != "audit-collector" or deployment.audit_collector() is not None]]
              if previous else remaining(deployment, enrollment))
     if enrollment is not None and steps[:1] != ["enroll"]:

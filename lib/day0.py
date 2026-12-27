@@ -509,7 +509,18 @@ WORKSPACE_INPUTS = ("WP917_DEMO", "WP917_ADMIN_BINDING", "WP917_ADMIN_BINDING_SH
                     "OKX_CHECK_SCALE_CLOSURE", "OKX_RAW_AUTH", "OKX_VERIFICATION_PROFILE", "OKX_APPLICATION_URL",
                     "OKX_APPLICATION_BODY_SHA256", "OKC_AGENT_DIR", "OK_LAB_BYOH_REPO", "OK_LAB_MGMT_CONTRACT",
                     "OK_LAB_GW_VIA", "OKX_SCALE_TARGET_INVENTORY")
-WORKSPACE_KEYS = ("reservation", "administrator", "retirement", "reset", "upgrade", "networkCheck", "localPathStorage")
+WORKSPACE_KEYS = ("reservation", "administrator", "retirement", "reset", "upgrade", "networkCheck", "localPathStorage",
+                  "protection")
+# OK-272 B02: a workload is protected by the No-Replacement Guard only on request (protection: guard). The mode is
+# recorded at its first lifecycle step and that record wins. A workload of a release without the setting is protected.
+PROTECTION_RECORD = "protection.json"
+LIFECYCLE_RECORDS = ("management.json", "demo-namespace.json", "reservation-operation.json", "demo-enroll.json",
+                     "demo-provision.json", "guard-registration-plan.json", "demo-protect.json", "destroy.json",
+                     "reservation-release.json")
+# Guard-bound operations that a workload with protection: none does not run yet (step 1 of the opt-in).
+UNPROTECTED_REFUSED = ("native-reset", "hard-reset", "verify-clean", "reset-recover", "register-guard",
+                       "protect", "install-reset-guard", "protected-scale-plan", "scale", "scale-out", "handoff-check",
+                       "recover", "pivot-plan", "retire-enrollments")
 
 
 def flag(value, label):
@@ -530,6 +541,8 @@ def workspace_inputs(config, home, action=None, *, upgrade_target=""):
         if reservation:
             inputs.update(OKX_RESERVATION_AUTHORITY=str(management_reservation(home, config)),
                           OKX_RESERVATION_AUTHORITY_SHA256=reservation["sha256"])
+        if "protection" in config:
+            raise Stop("management protection opt-in is not supported yet; the management cluster runs the Guard")
         if set(WORKSPACE_KEYS[1:]) & config.keys():
             raise Stop("a management workspace configures reservation only; the other settings belong to workloads")
     else:
@@ -541,6 +554,8 @@ def workspace_inputs(config, home, action=None, *, upgrade_target=""):
         reset = object_at(config.get("reset", {}), "reset", "verifyBackup")
         upgrade = object_at(config.get("upgrade", {}), "upgrade", "kubernetesVersion", "ciliumPrerelease",
                             "windowHours", "networkCheckConcurrency", "approval")
+        if config.get("protection", "none") not in ("none", "guard"):
+            raise Stop("protection must be none or guard")
         inputs["WP917_DEMO"] = "1"   # the shared lifecycle slot is the default path of a workload
         if reservation:
             checksum = sha256_value(reservation.get("sha256"), "reservation.sha256")
@@ -984,8 +999,8 @@ class Deployment:
         config = object_at(supplied, "deployment",
                            "kind", "lab", "hostPool", "management", "apiAudit", "artifacts", "audit", *WORKSPACE_KEYS)
         if config.get("kind") not in ("management", "workload") and set(WORKSPACE_KEYS) & config.keys():
-            raise Stop("reservation, administrator, retirement, reset, upgrade, networkCheck and localPathStorage "
-                       "settings belong to workspaces "
+            raise Stop("reservation, administrator, retirement, reset, upgrade, networkCheck, localPathStorage and "
+                       "protection settings belong to workspaces "
                        "created by make init")
         self.runtime = verified_runtime(ROOT)
         self.destroy_resume_release = destroy_resume_release
@@ -1004,6 +1019,9 @@ class Deployment:
             raise Stop("release execution requires a standalone management or workload workspace")
         self.network = config.get("networkCheck", {})
         self.kind = config.get("kind")
+        self.protection_setting = config.get("protection")
+        if self.protection_setting not in (None, "none", "guard") or ("protection" in config and self.kind != "workload"):
+            raise Stop("protection must be none or guard and belongs to the workload workspace")
         self.local_path_storage = config.get("localPathStorage", True)
         if type(self.local_path_storage) is not bool or ("localPathStorage" in config and self.kind != "workload"):
             raise Stop("localPathStorage must be true or false and belongs to the workload workspace")
@@ -2466,7 +2484,8 @@ class Deployment:
                                "cluster_uid": plan["clusterUID"], "asset_ids": sorted(plan["reservations"])},
                      "inputs_digest": "sha256:" + plan_digest(plan["inputs"]),
                      "state_digest": "sha256:" + plan_digest(prepared),
-                     "changes": ["withdraw-target-guard-registration", "reset-target-cluster", "verify-host-cleanup",
+                     "changes": [*(() if self.protection() == "none" else ("withdraw-target-guard-registration",)),
+                                 "reset-target-cluster", "verify-host-cleanup",
                                  "retire-target-enrollments", "remove-original-enrollment-csrs",
                                  "release-target-reservations"],
                      "warnings": ["Workload Kubernetes data will be removed.",
@@ -2588,9 +2607,11 @@ class Deployment:
             raise Stop("destroy target Cluster differs from the original topology")
         deployment, registry = self.guard_ready(deployment_snapshot=True, verify_serving=True)
         original = registry_entries(registry["data"]["registry.json"])
+        # protection: none (OK-272 B02): the target was never registered; the shared Guard and siblings stay bound.
+        unregistered = abort or self.protection() == "none"
         if (registry.get("immutable") is not True
                 or (self.lab in original or any(entry["clusterUID"] == cluster_uid for entry in original.values())
-                    if abort else original.get(self.lab) != {"namespace": self.lab, "clusterName": self.lab, "clusterUID": cluster_uid})):
+                    if unregistered else original.get(self.lab) != {"namespace": self.lab, "clusterName": self.lab, "clusterUID": cluster_uid})):
             raise Stop("the original immutable Guard registry and target registration are required")
         strategy = deployment["spec"].get("strategy", {})
         unavailable = strategy.get("rollingUpdate", {}).get("maxUnavailable")
@@ -3189,7 +3210,33 @@ class Deployment:
 
         self.check_demo_slot()
 
+    def protection(self, *, record=False, first=False):
+        """The workload's protection mode: none or guard (OK-272 B02). The recorded mode wins; a workload with
+        lifecycle records but no recorded mode comes from a release that protects every workload, so it is guard.
+        An absent setting never disables a protection, and neither direction changes through day0.yaml."""
+        path = self.directory / PROTECTION_RECORD
+        saved = read_record(path)
+        setting = getattr(self, "protection_setting", None)
+        started = any(os.path.lexists(self.directory / name) for name in LIFECYCLE_RECORDS)
+        if saved is not None:
+            if set(saved) != {"mode", "source"} or saved["mode"] not in ("none", "guard"):
+                raise Stop("the recorded workload protection is unreadable; preserve it")
+            mode = saved["mode"]
+        else:
+            mode = "guard" if started else setting or "none"
+        if setting == "none" and mode == "guard":
+            raise Stop("this workload is protected by the Guard and protection: none does not disable it; disable "
+                       "the Guard only through the documented decommission")
+        if setting == "guard" and mode == "none":
+            raise Stop("this workload runs with protection: none; enabling the Guard on it (ok protect) is not "
+                       "supported yet")
+        if record and saved is None and (started or first):
+            save_record(path, {"mode": mode, "source": "recorded" if started else "day0.yaml"}, durable=True)
+        return mode
+
     def bootstrap(self):
+        if not self.management_only:
+            self.protection(record=True, first=True)   # bound before the first lifecycle write
         if self.management_only:
             print("== Check standalone management bootstrap scope", flush=True)
         else:
@@ -6148,6 +6195,9 @@ class Deployment:
         env = {**os.environ, **inputs, "OKC_DAY0_SCOPE": str(contract),
                "OKC_DAY0_SCOPE_SHA256": digest(contract.read_bytes())}
         env.pop("OKC_INTERNAL_UP_FD", None)
+        env.pop("OKX_PROTECTION", None)   # protection: none (OK-272 B02): only from the recorded workload mode
+        if upgrade and self.kind == "workload" and self.protection() == "none":
+            env["OKX_PROTECTION"] = "none"
         if up is None:
             run(engine, *args, env=env)
         else:
@@ -6969,6 +7019,10 @@ def main():
         with lockfile as lock:
             if lock is not None:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if deployment.kind == "workload" and deployment.protection(record=not observer) == "none" and (
+                    operation in UNPROTECTED_REFUSED
+                    or operation in ("reserve", "reservation-plan") and os.environ.get("OKX_SCALE_ADDITION")):
+                raise Stop(f"{operation} is not available yet for a workload with protection: none; nothing was changed")
             started = monotonic()
             try:
                 if operation in ("bootstrap", "reserve", "enroll", "provision", "register-guard", "protect") and (

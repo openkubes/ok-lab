@@ -2253,6 +2253,30 @@ day0_scope -
                  "hard-reset", "verify-clean")] + [("upgrade.sh", op) for op in
                 ("check", "automatic-run", "monitor", "close-recover")])
 
+    def test_upgrade_engine_receives_protection_none_only_from_the_recorded_mode(self):
+        # OK-272 B02: an inherited OKX_PROTECTION never reaches an engine; only a recorded none reaches upgrade.sh.
+        config = ROOT / "docs/examples/day0-existing.yaml"
+        with patch.dict(os.environ, {
+            "OKC_DAY0_CONFIG": str(config), "OKLAB_WORKSPACE": str(self.path),
+            "OKC_INVENTORY": str(ROOT / "docs/examples/day0-inventory.yaml"),
+            "OKC_CLUSTER": str(ROOT / "docs/examples/day0-cluster.yaml"),
+            "OKC_KNOWN_HOSTS": "", "OKX_PROTECTION": "none",
+        }):
+            flow = d.Deployment()
+            flow.kind = "workload"
+            Path(flow.known).write_text("fake pins only")
+            flow.checked_scope = Mock(return_value={"api": flow.api, "caSHA256": flow.ca, "managementUID": "mgmt-uid",
+                                                    "namespaceUID": "ns-uid"})
+            flow.enrolled_host_uids = Mock(return_value={name: name + "-uid" for name in flow.hosts})
+            seen = []
+            self.run.side_effect = lambda *args, env: seen.append((Path(args[0]).name, env.get("OKX_PROTECTION")))
+            for mode in ("guard", "none"):
+                flow.protection = Mock(return_value=mode)
+                flow.lifecycle("check", flow.lab, upgrade=True)
+                flow.lifecycle("lifecycle-status", flow.lab)
+            self.assertEqual(seen, [("upgrade.sh", None), ("host-reuse.sh", None),
+                                    ("upgrade.sh", "none"), ("host-reuse.sh", None)])
+
     def test_retirement_audits_original_enrollment_and_live_identities(self):
         flow = object.__new__(d.Deployment)
         flow.lab, flow.pool = "lab", "pool"
