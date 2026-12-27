@@ -61,7 +61,7 @@ make provision INVENTORY=/path/to/nodes.json CLUSTER=/path/to/cluster.yaml \
 Use an existing dedicated workload namespace with exclusive lifecycle write
 access for the authorized operator and controllers. The API endpoint and
 independent CA hash must be pinned before the run. Management CAPI, KCP, and
-CABPK must already be v1.14.4, with ClusterTopology enabled on core and KCP.
+CABPK must already be v1.15.1, with ClusterTopology enabled on core and KCP.
 The BYOH deployment and eligible hosts must use the HA controller and agent
 locks. The external workload endpoint must already be configured and listening.
 Fresh provisioning requires exactly one IPv4 network CIDR for pods and one

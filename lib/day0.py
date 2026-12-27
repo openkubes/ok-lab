@@ -1506,11 +1506,13 @@ class Deployment:
             "capi-kubeadm-bootstrap-controller-manager": "kubeadm-bootstrap-controller",
             "capi-kubeadm-control-plane-controller-manager": "kubeadm-control-plane-controller",
         }
-        images = {}
+        images, capi_version = {}, "?"
         for line in self.lockfile("CAPI_LOCK").read_text().splitlines():
             if line.startswith("image "):
                 _, ref, index, manifest, config_digest, _ = line.split()
                 images[ref] = (index, manifest, config_digest)
+            elif line.startswith("meta capi_version "):
+                capi_version = line.split()[2]
         targets = [(obj["metadata"], expected[obj["metadata"]["name"]])
                    for obj in snapshot if obj["kind"] == "Deployment" and obj["metadata"]["name"] in expected]
         if sorted(name for _, name in targets) != sorted(expected.values()):
@@ -1538,7 +1540,7 @@ class Deployment:
             if scale_actors is not None and actor_key:
                 sa = dep["spec"]["template"]["spec"].get("serviceAccountName")
                 if not sa or scale_actors[actor_key] != f'system:serviceaccount:{meta["namespace"]}:{sa}':
-                    raise Stop(f"Guard identity differs from the verified CAPI v1.14.4 {component} Deployment")
+                    raise Stop(f"Guard identity differs from the verified CAPI {capi_version} {component} Deployment")
                 replicas, status = dep["spec"].get("replicas", 1), dep["status"]
                 if (dep["metadata"].get("deletionTimestamp") or replicas < 1 or len(pods) != replicas
                         or status.get("observedGeneration") != dep["metadata"]["generation"]

@@ -650,7 +650,7 @@ stop() { echo "$*" >&2; exit 1; }
 
     def test_required_management_gates_and_pinned_byoh_controller(self):
         byoh_image = "example.test/byoh@sha256:synthetic"
-        providers = [obj("Provider", name, providerName=name, version="v1.14.4", type=kind)
+        providers = [obj("Provider", name, providerName=name, version=judge["pinned_capi_version"](), type=kind)
                      for name, kind in (("cluster-api", "CoreProvider"), ("kubeadm", "BootstrapProvider"),
                                         ("kubeadm", "ControlPlaneProvider"))]
         deploys = []
