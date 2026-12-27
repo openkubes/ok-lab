@@ -473,7 +473,8 @@ def original_run(deployment, run_id, *, allow_missing_result=False, explicit_pre
     plan_id = "sha256:" + d.plan_digest(payload)
     changes = plan.get("changes") or []
     verified = changes[:changes.index("provision")] if "provision" in changes else None
-    runtime = getattr(deployment, "destroy_resume_release", None) or deployment.runtime
+    runtime = (getattr(deployment, "destroy_resume_release", None)
+               or getattr(deployment, "destroy_source_release", None) or deployment.runtime)
     if (verified is None or not events or not stream.endswith(b"\n")
             or any(row["run_id"] != run_id or row["operation"] != "up" or row["workspace"] != deployment.home.name
                    or row["sequence"] != index for index, row in enumerate(events, 1))
@@ -552,7 +553,7 @@ def unpublished_hosts(deployment):
     return hosts
 
 
-def observe(deployment, run_id, scratch, *, recover_secret_access=False, explicit_preapply=False):
+def observe(deployment, run_id, scratch, *, recover_secret_access=False, explicit_preapply=False, abort_run=None):
     """Read-only proof that provisioning stopped on this workspace's active claim; nothing is healed here."""
     from host_reuse_judge import cmd_topology_provision_resume, cmd_topology_resume_records
 
@@ -605,7 +606,7 @@ def observe(deployment, run_id, scratch, *, recover_secret_access=False, explici
                 and (grant_state == "unclear" or (unreceipted and grant_state == "" and not has_watcher)))
     for step in ("bootstrap", "reserve", "enroll"):
         if not completed.verify_completed(deployment, step, include_audit=False, continuation=observed,
-                                          defer_provision_secret_denials=recovery):
+                                          defer_provision_secret_denials=recovery, **({"abort_run": abort_run} if abort_run else {})):
             raise d.Stop(f"the original {step} completion cannot be verified")
 
     base = {"run_id": run_id, "original_plan": original["plan_id"], "evidence": evidence, "slot": slot,

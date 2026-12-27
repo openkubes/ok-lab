@@ -37,6 +37,7 @@ jobs:
           TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)
           export TMPDIR
           python -W error::ResourceWarning tests/test_byoh_networking.py
+          python -W error::ResourceWarning tests/test_provision_interrupt.py
           python -W error::ResourceWarning tests/test_local_path_storage.py
           python -W error::ResourceWarning tests/test_topology_provision.py
           python -W error::ResourceWarning -m unittest discover -s tests -p test_parallel_enrollment.py
@@ -93,7 +94,7 @@ jobs:
               ;;
             continuation)
               cd tests
-              run_fixtures -m unittest -v -c test_day0.WorkloadAccess test_destroy_resume test_retire_enrollments \
+              run_fixtures -m unittest -v -c test_day0.WorkloadAccess test_destroy_authorization test_coordinated_destroy test_destroy_resume test_retire_enrollments \
                 test_workload_completion test_workload_resume test_workload_up
               ;;
             *) exit 2 ;;

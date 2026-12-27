@@ -272,6 +272,8 @@ destroy_confirmation() {
 on_exit() {
 	local rc=$?
 	trap - EXIT
+	# A second signal from Make or the supervising process must not truncate revocation.
+	trap '' INT TERM
 	set +e
 	if [ "$rc" -ne 0 ] && [ -n "$HARD_RESET_STEP" ]; then
 		echo "RESET FAIL: $LAB ($HARD_RESET_STEP, exit $rc)" >&2
@@ -401,6 +403,12 @@ topology_interlock() {
 	for name in topology scale; do
 		case "$CMD/$name" in provision/topology | scale/scale) continue ;; esac
 		state=$(judge state get "$HRDIR/$name-state.json" phase) || stop "$name state is unreadable"
+		if [ "$name/$state" = topology/applied ] && bound_destroy &&
+			jq -e '.interrupted.machines | length > 0' "$DAY0_RESET_SCOPE" >/dev/null; then
+			demo_slot
+			( PSTATE="$HRDIR/topology-state.json"; require_no_old_watch ) || stop "grant writer still active"
+			continue
+		fi
 		[ -z "$state" ] || [ "$state" = "done" ] || stop "$name operation is incomplete ($state)"
 	done
 }
@@ -430,7 +438,7 @@ start_log() {
 	# header line. tee runs asynchronously, so both are checked here, synchronously, before any mutation.
 	install -m 600 /dev/null "$LOGD/log" && [ -f "$LOGD/log" ] && [ ! -L "$LOGD/log" ] && [ -w "$LOGD/log" ] ||
 		stop "the technical log $LOGD/log cannot be written; nothing was changed"
-	exec > >(tee -a "$LOGD/log") 2>&1
+	exec > >(trap '' INT TERM; exec tee -a "$LOGD/log") 2>&1
 	echo "UTC=$(date -u +%FT%TZ) LAB=$LAB COMMAND=$CMD ${ARG:+HOST=$ARG}"
 	local waited=0
 	until grep -q '^UTC=' "$LOGD/log" 2> /dev/null; do

@@ -96,6 +96,32 @@ class NodeIPBootstrap(unittest.TestCase):
                 self.assertEqual(saved.get("controlPlane"), config.get("controlPlane"))
                 self.assertEqual(other, unrelated)
 
+    def test_multinic_init_and_joins_use_each_enrolled_peer(self):
+        for index, ip in enumerate(("172.30.170.1", "172.30.170.2", "172.30.170.4")):
+            kind = "JoinConfiguration" if index else "InitConfiguration"
+            config = {"kind": kind, "apiVersion": "kubeadm.k8s.io/v1beta4"}
+            control = config.setdefault("controlPlane", {}) if index else config
+            control["localAPIEndpoint"] = {} if index != 2 else {"bindPort": 6443}
+            shared = {"kind": "ClusterConfiguration", "controlPlaneEndpoint": "192.168.100.235:6443"}
+            for _ in range(2):
+                bootstrap.set_node_ip([shared, config], kind, ip)
+                self.assertEqual(control["localAPIEndpoint"]["advertiseAddress"], ip)
+                self.assertEqual(shared["controlPlaneEndpoint"], "192.168.100.235:6443")
+                self.assertEqual(config["nodeRegistration"]["kubeletExtraArgs"], [{"name": "node-ip", "value": ip}])
+            if index == 2:
+                self.assertEqual(control["localAPIEndpoint"]["bindPort"], 6443)
+
+    def test_refuse_conflicting_advertise_address_without_rewriting_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "join.yaml"
+            for endpoint in ({"advertiseAddress": UPLINK}, "invalid"):
+                original = yaml.safe_dump({"kind": "JoinConfiguration", "apiVersion": "kubeadm.k8s.io/v1beta4",
+                                           "controlPlane": {"localAPIEndpoint": endpoint}})
+                path.write_text(original)
+                with self.assertRaisesRegex(ValueError, "localAPIEndpoint"):
+                    bootstrap.configure(path, "JoinConfiguration", CP)
+                self.assertEqual(path.read_text(), original)
+
     def test_conflicting_kubelet_flags_are_refused(self):
         for args in ([{"name": "node-ip", "value": UPLINK}], [{"name": "node-ip", "value": CP}] * 2):
             config = {"kind": "JoinConfiguration", "apiVersion": "kubeadm.k8s.io/v1beta4",
