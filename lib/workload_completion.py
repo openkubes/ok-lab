@@ -28,7 +28,7 @@ def protection_state(deployment, namespace, *, abort_run=None):
                        and coordination.get("plan", {}).get("interrupted"))
     label = namespace.get("labels", {}).get(PROTECTED)
     protection = d.read_record(deployment.directory / "demo-protect.json") or {}
-    if (label not in (None, "true") or protection.get("phase") == "done" and label != "true"
+    if ((abort_run and label is not None) or label not in (None, "true") or protection.get("phase") == "done" and label != "true"
             or pending or os.path.lexists(deployment.directory / "reservation-release.json")):
         raise d.Stop("the original lifecycle protection or retirement state changed")
     return label == "true"
@@ -227,7 +227,7 @@ def verify_completed(deployment, operation, *, include_audit=True, continuation=
             return False
         scope = deployment.checked_scope(allow_protected=True)
         namespace = deployment.get(f"namespace/{deployment.lab}")["metadata"]
-        protection_state(deployment, namespace)
+        protection_state(deployment, namespace, abort_run=abort_run)
         original = d.read_record(deployment.directory / "demo-namespace.json") or {}
         if (original.get("phase") != "done" or original.get("namespaceUID") != scope["namespaceUID"]
                 or original.get("previous_generation") != receipt.get("previous_generation")
