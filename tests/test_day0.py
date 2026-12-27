@@ -1780,7 +1780,7 @@ class Day0(unittest.TestCase):
         flow.k = ("fake-kubectl",)
         flow.mode = "existing"
         flow.lockfile = lambda name: d.MGMT / {
-            "CAPI_LOCK": "capi-v1.14.4.lock", "BYOH_LOCK": "byoh-7c8b292bde1e.lock",
+            "CAPI_LOCK": "capi-v1.15.1.lock", "BYOH_LOCK": "byoh-7c8b292bde1e.lock",
         }[name]
         roles = [
             ("capi-controller-manager", "cluster-api", "CoreProvider", "cluster-api-controller", "cap-core"),
@@ -1798,7 +1798,7 @@ class Day0(unittest.TestCase):
                 ("byoh-controller-manager", None, None, None, "byoh-system")]:
             if role:
                 objects.append({"kind": "Provider", "metadata": {"namespace": namespace},
-                                "providerName": provider, "type": role, "version": "v1.14.4"})
+                                "providerName": provider, "type": role, "version": "v1.15.1"})
                 [entry] = [row for row in locked if row[1].rsplit("/", 1)[1].startswith(component + ":")]
                 image = entry[1]
             else:

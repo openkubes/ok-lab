@@ -236,12 +236,12 @@ def main():
         # ---- the committed lock ------------------------------------------------------------------------------------
         sys.path.insert(0, os.path.join(R, "lib"))
         import capi_bundle
-        lk = capi_bundle.parse_lock(os.path.join(R, "scripts/mgmt/capi-v1.14.4.lock"))
+        lk = capi_bundle.parse_lock(os.path.join(R, "scripts/mgmt/capi-v1.15.1.lock"))
         refs = sorted(i["ref"] for i in lk["images"])
         (ok if len(lk["images"]) == 7 and len({f["sha256"] for f in lk["files"]}) == 5 and lk["meta"]["build_provenance"] == "ATTESTED"
-            and lk["binary"]["sha256"].endswith("8820756915444f9c2d4f880af0d2a6538bbb19f30e9f38bde63feb49300c917c")
-            and lk["meta"]["source_commit"] == COMMIT else ko)(
-            "committed lock: 7 images, 5 distinct YAMLs, clusterctl 8820756…, source commit of tag v1.14.4, ATTESTED", str(refs))
+            and lk["binary"]["sha256"].endswith("eac82e2b4b76c6aa42c56f27d3919ea9e9d579a415bc6981cb6ee39baca7e7d9")
+            and lk["meta"]["source_commit"] == "b56eefae9e83115018d55dcd0e449a9322545f92" else ko)(
+            "committed lock: 7 images, 5 distinct YAMLs, clusterctl eac82e2…, source commit of tag v1.15.1, ATTESTED", str(refs))
     finally:
         srv.shutdown()
         srv.server_close()

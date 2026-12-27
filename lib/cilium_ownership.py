@@ -4,7 +4,7 @@
   cilium_ownership.py verify --kubeconfig KC --context CTX --namespace NS --cluster NAME
 
 Cilium of a lab is installed once by the ClusterResourceSet (CRS) <lab>-cilium and upgraded or rolled back only by the
-operator (server-side apply of a locked render, field manager ok-lab-cilium). CAPI v1.14.4 (core/reconcilers/
+operator (server-side apply of a locked render, field manager ok-lab-cilium). CAPI v1.15.1 (core/reconcilers/
 clusterresourceset) re-applies an ApplyOnce resource only while its binding entry is not applied, and then only
 creates objects (AlreadyExists is ignored): it never updates an existing object, whatever the ConfigMap holds.
 Strategy and clusterSelector are immutable. So a CRS can put 1.20.5 back only into objects that are missing, or
