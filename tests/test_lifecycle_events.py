@@ -204,6 +204,7 @@ day0_upgrade_scope() { :; }
 day0_inplace_prerequisites() { :; }
 open_run() { return 1; }
 sget() { :; }
+cilium_secret_access() { :; }
 python_source() {
     test "$1" = "$ROOT/lib/upgrade_run_approval.py"
     printf 'one approval\n'
