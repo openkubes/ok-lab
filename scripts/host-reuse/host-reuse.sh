@@ -78,6 +78,7 @@ judge() { python_source "$JUDGE" "$@"; }
 modes() { python3 -c 'import os, sys; print(" ".join(oct(os.stat(p).st_mode & 0o777)[2:] for p in sys.argv[1:]))' "$@"; }
 
 LAB=${1:-}; CMD=${2:-}; ARG=${3:-}
+INSTALLED_CLEAN_SHA=""
 DAY0_RESET_SCOPE=""
 case "$CMD" in
 native-reset | hard-reset | verify-clean | reset-recover | protect | lifecycle-status)
@@ -97,6 +98,10 @@ native-reset | hard-reset | verify-clean | reset-recover | protect | lifecycle-s
 			exec "$PYTHON_CMD" -I "${SOURCE_ONLY[@]}" "$ROOT/lib/day0.py" "$CMD" "$LAB" "$ARG"
 		fi
 		DAY0_RESET_SCOPE=$OKC_DAY0_SCOPE
+		if [ "$CMD" = hard-reset ]; then
+			INSTALLED_CLEAN_SHA=$(jq -r '.installedCleanupSHA256 // ""' "$DAY0_RESET_SCOPE")
+			[[ -z "$INSTALLED_CLEAN_SHA" || "$INSTALLED_CLEAN_SHA" =~ ^[0-9a-f]{64}$ ]] || stop "invalid cleanup pin"
+		fi
 	fi
 	;;
 esac
@@ -482,7 +487,7 @@ HT=(okx-host-hard-clean-cli.sh okx-host-hard-clean.sh okx-shim-identify.sh okx-s
 facts_cmd() { echo "hostname; cat /etc/machine-id; cd /usr/local/lib/okx-host-hard-clean && stat -c '%F %a %U:%G %n' /usr/local/bin/okx-host-hard-clean ${HT[1]} ${HT[2]} ${HT[3]} /etc/okx-host-hard-clean.env && sha256sum /usr/local/bin/okx-host-hard-clean ${HT[1]} ${HT[2]} ${HT[3]} | cut -d' ' -f1 && sort /etc/okx-host-hard-clean.env"; }
 facts_expected() {
 	local s
-	s=$(tools_value HOST_CLEAN_SHA256)
+	s=${INSTALLED_CLEAN_SHA:-$(tools_value HOST_CLEAN_SHA256)}
 	printf '%s\n' "$1" "$2" "regular file 755 root:root /usr/local/bin/okx-host-hard-clean" "regular file 644 root:root ${HT[1]}" "regular file 644 root:root ${HT[2]}" \
 		"regular file 644 root:root ${HT[3]}" "regular file 600 root:root /etc/okx-host-hard-clean.env" "$(tools_value HOST_CLEAN_CLI_SHA256)" "$s" \
 		"$(tools_value HOST_SHIM_IDENTIFY_SHA256)" "$(tools_value HOST_SHIM_SHUTDOWN_SHA256)" "OKX_EXPECT_HOSTNAME=$1" "OKX_EXPECT_MACHINE_ID=$2" "OKX_SCRIPT_SHA256=$s"
@@ -1367,6 +1372,49 @@ released_gate() {
 	judge released "$TMPD/byohost.$1.json" "$RSTATE" "$1" || stop "$1 is not cleaned: only a host of the recorded, completed reset is touched"
 }
 check_target() { [ -z "$ARG" ] || [ -n "$(field "$ARG" 2)" ] || stop "$ARG is not a host of lab $LAB"; }
+# Bound destroy only. Use the signed helper for an earlier installation or
+# to record verify-only evidence on an unused host. Leave installed pins intact.
+# The transient unit executes the signed successor once, under the same lock,
+# with the same host identity, record directory and post-clean verification.
+handoff_clean() {
+	local h=$1 action=$2 mid digest remote claim
+	bound_destroy || stop "cleanup update requires a bound destroy"
+	claim=$(jq -er '.demoAuthority.data.runID' "$DAY0_RESET_SCOPE") || stop "missing destroy run"
+	[[ "$claim" =~ ^[0-9a-f]{32}$ && "$action" =~ ^(clean|verify-unused)$ ]] || stop "invalid cleanup action"
+	mid=$(field "$h" 4)
+	digest=$(tools_value HOST_CLEAN_SHA256)
+	[[ "$mid" =~ ^[0-9a-f]{32}$ && "$digest" =~ ^[0-9a-f]{64}$ && "$h" =~ ^[a-z0-9-]+$ ]] || stop "invalid cleanup identity"
+	host_ready "$h"
+	destroy_guard_check withdrawn
+	destroy_confirmation cleanup ""
+	say "$h: signed $action, SHA256 $digest, destroy claim $claim"
+	remote='set -euo pipefail
+	umask 077
+	export OKX_CONFIRM=$6 OKX_EXPECT_HOSTNAME=$1 OKX_EXPECT_MACHINE_ID=$2 OKX_RUN_ID=host-reuse
+	test "$(hostname)" = "$1" && test "$(cat /etc/machine-id)" = "$2" || exit 1
+	test "$OKX_CONFIRM" = "$(hostname)" || exit 1
+	unit=okx-hard-clean.service
+	case "$(systemctl is-active "$unit" 2>/dev/null || true)" in
+		inactive | failed) ;;
+		*) exit 1 ;;
+	esac
+	systemctl reset-failed "$unit" 2>/dev/null || true
+	script=$(mktemp /run/okx-clean.XXXXXXXX)
+	trap "rm -f -- $script" EXIT
+	cat > "$script"
+	test "$(sha256sum "$script" | cut -d" " -f1)" = "$3" || exit 1
+	/bin/bash "$script" plan
+	since=$(date "+%Y-%m-%d %H:%M:%S")
+	rc=0
+	systemd-run --unit="$unit" --wait --collect --quiet -E OKX_CONFIRM -E OKX_EXPECT_HOSTNAME -E OKX_EXPECT_MACHINE_ID -E OKX_RUN_ID /bin/bash "$script" "$4" "$5" || rc=$?
+	journalctl -u "$unit" --since "$since" --no-pager -o cat || true
+	exit "$rc"'
+	# Forward the single authenticated script on stdin, omitting only ssh -n.
+	[ "${SSH_OPTS[0]}" = -n ] || stop "unexpected SSH configuration"
+	"$SSH" "${SSH_OPTS[@]:1}" "root@$(field "$h" 2)" "/bin/bash -c '$remote' -- $h $mid $digest $action $claim $h" \
+		< "$ROOT/scripts/host-reuse/okx-host-hard-clean.sh" || stop "signed cleanup stopped on $h"
+}
+
 cmd_cleanup() {
 	inventory; check_target; lock; start_log
 	local list h st cleaned unused
@@ -1382,6 +1430,9 @@ cmd_cleanup() {
 		unused=$(judge reset-unused "$RSTATE" "$h") || stop "recorded host allocation is unreadable"
 		if [ "$unused" = yes ]; then
 			echo "$h was unallocated before the native reset: verify only"
+			if bound_destroy; then
+				handoff_clean "$h" verify-unused
+			fi
 			run node "$h" "okx-host-hard-clean verify" || stop "verify FAILED on $h: the series stops here"
 			continue
 		fi
@@ -1395,7 +1446,11 @@ cmd_cleanup() {
 		else
 			if [ -n "$(rget placement)" ] && [ "$(rget placement)" != '{}' ]; then released_gate "$h"; fi
 			destroy_confirmation cleanup ""
-			run node "$h" "OKX_CONFIRM=$h okx-host-hard-clean clean" || stop "clean failed or was interrupted on $h: the series stops here. If the SSH session was lost, the unit may still run: 'make cleanup HOST=$h LAB=$LAB' waits for it and verifies"
+			if [ -n "$INSTALLED_CLEAN_SHA" ]; then
+				handoff_clean "$h" clean
+			else
+				run node "$h" "OKX_CONFIRM=$h okx-host-hard-clean clean" || stop "clean failed or was interrupted on $h: the series stops here. If the SSH session was lost, the unit may still run: 'make cleanup HOST=$h LAB=$LAB' waits for it and verifies"
+			fi
 		fi
 		say "$h: verify over a new SSH connection"
 		run node "$h" "okx-host-hard-clean verify" || stop "verify FAILED on $h: the series stops here"

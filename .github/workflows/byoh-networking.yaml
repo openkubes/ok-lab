@@ -94,7 +94,7 @@ jobs:
               ;;
             continuation)
               cd tests
-              run_fixtures -m unittest -v -c test_day0.WorkloadAccess test_destroy_authorization test_interrupted_host_reset test_coordinated_destroy test_destroy_resume test_retire_enrollments \
+              run_fixtures -m unittest -v -c test_day0.WorkloadAccess test_destroy_authorization test_interrupted_host_reset test_cleanup_firewall test_coordinated_destroy test_destroy_resume test_retire_enrollments \
                 test_workload_completion test_workload_resume test_workload_up
               ;;
             *) exit 2 ;;

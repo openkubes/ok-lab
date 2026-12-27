@@ -2458,6 +2458,8 @@ class Deployment:
             presented["runtime"] = {key: actual[key] for key in ("index_digest", "engine_commit", "tree_digest")}
             presented["inputs_digest"] = "sha256:" + plan_digest({"original": plan["inputs"], "current": actual})
             presented["expires_at"] = datetime.fromtimestamp(cleanup_expires, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            presented["warnings"].append("Use the signed recovery helper as root on the listed hosts only. "
+                                         "Preserve installed pins and record verification for unallocated hosts.")
         if plan["recovery"]["backupSHA256"]:
             presented["warnings"].append("Backup SHA-256: " + plan["recovery"]["backupSHA256"])
         if plan.get("auditStop") is not None:
@@ -6086,6 +6088,13 @@ class Deployment:
                                         "registryName": plan["registryName"], "specSHA256": plan["guardSpecSHA256"]}
                 if "approval" in plan and operation == "hard-reset":
                     data["destroyRecovery"] = plan["recovery"]
+                    # The released hosts retain the original installation's signed helper.
+                    source = getattr(self, "destroy_source_release", None)
+                    if source and getattr(self, "destroy_checkpoint_release", None):
+                        helper = "scripts/host-reuse/okx-host-hard-clean.sh"
+                        original = digest(source.source(helper))
+                        if original != digest(self.runtime.source(helper)):
+                            data["installedCleanupSHA256"] = original
         up = getattr(self, "up", None)
         if up is not None:
             data["unifiedUp"] = up.run.plan_id

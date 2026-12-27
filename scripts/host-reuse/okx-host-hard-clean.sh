@@ -14,7 +14,7 @@
 #   plan        read-only: what "clean" would do on this host now, and the connectivity checks
 #   clean       AFTER the native reset (ByoHost released): remove the Kubernetes and CNI leftovers
 #   verify      read-only: PASS only if nothing of Kubernetes/CNI is left and the kept things are intact
-# plan and verify write nothing on the host; only clean writes its record and its saved state.
+# plan and verify write nothing on the host; the internal verify-unused action records only retirement evidence.
 # Leftover containerd shims are NOT handled here: before the native reset they are ended with the shim's own Shutdown
 # RPC (okx-shim-identify.sh, okx-shim-shutdown.sh). This script sends no signal to any process.
 # SSH and the network come first: "clean" checks the connectivity (default route, gateway, sshd on :22, the
@@ -119,6 +119,63 @@ plan() {
 	say "packages still installed: $(dpkg -l 2>/dev/null | awk '$1 ~ /^[hi]i/ && $2 ~ /^(kubelet|kubeadm|kubectl|kubernetes-cni|cri-tools)$/ {print $2}' | tr '\n' ' ')"
 }
 
+# A partially joined host can have no nftables tables at all. An empty
+# iptables dump alone is never proof. Check both backends without creating tables.
+confirm_empty_firewall() {
+	local tool version
+	for tool in iptables-save ip6tables-save; do
+		version=$("$tool" --version 2>&1) || die "cannot identify $tool backend"
+		[[ "$version" =~ ^${tool}[[:space:]]v[0-9.]+[[:space:]]\(nf_tables\)$ ]] || die "unexpected $tool backend"
+	done
+	for tool in iptables-save ip6tables-save iptables-legacy-save ip6tables-legacy-save; do
+		"$tool" 2>&1 | cmp -s - /dev/null || die "$tool did not confirm an empty firewall"
+	done
+	# Keep verification read-only, including on an unused host.
+	nft -j list ruleset 2>&1 | python3 -IB -c '
+import json, sys
+def unique(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("ambiguous nft output")
+    return dict(pairs)
+doc = json.load(sys.stdin, object_pairs_hook=unique)
+meta, = doc["nftables"]
+if (set(doc) != {"nftables"} or set(meta) != {"metainfo"}
+        or type(meta["metainfo"]["json_schema_version"]) is not int
+        or meta["metainfo"]["json_schema_version"] != 1):
+    sys.exit(1)
+' || die "nft did not confirm an empty ruleset"
+}
+
+check_firewall() {
+	# the firewall is judged from dumps that were read successfully: a failed query stops here, it is never "no rules"
+	iptables-save 2> "$ROOT/fw.err" > "$ROOT/iptables.before" || die "iptables-save failed: the firewall state is unknown, nothing was changed"
+	[ ! -s "$ROOT/fw.err" ] || die "iptables-save reported a diagnostic"
+	ip6tables-save 2> "$ROOT/fw.err" > "$ROOT/ip6tables.before" || die "ip6tables-save failed: the firewall state is unknown, nothing was changed"
+	[ ! -s "$ROOT/fw.err" ] || die "ip6tables-save reported a diagnostic"
+	if [ ! -s "$ROOT/iptables.before" ] || [ ! -s "$ROOT/ip6tables.before" ]; then
+		[ ! -s "$ROOT/iptables.before" ] && [ ! -s "$ROOT/ip6tables.before" ] || die "inconsistent empty firewall dumps"
+		confirm_empty_firewall
+		return
+	fi
+	local dump
+	for dump in "$ROOT/iptables.before" "$ROOT/ip6tables.before"; do
+		grep -q '^\*' "$dump" && grep -q '^COMMIT$' "$dump" || die "incomplete firewall dump"
+	done
+	[ "$(grep -h '^-A' "$ROOT/iptables.before" "$ROOT/ip6tables.before" | grep -v -c -E 'KUBE|CILIUM|cilium' || true)" = 0 ] || die "there are iptables rules that are not Kubernetes' or Cilium's: not filtered automatically"
+	[ -z "$(grep -h -E '^:[^ ]+ (DROP|REJECT)' "$ROOT/iptables.before" "$ROOT/ip6tables.before" || true)" ] || die "a firewall chain has a policy other than ACCEPT: not handled automatically"
+}
+
+apply_firewall() {
+	if [ ! -s "$ROOT/iptables.before" ]; then
+		confirm_empty_firewall
+		net_gate "empty firewall"
+		return
+	fi
+	grep -v -E 'KUBE|CILIUM|cilium' "$ROOT/iptables.before" > "$ROOT/iptables.after"
+	grep -v -E 'KUBE|CILIUM|cilium' "$ROOT/ip6tables.before" > "$ROOT/ip6tables.after"
+	firewall_step
+}
+
 clean() {
 	identity
 	install -d -m 700 "$ROOT"
@@ -127,12 +184,7 @@ clean() {
 	! pgrep -x 'kubelet|kube-apiserver|etcd|kube-proxy|cilium-agent' >/dev/null || die "Kubernetes processes are running"
 	! pgrep -f 'kubeadm reset|crictl_cmd rmp' >/dev/null || die "a host reset is running"
 	local m l f bad
-	# the firewall is judged from dumps that were read successfully: a failed query stops here, it is never "no rules"
-	iptables-save > "$ROOT/iptables.before" || die "iptables-save failed: the firewall state is unknown, nothing was changed"
-	ip6tables-save > "$ROOT/ip6tables.before" || die "ip6tables-save failed: the firewall state is unknown, nothing was changed"
-	[ -s "$ROOT/iptables.before" ] && [ -s "$ROOT/ip6tables.before" ] || die "a firewall dump is empty: the firewall state is unknown, nothing was changed"
-	[ "$(grep -h '^-A' "$ROOT/iptables.before" "$ROOT/ip6tables.before" | grep -v -c -E 'KUBE|CILIUM|cilium' || true)" = 0 ] || die "there are iptables rules that are not Kubernetes' or Cilium's: not filtered automatically"
-	[ -z "$(grep -h -E '^:[^ ]+ (DROP|REJECT)' "$ROOT/iptables.before" "$ROOT/ip6tables.before" || true)" ] || die "a firewall chain has a policy other than ACCEPT: not handled automatically"
+	check_firewall
 	bad=$(net_bad); [ -z "$bad" ] || die "connectivity is not healthy BEFORE the cleanup: $(echo "$bad" | tr '\n' ';')"
 	kept > "$ROOT/kept.before"
 	{ ip rule; ip -6 rule; ip route show table all; } > "$ROOT/routing.before"
@@ -162,9 +214,7 @@ clean() {
 	while ip -6 rule | grep -q 'lookup 2004'; do ip -6 rule del lookup 2004; done
 	net_gate "policy routing"
 	# 5 firewall: drop only the lines of Kubernetes and Cilium (the check above made sure there are no others)
-	grep -v -E 'KUBE|CILIUM|cilium' "$ROOT/iptables.before" > "$ROOT/iptables.after"
-	grep -v -E 'KUBE|CILIUM|cilium' "$ROOT/ip6tables.before" > "$ROOT/ip6tables.after"
-	firewall_step
+	apply_firewall
 	say "net ok after: firewall"
 	# 6 files and directories
 	for f in $DIRS; do rm -rf --one-file-system "$f"; done
@@ -211,7 +261,12 @@ verify() {
 	none() { if [ -z "$2" ]; then say "PASS $1"; else say "FAIL $1"; bad=1; fi; }   # PASS only if the finding is empty
 	# a query that fails is a finding of its own: its empty output is never read as "nothing left"
 	q() { local v=$1 o; shift; if o=$("$@" 2>/dev/null); then printf -v "$v" '%s' "$o"; else qfail="$qfail [$*]"; printf -v "$v" '%s' ""; fi; }
-	q FW iptables-save; q FW6 ip6tables-save; q BPF bpftool net show; q RULES ip rule; q NETNS ip netns list; q LISTEN ss -ltnH; q LINKS ip -br link
+	q FW iptables-save; q FW6 ip6tables-save
+	if [ -z "$qfail" ] && { [ -z "$FW" ] || [ -z "$FW6" ]; }; then
+		[ -z "$FW$FW6" ] || die "inconsistent empty firewall dumps"
+		confirm_empty_firewall
+	fi
+	q BPF bpftool net show; q RULES ip rule; q NETNS ip netns list; q LISTEN ss -ltnH; q LINKS ip -br link
 	none "every state query answered (firewall, BPF, policy routing, network namespaces, listeners, links)" "$qfail"
 	chk "no Kubernetes or runtime process" "! pgrep -x 'kubelet|kube-apiserver|kube-controller|kube-scheduler|etcd|kube-proxy|containerd|containerd-shim|cilium-agent|cilium-envoy' >/dev/null"
 	chk "no kubelet/containerd unit active" "[ \"\$(systemctl is-active kubelet 2>/dev/null || true)\" != active ] && [ \"\$(systemctl is-active containerd 2>/dev/null || true)\" != active ]"
@@ -232,10 +287,40 @@ verify() {
 	say "verify PASS: $(hostname) is clean; identity $(cat /etc/machine-id) $(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | cut -d' ' -f2)"
 }
 
+# Unallocated hosts never run clean. Retirement still needs a sealed pair
+# of real identity/network observations and an explicit verification record.
+verify_unused() {
+	local claim=$1 tmp line
+	identity
+	[[ "$claim" =~ ^[a-f0-9]{32}$ ]] || die "missing destroy run identity"
+	verify
+	line="run=$claim host=$(hostname) mode=verify-unused exit=0 script_sha256=$(sha256sum "$SELF" | cut -d' ' -f1)"
+	# Retirement moves each completed generation to host-reuse.sealed-<clusterUID>.
+	# Never adopt or overwrite an unsealed foreign run.
+	if [ -e "$ROOT" ] || [ -L "$ROOT" ]; then
+		[ -d "$ROOT" ] && [ ! -L "$ROOT" ] && [ -s "$ROOT/kept.before" ] &&
+			[ ! -L "$ROOT/kept.before" ] && [ ! -L "$ROOT/kept.after" ] && [ ! -L "$ROOT/record.log" ] &&
+			cmp -s "$ROOT/kept.before" "$ROOT/kept.after" &&
+			[ "$(cut -d' ' -f2- "$ROOT/record.log")" = "$line" ] || die "different prior host history"
+		kept | cmp -s - "$ROOT/kept.before"
+		return
+	fi
+	mkdir -p -- "$(dirname "$ROOT")"
+	tmp=$(mktemp -d "$ROOT.unused.XXXXXXXX")
+	kept > "$tmp/kept.before"
+	verify
+	kept > "$tmp/kept.after"
+	cmp -s "$tmp/kept.before" "$tmp/kept.after" || die "kept state changed during verification"
+	printf '%s %s\n' "$(date -u +%FT%TZ)" "$line" > "$tmp/record.log"
+	mv -Tn -- "$tmp" "$ROOT"
+	[ ! -e "$tmp" ] || die "concurrent verification history"
+}
+
 [ -z "${OKX_SOURCE_ONLY:-}" ] || return 0 # tests source the functions
 case "$MODE" in
 plan) plan ;;
 clean) trap record EXIT; clean ;;
 verify) verify ;;
+verify-unused) verify_unused "${2:-}" ;;
 *) die "usage: $0 plan | clean | verify" ;;
 esac
