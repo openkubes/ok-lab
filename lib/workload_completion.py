@@ -16,11 +16,20 @@ RECEIPTS = {"reserve": "reservation-operation", "enroll": "demo-enroll", "provis
 PROTECTED = "safety.openkubes.org/in-place-only"
 
 
-def protection_state(deployment, namespace):
+def protection_state(deployment, namespace, *, abort_run=None):
+    destroy = deployment.directory / "destroy.json"
+    pending = os.path.lexists(destroy)
+    if pending and abort_run:
+        # Only the re-read of this precise approval before the slot CAS.
+        journal = d.read_record(destroy)
+        coordination = journal.get("coordination", {})
+        pending = not (journal.get("phase") == "authorized"
+                       and coordination.get("active", {}).get("runID") == abort_run
+                       and coordination.get("plan", {}).get("interrupted"))
     label = namespace.get("labels", {}).get(PROTECTED)
     protection = d.read_record(deployment.directory / "demo-protect.json") or {}
     if (label not in (None, "true") or protection.get("phase") == "done" and label != "true"
-            or any(os.path.lexists(deployment.directory / name) for name in ("destroy.json", "reservation-release.json"))):
+            or pending or os.path.lexists(deployment.directory / "reservation-release.json")):
         raise d.Stop("the original lifecycle protection or retirement state changed")
     return label == "true"
 
@@ -200,7 +209,7 @@ def verify_guard_registration(deployment, receipt, scope, uid):
 
 
 def verify_completed(deployment, operation, *, include_audit=True, continuation=None,
-                     defer_provision_secret_denials=False):
+                     defer_provision_secret_denials=False, abort_run=None):
     """Return False only for a step that can use its existing fresh or interrupted-operation path."""
     if defer_provision_secret_denials and (include_audit or operation not in ("bootstrap", "reserve", "enroll")
             or (continuation or {}).get("data", {}).get("operation") != "provision"):
@@ -213,7 +222,7 @@ def verify_completed(deployment, operation, *, include_audit=True, continuation=
         receipt = d.read_record(deployment.receipt)
         if not receipt or receipt.get("ready") is not True:
             namespace = deployment.get(f"namespace/{deployment.lab}", missing=True)
-            if namespace and protection_state(deployment, namespace["metadata"]):
+            if namespace and protection_state(deployment, namespace["metadata"], abort_run=abort_run):
                 raise d.Stop("protected workload lacks a completed bootstrap receipt; preserve its protection")
             return False
         scope = deployment.checked_scope(allow_protected=True)
@@ -234,7 +243,7 @@ def verify_completed(deployment, operation, *, include_audit=True, continuation=
         receipt = d.read_record(deployment.directory / f"{RECEIPTS[operation]}.json") or {}
         phase = receipt.get("submission", {}).get("phase") if operation == "register-guard" else receipt.get("phase")
         ns = deployment.get(f"namespace/{deployment.lab}")["metadata"]
-        protected = protection_state(deployment, ns)
+        protected = protection_state(deployment, ns, abort_run=abort_run)
         if phase != "done":
             if protected:
                 raise d.Stop(f"protected workload lacks a completed {operation} receipt; preserve its protection")

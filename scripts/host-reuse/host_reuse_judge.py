@@ -168,6 +168,52 @@ def cmd_state(args):
                 os.unlink(tmp)
 
 
+def interrupted_machines(items, lab, host_uids):
+    """Seal the observed subset, including claimed machines still waiting for a provider ID."""
+    def cohort(kind):
+        rows = [o for o in items if o["kind"] == kind and md(o).get("namespace") == lab]
+        result = {md(o)["name"]: o for o in rows}
+        if len(result) != len(rows) or any(not md(o).get("uid") or md(o).get("deletionTimestamp") for o in rows):
+            raise ValueError("ambiguous or deleting interrupted cohort")
+        return result
+
+    hosts, machines, byos = map(cohort, ("ByoHost", "Machine", "ByoMachine"))
+    if {name: md(h)["uid"] for name, h in hosts.items()} != host_uids:
+        raise ValueError("interrupted host cohort changed")
+    attached = {}
+    for name, host in hosts.items():
+        spec = host["spec"]
+        ref = spec.get("byoMachineRef")
+        if spec.get("resetRequested") or "inPlaceUpgrade" in spec:
+            raise ValueError("another lifecycle request is present")
+        if ref:
+            key = ref["name"]
+            if key in attached or key not in byos or ref["uid"] != md(byos[key])["uid"]:
+                raise ValueError("interrupted claim differs from the original ByoMachine")
+            attached[key] = name
+    found = {}
+    for machine in machines.values():
+        spec, status = machine["spec"], machine.get("status", {})
+        ref = spec["infrastructureRef"]
+        byo = byos.get(ref["name"])
+        host = attached.get(ref["name"])
+        node = (status.get("nodeRef") or {}).get("name")
+        if (spec.get("clusterName") != lab or ref.get("kind") != "ByoMachine"
+                or ref.get("apiGroup") != "infrastructure.cluster.x-k8s.io"
+                or not byo or not host or not owned_by(byo, machine, controller=True)
+                or status.get("phase") not in ("Running", "Provisioning")
+                or (node is not None and node != host)
+                or spec.get("providerID") != byo["spec"].get("providerID")
+                or (status.get("phase") == "Running" and (not node or not spec.get("providerID")))):
+            raise ValueError("interrupted machine ownership, node or provider changed")
+        found[md(machine)["uid"]] = {"host": host, "byoUID": md(byo)["uid"], "node": node,
+                                     "provider": spec.get("providerID")}
+    if (not found or len(found) != len(machines) or len(found) != len(byos)
+            or len({v["byoUID"] for v in found.values()}) != len(found)):
+        raise ValueError("incomplete or ambiguous interrupted machine claims")
+    return found
+
+
 def cmd_check(mode, objects, hosts_file, lab, scope=None):
     v, c, inventory = View(objects, lab), Checks(), inv(hosts_file)
     hosts, ns = v.kind("ByoHost"), v.namespace()
@@ -197,9 +243,19 @@ def cmd_check(mode, objects, hosts_file, lab, scope=None):
             expected = sum(counts)
         else:
             expected = len(inventory)
-        c.chk(len(machines) == expected and all((m.get("status") or {}).get("phase") == "Running" and "deletionTimestamp" not in md(m) for m in machines),
-              f"{expected} Machines, all Running, none deleting (found {len(machines)})")
-        c.chk(len(bms) == expected and all(b["spec"].get("providerID") for b in bms), "every ByoMachine is bound: none waits for a host")
+        if scope and "interrupted" in scope:
+            if (not scope.get("destroyGuard") or scope.get("operation") != "hard-reset"
+                    or scope.get("destroyRecovery", {}).get("disposition") != "without-backup"
+                    or not topology or len(machines) > expected or PROTECT in labels(ns)
+                    or md(clusters[0])["uid"] != scope["placementClusterUID"]
+                    or interrupted_machines(hosts + machines + bms, lab, scope["hostUIDs"])
+                    != scope["interrupted"]["machines"]):
+                raise ValueError("interrupted reset is outside the authorized machine cohort")
+            expected = len(machines)
+        else:
+            c.chk(len(machines) == expected and all((m.get("status") or {}).get("phase") == "Running" and "deletionTimestamp" not in md(m) for m in machines),
+                  f"{expected} Machines, all Running, none deleting (found {len(machines)})")
+            c.chk(len(bms) == expected and all(b["spec"].get("providerID") for b in bms), "every ByoMachine is bound: none waits for a host")
         claims = [ref.get("uid") for h in hosts if (ref := h["spec"].get("byoMachineRef"))]
         c.chk(len(claims) == expected and len(set(claims)) == expected and set(claims) == {md(b)["uid"] for b in bms},
               "ByoHosts have distinct UID-bound claims for exactly the workload ByoMachines")
@@ -1796,7 +1852,16 @@ def cmd_handoff_seal(directory, objects, topology, namespace_file):
     [cluster] = [o for o in objects if o["kind"] == "Cluster" and md(o).get("namespace") == scope["namespace"]]
     meta = md(cluster)
     class_ref = cluster["spec"]["topology"]["classRef"]
-    if (state["phase"] != "done" or state["clusterUID"] != meta["uid"]
+    phase = "done"
+    if state["phase"] == "applied":
+        contract, _ = day0_contract(os.environ["OKC_DAY0_SCOPE"])
+        if (contract.get("operation") != "hard-reset" or not contract.get("destroyGuard")
+                or contract.get("placementClusterUID") != meta["uid"]
+                or contract.get("namespaceUID") != ns["uid"]
+                or contract.get("interrupted", {}).get("topologySHA256") != hashlib.sha256(Path(topology).read_bytes()).hexdigest()):
+            raise ValueError("applied topology is outside the approved teardown")
+        phase = "applied"
+    if (state["phase"] != phase or state["clusterUID"] != meta["uid"]
             or state["runId"] != plan["runId"] or labels(cluster).get(TOPOLOGY_RUN) != plan["runId"]
             or class_ref["name"] != scope["class"] or class_ref.get("namespace", scope["namespace"]) != scope["namespace"]
             or meta["name"] != scope["name"] or meta["namespace"] != scope["namespace"]

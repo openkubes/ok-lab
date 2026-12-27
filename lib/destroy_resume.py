@@ -77,7 +77,7 @@ def destroy_from_release(original):
     deployment = deployment_for(original, handoff=True)
     if (os.environ.get("OKX_RETIRE_WITHOUT_BACKUP") != "1"
             or os.environ.get("OKX_VERIFY_RESET_BACKUP")
-            or os.environ.get("OKC_INSTALLATION_CONFIRMATION") != "guided-installation/v1"):
+            or os.environ.get("OKC_INSTALLATION_CONFIRMATION") not in ("guided-installation/v1", "interrupted-workload/v1")):
         raise Stop("the release handoff requires the guided teardown and its explicit no-backup policy")
     lock_path = deployment.directory / "operator.lock"
     with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "a") as lock:
@@ -86,7 +86,12 @@ def destroy_from_release(original):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         provision = day0.read_record(deployment.directory / "demo-provision.json") or {}
         record = day0.read_record(deployment.work / "upgrade/state.json") or {}
-        if (provision.get("phase") != "done" or record.get("stage") != "closed"
+        # An active provision must pass the original approval, UID, slot,
+        # artifact, enrollment and grant checks in Deployment.prepare_destroy.
+        interrupted = provision.get("phase") == "active" and not record
+        if interrupted != (os.environ["OKC_INSTALLATION_CONFIRMATION"] == "interrupted-workload/v1"):
+            raise Stop("signed teardown scope does not match the recorded provisioning state")
+        if not interrupted and (provision.get("phase") != "done" or record.get("stage") != "closed"
                 or record.get("outcome") != "completed" or not record.get("grantRevocationsSHA")
                 or record.get("clusterUID") != provision["evidence"]["clusterUID"]):
             raise Stop("the release handoff requires the completed original workload and protected upgrade")

@@ -401,6 +401,12 @@ topology_interlock() {
 	for name in topology scale; do
 		case "$CMD/$name" in provision/topology | scale/scale) continue ;; esac
 		state=$(judge state get "$HRDIR/$name-state.json" phase) || stop "$name state is unreadable"
+		if [ "$name/$state" = topology/applied ] && bound_destroy &&
+			jq -e '.interrupted.machines | length > 0' "$DAY0_RESET_SCOPE" >/dev/null; then
+			demo_slot
+			( PSTATE="$HRDIR/topology-state.json"; require_no_old_watch ) || stop "grant writer still active"
+			continue
+		fi
 		[ -z "$state" ] || [ "$state" = "done" ] || stop "$name operation is incomplete ($state)"
 	done
 }
