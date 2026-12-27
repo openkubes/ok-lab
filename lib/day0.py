@@ -434,8 +434,20 @@ def valid_enrollment_authorization(receipt, plan):
     return sealed_enrollment_authorization(receipt, plan) and receipt["issued"] <= time() < receipt["expires"]
 
 
-def check_host_tools_authorization(lab, host, address, machine_id, expected_digest):
-    deployment = Deployment()
+R3_RELEASE = "sha256:258db3923657c28d9baf0fc9cfffdeda939852573685772dbf8c6493c7f31aeb"
+CLEANUP_TRANSITION = ("09675b926810a1cb9a21b775afbbb2d9edc30bc5339e085c73d201c532467180->"
+                      "b9ded8aeed3806e6cc748ae2eae7b101915e127f4afd5e4eca361cc04ba17e68")
+
+
+def check_host_tools_authorization(lab, host, address, machine_id, expected_digest, original=None):
+    if original is not None:
+        from destroy_resume import workload_predecessor
+        if original != R3_RELEASE:
+            raise Stop("unexpected enrollment predecessor")
+        _, _, previous = workload_predecessor(original)
+        deployment = Deployment(destroy_resume_release=previous)
+    else:
+        deployment = Deployment()
     path = deployment.directory / "enroll-authorization.json"
     receipt = read_record(path)
     check_scope = deployment.checked_scope
@@ -443,7 +455,21 @@ def check_host_tools_authorization(lab, host, address, machine_id, expected_dige
         path = deployment.directory / "protected-scale-enrollment.json"
         receipt = read_record(path)
         check_scope = deployment.protected_scale_enrollment_scope
+    transition = False
+    if not receipt or plan_digest(receipt) != expected_digest:
+        path = deployment.directory / "cleanup-enrollment.json"
+        receipt = read_record(path)
+        check_scope = deployment.checked_scope
+        transition = True
     plan = receipt["plan"] if receipt else {}
+    if transition:
+        claim = deployment.enrollment_continuation()
+        if (not deployment.runtime or deployment.runtime.development_session is not None
+                or not claim or claim["receipt"]["phase"] != "active"
+                or plan.get("transition") != CLEANUP_TRANSITION
+                or plan.get("release") != deployment.runtime.digest
+                or plan.get("slot") != claim["receipt"]):
+            raise Stop("cleanup transition requires the approved signed enrollment and active claim")
     if (not valid_enrollment_authorization(receipt, plan) or plan_digest(receipt) != expected_digest
             or plan["lab"] != lab or deployment.lab != lab
             or deployment.known != str(deployment.home / "known_hosts")
@@ -454,7 +480,7 @@ def check_host_tools_authorization(lab, host, address, machine_id, expected_dige
             or check_scope() != plan["scope"]
             or read_record(path) != receipt or not valid_enrollment_authorization(receipt, plan)):
         raise Stop("host tools are outside the current Day-0 fleet authorization")
-    print(receipt["expires"])
+    print(str(receipt["expires"]) + (":transition" if transition else ""))
 
 
 # OK-241 WP-5: the operator-facing Make settings. The Makefile reports those the operator set (on the command line
@@ -5386,11 +5412,28 @@ class Deployment:
         if {obj["metadata"]["name"] for obj in existing} - allowed_hosts.keys():
             raise Stop("the Day-0 namespace contains foreign or excluded ByoHosts")
 
+        up = getattr(self, "up", None)
+        transition = (up is not None and getattr(up, "plan", {}).get("scope", {}).get("cleanup_transition")
+                      == CLEANUP_TRANSITION and path.name == "enroll-authorization.json")
+        original_path = path
+        if transition:
+            path = self.directory / "cleanup-enrollment.json"
+
         def current_plan():
             if scope_check() != scope:
                 raise Stop("enrollment fleet or management scope changed")
-            return {"lab": self.lab, "scope": scope, "trust": digest(Path(self.known).read_bytes()),
-                    "tools": digest((MGMT / "tools.env").read_bytes()), "agent": [agent, unit]}
+            current = {"lab": self.lab, "scope": scope, "trust": digest(Path(self.known).read_bytes()),
+                       "tools": digest((MGMT / "tools.env").read_bytes()), "agent": [agent, unit]}
+            if transition:
+                up.require("enroll")
+                self.check_demo_slot()
+                prior = read_record(original_path)
+                if (prior is not None and not sealed_enrollment_authorization(prior, current)) or (
+                        self.destroy_resume_release is not None and not prior):
+                    raise Stop("original enrollment authorization differs from the verified cohort")
+                current.update(transition=CLEANUP_TRANSITION, release=self.runtime.digest,
+                               slot={"phase": "active", **self.demo})
+            return current
 
         fleet = sorted(scope["hosts"].items())
         plan = current_plan()
@@ -5421,7 +5464,6 @@ class Deployment:
         pending = any(not (record and record.get("complete")) for record in records)
         if current_plan() != plan:
             raise Stop("enrollment plan changed during verification")
-        up = getattr(self, "up", None)
         authorization = authorize_fleet(path, plan, up=up) if pending else None
         authorization_digest = plan_digest(authorization) if pending else None
 
@@ -6362,7 +6404,8 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
             else:
                 authorized()
                 run(deployment.remote, "host-tools-day0", deployment.lab, name, identity["address"],
-                    identity["machineID"], authorization_digest)
+                    identity["machineID"], authorization_digest,
+                    *([R3_RELEASE] if getattr(deployment, "destroy_resume_release", None) is not None else []))
                 authorized()
             enroll.stage_files(resume=True, **({"authorized": authorized} if authorized is not None else {}))
             checked_scope()
@@ -6731,7 +6774,7 @@ def main():
                                           state={"management_discovery": discovery}, changes=changes,
                                           protections=protections, prerequisites=prerequisites)
             return 0
-        if len(sys.argv) == 7 and sys.argv[1] == "check-host-tools-authorization":
+        if len(sys.argv) in (7, 8) and sys.argv[1] == "check-host-tools-authorization":
             check_host_tools_authorization(*sys.argv[2:])
             return 0
         # Always the kubectl and kustomize that make init installed from their tools.env pins (OK-241 WP-4, T-08):

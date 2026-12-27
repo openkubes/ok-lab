@@ -127,8 +127,8 @@ class Approval:
         # entries. Bind the newly observed registry in this plan and retain the original serving Guard identity.
         if (previous is not None or continuation is not None or enrollment is not None) and delegated:
             delegated = {**delegated, "registryUID": self.guard["registryUID"], "registryName": self.guard["registryName"]}
-        if "register-guard" in steps and (delegated != self.guard
-                                          or self.d.lab in self.guard["registry"]):
+        if ("register-guard" in steps or (enrollment is not None and getattr(self.d, "destroy_resume_release", None))) and (
+                delegated != self.guard or self.d.lab in self.guard["registry"]):
             raise d.Stop("management administrator must authorize this workload's registration with the current Guard")
         self.host_pins, self.audit_pins = self.prepared_trust()
         inventory = d.doc(self.d.inventory, "inventory")
@@ -186,6 +186,10 @@ class Approval:
                      "prerequisites": ["verified-administrator-handoff", "verified-management-and-reservation-authority"],
                      "expires_at": datetime.fromtimestamp(self.expires, timezone.utc).isoformat(timespec="seconds")
                          .replace("+00:00", "Z")}
+        if "enroll" in steps and getattr(self.d.runtime, "development_session", None) is None:
+            self.plan["scope"]["cleanup_transition"] = d.CLEANUP_TRANSITION
+            self.plan["warnings"].append("Allow only the verified v1.2.3 cleanup helper and checksum to transition "
+                                         "on the listed workload hosts: " + d.CLEANUP_TRANSITION)
         if "provision" in steps:
             self.plan["warnings"].append("Network qualification creates and removes a temporary restricted probe namespace in this workload.")
             if self.d.local_path_storage:
@@ -697,6 +701,28 @@ def continue_provisioning(deployment, *, explicit_preapply=False):
         perform(approval)
 
 
+def resume_r3_enrollment(deployment):
+    """Finish only the existing enrollment. Leave the installation bound to its signed R3 runtime."""
+    enrollment = deployment.enrollment_continuation()
+    if (not enrollment or enrollment["receipt"]["phase"] not in ("active", "verified")
+            or remaining(deployment, enrollment)[:1] != ["enroll"]
+            or not d.read_record(deployment.directory / "enroll-authorization.json")):
+        raise d.Stop("R3 requires its original enrollment claim, authorization and completed reservation prefix")
+    with tempfile.TemporaryDirectory(prefix="workload-up-", dir=deployment.work) as directory:
+        approval = Approval(deployment, ["enroll"], Path(directory), enrollment=enrollment)
+        if (approval.plan["scope"].get("cleanup_transition") != d.CLEANUP_TRANSITION
+                or deployment.lab in approval.guard["registry"]):
+            raise d.Stop("cannot transition an unverified or protected enrollment")
+        approval.plan["summary"] = f"Resume only the original enrollment of {deployment.lab}. Stop before provisioning."
+        d.confirm(approval.plan)
+        approval.authorized()
+        deployment.up = approval
+        approval.step = "enroll"
+        approval.require("enroll")
+        perform(approval)
+        print("Enrollment verified. Continue with ok up in the original installation context.")
+
+
 def resume_cross_release(original, *, development=False):
     from destroy_resume import deployment_for
 
@@ -707,6 +733,9 @@ def resume_cross_release(original, *, development=False):
             raise d.Stop("workload operator lock must be an owner-only file")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         claim = d.read_record(deployment.directory / "demo-provision.json") or {}
+        if not claim and not development and original == d.R3_RELEASE:
+            resume_r3_enrollment(deployment)
+            return
         if claim.get("phase") != "active":
             raise d.Stop("cross-release recovery requires the original active provisioning claim")
         continue_provisioning(deployment, explicit_preapply=not development)

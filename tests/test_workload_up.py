@@ -29,6 +29,65 @@ class UnifiedUp(unittest.TestCase):
         self.deployment.home = self.deployment.work = self.deployment.directory = self.home
         self.deployment.runtime = SimpleNamespace(digest="sha256:" + "a" * 64, tree="sha256:" + "b" * 64, commit="c" * 40)
 
+    def test_r3_enrollment_recovery_limits_approval_and_rechecks_claim(self):
+        deployment = self.deployment
+        claim = {"receipt": {"phase": "active"}}
+        deployment.enrollment_continuation.return_value = claim
+        with patch.object(up, "remaining", return_value=["enroll", "provision"]) as remaining, \
+                patch.object(d, "read_record", return_value={"original": True}), \
+                patch.object(up, "Approval") as factory, patch.object(d, "confirm") as confirm, \
+                patch.object(up, "perform") as perform:
+            approval = factory.return_value
+            approval.plan = {"scope": {"cleanup_transition": d.CLEANUP_TRANSITION}}
+            approval.guard = {"registry": {}}
+            confirm.side_effect = d.Stop("declined")
+            with self.assertRaisesRegex(d.Stop, "declined"):
+                up.resume_r3_enrollment(deployment)
+            perform.assert_not_called()
+            confirm.side_effect = None
+            up.resume_r3_enrollment(deployment)
+            self.assertEqual(factory.call_args.args[1], ["enroll"])
+            self.assertEqual(factory.call_args.kwargs["enrollment"], claim)
+            approval.require.assert_called_once_with("enroll")
+            perform.assert_called_once_with(approval)
+            approval.guard["registry"]["example"] = {}
+            with self.assertRaises(d.Stop):
+                up.resume_r3_enrollment(deployment)
+            remaining.return_value = ["reserve", "enroll"]
+            with self.assertRaises(d.Stop):
+                up.resume_r3_enrollment(deployment)
+            deployment.enrollment_continuation.return_value = None
+            with self.assertRaises(d.Stop):
+                up.resume_r3_enrollment(deployment)
+            perform.assert_called_once()
+
+    def test_signed_cleanup_enrollment_requires_active_exact_receipt(self):
+        flow = self.deployment
+        flow.known = str(self.home / "known_hosts")
+        Path(flow.known).write_bytes(b"pin")
+        flow.runtime.development_session = None
+        slot = {"phase": "active", "uid": "id", "data": {"runID": "run"}}
+        flow.enrollment_continuation.return_value = {"receipt": slot}
+        scope = {"hosts": {"cp": {"address": "192.0.2.2", "machineID": "id"}}}
+        flow.checked_scope.return_value = scope
+        plan = dict(scope=scope, lab=flow.lab, trust=d.digest(b"pin"), release=flow.runtime.digest,
+                    transition=d.CLEANUP_TRANSITION, slot=slot, tools=d.digest((d.MGMT / "tools.env").read_bytes()))
+        receipt = dict(plan=plan, digest=d.plan_digest(plan), issued=10, expires=10 + d.ENROLLMENT_VALIDITY)
+        d.save_record(self.home / "cleanup-enrollment.json", receipt)
+        args = (flow.lab, "cp", "192.0.2.2", "id", d.plan_digest(receipt))
+        with patch.object(d, "Deployment", return_value=flow), patch.object(d, "time", return_value=11) as clock, \
+                patch("builtins.print") as seen:
+            d.check_host_tools_authorization(*args)
+            seen.assert_called_once_with(str(receipt["expires"]) + ":transition")
+            for invalid in (None, {"receipt": {**slot, "uid": "other"}}, {"receipt": {**slot, "phase": "done"}}):
+                flow.enrollment_continuation.return_value = invalid
+                with self.assertRaises(d.Stop):
+                    d.check_host_tools_authorization(*args)
+            flow.enrollment_continuation.return_value = {"receipt": slot}
+            clock.return_value = receipt["expires"]
+            with self.assertRaises(d.Stop):
+                d.check_host_tools_authorization(*args)
+
     def rows(self):
         return [json.loads(line) for line in (self.run_dir / events.STREAM).read_text().splitlines()]
 
