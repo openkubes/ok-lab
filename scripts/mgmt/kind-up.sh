@@ -333,12 +333,14 @@ runtime_images_ok() {   # every CAPI/cert-manager container runs a locked image 
 # ---- A1 KubeadmControlPlane controller (K1; CLUSTERCTL_SOURCE=bundle) -------------------------------------------------
 kcp_meta() { records "$KCP_LOCK_FILE" meta | awk -v k="$1" '$1 == k { print $2 }'; }
 kcp_check() {   # the pushed KCP lock is the one TOOLS_ENV pins; REPRODUCED; the bundle names exactly its image
-  local commit ref amd64
+  local commit ref amd64 provenance version
   [[ "${KCP_A1_LOCK_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || stop "TOOLS_ENV must pin KCP_A1_LOCK_SHA256 (A1 KubeadmControlPlane controller)"
   [ -f "$KCP_LOCK_FILE" ] && [ ! -L "$KCP_LOCK_FILE" ] || stop "KCP lock $KCP_LOCK_FILE missing: push it with remote.sh bootstrap"
   [ "$(sha256sum "$KCP_LOCK_FILE" | cut -d' ' -f1)" = "$KCP_A1_LOCK_SHA256" ] || stop "KCP lock does not match KCP_A1_LOCK_SHA256 of TOOLS_ENV"
-  [ "$(kcp_meta build_provenance)" = REPRODUCED ] || stop "KCP lock: build provenance $(kcp_meta build_provenance) is not installable (REPRODUCED only)"
-  [ "$(kcp_meta capi_version)" = "$CAPI_VERSION" ] || stop "KCP lock and CAPI_VERSION disagree"
+  provenance=$(kcp_meta build_provenance)   # outside conditions: errexit stays active (L8 gate)
+  version=$(kcp_meta capi_version)
+  [ "$provenance" = REPRODUCED ] || stop "KCP lock: build provenance $provenance is not installable (REPRODUCED only)"
+  [ "$version" = "$CAPI_VERSION" ] || stop "KCP lock and CAPI_VERSION disagree"
   commit=$(kcp_meta source_commit)
   read -r ref _ amd64 _ < <(records "$KCP_LOCK_FILE" image)
   [[ "$commit" =~ ^[0-9a-f]{40}$ && "$amd64" =~ ^sha256:[0-9a-f]{64}$ ]] &&
