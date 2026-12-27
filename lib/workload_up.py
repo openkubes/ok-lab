@@ -719,6 +719,10 @@ def resume_r3_enrollment(deployment):
         deployment.up = approval
         approval.step = "enroll"
         approval.require("enroll")
+        if deployment.enrollment_continuation() != enrollment or remaining(deployment, enrollment)[:1] != ["enroll"]:
+            raise d.Stop("original enrollment changed during authorization")
+        # Keep the original up-run pointer. This enrollment-only handoff has its
+        # own lifecycle evidence and cannot become a provisioning predecessor.
         perform(approval)
         print("Enrollment verified. Continue with ok up in the original installation context.")
 

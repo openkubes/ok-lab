@@ -462,6 +462,8 @@ def check_host_tools_authorization(lab, host, address, machine_id, expected_dige
         check_scope = deployment.checked_scope
         transition = True
     plan = receipt["plan"] if receipt else {}
+    if original is not None and not transition:
+        raise Stop("cross-release enrollment requires the cleanup transition receipt")
     if transition:
         claim = deployment.enrollment_continuation()
         if (not deployment.runtime or deployment.runtime.development_session is not None
@@ -6403,9 +6405,10 @@ def enroll_one(deployment, name, identity, *, authorized=None, authorization_dig
                 run(deployment.remote, "host-tools-explicit", name, identity["address"], identity["machineID"])
             else:
                 authorized()
+                previous = getattr(deployment, "destroy_resume_release", None)
                 run(deployment.remote, "host-tools-day0", deployment.lab, name, identity["address"],
                     identity["machineID"], authorization_digest,
-                    *([R3_RELEASE] if getattr(deployment, "destroy_resume_release", None) is not None else []))
+                    *([previous.digest] if previous and deployment.runtime.development_session is None else []))
                 authorized()
             enroll.stage_files(resume=True, **({"authorized": authorized} if authorized is not None else {}))
             checked_scope()
