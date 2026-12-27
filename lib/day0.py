@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -115,11 +116,49 @@ def report_progress(operation):
 PYTHON = (sys.executable, "-I", *workspace_tools.SOURCE_ONLY)
 
 
+def wait_for_provision(args, kwargs):
+    """Keep the sealed scope and authorization FDs alive through the engine EXIT trap.
+
+    subprocess.run kills its child on KeyboardInterrupt. The guided CLI already
+    signals the recipe group and bounds its lifetime. Forward a direct signal
+    too, without interrupting the wait or killing a running revocation.
+    """
+    interrupted = False
+    process = None
+
+    def stop(signum, frame):
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            if process is not None:
+                process.terminate()
+
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        for sig in previous:
+            signal.signal(sig, stop)
+        if interrupted:
+            raise KeyboardInterrupt
+        process = subprocess.Popen(args, text=True, **kwargs)
+        if interrupted:
+            process.terminate()
+        status = process.wait()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    if interrupted or status in (130, -signal.SIGINT, -signal.SIGTERM):
+        raise KeyboardInterrupt
+    if status:
+        raise subprocess.CalledProcessError(status, args)
+
+
 def run(*args, capture=False, progress=None, **kwargs):
     if progress is not None:
         with report_progress(progress):
             return run(*args, capture=capture, **kwargs)
     lifecycle_events.child_process(kwargs)
+    if args == (ROOT / "scripts/host-reuse/host-reuse.sh", "provision") and not capture:
+        return wait_for_provision(args, kwargs)
     return subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE if capture else None, **kwargs).stdout
 
 

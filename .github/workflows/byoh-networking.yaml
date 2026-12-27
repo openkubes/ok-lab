@@ -37,6 +37,7 @@ jobs:
           TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)
           export TMPDIR
           python -W error::ResourceWarning tests/test_byoh_networking.py
+          python -W error::ResourceWarning tests/test_provision_interrupt.py
           python -W error::ResourceWarning tests/test_local_path_storage.py
           python -W error::ResourceWarning tests/test_topology_provision.py
           python -W error::ResourceWarning -m unittest discover -s tests -p test_parallel_enrollment.py
