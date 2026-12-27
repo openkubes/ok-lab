@@ -48,6 +48,7 @@ nft() {
       failed) return 1 ;;
       blank) return 0 ;;
       warn-nft) echo diagnostic >&2 ;;
+      space-nft) echo " " >&2 ;;
       malformed) echo '{'; return ;;
       duplicate) echo '{"nftables":[],"nftables":[{"metainfo":{"json_schema_version":1}}]}'; return ;;
       live) echo '{"nftables":[{"metainfo":{"json_schema_version":1}},{"table":{}}]}'; return ;;
@@ -74,6 +75,29 @@ echo applied
             self.assertNotIn("restore", result.stdout)
         return result.stdout
 
+    def test_verify_rejects_whitespace_truncation_and_diagnostics(self):
+        for state, allowed in (("normal", True), ("whitespace", False), ("truncated", False),
+                               ("mixed", False), ("diagnostic", False), ("failed", False)):
+            with self.subTest(state=state):
+                result = subprocess.run(["bash", "-c", r"""
+OKX_SOURCE_ONLY=1 source "$1"
+scenario=$2
+dump() {
+    case "$scenario" in
+      whitespace) echo " "; return ;;
+      truncated) echo '*filter'; return ;;
+      diagnostic) echo warning >&2 ;;
+      failed) return 1 ;;
+    esac
+    printf '*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n'
+}
+v4=$(quiet_query dump)
+v6=$v4
+if [ "$scenario" = mixed ]; then v6=""; fi
+verify_dumps "$v4" "$v6"
+""", CLEAN, CLEAN, state], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode == 0, allowed, result)
+
     def test_partial_host_confirmed_empty_is_repeatable_without_restore(self):
         for _ in range(2):
             self.assertIn("net ok after", self.exercise("empty", True))
@@ -81,7 +105,7 @@ echo applied
     def test_ambiguous_failed_and_changed_queries_stop(self):
         for case in ("iptables-save", "ip6tables-save", "mixed", "legacy", "legacy-live",
                      "legacy-failed", "failed", "blank", "malformed", "duplicate", "warn",
-                     "warn-nft", "whitespace", "live", "drift", "offline", "foreign", "drop"):
+                     "warn-nft", "space-nft", "whitespace", "live", "drift", "offline", "foreign", "drop"):
             with self.subTest(case=case):
                 output = self.exercise(case)
                 self.assertEqual("checked" in output, case in ("drift", "offline"))

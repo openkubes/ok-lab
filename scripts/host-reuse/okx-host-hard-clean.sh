@@ -119,19 +119,31 @@ plan() {
 	say "packages still installed: $(dpkg -l 2>/dev/null | awk '$1 ~ /^[hi]i/ && $2 ~ /^(kubelet|kubeadm|kubectl|kubernetes-cni|cri-tools)$/ {print $2}' | tr '\n' ' ')"
 }
 
+# Forward only stdout. The pipeline (pipefail) also rejects any stderr byte.
+quiet_query() {
+	{ "$@" 2>&1 >&3 | cmp -s - /dev/null; } 3>&1
+}
+
+require_dump() {
+	awk '/^\*/ { if (opened) bad=1; opened=1 }
+	     /^COMMIT$/ { if (!opened) bad=1; opened=0; complete=1 }
+	     END { exit (bad || opened || !complete) }' || die "incomplete firewall dump"
+}
+
 # A partially joined host can have no nftables tables at all. An empty
 # iptables dump alone is never proof. Check both backends without creating tables.
 confirm_empty_firewall() {
-	local tool version
+	local tool version rules
 	for tool in iptables-save ip6tables-save; do
-		version=$("$tool" --version 2>&1) || die "cannot identify $tool backend"
+		version=$(quiet_query "$tool" --version)
 		[[ "$version" =~ ^${tool}[[:space:]]v[0-9.]+[[:space:]]\(nf_tables\)$ ]] || die "unexpected $tool backend"
 	done
 	for tool in iptables-save ip6tables-save iptables-legacy-save ip6tables-legacy-save; do
 		"$tool" 2>&1 | cmp -s - /dev/null || die "$tool did not confirm an empty firewall"
 	done
 	# Keep verification read-only, including on an unused host.
-	nft -j list ruleset 2>&1 | python3 -IB -c '
+	rules=$(quiet_query nft -j list ruleset)
+	python3 -IB -c '
 import json, sys
 def unique(pairs):
     if len(dict(pairs)) != len(pairs):
@@ -143,7 +155,7 @@ if (set(doc) != {"nftables"} or set(meta) != {"metainfo"}
         or type(meta["metainfo"]["json_schema_version"]) is not int
         or meta["metainfo"]["json_schema_version"] != 1):
     sys.exit(1)
-' || die "nft did not confirm an empty ruleset"
+' <<< "$rules" || die "nft did not confirm an empty ruleset"
 }
 
 check_firewall() {
@@ -159,7 +171,7 @@ check_firewall() {
 	fi
 	local dump
 	for dump in "$ROOT/iptables.before" "$ROOT/ip6tables.before"; do
-		grep -q '^\*' "$dump" && grep -q '^COMMIT$' "$dump" || die "incomplete firewall dump"
+		require_dump < "$dump"
 	done
 	[ "$(grep -h '^-A' "$ROOT/iptables.before" "$ROOT/ip6tables.before" | grep -v -c -E 'KUBE|CILIUM|cilium' || true)" = 0 ] || die "there are iptables rules that are not Kubernetes' or Cilium's: not filtered automatically"
 	[ -z "$(grep -h -E '^:[^ ]+ (DROP|REJECT)' "$ROOT/iptables.before" "$ROOT/ip6tables.before" || true)" ] || die "a firewall chain has a policy other than ACCEPT: not handled automatically"
@@ -254,6 +266,16 @@ firewall_step() {
 	fi
 }
 
+verify_dumps() {
+	if [ -z "$1" ] || [ -z "$2" ]; then
+		[ -z "$1$2" ] || die "inconsistent empty firewall dumps"
+		confirm_empty_firewall
+	else
+		require_dump <<< "$1"
+		require_dump <<< "$2"
+	fi
+}
+
 verify() {
 	identity
 	local bad=0 d qfail="" FW FW6 BPF RULES NETNS LISTEN LINKS
@@ -261,10 +283,9 @@ verify() {
 	none() { if [ -z "$2" ]; then say "PASS $1"; else say "FAIL $1"; bad=1; fi; }   # PASS only if the finding is empty
 	# a query that fails is a finding of its own: its empty output is never read as "nothing left"
 	q() { local v=$1 o; shift; if o=$("$@" 2>/dev/null); then printf -v "$v" '%s' "$o"; else qfail="$qfail [$*]"; printf -v "$v" '%s' ""; fi; }
-	q FW iptables-save; q FW6 ip6tables-save
-	if [ -z "$qfail" ] && { [ -z "$FW" ] || [ -z "$FW6" ]; }; then
-		[ -z "$FW$FW6" ] || die "inconsistent empty firewall dumps"
-		confirm_empty_firewall
+	q FW quiet_query iptables-save; q FW6 quiet_query ip6tables-save
+	if [ -z "$qfail" ]; then
+		verify_dumps "$FW" "$FW6"
 	fi
 	q BPF bpftool net show; q RULES ip rule; q NETNS ip netns list; q LISTEN ss -ltnH; q LINKS ip -br link
 	none "every state query answered (firewall, BPF, policy routing, network namespaces, listeners, links)" "$qfail"
