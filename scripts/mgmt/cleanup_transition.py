@@ -87,7 +87,7 @@ def transition(root, source, host, machine, expiry):
 
     # Empty or interrupted first install stays on the existing missing-files-only path.
     if not os.path.lexists(marker):
-        if not os.path.lexists(script) or not os.path.lexists(config):
+        if not os.path.lexists(script) or not os.path.lexists(config) or not os.path.lexists(wrapper):
             return
     identity()
     lock = os.open(etc, os.O_DIRECTORY | os.O_RDONLY)

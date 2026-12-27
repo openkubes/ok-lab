@@ -67,6 +67,19 @@ class Transition(unittest.TestCase):
             self.apply()
         self.assertFalse(self.marker.exists())
 
+    def test_interrupted_first_install_before_wrapper(self):
+        self.apply()
+        self.wrapper.unlink()
+        with patch.object(t, "replace", side_effect=AssertionError):
+            self.apply()
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(self.wrapper.exists())  # the existing place step supplies it
+
+    def test_pending_marker_prevents_early_verify_success(self):
+        shell = (ROOT / "scripts/mgmt/remote.sh").read_text()
+        verify = shell.split("host_tools_verify_at() {", 1)[1].split("cmd_host_tools()", 1)[0]
+        self.assertIn("[ ! -e /etc/.okx-cleanup-transition ] && [ ! -L /etc/.okx-cleanup-transition ] || exit 1", verify)
+
     def test_interrupted_publications(self):
         replace = t.replace
         for point in (self.marker, self.script, self.config):

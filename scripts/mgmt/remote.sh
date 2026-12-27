@@ -829,7 +829,7 @@ host_tools_verify_at() {
     "$host" "$mid" "${HOST_TOOLS_SUMS[1]}" | shasum -a 256 | cut -d' ' -f1) || return 1
   [[ "$env_hash" =~ ^[a-f0-9]{64}$ ]] || return 1
   got=$(ssh -n "${SSH_OPTS[@]}" "root@$addr" \
-    "echo '$env_hash  /etc/okx-host-hard-clean.env' | sha256sum --quiet -c - || exit 1; $(host_tools_facts_cmd)" 2>/dev/null) || got="UNREADABLE"
+    "[ ! -e /etc/.okx-cleanup-transition ] && [ ! -L /etc/.okx-cleanup-transition ] || exit 1; echo '$env_hash  /etc/okx-host-hard-clean.env' | sha256sum --quiet -c - || exit 1; $(host_tools_facts_cmd)" 2>/dev/null) || got="UNREADABLE"
   if [ "$got" = "$(host_tools_expected "$host" "$mid")" ]; then echo "HOST-TOOLS VERIFY PASS $host"; else echo "HOST-TOOLS VERIFY FAIL $host (run: remote.sh host-tools <lab> $host install)"; return 1; fi
 }
 cmd_host_tools() {
