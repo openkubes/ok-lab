@@ -176,7 +176,8 @@ class LifecycleRun(unittest.TestCase):
         self.assertEqual(projected["none"]["protections"], projected[""]["protections"][1:])
         self.assertEqual(projected["none"]["warnings"][:-1], projected[""]["warnings"])
         self.assertIn("not enforced by the API server", projected["none"]["warnings"][-1])
-        self.assertIn("singleton control plane, which is in-place only", projected["none"]["warnings"][-1])
+        self.assertIn("single control plane is in place only while the extension stays routed to the namespace and the "
+                      "Machine stays eligible", projected["none"]["warnings"][-1])
 
     def test_native_upgrade_confirmation_is_reused_only_for_the_original_scope(self):
         source = (ROOT / "scripts/upgrade/upgrade.sh").read_text()

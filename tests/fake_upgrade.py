@@ -33,6 +33,8 @@ SERVER = "https://172.16.0.10:6444"
 ENDPOINT = "https://172.16.0.10:6443"
 GUARD = "ghcr.io/openkubes/no-replacement-guard@sha256:" + "1" * 64
 EXT = "ghcr.io/openkubes/inplace-extension@sha256:" + "2" * 64
+KCP = "ghcr.io/openkubes/kubeadm-control-plane-controller@sha256:" + "3" * 64   # the A1 controller of the test KCP lock
+KCP_NS, KCP_DEPLOY = "capi-kubeadm-control-plane-system", "capi-kubeadm-control-plane-controller-manager"
 HOSTS = [("ha1-cp-1", "cp", "2020-01-03T00:01:00Z", "cp001"), ("ha1-cp-2", "cp", "2020-01-03T00:02:00Z", "cp002"),
          ("ha1-cp-3", "cp", "2020-01-03T00:03:00Z", "cp003"), ("ha1-w-1", "w", "2020-01-03T00:04:00Z", "wk001"),
          ("ha1-w-2", "w", "2020-01-03T00:04:00Z", "wk002")]
@@ -89,7 +91,25 @@ def init():
     save({"cluster_uid": CUID, "from": "v1.36.6", "kcp": {"uid": KCP_UID, "version": "v1.36.6", "rv": 100, "surge": 1},
           "md": {"uid": MD_UID, "version": "v1.36.6", "rv": 200}, "hosts": hosts, "order": [h[0] for h in HOSTS], "grants": [old_grant],
           "drainer": None, "sa": None, "netns": None, "policy": False, "counter": 0, "cilium": "1.20.5", "members": "1a2b3c,4d5e6f,7a8b9c",
-          "nsuid": "22222222-0000-4000-8000-000000000002", "snapshots": 0, "guard_image": GUARD, "ext_image": EXT, "knobs": {}})
+          "nsuid": "22222222-0000-4000-8000-000000000002", "snapshots": 0, "guard_image": GUARD, "ext_image": EXT, "kcp_image": KCP, "knobs": {}})
+
+
+def cp_in_place(s):
+    """A1: a control plane is updated in place only if Cluster API asks the routed extension (gate on, Machine
+    eligible) and the extension accepts. Otherwise it is replaced where Replace is allowed (replacement()); the
+    extension allows a singleton only the in-place update, so a declined singleton is blocked."""
+    return routed(s) and eligible(s) and not s["knobs"].get("extension_declines")
+
+
+def eligible(s):
+    return not (s["knobs"].get("kcp_rollout_after") or s["knobs"].get("cp_annotation") or s["knobs"].get("cert_expiry_soon"))
+
+
+def replacement(s):
+    """the Machine A1 scales up instead of the in-place update: only where the extension was not asked or allows Replace"""
+    behind = any(h["role"] == "cp" and h["version"] != s["kcp"]["version"] for h in s["hosts"].values())
+    singleton_kept = n_control_planes(s) == 1 and routed(s) and eligible(s)   # declined: allowedOperations [UpdateInPlace]
+    return s["kcp"]["version"] != s["from"] and behind and not cp_in_place(s) and not singleton_kept
 
 
 def selected(s):
@@ -97,6 +117,8 @@ def selected(s):
     for name in s["order"]:
         h = s["hosts"][name]
         want = s["kcp"]["version"] if h["role"] == "cp" else s["md"]["version"]
+        if h["role"] == "cp" and want != h["version"] and not cp_in_place(s):
+            return None   # no in-place update of a control plane (blocked, or replaced instead: replacement())
         if h["role"] == "w" and any(x["role"] == "cp" and x["version"] != s["kcp"]["version"] for x in s["hosts"].values()):
             continue
         if want != s["from"] and h["version"] != want:
@@ -134,7 +156,9 @@ def objects(s):
                spec={"controlPlaneRef": {"apiGroup": "controlplane.cluster.x-k8s.io", "kind": "KubeadmControlPlane", "name": "ha1-control-plane"},
                      "controlPlaneEndpoint": {"host": "172.16.0.10", "port": 6443}}),
            obj("controlplane.cluster.x-k8s.io/v1beta2", "KubeadmControlPlane", "ha1-control-plane", s["kcp"]["uid"], owners=[cl], rv=s["kcp"]["rv"],
-               spec={"replicas": n_cp, "version": kv, "rollout": {"strategy": {"rollingUpdate": {"maxSurge": s["kcp"]["surge"]}}}},
+               spec={"replicas": n_cp, "version": kv, "rollout": dict({"strategy": {"rollingUpdate": {"maxSurge": s["kcp"]["surge"]}}},
+                                                                     **({"after": "2020-01-01T00:00:00Z"} if s["knobs"].get("kcp_rollout_after") else {}),
+                                                                     **({"before": {"certificatesExpiryDays": 21}} if s["knobs"].get("cert_expiry_soon") else {}))},
                status={"readyReplicas": n_cp, "upToDateReplicas": up_cp}),
            obj("cluster.x-k8s.io/v1beta2", "MachineDeployment", "ha1-md-0", s["md"]["uid"], owners=[cl], rv=s["md"]["rv"],
                spec={"replicas": n_w, "template": {"spec": {"version": mv}}, "rollout": {"strategy": {"rollingUpdate": {"maxSurge": 0}}}},
@@ -155,9 +179,14 @@ def objects(s):
         mo = ([owner("controlplane.cluster.x-k8s.io/v1beta2", "KubeadmControlPlane", "ha1-control-plane", s["kcp"]["uid"])] if cp
               else [owner("cluster.x-k8s.io/v1beta2", "MachineSet", "ha1-md-0-set01", uid("55555555", 1))])
         updating = name in (sel if isinstance(sel, list) else [sel])
+        ann = {"in-place-updates.internal.cluster.x-k8s.io/update-in-progress": ""} if updating else {}
+        if cp and s["knobs"].get("cp_annotation"):
+            ann[s["knobs"]["cp_annotation"]] = ""
+        status = {"nodeRef": {"name": name}, "nodeInfo": {"kubeletVersion": h["version"]}}
+        if cp and s["knobs"].get("cert_expiry_soon"):
+            status["certificatesExpiryDate"] = stamp(now() + datetime.timedelta(days=10))
         out.append(obj("cluster.x-k8s.io/v1beta2", "Machine", h["machine"], h["muid"], labels=labels, owners=mo, created=h["created"],
-                       ann={"in-place-updates.internal.cluster.x-k8s.io/update-in-progress": ""} if updating else None,
-                       spec={"version": h["version"]}, status={"nodeRef": {"name": name}, "nodeInfo": {"kubeletVersion": h["version"]}}))
+                       ann=ann or None, spec={"version": h["version"]}, status=status))
         out.append(obj("infrastructure.cluster.x-k8s.io/v1beta1", "ByoMachine", h["machine"], h["bmuid"],
                        owners=[owner("cluster.x-k8s.io/v1beta2", "Machine", h["machine"], h["muid"])]))
         hs = {"byoMachineRef": {"name": h["machine"], "uid": h["bmuid"]}}
@@ -169,6 +198,11 @@ def objects(s):
         out.append(obj("infrastructure.cluster.x-k8s.io/v1beta1", "ByoHost", name, h["huid"], spec=hs, status=st, rv=h["rv"],
                        ann=({APPROVAL: h["approval"], "inplace.openkubes.org/approval-run": h.get("approval_run")}
                             if h["approval"] else None)))
+    if replacement(s):   # A1 scales up a new control-plane Machine (it needs a spare host; the original stays until then)
+        out.append(obj("cluster.x-k8s.io/v1beta2", "Machine", "ha1-control-plane-replacement", uid("11111111", 99),
+                       labels={"cluster.x-k8s.io/cluster-name": "ha1", "cluster.x-k8s.io/control-plane": ""},
+                       owners=[owner("controlplane.cluster.x-k8s.io/v1beta2", "KubeadmControlPlane", "ha1-control-plane", s["kcp"]["uid"])],
+                       spec={"version": s["kcp"]["version"]}, status={}))
     return out
 
 
@@ -215,6 +249,99 @@ def guard_objects(s):
                      "status": {"readyReplicas": 1, "updatedReplicas": 1}})
         pods.append(pod(name + "-abc", "okx-inplace-system", "mgmt", {"app": name}, image, image_id=s["knobs"].get("image_id", {}).get(name, image)))
     return deps, pods
+
+
+def kcp_objects(s):   # the KubeadmControlPlane controller of management (K1: the A1 image)
+    image = s.get("kcp_image", KCP)
+    dep = capi_deployment(s, KCP_DEPLOY, KCP_NS, ["InPlaceUpdates"])
+    return [dep], [pod(KCP_DEPLOY + "-abc", KCP_NS, "mgmt", {"control-plane": "controller-manager"}, image)]
+
+
+def n_control_planes(s):
+    return sum(1 for h in s["hosts"].values() if h["role"] == "cp")
+
+
+GUARD_LABEL = "safety.openkubes.org/in-place-only"
+IN_PLACE_HOOKS = ["CanUpdateMachine", "CanUpdateMachineSet", "UpdateMachine"]
+
+
+def lab_uid(s):
+    """the namespace UID of the lab; an automatic run authorization needs a UUID (knobs.namespace_uid)"""
+    return s["knobs"].get("namespace_uid", "fixture-ha1")
+
+
+def lab_ns(s):
+    return "okx-bench-fixture" if "disposable" in s["knobs"] else "ha1"
+
+
+def namespaces(s):
+    """the management namespaces with their labels; the Guard label exists only after make protect"""
+    out = {n: {} for n in ("default", "kube-system", "okx-inplace-system", "ha2", lab_ns(s))}   # ha2: another workload
+    if s["knobs"].get("namespace_protected"):
+        out[lab_ns(s)][GUARD_LABEL] = "true"
+    for name in s["knobs"].get("other_protected_ns", []):   # another workload protected by the Guard
+        out[name] = {GUARD_LABEL: "true"}
+    return {n: dict(labels, **{"kubernetes.io/metadata.name": n}) for n, labels in out.items()}
+
+
+def extension_configs(s):
+    """knobs.route, the route as the lifecycle leaves it: name (BYOH v1.3.0, default: the standalone bootstrap routes
+    okx-inplace-system, workload setup adds its namespace), bootstrap (no workload was added), shared (another workload
+    of the management too), guard-label (an older source), wildcard and notin (refused); ext_* break the registration"""
+    route = s["knobs"].get("route", "name")
+    names = {"name": ["okx-inplace-system", lab_ns(s)], "bootstrap": ["okx-inplace-system"],
+             "shared": ["ha2", lab_ns(s), "okx-inplace-system"]}
+    by_name = lambda values, op="In": {"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": op, "values": values}]}
+    selector = {**{k: by_name(v) for k, v in names.items()}, "notin": by_name(["kube-system"], "NotIn"),
+                "guard-label": {"matchLabels": {GUARD_LABEL: "true"}}, "wildcard": {}}[route]
+    ext = {"apiVersion": "runtime.cluster.x-k8s.io/v1beta2", "kind": "ExtensionConfig", "metadata": {"name": "okx-inplace-extension"},
+           "spec": {"clientConfig": {"service": {"name": "inplace-extension-webhook-service", "namespace": "okx-inplace-system", "port": 443}},
+                    "namespaceSelector": selector},
+           "status": {"conditions": [{"type": "Discovered", "status": "False" if s["knobs"].get("ext_undiscovered") else "True"}],
+                      "handlers": [{"requestHook": {"hook": h}} for h in s["knobs"].get("ext_hooks", IN_PLACE_HOOKS)]}}
+    out = [ext]
+    if s["knobs"].get("second_extension"):
+        out.append({"apiVersion": ext["apiVersion"], "kind": "ExtensionConfig", "metadata": {"name": "other-extension"}, "spec": {"namespaceSelector": {}},
+                    "status": {"handlers": [{"requestHook": {"hook": "CanUpdateMachine"}}]}})
+    return out
+
+
+def selects(selector, labels):
+    """a label selector string as kubectl -l passes it (key=value, key in (..), key notin (..), key, !key)"""
+    for term in re.findall(r"[^,(]+(?:\([^)]*\))?", selector):
+        term = term.strip()
+        if m := re.fullmatch(r"(\S+) (in|notin) \((.*)\)", term):
+            hit = labels.get(m[1]) in m[3].split(",")
+            if hit != (m[2] == "in"):
+                return False
+        elif m := re.fullmatch(r"([^=!]+)=(.*)", term):
+            if labels.get(m[1]) != m[2]:
+                return False
+        elif term.startswith("!"):
+            if term[1:] in labels:
+                return False
+        elif term not in labels:
+            return False
+    return True
+
+
+def routed(s):
+    """Cluster API asks the extension only where its ExtensionConfig selects the namespace and the gate is on"""
+    sel = extension_configs(s)[0]["spec"]["namespaceSelector"]
+    labels = namespaces(s)[lab_ns(s)]
+    hit = bool(sel) and all(labels.get(k) == v for k, v in sel.get("matchLabels", {}).items()) and all(
+        (labels.get(e["key"]) in e["values"]) == (e["operator"] == "In") for e in sel.get("matchExpressions", []))
+    return hit and not s["knobs"].get("ext_undiscovered") and not s["knobs"].get("gates_off")
+
+
+def capi_deployment(s, name, ns, gates):
+    off = s["knobs"].get("gates_off", [])
+    flags = ",".join(f"{g}={'false' if name in off else 'true'}" for g in gates)
+    image = s.get("kcp_image", KCP) if name == KCP_DEPLOY else "registry.k8s.io/cluster-api/cluster-api-controller:v1.15.1"
+    return {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": name, "namespace": ns},
+            "spec": {"replicas": 1, "selector": {"matchLabels": {"control-plane": "controller-manager"}},
+                     "template": {"spec": {"containers": [{"name": "manager", "image": image, "args": ["--leader-elect", f"--feature-gates={flags}"]}]}}},
+            "status": {"readyReplicas": 1, "updatedReplicas": 1}}
 
 
 def roles(s):
@@ -322,7 +449,12 @@ def kubectl(args):
                                  "users": [{"name": "u", "user": {"client-key-data": "ADMIN-KEY"}}]}))
     if rest == ["get", "namespaces", "kube-system", "ha1", "-o", "json"]:
         return emit_list([{"kind": "Namespace", "metadata": {"name": name, "uid": uid}}
-                          for name, uid in (("kube-system", s["nsuid"]), ("ha1", "fixture-ha1"))])
+                          for name, uid in (("kube-system", s["nsuid"]), ("ha1", lab_uid(s)))])
+    if rest == ["get", "namespace", "kube-system", "ha1", "-o", "json"] and "disposable" not in s["knobs"]:   # the automatic approval scope
+        return emit_list([{"metadata": {"name": name, "uid": uid}} for name, uid in (("kube-system", s["nsuid"]), ("ha1", lab_uid(s)))])
+    if rest == ["get", "namespace", "ha1", "-o", "json"]:   # the Guard label exists only after make protect
+        labels = {"safety.openkubes.org/in-place-only": "true"} if s["knobs"].get("namespace_protected") else {}
+        return print(json.dumps({"kind": "Namespace", "metadata": {"name": "ha1", "uid": lab_uid(s), "labels": labels}}))
     if rest == ["get", "namespace", "kube-system", "okx-bench-fixture", "-o", "json"]:
         labels = {"benchmark.openkubes.org/disposable": s["knobs"]["disposable"]}
         return emit_list([{"metadata": {"name": name, "uid": uid, "labels": labels}} for name, uid in
@@ -393,10 +525,18 @@ def kubectl(args):
             fail("lost fixture delete response")
         return
     if who == "workload":
+        if a == "get --raw=/readyz":
+            if s["knobs"].get("api_outage_stays"):
+                fail("workload API restarting")
+            if s["knobs"].get("api_outage"):
+                s["knobs"]["api_outage"] = False
+                save(s)
+                fail("workload API restarting")
+            return print("ok")
         if "etcdctl" in rest and "health" in rest:
             return print(json.dumps([{"endpoint": f"https://cp{i}.example.invalid:2379",
                                       "health": not s["knobs"].get("etcd_unhealthy")}
-                                     for i in range(1, 4)]))
+                                     for i in range(1, len(s["members"].split(",")) + 1)]))
         if a.startswith("get nodes"):
             return emit_list(nodes(s))
         if a.startswith("get namespace kube-system"):
@@ -443,6 +583,15 @@ def kubectl(args):
         fail("fake workload kubectl: unhandled " + a, 3)
     if "create token" in a:
         return print("tok-" + rest[rest.index("token") + 1])
+    if rest == ["get", "extensionconfigs", "-o", "json"]:
+        return emit_list(extension_configs(s))
+    if rest[:3] == ["get", "namespaces", "-l"] and rest[4:] == ["-o", "json"]:
+        return emit_list([{"kind": "Namespace", "metadata": {"name": n, "labels": labels}}
+                          for n, labels in sorted(namespaces(s).items()) if selects(rest[3], labels)])
+    if rest == ["-n", "capi-system", "get", "deployment", "capi-controller-manager", "-o", "json"]:
+        return print(json.dumps(capi_deployment(s, "capi-controller-manager", "capi-system", ["RuntimeSDK", "InPlaceUpdates"])))
+    if rest == ["-n", KCP_NS, "get", "deployment", KCP_DEPLOY, "-o", "json"]:
+        return print(json.dumps(kcp_objects(s)[0][0]))
     if a.startswith("-n ha1 get clusters.cluster.x-k8s.io,kubeadmcontrolplanes"):
         drift = s["knobs"].get("topology_scope_drift")
         if drift and any(g["data"]["clusterUID"] == s["cluster_uid"] and g["data"]["targetKind"] == drift and g["data"].get("claim") for g in s["grants"]):
@@ -483,7 +632,7 @@ def kubectl(args):
                 fail('Got a Retry-After response\nError from server (Conflict): the Cluster has changed')
             fail("Unable to connect to the server: timeout while the request is still processing")
         s["topology"].update(changes)
-        if "variables" in changes:
+        if "variables" in changes and n_control_planes(s) >= 3:   # KCP admission rejects maxSurge 0 below three replicas
             s["kcp"]["surge"] = 0
         if "version" in changes:
             if not usable_claimed(s, "KubeadmControlPlane", s["kcp"]["uid"], changes["version"]):
@@ -524,6 +673,10 @@ def kubectl(args):
         if "-l safety.openkubes.org/grant=true" in a:
             items = [o for o in items if o["metadata"]["labels"].get("safety.openkubes.org/grant") == "true"]
         return emit_list(items)
+    if a.startswith(f"-n {KCP_NS} get deployments"):
+        return emit_list(kcp_objects(s)[0])
+    if a.startswith(f"-n {KCP_NS} get pods"):
+        return emit_list(kcp_objects(s)[1])
     if a.startswith("-n okx-inplace-system get deployments"):
         return emit_list(guard_objects(s)[0])
     if a.startswith("-n okx-inplace-system get pods"):
@@ -681,7 +834,10 @@ def tool(name, args):
             log("DIRECT API CHECK " + json.dumps(json.loads(Path(direct).read_bytes()), sort_keys=True))
             if s["knobs"].get("direct_api_unhealthy"):
                 fails.append("direct workload APIs")
-        if s["kcp"]["surge"] != 0:
+        if args[1:2] == ["1"]:   # the A2-line preflight (OKX_SINGLE_CONTROL_PLANE); OKLab refuses older tooling first
+            if s["kcp"]["surge"] != 1:
+                fails.append("KCP maxSurge is 1 (singleton: in place only, by the extension)")
+        elif s["kcp"]["surge"] != 0:
             fails.append("KCP maxSurge is 0")
         if not ((mode == "v1.36.7" and s["cilium"] == "1.20.5" and not env["OKX_CILIUM_PRERELEASE"])
                 or (mode == "v1.37.2" and s["cilium"].startswith("1.21") and env["OKX_CILIUM_PRERELEASE"] == s["cilium"])):
@@ -761,6 +917,10 @@ def tool(name, args):
     if name == "host-step.sh":
         if mode == "members":
             return print(s["knobs"].get("members_override", s["members"]))
+        if mode == "api-health":   # the direct endpoint (OKX_DIRECT_CONTROL_PLANES): the listener and every approved API
+            if s["knobs"].get("direct_api_unhealthy"):
+                fail("FAIL  direct workload APIs")
+            return print("PASS  workload listener and control-plane APIs ready")
         target = args[1]
         seq = env["SEQUENCE"].split(",")
         if set(seq) != set(s["hosts"]) or len(seq) != len(set(seq)) or env["ETCD_MEMBERS"] != s["members"] or not os.path.getsize(env["UIDS_BASELINE"]):
@@ -844,6 +1004,9 @@ def remote(args):
     if args[:1] == ["inplace"] and args[2] == "status":
         return print("guard 1/1, extension 1/1, ExtensionConfig Discovered")
     if args[:1] == ["inplace"] and args[2] == "kcp-surge-0":
+        if n_control_planes(s) < 3:
+            fail('admission webhook "validation.kubeadmcontrolplane.controlplane.cluster.x-k8s.io" denied the request: '
+                 "maxSurge 0 requires at least 3 replicas")
         s["kcp"]["surge"] = 0
         s["kcp"]["rv"] += 1
         return save(s)
@@ -856,7 +1019,7 @@ def lab(args):
         return print(json.dumps({"wireguard_gateway_ip": "10.99.0.1", "gateway_public_ip": "203.0.113.1"}))
     ips = {"ha1-cp-1": "172.16.0.11", "ha1-cp-2": "172.16.0.12", "ha1-cp-3": "172.16.0.13", "ha1-w-1": "172.16.0.21", "ha1-w-2": "172.16.0.22"}
     print(json.dumps({n: {"kind": "vm", "role": "control-plane" if "cp" in n else "worker", "private_ip": ip, "id": "fr-par-1/" + ("%032x" % i)}
-                      for i, (n, ip) in enumerate(ips.items(), 1)}))
+                      for i, (n, ip) in enumerate(ips.items(), 1) if n in load()["hosts"]}))
 
 
 def path_set(s, path, value):

@@ -3488,8 +3488,26 @@ class Deployment:
             if (live["metadata"].get("namespace") != self.lab or live["metadata"].get("deletionTimestamp")
                     or any(live.get(key) != obj[key] for key in fields)):
                 raise Stop(f"{resource} differs from the locked workload upgrade permissions")
+        self.route_upgrade_extension(scope, receipt)
         if self.scope() != scope:
             raise Stop("workload scope changed after applying its upgrade permissions")
+
+    def route_upgrade_extension(self, scope, receipt):
+        """Route the in-place extension to this workload namespace in both protection modes: the standalone bootstrap
+        routes no workload, so each workload adds its namespace and keeps every namespace already routed."""
+        from inplace_bundle import Stop as BundleStop, route_patch
+
+        management = Path(self.management["workspace"]) / "mgmt/management.json"
+        try:
+            patch = route_patch(self.get("extensionconfig/okx-inplace-extension"), self.lab)
+            if patch is not None:
+                if self.scope() != scope or read_record(management) != receipt:
+                    raise Stop("workload scope changed before routing the in-place extension")
+                run(*self.k, "patch", "extensionconfig/okx-inplace-extension", "--type=json", "-p", json.dumps(patch))
+                if route_patch(self.get("extensionconfig/okx-inplace-extension"), self.lab) is not None:
+                    raise Stop(f"the in-place extension is not routed to {self.lab}")
+        except BundleStop as error:
+            raise Stop(str(error)) from error
 
     def management_bootstrap_scope(self):
         uid = self.identity()

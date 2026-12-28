@@ -264,7 +264,7 @@ help:
 	@echo "make provision INVENTORY=... CLUSTER=...  authorized lab ClusterClass provisioning"
 	@echo "make protect                   put the new Cluster under the No-Replacement guard"
 	@echo "make upgrade-check K8S_VERSION=vX.Y.Z    read-only: everything the in-place upgrade needs, every blocker"
-	@echo "make upgrade-prepare K8S_VERSION=vX.Y.Z  KCP maxSurge 0, drainer identity, netcheck workload"
+	@echo "make upgrade-prepare K8S_VERSION=vX.Y.Z  KCP maxSurge 0 (HA; one control plane keeps 1), drainer identity, netcheck workload"
 	@echo "make upgrade K8S_VERSION=vX.Y.Z          open the window (backup, baselines), control-plane grant and version"
 	@echo "                                         patch; again after the control planes: worker grant and patch"
 	@echo "make upgrade-host K8S_VERSION=vX.Y.Z HOST=<name>   one host: gate, typed approval, wait, verify, connectivity"

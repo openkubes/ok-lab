@@ -35,6 +35,8 @@
       Exactly the three control-plane static pods of NODE, each Ready and at TARGET. No pod is never a pass.
   upgrade_judge.py components DEPLOYMENTS.json PODS.json GUARD_IMAGE EXTENSION_IMAGE
       The guard and the extension run exactly the locked images (Deployment and every pod's image ID).
+  upgrade_judge.py controller DEPLOYMENTS.json PODS.json NAME IMAGE
+      The same for one Deployment: a singleton control plane needs the A1 KubeadmControlPlane controller.
   upgrade_judge.py leftovers BYOHOSTS.json
       Prints the hosts whose in-place status belongs to no current request (information; never counted).
   upgrade_judge.py final OBJECTS.json LAB TARGET
@@ -108,6 +110,9 @@ def topology_plan(cluster, kcp, mdep, lab):
     topology = cluster["spec"].get("topology")
     if not topology:
         return None
+    replicas = topology["controlPlane"]["replicas"]
+    if type(replicas) is not int or replicas < 1 or replicas != kcp["spec"]["replicas"]:
+        raise Refused("control-plane topology and KCP replica counts must agree")
     class_ref = topology["classRef"]
     worker = worker_topology(topology)
     if (class_ref.get("namespace", lab) != lab or not class_ref.get("name")
@@ -144,8 +149,10 @@ def cmd_topology_patch(objects_file, lab, scope_json, phase, source, target, run
     annotations = metadata.get("annotations") or {}
     hold = annotations.get(DEFER_UPGRADE)
     if phase == "surge":
-        if topology["controlPlane"].get("replicas", 0) < 3 or DEFER_UPGRADE in annotations:
-            raise Refused("topology surge zero requires at least three control planes and no worker hold")
+        if topology["controlPlane"].get("replicas", 0) < 3:
+            raise Refused("KubeadmControlPlane admission rejects maxSurge 0 below three replicas: a singleton keeps maxSurge 1")
+        if DEFER_UPGRADE in annotations:
+            raise Refused("topology surge zero requires no worker hold")
         variables = topology.get("variables") or []
         topology_patch = {"variables": [v for v in variables if v.get("name") != IN_PLACE_CONTROL_PLANE]
                           + [{"name": IN_PLACE_CONTROL_PLANE, "value": True}]}
@@ -228,6 +235,10 @@ def plan(objects, lab, target):
     ks, ms = kcp.get("spec") or {}, mdep.get("spec") or {}
     if len(cps) != ks.get("replicas") or len(workers) != ms.get("replicas") or not cps:
         raise Refused(f"{len(cps)} control-plane and {len(workers)} worker Machines for replicas {ks.get('replicas')}/{ms.get('replicas')}")
+    # Topology-aware etcd quorum: a control plane restarts during its update. HA must keep a voting majority of the
+    # others; only a singleton accepts the API downtime (it is updated in place, never replaced).
+    if len(cps) != 1 and len(cps) - 1 < len(cps) // 2 + 1:
+        raise Refused(f"restarting one of {len(cps)} control planes would lose etcd quorum")
     versions = {ks.get("version"), ((ms.get("template") or {}).get("spec") or {}).get("version")}
     return {
         "clusterUID": cuid, "target": target, "topology": topology_plan(cluster, kcp, mdep, lab),
@@ -633,7 +644,15 @@ def cmd_staticpods(pods, node, target):
 
 
 def cmd_components(deployments, pods, guard_image, extension_image):
-    want = {"no-replacement-guard": guard_image, "inplace-extension": extension_image}
+    runs_exactly(deployments, pods, {"no-replacement-guard": guard_image, "inplace-extension": extension_image})
+
+
+def cmd_controller(deployments, pods, name, image):
+    """the Deployment NAME and every pod of it run exactly IMAGE (the A1 KubeadmControlPlane controller of a singleton)"""
+    runs_exactly(deployments, pods, {name: image})
+
+
+def runs_exactly(deployments, pods, want):
     deps = {md(d)["name"]: d for d in load(deployments).get("items", [])}
     allpods = load(pods).get("items", [])
     for name, image in want.items():
@@ -664,7 +683,7 @@ COMMANDS = {"plan": (cmd_plan, 3), "hosts": (cmd_hosts, 3), "grants": (cmd_grant
             "topology-patch": (cmd_topology_patch, 7), "direct-backends": (cmd_direct_backends, 2),
             "approvals": (cmd_approvals, 2), "fresh": (cmd_fresh, 8), "phase": (cmd_phase, 7), "leftovers": (cmd_leftovers, 1),
             "netpods": (cmd_netpods, 2), "netcheck": (cmd_netcheck, 3), "staticpods": (cmd_staticpods, 3),
-            "components": (cmd_components, 4), "final": (cmd_final, 3)}
+            "components": (cmd_components, 4), "controller": (cmd_controller, 4), "final": (cmd_final, 3)}
 
 
 def main(argv):

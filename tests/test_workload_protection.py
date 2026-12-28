@@ -292,6 +292,7 @@ k() {
     esac
 }
 components() { :; }
+routing() { :; }   # the routing check itself: tests/test_upgrade.sh (both modes, real selector)
 sget() { echo "sget $*" >> "$WORK/calls"; }
 sset() { echo "sset $*" >> "$WORK/calls"; }
 '''
@@ -319,6 +320,7 @@ sset() { echo "sset $*" >> "$WORK/calls"; }
         self.assertIn("requires its unlabelled namespace", self.prerequisites("1", "true").stdout)
         self.assertIn("make protect", self.prerequisites("", "").stdout)
         self.assertEqual(self.prerequisites("", "true").returncode, 0)
+        self.assertIn("routing > /dev/null || { cat \"$TMPD/jerr\"; return 1; }", shell_functions("day0_inplace_prerequisites"))
 
     def test_the_denial_proofs_are_replaced_by_the_unlabelled_namespace(self):
         result = self.bash(shell_functions("unprotected") + "\nunprotected", env={"LABEL": ""})
@@ -368,8 +370,9 @@ tool preflight.sh v1.37.2 1 1
         source = UPGRADE.read_text()
         self.assertIn("The grant is an authorization record checked by this run, not enforced by the API server.",
                       source)
-        self.assertIn("Cluster API may replace Machines where the in-place extension declines, except the singleton "
-                      "control plane, which is in-place only.", source)
+        self.assertIn("Cluster API may replace Machines where the in-place extension declines. The single control plane "
+                      "is in place only while the extension stays routed to the namespace and the Machine stays eligible "
+                      "(checked before each version change); a replacement needs a spare host.", source)
 
     def test_upgrade_is_available_and_recover_stays_refused(self):
         self.assertNotIn("upgrade", d.UNPROTECTED_REFUSED)

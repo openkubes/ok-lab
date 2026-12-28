@@ -5,7 +5,7 @@
 # two upgrade grants and version patches that the tooling leaves to the operator. Use it through the Makefile.
 #
 #   upgrade.sh LAB check       read-only: everything the upgrade needs, every blocker listed        K8S_VERSION
-#   upgrade.sh LAB prepare     KCP maxSurge 0, drainer identity, netcheck workload                  K8S_VERSION [confirm]
+#   upgrade.sh LAB prepare     KCP maxSurge 0 (HA; a single control plane keeps 1), drainer identity, netcheck workload  K8S_VERSION [confirm]
 #   upgrade.sh LAB start       opens the window (baselines, connectivity, backup + restore check), then the
 #                              control-plane grant and version patch; run again after the control planes: the worker
 #                              grant and version patch                                               K8S_VERSION [confirm]
@@ -784,6 +784,95 @@ components() {   # the guard and the extension run exactly the images of the pin
 	kjson "$TMPD/gpods.json" -n "$GUARD_NS" get pods
 	judge components "$TMPD/deploys.json" "$TMPD/gpods.json" "$GUARD_IMAGE" "$EXT_IMAGE" 2> "$TMPD/jerr"
 }
+# Discovery alone does not route a Machine to the in-place extension. Cluster API asks it only where its ExtensionConfig
+# selects the Machine's namespace; elsewhere, and with InPlaceUpdates off, it scales up a replacement instead. So, in
+# both protection modes and independent of the Guard label: the ExtensionConfig routes this namespace (the API server
+# evaluates its selector), serves the three hooks from the expected service, no other registration serves them, and
+# the gates are on. Only two routes are accepted: by namespace name (BYOH v1.3.0; workload setup adds each workload,
+# so other named workloads of a shared management may be listed too), or, older source, by the Guard label, which a
+# protection: none namespace does not carry. Read-only; checked in readiness and before every version change, resume too.
+# shellcheck disable=SC2016 # a jq program
+LABEL_SELECTOR='(.spec.namespaceSelector // {}) as $s
+| if $s == {"matchLabels": {"safety.openkubes.org/in-place-only": "true"}} then "safety.openkubes.org/in-place-only=true"
+  elif ($s | keys) == ["matchExpressions"] and ($s.matchExpressions | length) == 1
+       and ($s.matchExpressions[0] | keys) == ["key", "operator", "values"]
+       and $s.matchExpressions[0].key == "kubernetes.io/metadata.name" and $s.matchExpressions[0].operator == "In"
+       and ($s.matchExpressions[0].values | length) > 0
+       and all($s.matchExpressions[0].values[]; type == "string" and test("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"))
+  then "kubernetes.io/metadata.name in (\($s.matchExpressions[0].values | join(",")))"
+  else error("only a route by namespace name or by the Guard label is accepted") end'
+rjson() {   # FILE ARGS: like kjson, but a read failure is a reason (jerr), not a stop: routing runs in readiness
+	local out=$1; shift
+	k "$@" -o json > "$out" 2> "$TMPD/kerr" || { echo "cannot read from the management cluster (kubectl $*): $(tail -1 "$TMPD/kerr")" > "$TMPD/jerr"; return 1; }
+}
+routing() {
+	local selector routed controller namespace flag gate
+	rjson "$TMPD/extensionconfigs.json" get extensionconfigs || return 1
+	jq -e --arg ns "$GUARD_NS" '[.items[] | select(.metadata.name == "okx-inplace-extension")] | length == 1 and
+		(.[0] | .spec.clientConfig.service == {"name": "inplace-extension-webhook-service", "namespace": $ns, "port": 443}
+		 and ([.status.conditions[]? | select(.type == "Discovered" and .status == "True")] | length == 1)
+		 and ([.status.handlers[]?.requestHook.hook] | sort == ["CanUpdateMachine", "CanUpdateMachineSet", "UpdateMachine"]))' \
+		"$TMPD/extensionconfigs.json" > /dev/null ||
+		{ echo "the ExtensionConfig okx-inplace-extension is not Discovered with exactly CanUpdateMachine, CanUpdateMachineSet and UpdateMachine from $GUARD_NS/inplace-extension-webhook-service:443" > "$TMPD/jerr"; return 1; }
+	jq -e '[.items[] | select(.metadata.name != "okx-inplace-extension") | .status.handlers[]?.requestHook.hook
+		| select(. == "CanUpdateMachine" or . == "CanUpdateMachineSet" or . == "UpdateMachine")] | length == 0' \
+		"$TMPD/extensionconfigs.json" > /dev/null ||
+		{ echo "another ExtensionConfig serves an in-place hook: the routing is ambiguous" > "$TMPD/jerr"; return 1; }
+	selector=$(jq -r '.items[] | select(.metadata.name == "okx-inplace-extension")' "$TMPD/extensionconfigs.json" | jq -r "$LABEL_SELECTOR" 2> /dev/null) ||
+		{ echo "the ExtensionConfig routes neither by namespace name nor by the Guard label (a cluster-wide or other selector): refused" > "$TMPD/jerr"; return 1; }
+	rjson "$TMPD/routed.json" get namespaces -l "$selector" || return 1
+	routed=$(jq -r '[.items[].metadata.name] | join(",")' "$TMPD/routed.json")
+	jq -e --arg lab "$LAB" 'any(.items[]; .metadata.name == $lab)' "$TMPD/routed.json" > /dev/null ||
+		{ echo "the ExtensionConfig ($selector) routes '${routed:-no namespace}', not $LAB: Cluster API would replace Machines instead of asking the extension (workload setup routes its namespace)" > "$TMPD/jerr"; return 1; }
+	for controller in capi-controller-manager capi-kubeadm-control-plane-controller-manager; do
+		namespace=capi-system
+		[ "$controller" = capi-controller-manager ] || namespace=capi-kubeadm-control-plane-system
+		rjson "$TMPD/gates.json" -n "$namespace" get deployment "$controller" || return 1
+		flag=$(jq -er '.spec.template.spec.containers[] | select(.name == "manager") |
+			[.args[]? | select(startswith("--feature-gates="))] |
+			select(length == 1) | .[0] | split("=")[1:] | join("=")' "$TMPD/gates.json") || flag=""
+		for gate in InPlaceUpdates $([ "$controller" != capi-controller-manager ] || echo RuntimeSDK); do
+			[ "$(tr ',' '\n' <<< "$flag" | grep -E "^$gate=" || true)" = "$gate=true" ] ||
+				{ echo "$controller requires $gate=true (otherwise Cluster API replaces Machines without asking the extension); ask the management administrator" > "$TMPD/jerr"; return 1; }
+		done
+	done
+	echo "the extension routes $LAB ($selector), Discovered with its three hooks; InPlaceUpdates and RuntimeSDK are on"
+}
+# A single control plane keeps KubeadmControlPlane maxSurge 1: KCP admission rejects 0 below three replicas. It is updated in
+# place, never replaced, by the A1 controller (pinned by KCP_A1_LOCK) together with the A2 extension, whose tooling
+# (preflight.sh of the extension commit) admits a singleton. HA keeps surge zero.
+singleton() { [ "$N_CP" = 1 ]; }
+singleton_tooling() {   # the tooling of the pinned extension commit admits a single control plane (that extension is A2)
+	grep -Fxq '# OKX_SINGLE_CONTROL_PLANE: v1' "$HI/preflight.sh"
+}
+singleton_surge() {   # the plan of a singleton: maxSurge 1 and no surge-zero intent
+	[ "$(jget "$TMPD/plan.json" kcp.maxSurge)" = 1 ] && [ "$(jget "$TMPD/plan.json" topology.surgeOptIn)" != True ]
+}
+# A1 scales a single control plane up without asking the extension when its Machine is not eligible for an in-place
+# update: rollout.after set, certificates within rollout.before (plus one day for the run), or a delete or remediate
+# annotation. The extension cannot decline what it is never asked; so a singleton is refused before each version write.
+singleton_eligible() {
+	jq -e '(now) as $t | [.items[] | select(.kind == "KubeadmControlPlane")] as $kcps | ($kcps | length == 1) and
+		($kcps[0].spec.rollout.after // null) == null and
+		(($kcps[0].spec.rollout.before.certificatesExpiryDays // 0) as $days |
+		 [.items[] | select(.kind == "Machine" and (.metadata.labels // {} | has("cluster.x-k8s.io/control-plane")))] | all(
+			(.metadata.annotations // {} | has("cluster.x-k8s.io/delete-machine") or has("cluster.x-k8s.io/remediate-machine") | not) and
+			($days == 0 or (.status.certificatesExpiryDate // null) == null or
+			 (.status.certificatesExpiryDate | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) > $t + ($days + 1) * 86400)))' \
+		"$TMPD/objects.json" > /dev/null ||
+		{ echo "the control-plane Machine is not eligible for an in-place update (KubeadmControlPlane rollout.after or rollout.before, or a delete or remediate annotation): Cluster API would replace it without asking the extension" > "$TMPD/jerr"; return 1; }
+}
+a1_controller() {   # the KubeadmControlPlane controller of management runs exactly the pinned A1 image
+	local name lock image
+	name=$(tools_value KCP_A1_LOCK); lock=$ROOT/scripts/mgmt/$name
+	if ! [[ "$name" =~ ^kcp-a1-[0-9a-f]{12}\.lock$ ]] || [ ! -f "$lock" ] || [ "$(sha "$lock")" != "$(tools_value KCP_A1_LOCK_SHA256)" ]; then
+		echo "tools.env pins no authenticated A1 KubeadmControlPlane controller lock (KCP_A1_LOCK)" > "$TMPD/jerr"; return 1
+	fi
+	image=$(lock_value "$lock" image "" 2); image=${image%:*}@$(lock_value "$lock" image "" 4)
+	kjson "$TMPD/kcp-deploys.json" -n capi-kubeadm-control-plane-system get deployments
+	kjson "$TMPD/kcp-pods.json" -n capi-kubeadm-control-plane-system get pods
+	judge controller "$TMPD/kcp-deploys.json" "$TMPD/kcp-pods.json" capi-kubeadm-control-plane-controller-manager "$image" 2> "$TMPD/jerr"
+}
 approvals() { judge approvals "$TMPD/plan.json" "$1" 2> "$TMPD/jerr"; }   # ALLOWED_CSV
 grants_of() {   # KIND NAME UID FROM: the grants as the guard selects them -> $TMPD/grants.json
 	kjson "$TMPD/cms.json" -n "$LAB" get configmaps
@@ -933,7 +1022,6 @@ record_fixtures() {
 }
 day0_inplace_prerequisites() {
 	[ -n "${OKC_DAY0_SCOPE:-}" ] || return 0
-	local crd hooks controller namespace flag args gate
 	if [ -n "$UNPROTECTED" ]; then
 		k get namespace "$LAB" -o json | jq -e '.metadata.labels["safety.openkubes.org/in-place-only"] == null' > /dev/null ||
 			{ echo "a protection: none workload requires its unlabelled namespace"; return 1; }
@@ -943,33 +1031,14 @@ day0_inplace_prerequisites() {
 	fi
 	components >/dev/null ||
 		{ echo "install the pinned Day-0 guard and extension with the existing administrator installer"; return 1; }
-	crd=$(k -n "$GUARD_NS" get extensionconfig okx-inplace-extension -o json) || return 1
-	if ! jq -e '
-		[.status.conditions[] | select(.type == "Discovered" and .status == "True")] | length == 1
-	' <<< "$crd" >/dev/null; then
-		echo "enable RuntimeSDK/InPlaceUpdates and verify the pinned ExtensionConfig is Discovered"
-		return 1
-	fi
-	hooks=$(jq -r '.status.handlers[]?.requestHook.hook' <<< "$crd" | LC_ALL=C sort)
-	[ "$hooks" = "$(printf '%s\n' CanUpdateMachine CanUpdateMachineSet UpdateMachine)" ] ||
-		{ echo "the ExtensionConfig does not serve the three required in-place hooks"; return 1; }
-	for controller in capi-controller-manager capi-kubeadm-control-plane-controller-manager; do
-		namespace=capi-system
-		[ "$controller" = capi-controller-manager ] || namespace=capi-kubeadm-control-plane-system
-		args=$(k -n "$namespace" get deployment "$controller" -o json) || return 1
-		flag=$(jq -er '.spec.template.spec.containers[] | select(.name == "manager") |
-			[.args[] | select(startswith("--feature-gates="))] |
-			select(length == 1) | .[0] | split("=")[1:] | join("=")' <<< "$args") || return 1
-		for gate in InPlaceUpdates $([ "$controller" != capi-controller-manager ] || echo RuntimeSDK); do
-			[ "$(tr ',' '\n' <<< "$flag" | grep -E "^$gate=" || true)" = "$gate=true" ] ||
-				{ echo "$controller requires $gate=true; ask the management administrator"; return 1; }
-		done
-	done
+	routing > /dev/null || { cat "$TMPD/jerr"; return 1; }
 }
 readiness() {   # read-only; fills BLOCKERS
 	local rc out
 	say "in-place components run the locked images"
 	if out=$(components); then echo "$out"; pass "guard and extension run the images of $(basename "$GUARD_LOCK") and $(basename "$EXT_LOCK")"; else block "in-place components: $(cat "$TMPD/jerr")"; fi
+	say "in-place extension routing (both protection modes, independent of the Guard label)"
+	if out=$(routing); then pass "$out"; else block "in-place extension routing: $(cat "$TMPD/jerr")"; fi
 	say "host Secret access (an in-place upgrade needs none: the agent reads a Secret only before a host is bootstrapped)"
 	if out=$(host_access); then pass "$out; no grants watcher is needed or started"; else block "host Secret access: $(cat "$TMPD/jerr")"; fi
 	if out=$(secret_denial); then pass "$out"; else block "host Secret access: $out"; fi
@@ -980,8 +1049,16 @@ readiness() {   # read-only; fills BLOCKERS
 		topology_class || block "ClusterClass $P_CLASS must admit the current and target versions and publish the surge-zero patch"
 		[ "$P_TOPO_V" = "$P_KCP_V" ] && [ "$P_TOPO_V" = "$P_MD_V" ] && [ -z "$P_HOLD" ] ||
 			block "the current topology version must match both children and the worker topology must be free of deferrals"
-		[ "$(jget "$TMPD/plan.json" topology.surgeOptIn)" = True ] ||
+		singleton || [ "$(jget "$TMPD/plan.json" topology.surgeOptIn)" = True ] ||
 			block "topology surge zero has not been selected (make upgrade-prepare)"
+	fi
+	if singleton; then
+		say "single control plane: maxSurge 1, in place by the A1 controller and the extension"
+		singleton_tooling || block "the pinned extension $(basename "$EXT_LOCK") and its tooling do not support a single control plane (OKX_SINGLE_CONTROL_PLANE)"
+		singleton_surge || block "a single control plane keeps KubeadmControlPlane maxSurge 1 without surge-zero intent (KCP admission rejects 0 below three replicas)"
+		singleton_eligible || block "$(cat "$TMPD/jerr")"
+		if out=$(a1_controller); then echo "$out"; pass "the KubeadmControlPlane controller runs the A1 image of $(tools_value KCP_A1_LOCK)"
+		else block "a single control plane needs the A1 KubeadmControlPlane controller: $(cat "$TMPD/jerr")"; fi
 	fi
 	if out=$(package_lock); then pass "$out"; package_lock > /dev/null; else block "$out"; PKG=""; fi
 	say "leftovers of earlier runs (reported, never counted)"
@@ -1048,6 +1125,7 @@ gates() {   # PHASE
 	plan; bind_state
 	cilium_secret_access
 	out=$(components) || stop "in-place components: $(cat "$TMPD/jerr")"; echo "$out"
+	out=$(routing) || stop "in-place extension routing: $(cat "$TMPD/jerr")"; pass "$out"
 	out=$(host_access) || stop "host Secret access: $(cat "$TMPD/jerr")"
 	out=$(secret_denial) || stop "host Secret access: $out"; pass "$out"
 	package_lock > /dev/null || stop "$(package_lock)"
@@ -1055,7 +1133,13 @@ gates() {   # PHASE
 	pass "no approval annotation outside this run"
 	window_env
 	if [ "$phase" = kcp ]; then
-		if [ -n "$P_CLASS" ]; then
+		if singleton; then
+			[ -z "$P_CLASS" ] || topology_class || stop "ClusterClass no longer permits this transition"
+			singleton_tooling || stop "the pinned extension and its tooling do not support a single control plane"
+			singleton_surge || stop "the single control plane no longer has maxSurge 1 without surge-zero intent"
+			a1_controller > /dev/null || stop "the A1 KubeadmControlPlane controller is no longer verified: $(cat "$TMPD/jerr")"
+			singleton_eligible || stop "$(cat "$TMPD/jerr")"
+		elif [ -n "$P_CLASS" ]; then
 			topology_class && [ "$(jget "$TMPD/plan.json" topology.surgeOptIn)" = True ] ||
 				stop "ClusterClass or topology surge-zero intent is no longer ready"
 		fi
@@ -1176,22 +1260,38 @@ cmd_prepare() {
 	if [ -n "$AUTO" ]; then authorized_scope; authorized_application; fi
 	if [ -n "$P_CLASS" ]; then
 		topology_class || stop "publish the reviewed ClusterClass versions and surge-zero patch before preparing"
-		[ "$P_TOPO_V" = "$P_KCP_V" ] && [ -z "$P_HOLD" ] && [ "$N_CP" -ge 3 ] ||
-			stop "topology preparation requires a matching version, no worker hold and at least three control planes"
+		[ "$P_TOPO_V" = "$P_KCP_V" ] && [ -z "$P_HOLD" ] ||
+			stop "topology preparation requires a matching version and no worker hold"
+	fi
+	if singleton; then   # before any write: the singleton capability of the pinned extension, maxSurge 1, the A1 controller
+		singleton_tooling || stop "the pinned extension $(basename "$EXT_LOCK") and its tooling do not support a single control plane (OKX_SINGLE_CONTROL_PLANE)"
+		singleton_surge || stop "a single control plane keeps KubeadmControlPlane maxSurge 1 without surge-zero intent (KCP admission rejects 0 below three replicas)"
+		a1_controller > /dev/null || stop "a single control plane needs the A1 KubeadmControlPlane controller: $(cat "$TMPD/jerr")"
+		singleton_eligible || stop "$(cat "$TMPD/jerr")"
 	fi
 	cilium_notice
-	echo "This prepares Cluster $LAB (UID $P_UID) for an in-place upgrade to $TARGET. It changes: KubeadmControlPlane maxSurge to 0"
-	echo "(remote.sh asks for its own phrase), the drainer identity (a ServiceAccount token valid 48 h and a Secret), and the"
+	if singleton; then
+		echo "This prepares Cluster $LAB (UID $P_UID) for an in-place upgrade to $TARGET. KubeadmControlPlane maxSurge stays 1 (single"
+		echo "control plane, updated in place by the A1 controller and the extension). It changes: the drainer identity (a ServiceAccount"
+		echo "token valid 48 h and a Secret), and the"
+	else
+		echo "This prepares Cluster $LAB (UID $P_UID) for an in-place upgrade to $TARGET. It changes: KubeadmControlPlane maxSurge to 0"
+		echo "(remote.sh asks for its own phrase), the drainer identity (a ServiceAccount token valid 48 h and a Secret), and the"
+	fi
 	echo "netcheck workload in namespace $NETNS of the workload cluster. No version changes, no host is touched. The preparation"
 	echo "is recorded: 'make upgrade-close' removes it again if the upgrade is not started."
 	direct_binding=$(direct_plan_binding)
+	if [ "$N_CP" = 1 ]; then echo "The workload API will be temporarily unavailable while the only control plane restarts."; fi
 	confirm "UPGRADE-PREPARE $LAB $TARGET"
 	day0_inplace_prerequisites || stop "Day-0 in-place prerequisites changed during approval"
 	recheck_direct_plan "$direct_binding"
 	open_run || new_run
 	RUN=$(sget runDir); FROM=$(sget from)
 	say "KubeadmControlPlane maxSurge"
-	if [ -n "$P_CLASS" ]; then
+	if singleton; then
+		singleton_surge || stop "a single control plane keeps KubeadmControlPlane maxSurge 1 without surge-zero intent"
+		pass "maxSurge stays 1: the single control plane is updated in place (A1 controller and extension); routing and eligibility are checked before each version change"
+	elif [ -n "$P_CLASS" ]; then
 		if [ "$(jget "$TMPD/plan.json" topology.surgeOptIn)" != True ]; then
 			build_topology_patch surge
 			k -n "$LAB" patch cluster "$LAB" --type merge --dry-run=server --patch-file "$TMPD/patch.json" > /dev/null
@@ -1635,7 +1735,7 @@ open_window() {
 	echo "This opens the upgrade window of Cluster $LAB (UID $P_UID): $FROM -> $TARGET."
 	if [ -n "$UNPROTECTED" ]; then
 		echo "Protection: none. The grant is an authorization record checked by this run, not enforced by the API server."
-		echo "Cluster API may replace Machines where the in-place extension declines, except the singleton control plane, which is in-place only."
+		echo "Cluster API may replace Machines where the in-place extension declines. The single control plane is in place only while the extension stays routed to the namespace and the Machine stays eligible (checked before each version change); a replacement needs a spare host."
 	fi
 	if signed_direct_upgrade; then
 		echo "It tests workload connectivity and etcd health before claiming the grant for $P_KCP (valid $WINDOW h)."
@@ -1878,6 +1978,7 @@ cmd_host() {
 		sset "approved=$(sget approved | sed 's/$/,/' | sed 's/^,//')$HOST" approving=
 	fi
 	say "waiting for $HOST (at most ${HOST_WAIT}s; interrupting only stops the waiting, run this target again to continue)"
+	if [ "$role" = control-plane ] && [ "$N_CP" = 1 ]; then workload; fi
 	end=$(($(date +%s) + HOST_WAIT))
 	while :; do
 		kjson "$TMPD/byohosts.json" -n "$LAB" get "byohosts.$INFRA"
@@ -1888,7 +1989,12 @@ cmd_host() {
 		fi
 		[ "$phase" != Failed ] || stop "the agent of $HOST reports Failed at step $step: no further host. Forward fix on the same host by the runbook (ok-baremetal-byoh docs/inplace-upgrade.md); never a reset or a replacement"
 		rc=0
-		if [ -z "$OP" ] || [ "$phase" = Succeeded ]; then
+		# Keep reading the agent from management during the singleton API outage.
+		# Never approve the worker until the original workload is healthy again.
+		if [ "$role" = control-plane ] && [ "$N_CP" = 1 ] &&
+			{ [ "$phase" != Succeeded ] || ! w get --raw=/readyz > "$LOGD/verify.txt" 2>&1; }; then
+			rc=2
+		elif [ -z "$OP" ] || [ "$phase" = Succeeded ]; then
 			tool host-step.sh verify "$TARGET" "$HOST" > "$LOGD/verify.txt" 2>&1 || rc=$?
 			if [ "$rc" != 0 ] && [ -n "$OP" ]; then
 				# The agent can finish before CAPI removes its update marker.
@@ -1909,7 +2015,11 @@ cmd_host() {
 	plan; bind_state
 	kjson "$TMPD/byohosts.json" -n "$LAB" get "byohosts.$INFRA"
 	host_fresh "$HOST" 2> "$TMPD/jerr" || stop "the success of $HOST is not the one of this run: $(cat "$TMPD/jerr")"
-	if [ "$role" = control-plane ]; then workload; static_pods "$HOST" 2> "$TMPD/jerr" || stop "$(cat "$TMPD/jerr")"; fi
+	if [ "$role" = control-plane ]; then
+		workload
+		static_pods "$HOST" 2> "$TMPD/jerr" || stop "$(cat "$TMPD/jerr")"
+		if [ "$N_CP" = 1 ]; then verify_live_datastore; fi
+	fi
 	if [ -n "$OP" ]; then
 		op_verify_host "$node"
 	elif [ -z "$RAW" ]; then
@@ -2360,7 +2470,11 @@ for p in json.load(open(sys.argv[1]))["pending"]: print("  %s (%s, %s) until %s"
 	if [ -n "$UNPROTECTED" ]; then
 		echo "CLOSED ($outcome). Evidence: $RUN (SHA256SUMS). Protection: none: KubeadmControlPlane maxSurge is not guarded."
 	else
-		echo "CLOSED ($outcome). Evidence: $RUN (SHA256SUMS). KubeadmControlPlane maxSurge stays 0: the guard denies raising it while $LAB is protected."
+		if [ "${N_CP:-}" = 1 ]; then
+			echo "CLOSED ($outcome). Evidence: $RUN (SHA256SUMS). KubeadmControlPlane maxSurge stays 1 (single control plane): the guard denies every replacement while $LAB is protected."
+		else
+			echo "CLOSED ($outcome). Evidence: $RUN (SHA256SUMS). KubeadmControlPlane maxSurge stays 0: the guard denies raising it while $LAB is protected."
+		fi
 	fi
 }
 # Explicit administrative operation. No RUN_AUTH, grant or rollout dispatch.

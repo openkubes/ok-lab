@@ -128,11 +128,67 @@ def registry(**kw):
     return json.dumps({"registrations": [reg]}) + "\n"
 
 
+NAME_ROUTED = """apiVersion: runtime.cluster.x-k8s.io/v1beta2
+kind: ExtensionConfig
+metadata:
+  name: okx-inplace-extension
+spec:
+  clientConfig:
+    service:
+      name: inplace-extension-webhook-service
+      namespace: okx-inplace-system
+      port: 443
+  namespaceSelector:
+    matchExpressions:
+      - key: kubernetes.io/metadata.name
+        operator: In
+        values: ["ha1"]
+"""
+
+
+def routes():
+    """BYOH v1.3.0 routes the extension by namespace name, independent of the Guard label (protection: none included)"""
+    sys.path.insert(0, os.path.join(R, "lib"))
+    import inplace_bundle as ib
+    t = tempfile.mkdtemp()
+    try:
+        wr(os.path.join(t, "kustomization.yaml"), "resources:\n  - extensionconfig.yaml\n")
+        built = {}
+        for lab in ("ha1", "qualification-7"):
+            wr(os.path.join(t, "extensionconfig.yaml"), NAME_ROUTED if lab == "ha1" else ib.retarget_route(NAME_ROUTED, lab))
+            built[lab] = subprocess.run([KUSTOMIZE, "build", t], capture_output=True, text=True, check=True).stdout
+        (ok if ib.extension_route(built["ha1"], "ha1") == ib.extension_route(built["qualification-7"], "qualification-7") == "name"
+            and "- qualification-7\n" in built["qualification-7"] and "ha1" not in built["qualification-7"] else ko)(
+            "route: the locked ExtensionConfig routes exactly the lab namespace by name after retargeting", str(built))
+        refused = []
+        for manifest in (built["ha1"].replace("      - ha1\n", "      - ha1\n      - kube-system\n"),
+                         built["ha1"].replace("      - ha1\n", "      - ha2\n"),
+                         re.sub(r"(?ms)^  namespaceSelector:\n.*", "  namespaceSelector: {}\n", built["ha1"]),
+                         re.sub(r"(?ms)^  namespaceSelector:\n.*", "", built["ha1"])):
+            try:
+                ib.extension_route(manifest, "ha1")
+            except ib.Stop:
+                refused.append(True)
+        (ok if refused == [True] * 4 else ko)(
+            "route: a second namespace, another namespace, an empty or an absent selector is refused", str(refused))
+        legacy = re.sub(r"(?ms)^  namespaceSelector:\n.*", "  namespaceSelector:\n" + ib.GUARD_LABEL_ROUTE, NAME_ROUTED)
+        try:
+            ib.retarget_route(legacy.replace('"true"', '"yes"'), "qualification-7")
+            odd = False
+        except ib.Stop:
+            odd = True
+        (ok if ib.retarget_route(legacy, "qualification-7") == legacy and odd else ko)(
+            "route: an older source (Guard label route) is kept as it is; an unexpected route is refused")
+    finally:
+        shutil.rmtree(t, ignore_errors=True)
+
+
 def main():
     if not BYOH_REPO or not os.path.isfile(KUSTOMIZE) or subprocess.run(["git", "-C", BYOH_REPO, "cat-file", "-e", BYOH_COMMIT + "^{commit}"],
                                                        capture_output=True).returncode != 0:
         print(f"SKIP | BYOH repository at {BYOH_COMMIT[:7]} or its kustomize is not available\nRESULT: 0 passed, 0 failed")
         return 0
+    routes()
     t = tempfile.mkdtemp()
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
     threading.Thread(target=srv.serve_forever, daemon=True).start()

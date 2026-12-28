@@ -283,8 +283,79 @@ def overlay_path(src, lab):
     return overlay
 
 
+# The ExtensionConfig routes workload namespaces by their names (BYOH v1.3.0 and later): independent of the Guard label,
+# so protection: none is routed like a protected workload, and no unnamed namespace is. The bundle routes its own LAB:
+# the standalone bootstrap okx-inplace-system (no workload), the OKLab rollout its lab. Workload setup then adds its
+# namespace to the live route and keeps every namespace already routed (route_patch; inplace-up.sh for the rollout).
+# An older source routes the namespaces with the Guard label (protected workloads only).
+NAME_ROUTE_SOURCE = '      - key: kubernetes.io/metadata.name\n        operator: In\n        values: ["{}"]\n'
+NAME_ROUTE = "    matchExpressions:\n    - key: kubernetes.io/metadata.name\n      operator: In\n      values:\n      - {}\n"
+GUARD_LABEL_ROUTE = '    matchLabels:\n      safety.openkubes.org/in-place-only: "true"\n'
+
+
+def retarget_route(text, lab):
+    """the locked base ExtensionConfig, routed to LAB by name; an older source (Guard label route) stays unchanged"""
+    count = text.count(NAME_ROUTE_SOURCE.format("ha1"))
+    if count == 0 and "kubernetes.io/metadata.name" not in text and text.count(GUARD_LABEL_ROUTE) == 1:
+        return text
+    if count != 1:
+        raise Stop("the locked ExtensionConfig has an unexpected namespace route")
+    return text.replace(NAME_ROUTE_SOURCE.format("ha1"), NAME_ROUTE_SOURCE.format(lab))
+
+
+def extension_route(manifest, lab):
+    """independent of the renderer: the ExtensionConfig routes exactly LAB by name, or (older source) the Guard label"""
+    found = re.findall(r"(?m)^  namespaceSelector:\n((?:    .*\n)+)", manifest)
+    if found == [NAME_ROUTE.format(lab)]:
+        return "name"
+    if found == [GUARD_LABEL_ROUTE]:
+        return "guard-label"
+    raise Stop(f"the ExtensionConfig must route exactly the namespace {lab} by its name (or, older source, the Guard label)")
+
+
+EXTENSION_SERVICE = {"name": "inplace-extension-webhook-service", "namespace": SYSTEM_NS, "port": 443}
+
+
+def route_names(selector):
+    """the namespaces a live route names, or None for the Guard-label route of an older source; anything else refused"""
+    if selector == {"matchLabels": {"safety.openkubes.org/in-place-only": "true"}}:
+        return None
+    terms = selector.get("matchExpressions") if isinstance(selector, dict) else None
+    if (isinstance(terms, list) and set(selector) == {"matchExpressions"} and len(terms) == 1
+            and isinstance(terms[0], dict) and set(terms[0]) == {"key", "operator", "values"}
+            and terms[0]["key"] == "kubernetes.io/metadata.name" and terms[0]["operator"] == "In"
+            and isinstance(terms[0]["values"], list) and terms[0]["values"]
+            and all(isinstance(name, str) and NAME.fullmatch(name) for name in terms[0]["values"])):
+        return terms[0]["values"]
+    raise Stop("the ExtensionConfig must route namespaces by name (or, older source, by the Guard label); refused")
+
+
+def route_patch(extension, lab):
+    """the JSON patch (compare-and-swap) that adds LAB to the live route of the in-place extension and keeps every
+    namespace it routes; None when LAB is routed already or an older source routes by the Guard label"""
+    if not NAME.fullmatch(lab) or lab == SYSTEM_NS:
+        raise Stop("the in-place extension is routed to workload namespaces only")
+    spec = (extension or {}).get("spec") or {}
+    if (extension or {}).get("metadata", {}).get("name") != "okx-inplace-extension" or \
+            spec.get("clientConfig", {}).get("service") != EXTENSION_SERVICE:
+        raise Stop("the ExtensionConfig okx-inplace-extension of the management does not serve the in-place extension")
+    names = route_names(spec.get("namespaceSelector"))
+    if names is None or lab in names:
+        return None
+    route = {"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": "In", "values": sorted({*names, lab})}]}
+    return [{"op": "test", "path": "/metadata/resourceVersion", "value": extension["metadata"]["resourceVersion"]},
+            {"op": "test", "path": "/spec/namespaceSelector", "value": spec["namespaceSelector"]},
+            {"op": "replace", "path": "/spec/namespaceSelector", "value": route}]
+
+
 def render(src, lab, registry, locks, kustomize, package_target=None):
     overlay = overlay_path(src, lab)
+    if lab != "ha1":
+        # The disposable git archive, never the live checkout.
+        path = os.path.join(src, "config/inplace/base/extensionconfig.yaml")
+        route = retarget_route(read(path, "r"), lab)
+        with open(path, "w") as fh:
+            fh.write(route)
     if os.path.basename(overlay) != lab:
         # Retarget only the eight namespaced Roles/RoleBindings and the one allowed Secret name.
         # This is the disposable git archive, never the live checkout.
@@ -499,6 +570,8 @@ def check_manifests(files, locks, lab, registry=None, *, bootstrap=False, origin
     spaces = {ns for _, _, ns, _ in documents(text) if ns}
     if not spaces <= {SYSTEM_NS, lab} or SYSTEM_NS not in spaces:
         raise Stop(f"manifest objects in the namespaces {sorted(spaces)}, expected only {SYSTEM_NS} and {lab}")
+    if "manifest/70-extensionconfig.yaml" in files:
+        extension_route(files["manifest/70-extensionconfig.yaml"].decode(), lab)
     guard = files["manifest/40-guard.yaml"].decode()
     if bootstrap and lab == SYSTEM_NS and not original_bootstrap:
         bootstrap_registry(guard, verify=True)

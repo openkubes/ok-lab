@@ -19,7 +19,9 @@ working DNS, time synchronization, package/image egress and noninteractive root
 SSH. The pinned agent and installer select the BYOH host identities and
 network interface. Verify the actual hostnames, machine IDs and keys through a
 trusted channel. Management API access from the hosts and a preconfigured
-workload API TCP frontend for all three control planes are prerequisites.
+workload API TCP frontend for every control plane are prerequisites: three or
+more for HA, or the one control plane of a single-control-plane workload, whose
+workload endpoint is on TCP 6443.
 Use a single disjoint IPv4 pod CIDR and Service CIDR. Reserve hosts in the
 inventory to exclude them from enrollment and placement.
 

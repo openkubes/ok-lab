@@ -71,7 +71,7 @@ raw_provision_journals() {
 }
 
 raw_upgrade_scope() {
-	[ -n "$P_CLASS" ] && [ "$N_CP" -ge 3 ] || stop "benchmark upgrades require native HA topology"
+	[ -n "$P_CLASS" ] || stop "benchmark upgrades require native Cluster topology"   # quorum: upgrade_judge.py plan
 	raw_scope "$P_UID"
 	local pkg=$TOOLDIR/config/inplace/base/packages-$TARGET.json
 	[ -s "$pkg" ] || stop "missing pinned package lock"
@@ -127,7 +127,7 @@ authorized_input() {
 }
 
 authorized_scope() {
-	[ -n "$P_CLASS" ] && [ "$N_CP" -ge 3 ] || stop "noninteractive upgrade requires native HA topology"
+	[ -n "$P_CLASS" ] || stop "noninteractive upgrade requires native Cluster topology"   # quorum: upgrade_judge.py plan
 	if [ -n "$RAW" ]; then raw_upgrade_scope "${1:-}"; fi
 	k config view --raw --minify -o json | jq '{clusters}' > "$TMPD/approval-context.json" ||
 		stop "cannot pin management identity for automatic approval"

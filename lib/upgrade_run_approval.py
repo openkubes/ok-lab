@@ -42,9 +42,13 @@ def approve_upgrade(workspace, scope_path, plan_path, checkpoint):
                      f"Cluster UID {live['clusterUID']}. Control planes: {', '.join(live['controlPlanes'])}. "
                      f"Workers: {', '.join(live['workers'])}.",
                      f"Grant window: {live['windowHours']} hours. Cilium prerelease: {live['cilium'] or 'none'}.",
+                     *(["The workload API will be temporarily unavailable while the only control plane restarts."]
+                       if len(live["controlPlanes"]) == 1 else []),
                      *(["Protection: none. The grant is an authorization record checked by this run, not enforced by "
-                        "the API server. Cluster API may replace Machines where the in-place extension declines, "
-                        "except the singleton control plane, which is in-place only."] if unprotected else [])],
+                        "the API server. Cluster API may replace Machines where the in-place extension declines. The "
+                        "single control plane is in place only while the extension stays routed to the namespace and "
+                        "the Machine stays eligible; this run checks both before each version change, and a "
+                        "replacement needs a spare host."] if unprotected else [])],
         "protections": [*(() if unprotected else ("no-replacement-guard",)), "tls-identity", "pdb-safe-drain", "verify-quorum-and-identities",
                         "verify-secret-denial", "revoke-original-upgrade-grants"],
         "prerequisites": ["verified-management-and-workload-identity", "pinned-upgrade-tools", "per-host-native-gate"],
