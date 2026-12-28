@@ -31,6 +31,8 @@ def profile(path, runtime):
         raise d.Stop("this fresh installation requires an explicit retirement choice for teardown without a backup")
     if type(data.get("local_path_storage", True)) is not bool:
         raise d.Stop("local_path_storage must be true or false")
+    if data.get("protection", "none") not in ("none", "guard"):
+        raise d.Stop("protection must be none or guard")
     return data
 
 
@@ -196,6 +198,8 @@ def workload_inputs(data, management, runtime):
               "retirement": {"withoutBackup": data["destroy_without_backup"]}}
     if data.get("local_path_storage") is False:
         config["localPathStorage"] = False
+    if "protection" in data:   # OK-272 B02: the guided choice reaches the workload before its first step
+        config["protection"] = data["protection"]
     cluster = default_workload_intent()
     cluster["metadata"] = {"name": name, "namespace": name}
     topology = cluster["spec"]["topology"]
@@ -412,7 +416,8 @@ def operation(name):
             assets = (journal or {}).get("coordination", {}).get("plan", {}).get("reservations")
             result.update(workload_uid=evidence.get("clusterUID"),
                           workload_assets=sorted(assets if assets is not None else reservation.get("reservationUIDs", {})),
-                          management_container=(binding or {}).get("container"))
+                          management_container=(binding or {}).get("container"),
+                          protection="none" if unprotected else "guard")   # OK-272 B02: the recorded mode
     if management_uid:
         result["management_uid"] = management_uid
     if slot_uid:

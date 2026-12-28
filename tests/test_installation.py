@@ -70,6 +70,10 @@ class InstallationTest(unittest.TestCase):
             opt_out, *_ = installation.workload_inputs({**self.data, "local_path_storage": False},
                                                         self.management, self.runtime)
             self.assertIs(opt_out["localPathStorage"], False)
+            self.assertNotIn("protection", workload)   # a profile without the choice keeps its previous config
+            for mode in ("none", "guard"):
+                chosen, *_ = installation.workload_inputs({**self.data, "protection": mode}, self.management, self.runtime)
+                self.assertEqual(chosen["protection"], mode)
             intent = d.doc(self.workload / "cluster.yaml", "Cluster")
             self.assertEqual(intent["metadata"], {"name": "demo", "namespace": "demo"})
             self.assertEqual(intent["spec"]["topology"]["controlPlane"]["replicas"], 1)
@@ -78,6 +82,19 @@ class InstallationTest(unittest.TestCase):
             (self.management / "authority.json").write_text("different bytes")
             with self.assertRaisesRegex(d.Stop, "differs from its verified receipt"):
                 installation.operation("installation-authority")
+
+    def test_profile_accepts_only_known_protection_modes(self):
+        def write(mode):
+            self.path.unlink()
+            d.publish_file(self.path, json.dumps({**self.data, "protection": mode}))
+
+        for mode in ("none", "guard"):
+            write(mode)
+            self.assertEqual(installation.profile(self.path, self.runtime)["protection"], mode)
+        for mode in ("", "Guard", True, None):
+            write(mode)
+            with self.assertRaisesRegex(d.Stop, "protection must be none or guard"):
+                installation.profile(self.path, self.runtime)
 
     def test_addition_preserves_primary_declarations_and_uses_its_own_receipt(self):
         installation.scaffold(self.path, self.management, self.runtime, None, None)

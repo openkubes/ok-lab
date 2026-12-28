@@ -171,6 +171,7 @@ class InstallationStatus(unittest.TestCase):
         d.save_record(self.day0 / "demo-provision.json", {"phase": "done", "evidence": {"clusterUID": "c"}})
         d.save_record(self.day0 / d.PROTECTION_RECORD, {"mode": "none", "source": "day0.yaml"})
         self.assertEqual(self.status(), "ready")
+        self.assertEqual(self.result.call_args.args[0]["protection"], "none")   # the guided teardown expects no withdrawal
 
     def test_protected_workload_stays_protected_and_unfinished_unprotected_is_not_ready(self):
         d.save_record(self.day0 / d.PROTECTION_RECORD, {"mode": "none", "source": "day0.yaml"})
@@ -181,6 +182,7 @@ class InstallationStatus(unittest.TestCase):
         self.assertNotEqual(self.status(), "ready")
         d.save_record(self.day0 / "demo-protect.json", {"phase": "done"})
         self.assertEqual(self.status(), "protected")
+        self.assertEqual(self.result.call_args.args[0]["protection"], "guard")
 
 
 class VerifyStatus(unittest.TestCase):
