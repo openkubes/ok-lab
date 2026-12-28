@@ -1,0 +1,13 @@
+# BYOH v1.3.0 controller from protected main ea9febd8 (PR #71). Manual CSR approval is required.
+meta source_repo openkubes/ok-baremetal-byoh
+meta source_commit ea9febd8821ba141d5c6fcbc784e795b20fe5ac2
+meta source_tree 3360f99f08236967dbc3d2553e4082630c907455
+meta build_provenance REPRODUCED
+meta manual_csr_approval enable
+meta namespace byoh-system
+meta placement_contract native-v1
+base golang docker.io/library/golang:1.26.12 sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3
+base distroless gcr.io/distroless/static:nonroot sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+image ghcr.io/openkubes/byoh-controller:git-ea9febd8821b sha256:0907d7e91c1e45d303c33366758e694733a3e532b77818cff817d64504eef617 sha256:7fbd08e15d145d68ce4ef5745756ed7239143762628b7a687db31eec1bc6c0b1 sha256:afde22b3154629c7fc84a669813f385c447ed0b026bad32b9d974032eab54f59 reproduced
+binary /manager 02600d2829531a7b1bbeb0b10068152c4317564a1d57fbd60187da85929afdb7
+file manifest/byoh-components.yaml 839d57b322e9c87d0aa4181fdc9f7575ba95d0439ac3e7ceee92818eda39a817

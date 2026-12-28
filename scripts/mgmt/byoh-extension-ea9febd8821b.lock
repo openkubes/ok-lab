@@ -1,0 +1,11 @@
+# BYOH v1.3.0 extension from protected main ea9febd8 (PR #71); same source as the paired Guard lock.
+meta source_repo openkubes/ok-baremetal-byoh
+meta source_commit ea9febd8821ba141d5c6fcbc784e795b20fe5ac2
+meta source_tree 3360f99f08236967dbc3d2553e4082630c907455
+meta build_provenance REPRODUCED
+
+base golang docker.io/library/golang:1.26.12 sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3
+base distroless gcr.io/distroless/static:nonroot sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+
+image ghcr.io/openkubes/inplace-extension:git-ea9febd8821b sha256:610999a1756bd11a94312538d6fd9f2c75dd11628e1a9a92fa4dff87a653ef6f sha256:d1625dfdd6e2546c0870b099873cfdc66b0941df8c38abab72d356fd30b58a80 sha256:444a2445b0f8bca3c2ec0d1c94d5ca88950b6a2ae9aa1ed1e9f07b350f6bfff8 reproduced
+binary /inplace-extension 4db4ca4dffe12b79a017c618064c7f4eb9798406f39fe358d93b6b3a745d47c2
