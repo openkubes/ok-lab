@@ -1850,6 +1850,17 @@ class Day0(unittest.TestCase):
         with self.assertRaisesRegex(d.Stop, "differs from the pinned running image"):
             flow.providers(require_gates=True)
         kcp_pod["status"]["containerStatuses"][0]["imageID"] = kcp_a1[3]
+        # F2-N: containerd reports an image pulled only by digest by its ID (the pinned config)
+        kcp_status, a1_repo = kcp_pod["status"]["containerStatuses"][0], kcp_a1[1].rsplit(":", 1)[0]
+        kcp_status.update(image=kcp_a1[4], imageID=a1_repo + "@" + kcp_a1[3])
+        self.assertEqual(len(flow.providers(require_gates=True)), 2)
+        for image_id in ("registry.k8s.io/cluster-api/kubeadm-control-plane-controller@" + kcp_a1[3],
+                         a1_repo + "@sha256:" + "0" * 64):
+            with self.subTest(image_id=image_id):
+                kcp_status["imageID"] = image_id
+                with self.assertRaisesRegex(d.Stop, "differs from the pinned running image"):
+                    flow.providers(require_gates=True)
+        kcp_status.update(image=a1_image, imageID=kcp_a1[3])
         for mutate in ("stale pod", "manual mode", "unavailable replicas", "stale generation", "wrong digest"):
             with self.subTest(mutate=mutate):
                 dep, pod = copy.deepcopy(byoh_dep), copy.deepcopy(pods["byoh-system"])

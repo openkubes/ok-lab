@@ -1630,7 +1630,7 @@ class Deployment:
             allowed = {tag, *(tag.rsplit(":", 1)[0] + "@" + value for value in images[tag][:2])}
             ids = images[tag]
             if component == "kubeadm-control-plane-controller":
-                _, allowed, ids, kcp_version = self.kcp_a1_pin()
+                tag, allowed, ids, kcp_version = self.kcp_a1_pin()
                 if kcp_version != capi_version:
                     raise Stop(f"the A1 KubeadmControlPlane controller lock is for CAPI {kcp_version}, the CAPI lock for {capi_version}")
             [manager] = [container for container in dep["spec"]["template"]["spec"]["containers"]
@@ -1653,8 +1653,13 @@ class Deployment:
             for pod in ready:
                 [status] = [value for value in pod.get("status", {}).get("containerStatuses", [])
                             if value["name"] == "manager"]
-                if (not status.get("ready") or status["image"] not in allowed
-                        or status["imageID"].split("@")[-1].split("://")[-1] not in ids):
+                image_id = status["imageID"].split("://")[-1]
+                # containerd names an image pulled only by digest by its ID (the pinned config), as kind-up accepts:
+                # only together with imageID = the pinned repository and digest
+                untagged = (status["image"] == ids[2]
+                            and image_id in {tag.rsplit(":", 1)[0] + "@" + value for value in ids[:2]})
+                if (not status.get("ready") or (status["image"] not in allowed and not untagged)
+                        or image_id.split("@")[-1] not in ids):
                     raise Stop(f"{resource} differs from the pinned running image")
         return controllers
 
