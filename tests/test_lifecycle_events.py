@@ -152,6 +152,40 @@ class LifecycleRun(unittest.TestCase):
         self.assertEqual({row["plan_id"] for row in rows[1:]}, {projected["plan_id"]})
         self.assertEqual(rows[-1]["details"]["result"]["plan_id"], projected["plan_id"])
 
+    def test_abandon_plan_binds_the_open_run_and_changes_no_version(self):
+        # AF-1: one bound plan for closing a run before any version change.
+        import upgrade_abandon_approval as approval
+        scope, plan = self.home / "scope.json", self.home / "candidate.json"
+        scope.write_text(json.dumps({"cluster": "workload", "managementUID": "management",
+                                     "namespaceUID": "namespace"}))
+        live = {"clusterUID": "cluster", "target": "v1.36.7", "from": "v1.36.6", "runId": "run-1", "stage": "prepared",
+                "cilium": "", "windowHours": "6",
+                "kcp": {"name": "cp", "version": "v1.36.6"}, "md": {"name": "workers", "version": "v1.36.6"},
+                "controlPlanes": ["host"], "workers": [],
+                "hosts": {"host": {"role": "control-plane", "byoHostUID": "host-uid", "machineUID": "machine-uid"}}}
+        projected = []
+        with patch.object(approval, "verified_runtime",
+                          return_value=Runtime(Path("/"), "index", "commit", "tree", "manifest", None)), \
+                patch.object(approval.lifecycle_events, "helper_run", return_value=object()), \
+                patch.object(approval, "okay", side_effect=lambda value: projected.append(value) or True):
+            for stage in ("prepared", "open", "kcp-granted", "closure-pending"):
+                plan.write_text(json.dumps({**live, "stage": stage}))
+                self.assertTrue(approval.approve_abandon(self.home, scope, plan, "checkpoint"))
+            for stage in ("kcp-patched", "md-granted", "md-patched", "verified", "closed"):
+                plan.write_text(json.dumps({**live, "stage": stage}))
+                with self.assertRaises(events.Stop):
+                    approval.approve_abandon(self.home, scope, plan, "checkpoint")
+        first = projected[0]
+        self.assertEqual(first["operation"], "upgrade-abandon")
+        self.assertEqual(first["role"], "workload-operator")
+        self.assertEqual(first["scope"]["run_id"], "run-1")
+        self.assertEqual((first["scope"]["from_version"], first["scope"]["abandoned_target_version"]), ("v1.36.6", "v1.36.7"))
+        self.assertEqual(first["changes"], ["revoke-run-drainer", "remove-run-netcheck", "close-upgrade-grants",
+                                            "seal-abandoned-run"])
+        self.assertIn("no-version-change", first["protections"])
+        self.assertNotIn("upgrade-control-plane", first["changes"])
+        self.assertEqual(len(projected), 4)
+
     def test_upgrade_plan_names_the_guard_only_when_the_workload_has_it(self):
         # OK-272 B02: protection: none states plainly what is not enforced.
         import upgrade_run_approval as approval

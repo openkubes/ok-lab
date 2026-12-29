@@ -14,6 +14,7 @@
 #   upgrade.sh LAB status      read-only: recorded state, progress, the next step
 #   upgrade.sh LAB verify      final identity comparison, versions, guard, connectivity (records the result)
 #   upgrade.sh LAB close       fresh verification, drainer revoked, netcheck removed, grants reconciled   [confirm]
+#   upgrade.sh LAB abandon     close only a run before any version change (outcome abandoned)          [confirm]
 #   upgrade.sh LAB monitor     read-only, foreground, own terminal: monitor.sh for the open window
 #   upgrade.sh LAB run         runs or resumes the existing steps with scoped confirmations           K8S_VERSION
 #
@@ -140,7 +141,7 @@ if [ "$CMD" = raw-run ]; then
 	POLL=2
 fi
 usage() { sed -n '6,23p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
-[[ "$LAB" =~ ^[a-z][a-z0-9-]{0,30}$ ]] && [[ "$CMD" =~ ^(check|prepare|start|host|status|verify|close|close-recover|monitor|run)$ ]] && [ $# = 2 ] || usage
+[[ "$LAB" =~ ^[a-z][a-z0-9-]{0,30}$ ]] && [[ "$CMD" =~ ^(check|prepare|start|host|status|verify|close|close-recover|abandon|monitor|run)$ ]] && [ $# = 2 ] || usage
 TARGET=${K8S_VERSION:-}; HOST=${HOST:-}; CILIUM=${CILIUM_PRERELEASE:-}; WINDOW=${UPGRADE_WINDOW_HOURS:-6}
 NETCHECK_CONCURRENCY=${OKX_NETCHECK_CONCURRENCY:-1}
 [[ "$NETCHECK_CONCURRENCY" =~ ^([1-9]|1[0-6])$ ]] || stop "NETCHECK_CONCURRENCY must be 1..16"
@@ -161,6 +162,9 @@ fi
 KCTX=kind-$(tools_value KIND_CLUSTER_NAME)
 [[ "$KCTX" =~ ^kind-[a-z0-9][a-z0-9-]{0,40}$ ]] || stop "tools.env KIND_CLUSTER_NAME is not a kind cluster name"
 DAY0_UPGRADE_COMMAND=$2
+# Guided abandonment (AF-1) is the close of a run before any version change: the same engine, nothing else.
+ABANDON=""; ORIGIN_PROVEN=""
+if [ "$CMD" = abandon ]; then ABANDON=1; CMD=close; fi
 if [ -n "${OKC_DAY0_SCOPE:-}" ]; then
 	[ -z "$RAW" ] || stop "Day-0 scope cannot authorize a disposable benchmark"
 	KC=${OKC_MGMT_KUBECONFIG:?}
@@ -576,6 +580,27 @@ run_approval_state() {
 	jq -ceS 'del(.kcp.resourceVersion,.md.resourceVersion) | .hosts |= map_values(del(.byoHostRV))' "$TMPD/plan.json"
 }
 
+# One bound plan for the abandonment of the open run (AF-1): its identities, stage and versions, no version change.
+approve_abandon() {
+	local initial live checkpoint run
+	plan; bind_state   # the recorded target and run, exactly as they are read again after the approval
+	initial=$(run_approval_scope) || stop "cannot bind the abandonment scope"
+	live=$(run_approval_state) || stop "cannot read the verified run"
+	checkpoint=$(sha "$STATE"); run=$(sget runId)
+	jq -ce --arg stage "$1" --arg run "$run" --arg from "$FROM" '. + {stage:$stage,runId:$run,from:$from}' <<< "$live" > "$TMPD/approval-plan.json"
+	python_source "$ROOT/lib/upgrade_abandon_approval.py" "$OKLAB_WORKSPACE" "$OKC_DAY0_SCOPE" "$TMPD/approval-plan.json" "$checkpoint" ||
+		stop "abandonment not authorized; nothing was changed"
+	# The exact approved checkpoint, run and stage, before anything is cleaned up.
+	[ -f "$STATE" ] && [ "$(sha "$STATE")" = "$checkpoint" ] && [ "$(sget runId)" = "$run" ] && [ "$(stage)" = "$1" ] ||
+		stop "the upgrade checkpoint changed during approval; nothing was changed"
+	plan; bind_state
+	[ "$(run_approval_scope)" = "$initial" ] && [ "$(run_approval_state)" = "$live" ] ||
+		stop "the run changed during approval; nothing was changed"
+	[ "$1" = closure-pending ] || abandon_gate
+	RUN_APPROVAL="$initial"
+	RUN_APPROVAL_UNTIL=$(($(date +%s) + WINDOW * 3600))
+}
+
 approve_run() {
 	local initial checkpoint live
 	plan
@@ -651,7 +676,14 @@ bind_state() {
 		md-granted)
 			[ "$P_TOPO_V" = "$TARGET" ] && { [ "$P_HOLD" = "$hold" ] || { [ -z "$P_HOLD" ] && [ -n "$(sget mdPatchIntent)" ]; }; } ||
 				stop "worker release is not attributable to this run" ;;
-		md-patched|verified|closure-pending|closed)
+		closure-pending|closed)
+			# An abandoned run never changed a version: its closure stays at the source version (abandon_gate).
+			if [ "$(sget outcome)" = abandoned-before-any-version-change ]; then
+				[ "$P_TOPO_V" = "$FROM" ] && [ -z "$P_HOLD" ] || stop "Cluster topology advanced or holds workers: resume the recorded upgrade"
+			else
+				[ "$P_TOPO_V" = "$TARGET" ] && [ -z "$P_HOLD" ] || stop "topology target or released worker state changed"
+			fi ;;
+		md-patched|verified)
 			[ "$P_TOPO_V" = "$TARGET" ] && [ -z "$P_HOLD" ] || stop "topology target or released worker state changed" ;;
 		esac
 	fi
@@ -664,7 +696,23 @@ bind_state() {
 		stop "the upgrade endpoint health mode or reviewed backend set changed"
 	[ "$BYOH_COMMIT $TOOLING_DIGEST" = "$(sget byohCommit) $(sget toolingDigest)" ] || stop "the tooling is not the one the run began with ($(sget byohCommit)): a run is finished with the tooling it started with"
 	[ "$(sha "$GUARD_LOCK") $(sha "$EXT_LOCK")" = "$(sget guardLockSha) $(sget extLockSha)" ] || stop "the guard or extension lock is not the one the run began with"
-	[ "$SOURCE_REV" = "$(sget sourceRev)" ] || echo "NOTICE this repository is at $SOURCE_REV; the run began at $(sget sourceRev). The change is recorded with this command's log."
+	if [ "$SOURCE_REV" != "$(sget sourceRev)" ]; then
+		# AF-2: a signed run continues only under the engine it began with. After a release transition it is inspected,
+		# closed or abandoned (outcome abandoned-before-any-version-change), never advanced by another engine.
+		if signed_upgrade_source; then
+			case "$CMD" in
+			status | monitor) ;;
+			close)
+				[ -n "$ABANDON" ] || stop "run $(sget runId) began under engine $(sget sourceRev): after a release transition it is only abandoned (ok upgrade abandon) or inspected"
+				[ "$ORIGIN_PROVEN" = "$(sget runId)" ] ||
+					python_source "$ROOT/lib/installation_transition.py" run-origin "$OKLAB_WORKSPACE" "$LAB" "$(sget runId)" "$(sget sourceRev)" "$SOURCE_REV" ||
+					stop "run $(sget runId) began under engine $(sget sourceRev) and was not moved here by an authorized installation transition"
+				ORIGIN_PROVEN=$(sget runId) ;;
+			*) stop "run $(sget runId) began under engine $(sget sourceRev), this release runs $SOURCE_REV: after a release transition the run is only abandoned (ok upgrade abandon) or inspected" ;;
+			esac
+		fi
+		echo "NOTICE this repository is at $SOURCE_REV; the run began at $(sget sourceRev). The change is recorded with this command's log."
+	fi
 	s_cilium=$(sget cilium)
 	[ -z "$CILIUM" ] || [ "$CILIUM" = "$s_cilium" ] || stop "the run was started with CILIUM_PRERELEASE='$s_cilium', not '$CILIUM'"
 	CILIUM=$s_cilium
@@ -2347,11 +2395,17 @@ cmd_close() {
 	[ -n "$manual" ] || [ -z "$(sget manualCloseSA)$(sget manualCloseSecret)$(sget manualCloseNamespace)" ] ||
 		stop "manual fixture progress has no original closure binding"
 	st=$(stage); RUN=$(sget runDir); [ -d "$RUN" ] || stop "the evidence directory of the run ($RUN) is gone"
+	# AF-2: a run of another signed engine has no close path here but guided abandonment (bind_state proves its origin).
+	! signed_upgrade_source || [ "$SOURCE_REV" = "$(sget sourceRev)" ] || [ -n "$ABANDON" ] ||
+		stop "run $(sget runId) began under engine $(sget sourceRev): after a release transition it is only abandoned (ok upgrade abandon) or inspected"
 	kjson "$TMPD/clusters.json" -n "$LAB" get clusters.cluster.x-k8s.io
 	live=$(python3 -I -c 'import json, sys
 c = json.load(open(sys.argv[1]))["items"]
 print(c[0]["metadata"]["uid"] if len(c) == 1 else ("" if not c else "ambiguous"))' "$TMPD/clusters.json") || stop "the Clusters of $LAB could not be read"
 	[ "$live" != ambiguous ] || stop "ambiguous Cluster scope: cannot close or archive"
+	if [ "$live" != "$(sget clusterUID)" ] && [ -n "$ABANDON" ]; then
+		stop "abandon closes only the recorded Cluster $(sget clusterUID); the lab holds ${live:-no Cluster}. Nothing was changed"
+	fi
 	if [ "$live" != "$(sget clusterUID)" ]; then
 		if [ -n "$manual$(sget clusterClass)" ]; then
 			stop "recorded native Cluster is missing or replaced: investigate its topology and patch intent before recovery"
@@ -2385,6 +2439,19 @@ print(c[0]["metadata"]["uid"] if len(c) == 1 else ("" if not c else "ambiguous")
 		outcome=abandoned-before-any-version-change ;;
 	*) stop "stage $st: a version change is applied and the upgrade is not verified. Finish it host by host (make upgrade-status LAB=$LAB); an unfinished upgrade is never closed" ;;
 	esac
+	if [ -n "$ABANDON" ]; then
+		[ "$outcome" = abandoned-before-any-version-change ] && [ -z "$manual$AUTO$(sget authorizationSHA)" ] ||
+			stop "abandon closes only a manually started run before any version change; this run is closed by its own flow"
+		if [ -n "$ORIGIN_PROVEN" ] && [ "$st" != closure-pending ]; then
+			# AF-2: the run adopted by the installation transition, before its first abandonment: the recorded fixtures
+			# (or none left) and still no usable grant of this Cluster.
+			fixture_uids; same_fixtures
+			closure_grants
+			[ "$(jq -r '.pending | length' "$TMPD/closure.json")" = 0 ] ||
+				stop "a grant of Cluster $P_UID appeared after the installation transition; nothing was changed"
+		fi
+		[ -z "${OKC_DAY0_SCOPE:-}" ] || approve_abandon "$st"
+	fi
 	if [ -n "$manual" ]; then
 		[ -z "$AUTO" ] && [ "$PROFILE" = full ] && [ "$outcome" = completed ] &&
 			[ "$(sget outcome)" = completed ] || stop "manual closure binding cannot be used for this run"

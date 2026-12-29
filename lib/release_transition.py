@@ -16,6 +16,29 @@ from release_runtime import verified_original_runtime, verified_runtime
 from workspace_tools import owner_controlled, owner_only_dir, stage_venv, verify_venv
 
 OPERATION = "transition-release"
+INSTALLATION_JOURNAL = "installation-transition"
+INSTALLATION_PREREQUISITE = "approved-installation-transition"
+
+
+def installation_pending(management_home, workload_home=None, lab=None):
+    """AF-2: while an installation transition is open (its journal or one of its receipts), only that transaction
+    may change either workspace."""
+    message = "an installation release transition is open: resume it with ok release-transition --cluster"
+    root = Path(management_home) / "mgmt" / INSTALLATION_JOURNAL
+    if os.path.lexists(root):
+        owner_only_dir(root)
+        names = sorted(path.name for path in root.iterdir())
+        last = day0.read_record(root / names[-1]) if names else None
+        if names and (not isinstance(last, dict) or last.get("phase") != "complete"):
+            raise day0.Stop(message)
+    directories = [Path(management_home) / "mgmt/release-transition"]
+    if workload_home is not None:
+        directories.append(Path(workload_home) / f"workload-{lab}/release-transition")
+    for directory in directories:
+        if os.path.lexists(directory):
+            saved = receipts(directory)[-1][1]
+            if saved["phase"] == "approved" and saved["plan"].get("prerequisites") == [INSTALLATION_PREREQUISITE]:
+                raise day0.Stop(message)
 
 
 def release_identity(runtime):
@@ -261,6 +284,7 @@ def transition_release(original_index):
 
 def transition_management(original_index):
     with day0.signed_management_recovery(original_index, OPERATION, check_venv=False) as (home, previous):
+        installation_pending(home)
         current = verified_runtime()
         compatible(previous, current)
         root = home / "mgmt/release-transition"
@@ -356,13 +380,19 @@ def transition_management(original_index):
 def workload_binding(home, lab, source, target, original, updated, observed, predecessor):
     scope = observed["scope"]
     generation = observed["previous_generation"]
+    active = observed.get("active")   # AF-2: an active workload moved together with its management
     if (set(scope) != {"lab", "managementUID", "namespaceUID"} or scope["lab"] != lab
-            or (generation is None) != (scope["namespaceUID"] is None)
+            or active is None and (generation is None) != (scope["namespaceUID"] is None)
+            or active is not None and (generation is not None or not isinstance(active, dict)
+                                       or scope["namespaceUID"] is None
+                                       or active.get("namespaceUID") != scope["namespaceUID"])
             or generation and generation["namespace_uid"] != scope["namespaceUID"]):
         raise day0.Stop("the workload release transition has a different scope")
     result = {"workspace": str(home), "source": release_identity(source), "target": release_identity(target),
               "scope": scope, "previous_generation": generation, "files": observed["files"],
               "previous_config_sha256": day0.digest(original.encode()), "target_config_sha256": day0.digest(updated.encode())}
+    if active is not None:
+        result["active"] = active
     if predecessor is not None:
         result["previous_receipt_sha256"] = day0.plan_digest(predecessor)
     return result
@@ -419,6 +449,9 @@ def transition_workload(home, original_index, locator=None):
     lab = day0.dns_label(settings["lab"], "lab")
     if len(lab) > 31 or lab.startswith("kube-") or lab in {*day0.grants.DENY_NS, "default"}:
         raise day0.Stop("release transition requires a dedicated workload namespace")
+    management = (settings.get("management") or {}).get("workspace")
+    if management:   # AF-2: never inside an open installation transition of its management
+        installation_pending(Path(management), home, lab)
     work = home / f"workload-{lab}"
     state = work / "day0"
     for path in (work, state):

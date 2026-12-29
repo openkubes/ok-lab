@@ -1,0 +1,10 @@
+{
+  "format": "ok-release-transition-policy/v1",
+  "predecessors": [
+    {
+      "source": "sha256:d4c4b7e40ccc08c46288f67903216e15a7c2095cd19b8a622279e9a8bb405a46",
+      "delta": "engine-only",
+      "scope": "installation"
+    }
+  ]
+}

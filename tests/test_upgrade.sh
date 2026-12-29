@@ -441,26 +441,8 @@ h1_resolver_checks() {
   fi
 }
 
-# Direct management uses the sealed scope. Old pins retain the explicit B-1 failure.
-# Each fixture initializes its scope in a separate subshell.
-# shellcheck disable=SC2030
-h1_day0_direct() (
-  local command=$1 r=$T/root-day0-direct-$1${3:+-$3} contract=$T/day0-direct-$1${3:+-$3} tooling=${2:-$TB}
-  local OKC_DAY0_SCOPE OKC_DAY0_SCOPE_SHA256 OKC_MGMT_KUBECONFIG OKC_MGMT_CONTEXT OKC_KNOWN_HOSTS
-  local OKC_MGMT_API OKC_MGMT_CA_SHA256
-  mkroot "$r" "$tooling"
-  printf 'print("VERIFY PASS: scoped fixture grants")\n' > "$r/lib/byoh_grants.py"
-  cp "$R/lib/"{day0_confirm,lifecycle_events}.py "$r/lib/"   # the Day-0 confirmations of a run (typed "ok")
-  if [ "$command" = automatic-run ]; then   # the automatic authorization and application gate
-    mkdir -p "$r/scripts/benchmark" && cp "$R/scripts/benchmark/"{raw.sh,raw.py} "$r/scripts/benchmark/" || return
-  fi
-  "${GIT[@]}" -C "$r" add lib scripts && "${GIT[@]}" -C "$r" commit -qm 'record scoped grants fixture' || return
-  mkdir -m 700 "$contract" || return
-  unset OK_LAB_MGMT_CONTRACT OK_LAB_GW_VIA
-  export OKC_DAY0_SCOPE="$contract/scope.json" OKC_MGMT_KUBECONFIG="$OKLAB_WORKSPACE/mgmt/kubeconfig"
-  export OKC_MGMT_CONTEXT=kind-ok-lab-mgmt OKC_KNOWN_HOSTS="$OKLAB_WORKSPACE/known_hosts"
-  export OKC_MGMT_API=https://172.16.0.10:6444 OKX_DIRECT_COMMAND=$command OKC_MGMT_CA_SHA256
-  OKC_MGMT_CA_SHA256=$(printf CA-DATA | shasum -a 256 | cut -d' ' -f1)
+# The sealed Day-0 scope of the fake lab for the command in OKX_DIRECT_COMMAND (pins from the OKC_* environment).
+write_day0_scope() {
   (
     umask 077
     python3 - "$FAKE" > "$OKC_DAY0_SCOPE" <<'PYFIXTURE'
@@ -483,7 +465,30 @@ print(json.dumps(dict(
     knownHostsSHA256=digest(pins["KNOWN_HOSTS"]),
 )))
 PYFIXTURE
-  ) || return
+  )
+}
+
+# Direct management uses the sealed scope. Old pins retain the explicit B-1 failure.
+# Each fixture initializes its scope in a separate subshell.
+# shellcheck disable=SC2030
+h1_day0_direct() (
+  local command=$1 r=$T/root-day0-direct-$1${3:+-$3} contract=$T/day0-direct-$1${3:+-$3} tooling=${2:-$TB}
+  local OKC_DAY0_SCOPE OKC_DAY0_SCOPE_SHA256 OKC_MGMT_KUBECONFIG OKC_MGMT_CONTEXT OKC_KNOWN_HOSTS
+  local OKC_MGMT_API OKC_MGMT_CA_SHA256
+  mkroot "$r" "$tooling"
+  printf 'print("VERIFY PASS: scoped fixture grants")\n' > "$r/lib/byoh_grants.py"
+  cp "$R/lib/"{day0_confirm,lifecycle_events}.py "$r/lib/"   # the Day-0 confirmations of a run (typed "ok")
+  if [ "$command" = automatic-run ]; then   # the automatic authorization and application gate
+    mkdir -p "$r/scripts/benchmark" && cp "$R/scripts/benchmark/"{raw.sh,raw.py} "$r/scripts/benchmark/" || return
+  fi
+  "${GIT[@]}" -C "$r" add lib scripts && "${GIT[@]}" -C "$r" commit -qm 'record scoped grants fixture' || return
+  mkdir -m 700 "$contract" || return
+  unset OK_LAB_MGMT_CONTRACT OK_LAB_GW_VIA
+  export OKC_DAY0_SCOPE="$contract/scope.json" OKC_MGMT_KUBECONFIG="$OKLAB_WORKSPACE/mgmt/kubeconfig"
+  export OKC_MGMT_CONTEXT=kind-ok-lab-mgmt OKC_KNOWN_HOSTS="$OKLAB_WORKSPACE/known_hosts"
+  export OKC_MGMT_API=https://172.16.0.10:6444 OKX_DIRECT_COMMAND=$command OKC_MGMT_CA_SHA256
+  OKC_MGMT_CA_SHA256=$(printf CA-DATA | shasum -a 256 | cut -d' ' -f1)
+  write_day0_scope || return
   export OKC_DAY0_SCOPE_SHA256
   OKC_DAY0_SCOPE_SHA256=$(shasum -a 256 "$OKC_DAY0_SCOPE" | cut -d' ' -f1)
   UPROOT=$r up "$command" K8S_VERSION=$V "OK_LAB_BIN=$T/failing-resolver" "OK_LAB_BYOH_REPO=$tooling"
@@ -963,6 +968,305 @@ setk cluster_uid '"99999999-0000-4000-8000-000000000008"'
 up status; b=$?
 [ "$a:$b" = 0:1 ] && grep -q 'not the completed post-reset native generation' "$T/o" &&
   ok "WP0 upgrade recognizes the completed generation and rejects a substituted Cluster UID" || ko "post-reset generation gate"
+# ---- F-5 abandoned closure of a native topology run: the closure stays at the source version --------------------------
+f5_abandoned() {   # PREPARE-DRIVER: prepare, then close without any version change
+  echo "UPGRADE-PREPARE ha1 $1" | "$2" prepare "K8S_VERSION=$1" ${3:-}; local p; p=$(sv stage)
+  echo "UPGRADE-CLOSE ha1" | "$2" close; local rc=$?
+  [ "$p:$rc" = prepared:0 ] && [ "$(sv stage):$(sv outcome)" = closed:abandoned-before-any-version-change ] &&
+    [ "$(st topology.version):$(st kcp.version):$(st md.version)" = v1.36.6:v1.36.6:v1.36.6 ] &&
+    [ -z "$(st drainer)$(st sa)$(st netns)$(sv authorizationPendingUntil)$(sv kcpPatchIntent)$(sv mdPatchIntent)" ] &&
+    (cd "$(sv runDir)" && shasum -a 256 -c SHA256SUMS > /dev/null 2>&1)
+}
+topology; f5_abandoned "$V" up "$C" && ok "F-5: an HA topology run abandoned after prepare closes at the source version and seals" || ko "F-5 HA abandoned closure"
+singleton; f5_abandoned v1.36.7 sup && ok "F-5: a singleton topology run abandoned after prepare closes at the source version and seals" || ko "F-5 singleton abandoned closure"
+f5_pending() {   # an abandoned topology run after cleanup, its closure pending on a usable grant of this Cluster
+  topology
+  echo "UPGRADE-PREPARE ha1 $V" | up prepare K8S_VERSION=$V $C
+  edit 's["grants"].append({"name": "okx-grant-elsewhere", "labels": {}, "rv": "5", "data": {"clusterUID": s["cluster_uid"], "targetKind": "MachineDeployment", "targetName": "ha1-md-0", "targetUID": s["md"]["uid"], "fromVersion": "v1.37.2", "toVersion": "v1.38.0", "notAfter": "2099-01-01T00:00:00Z"}})'
+  echo "UPGRADE-CLOSE ha1" | up close
+}
+f5_pending; a=$?; run=$(sv runId); w=$(writes); revoked=$(calls 'TOOL drainer-credential.sh revoke')
+[ "$a:$(sv stage):$(sv outcome)" = 3:closure-pending:abandoned-before-any-version-change ] && [ -z "$(st drainer)$(st sa)$(st netns)" ] &&
+  [ ! -e "$(sv runDir)/state-final.json" ] || ko "F-5 pending checkpoint after cleanup"
+expire; echo "UPGRADE-CLOSE ha1" | up close; b=$?
+[ "$b:$(sv stage):$(sv outcome):$(sv runId)" = "0:closed:abandoned-before-any-version-change:$run" ] && [ "$(writes)" = "$w" ] &&
+  [ "$(calls 'TOOL drainer-credential.sh revoke')" = "$revoked" ] && [ "$(grep -c '^CLOSED (abandoned-before-any-version-change)' "$T/o")" = 1 ] &&
+  [ -z "$(sv authorizationPendingUntil)$(sv kcpPatchIntent)$(sv mdPatchIntent)" ] && (cd "$(sv runDir)" && shasum -a 256 -c SHA256SUMS > /dev/null 2>&1) &&
+  ok "F-5: the retry of a pending abandoned closure seals the same run once, without a second cleanup write" || ko "F-5 pending retry"
+f5_refused() {   # NAME MESSAGE: the retry stops before any write and nothing is sealed
+  local before w rc
+  before=$(shasum -a 256 < "$UD/state.json"); w=$(writes)
+  expire; echo "UPGRADE-CLOSE ha1" | up close; rc=$?
+  [ "$rc" = 1 ] && grep -q -- "$2" "$T/o" && [ "$(sv stage)" = closure-pending ] && [ ! -e "$(sv runDir)/state-final.json" ] &&
+    [ "$(shasum -a 256 < "$UD/state.json")" = "$before" ] && [ "$(writes)" = "$w" ] &&
+    ok "F-5: a pending abandoned closure refuses $1, unchanged" || ko "F-5 refuses $1"
+}
+f5_pending; setk topology.version "\"$V\""; f5_refused "an advanced topology" 'Cluster topology advanced or holds workers'
+f5_pending; edit 's["topology"]["workers"]["machineDeployments"][0]["metadata"]["annotations"]["topology.cluster.x-k8s.io/defer-upgrade"]="x"'; f5_refused "a worker hold" 'defer-upgrade\|holds workers'
+f5_pending; setk knobs.selected '["ha1-cp-1"]'; f5_refused "a selected host" 'a version change has begun'
+f5_pending; ss kcpPatchIntent=unconfirmed; f5_refused "a control-plane patch intent" 'unresolved version patch intent'
+f5_pending; ss mdPatchIntent=unconfirmed; f5_refused "a worker patch intent" 'unresolved version patch intent'
+f5_pending; setk hosts.ha1-w-1.muid '"11111111-0000-4000-8000-0000000000ff"'; f5_refused "a replaced Machine" 'not the ones recorded'
+f5_pending; ss toolingDigest=0000000000000000000000000000000000000000000000000000000000000000; f5_refused "other tooling" 'tooling is not the one'
+f5_pending; ss outcome=rolled-back; f5_refused "an invalid outcome" 'topology target or released worker state changed'
+f5_pending; ss outcome=completed; f5_refused "a completed outcome at the source version" 'topology target or released worker state changed'
+f5_pending; ss authorizationSHA=0000000000000000000000000000000000000000000000000000000000000000; f5_refused "an automatic authorization" 'use the authorized entry point'
+# AF-1: abandon closes only a run before any version change, through the same closure engine
+topology; echo "UPGRADE-PREPARE ha1 $V" | up prepare K8S_VERSION=$V $C; echo "UPGRADE-CLOSE ha1" | up abandon; rc=$?
+[ "$rc:$(sv stage):$(sv outcome)" = 0:closed:abandoned-before-any-version-change ] && [ "$(st topology.version)" = v1.36.6 ] &&
+  ok "AF-1: abandon closes a prepared run at the source version" || ko "AF-1 abandon prepared"
+TOPO_V=$V TOPO_C=$C; V=$DIRECT_V C=$DIRECT_C   # the verified run is the classic (non-topology) fixture
+verified; w=$(writes); before=$(shasum -a 256 < "$UD/state.json"); echo "UPGRADE-CLOSE ha1" | up abandon; rc=$?
+V=$TOPO_V C=$TOPO_C
+[ "$rc" = 1 ] && grep -q 'abandon closes only a manually started run before any version change' "$T/o" && [ "$(sv stage)" = verified ] &&
+  [ "$(writes)" = "$w" ] && [ "$(shasum -a 256 < "$UD/state.json")" = "$before" ] &&
+  ok "AF-1: abandon refuses a verified run before any write" || ko "AF-1 abandon verified"
+started; w=$(writes); echo "UPGRADE-CLOSE ha1" | up abandon; rc=$?
+[ "$rc" = 1 ] && [ "$(sv stage)" != closed ] && [ "$(writes)" = "$w" ] && ok "AF-1: abandon refuses a run whose version change has begun" || ko "AF-1 abandon started"
+f5_pending; ss authorizationSHA=0000000000000000000000000000000000000000000000000000000000000000; expire; w=$(writes); echo "UPGRADE-CLOSE ha1" | up abandon; rc=$?
+[ "$rc" = 1 ] && [ "$(sv stage)" = closure-pending ] && [ "$(writes)" = "$w" ] && ok "AF-1: abandon refuses an automatically authorized run" || ko "AF-1 abandon automatic"
+f5_pending; f5_refused_grant() { local before; before=$(shasum -a 256 < "$UD/state.json"); echo "UPGRADE-CLOSE ha1" | up close; local rc=$?
+  [ "$rc" = 3 ] && [ "$(sv stage)" = closure-pending ] && [ ! -e "$(sv runDir)/state-final.json" ] && grep -q 'okx-grant-elsewhere .*NOT claimed' "$T/o"; }
+f5_refused_grant && ok "F-5: a pending abandoned closure stays pending while a grant of this Cluster is usable" || ko "F-5 pending grant"
+# ---- AF-2 signed engines: a run begun under one signed engine is only inspected or abandoned under the next -------------
+# The fixture root is a signed source (.oklab-commit). Stand-ins: the authenticated upgrade inputs and runtime name the
+# engine revision OKX_SIGNED_REV; the installation transition's origin proof (tests/test_installation_transition.py
+# covers the real one) answers only OKX_PROVEN_ORIGIN; the abandonment approval is the real engine module, optionally
+# followed by a checkpoint change. Every call runs inside a lifecycle run (the CLI's run evidence) under the sealed
+# Day-0 scope, with the operator's typed "ok" on stdin.
+SIGNED_ROOT=$T/root-signed SIGNED_TOOLS=$T/byoh-signed SIGNED_A=$(printf 'a%.0s' {1..40}) SIGNED_B=$(printf 'b%.0s' {1..40})
+mkroot "$SIGNED_ROOT"
+cp "$R/lib/"*.py "$SIGNED_ROOT/lib/"   # the real engine modules (the real origin proof imports its tree); stand-ins follow
+cp -R "$TB" "$SIGNED_TOOLS"
+for script in preflight.sh host-step.sh; do printf '\n# OKX_DIRECT_CONTROL_PLANES: v1\n' >> "$SIGNED_TOOLS/hack/inplace/$script"; done
+: > "$SIGNED_TOOLS/hack/inplace/direct-api-health.sh"
+mkdir -m 700 "$T/signed-path" "$T/signed-state"
+SIGNED_STATE=$(cd "$T/signed-state" && pwd -P)   # the lifecycle evidence requires its canonical directory
+echo fixture > "$SIGNED_ROOT/.oklab-commit"
+printf 'print("VERIFY PASS: scoped fixture grants")\n' > "$SIGNED_ROOT/lib/byoh_grants.py"   # as h1_day0_direct
+cp "$R/lib/"{day0_confirm,lifecycle_events,upgrade_run_approval}.py "$SIGNED_ROOT/lib/"
+# Cilium Secret access has its own API fixture (tests/cilium-secret-access-api-fixture.sh).
+printf 'print("PASS Cilium Secret access (test stand-in)")\n' > "$SIGNED_ROOT/lib/cilium_secret_access.py"
+cp "$R/lib/upgrade_abandon_approval.py" "$SIGNED_ROOT/lib/abandon_approval_engine.py"
+cat > "$SIGNED_ROOT/lib/upgrade_abandon_approval.py" <<'PYFIXTURE'
+"""Test stand-in: the engine's abandonment approval, optionally followed by a checkpoint change during the approval."""
+import json, os, runpy, sys
+from pathlib import Path
+engine = str(Path(__file__).with_name("abandon_approval_engine.py"))
+sys.argv[0] = engine
+try:
+    runpy.run_path(engine, run_name="__main__")
+except SystemExit as exit:
+    target = os.environ.get("OKX_CHANGE_AFTER_APPROVAL")
+    if exit.code in (0, None) and target:
+        state = json.loads(Path(target).read_text())
+        state["changedDuringApproval"] = "yes"
+        Path(target).write_text(json.dumps(state))
+    if exit.code in (0, None) and os.environ.get("OKX_GRANT_AFTER_APPROVAL"):   # a grant the closure must wait for
+        lab = Path(os.environ["FAKE_DIR"]) / "state.json"
+        s = json.loads(lab.read_text())
+        s["grants"].append({"name": "okx-grant-elsewhere", "labels": {}, "rv": "5", "data": {
+            "clusterUID": s["cluster_uid"], "targetKind": "MachineDeployment", "targetName": "ha1-md-0",
+            "targetUID": s["md"]["uid"], "fromVersion": "v1.37.2", "toVersion": "v1.38.0", "notAfter": "2099-01-01T00:00:00Z"}})
+        lab.write_text(json.dumps(s))
+    raise
+PYFIXTURE
+mv "$SIGNED_ROOT/lib/inplace_bundle.py" "$SIGNED_ROOT/lib/inplace_bundle_engine.py"
+cat > "$SIGNED_ROOT/lib/inplace_bundle.py" <<'PYFIXTURE'
+"""Test stand-in: the authenticated upgrade inputs of the signed engine OKX_SIGNED_REV (the tooling is unchanged).
+Importers get the real module."""
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from inplace_bundle_engine import *  # noqa: F401,F403
+if __name__ == "__main__":
+    assert sys.argv[1] == "upgrade-inputs"
+    print(json.dumps({"revision": os.environ["OKX_SIGNED_REV"], "directory": os.environ["OKX_SIGNED_TOOLS"],
+                      "toolingDigest": "5" * 64, "kubectl": os.environ["OKX_SIGNED_KUBECTL"],
+                      "upgradeTools": os.environ["OKX_SIGNED_PATH"]}))
+PYFIXTURE
+cat > "$T/origin-stand-in.py" <<'PYFIXTURE'
+"""Test stand-in: the origin proof of an authorized installation transition, exactly OKX_PROVEN_ORIGIN. With
+OKX_ADOPTED_STATE (the checkpoint the transition adopted) the engine's real checkpoint check follows."""
+import hashlib, json, os, sys
+from pathlib import Path
+with open(os.path.join(os.environ["FAKE_DIR"], "calls.log"), "a") as log:
+    log.write("ORIGIN " + " ".join(sys.argv[1:]) + "\n")
+if sys.argv[1:] != ["run-origin", *os.environ.get("OKX_PROVEN_ORIGIN", "-").split()]:
+    sys.exit("STOP: no authorized installation transition moved this run here")
+if os.environ.get("OKX_ADOPTED_STATE"):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import installation_transition_engine as engine
+    raw = Path(os.environ["OKX_ADOPTED_STATE"]).read_bytes()
+    try:
+        engine.adopted_checkpoint(Path(sys.argv[2]) / f"workload-{sys.argv[3]}/upgrade/state.json",
+                                  {"sha256": hashlib.sha256(raw).hexdigest(), "state": json.loads(raw)}, sys.argv[4])
+    except engine.day0.Stop as stop:
+        sys.exit(f"STOP: {stop}")
+PYFIXTURE
+cp "$T/origin-stand-in.py" "$SIGNED_ROOT/lib/installation_transition.py"
+cp "$R/lib/installation_transition.py" "$SIGNED_ROOT/lib/installation_transition_engine.py"
+cat >> "$SIGNED_ROOT/lib/release_runtime.py" <<'PYFIXTURE'
+
+
+def verified_runtime(*args, **kwargs):   # test stand-in: the authenticated signed runtime of engine OKX_SIGNED_REV
+    from types import SimpleNamespace
+    return SimpleNamespace(digest="sha256:" + "e" * 64, tree="sha256:" + "f" * 64, commit=os.environ["OKX_SIGNED_REV"],
+                           directory=Path(__file__).resolve().parents[1], development_session=None)
+PYFIXTURE
+cat > "$T/lifecycle-run.py" <<'PYFIXTURE'
+import subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import lifecycle_events
+def action():
+    kwargs = {}
+    lifecycle_events.child_process(kwargs)
+    return subprocess.run(sys.argv[2:], **kwargs).returncode
+sys.exit(lifecycle_events.recovery_entry("upgrade", action))
+PYFIXTURE
+"${GIT[@]}" -C "$SIGNED_ROOT" add -A && "${GIT[@]}" -C "$SIGNED_ROOT" commit -qm 'signed engine fixture'
+# ENGINE_REV COMMAND [ARGS...]: one signed lifecycle run of upgrade.sh under the sealed Day-0 scope; stdin is the operator.
+signed_up() (
+  local rev=$1 command=$2 contract=$T/signed-scope-$RANDOM$RANDOM; shift 2
+  local OKC_DAY0_SCOPE OKC_DAY0_SCOPE_SHA256 OKC_MGMT_KUBECONFIG OKC_MGMT_CONTEXT OKC_KNOWN_HOSTS OKC_MGMT_API OKC_MGMT_CA_SHA256
+  mkdir -m 700 "$contract" || return
+  unset OK_LAB_MGMT_CONTRACT OK_LAB_GW_VIA
+  export OKC_DAY0_SCOPE="$contract/scope.json" OKC_MGMT_KUBECONFIG="$OKLAB_WORKSPACE/mgmt/kubeconfig"
+  export OKC_MGMT_CONTEXT=kind-ok-lab-mgmt OKC_KNOWN_HOSTS="$OKLAB_WORKSPACE/known_hosts"
+  export OKC_MGMT_API=https://172.16.0.10:6444 OKX_DIRECT_COMMAND=$command OKC_MGMT_CA_SHA256
+  OKC_MGMT_CA_SHA256=$(printf CA-DATA | shasum -a 256 | cut -d' ' -f1)
+  write_day0_scope || return
+  export OKC_DAY0_SCOPE_SHA256
+  OKC_DAY0_SCOPE_SHA256=$(shasum -a 256 "$OKC_DAY0_SCOPE" | cut -d' ' -f1)
+  env "OK_LAB_BIN=$T/failing-resolver" OK_LAB_BYOH_REPO= "XDG_STATE_HOME=$SIGNED_STATE" "OKX_SIGNED_REV=$rev" \
+    "OKX_SIGNED_TOOLS=$SIGNED_TOOLS" "OKX_SIGNED_KUBECTL=$B/kubectl" "OKX_SIGNED_PATH=$T/signed-path" "$@" \
+    python3 "$T/lifecycle-run.py" "$SIGNED_ROOT/lib" bash "$SIGNED_ROOT/scripts/upgrade/upgrade.sh" ha1 "$command" > "$T/o" 2>&1
+)
+last_authorization() { local run; run=$(ls -t "$SIGNED_STATE/ok/runs" | head -1); cat "$SIGNED_STATE/ok/runs/$run/authorization.json" 2> /dev/null; }
+signed_prepared() { topology; setk knobs.namespace_protected true; echo ok | signed_up "$SIGNED_A" prepare "K8S_VERSION=$V"; [ "$(sv stage):$(sv sourceRev)" = "prepared:$SIGNED_A" ]; }
+signed_pending() {   # an abandoned run of engine A after its cleanup under engine B, its closure pending on a grant
+  signed_prepared || return   # that appears only after the approval (before it, a new grant refuses the abandonment)
+  echo ok | signed_up "$SIGNED_B" abandon "OKX_PROVEN_ORIGIN=$OKLAB_WORKSPACE ha1 $(sv runId) $SIGNED_A $SIGNED_B" OKX_GRANT_AFTER_APPROVAL=1
+}
+signed_unchanged() {   # BEFORE-SHA WRITES STAGE: nothing written, nothing sealed
+  [ "$(shasum -a 256 < "$UD/state.json")" = "$1" ] && [ "$(writes)" = "$2" ] && [ "$(sv stage)" = "$3" ] && [ ! -e "$(sv runDir)/state-final.json" ]
+}
+# The same engine keeps its operation: guided abandonment with the exact bound plan, and the plain close.
+if signed_prepared; then
+  echo ok | signed_up "$SIGNED_A" abandon; rc=$?
+  [ "$rc:$(sv stage):$(sv outcome)" = 0:closed:abandoned-before-any-version-change ] && [ "$(st topology.version)" = v1.36.6 ] &&
+    last_authorization | grep -q '"method": *"interactive"' && grep -q '"operation": "upgrade-abandon"' "$T/o" &&
+    [ "$(calls '^ORIGIN ')" = 0 ] && (cd "$(sv runDir)" && shasum -a 256 -c SHA256SUMS > /dev/null 2>&1) &&
+    ok "AF-2 signed: guided abandonment under the same engine approves the bound plan and seals the run at the source version" || ko "AF-2 signed same-engine abandon"
+else ko "AF-2 signed prepare under engine A"; fi
+signed_prepared && { echo ok | signed_up "$SIGNED_A" close; } && [ "$(sv stage):$(sv outcome)" = closed:abandoned-before-any-version-change ] &&
+  ok "AF-2 signed: the plain close under the same engine is unchanged" || ko "AF-2 signed same-engine close"
+# Another engine never advances or plainly closes the run; it inspects it.
+signed_prepared; before=$(shasum -a 256 < "$UD/state.json"); w=$(writes); r=0
+for command in start close; do
+  echo ok | signed_up "$SIGNED_B" "$command" "K8S_VERSION=$V" "OKX_PROVEN_ORIGIN=$OKLAB_WORKSPACE ha1 $(sv runId) $SIGNED_A $SIGNED_B"
+  [ $? = 1 ] && grep -q "began under engine $SIGNED_A.*only abandoned (ok upgrade abandon) or inspected" "$T/o" || r=1
+done
+signed_up "$SIGNED_B" status < /dev/null; s=$?
+[ "$r" = 0 ] && signed_unchanged "$before" "$w" prepared && [ "$s" != 1 ] && ! grep -q 'only abandoned' "$T/o" &&
+  ok "AF-2 signed: after a release transition the run is never advanced or plainly closed, only inspected" || ko "AF-2 signed cross-engine refusal"
+# Abandonment under another engine needs the exact origin proof, before any approval.
+signed_prepared; before=$(shasum -a 256 < "$UD/state.json"); w=$(writes); r=0
+for proof in "-" "$OKLAB_WORKSPACE ha1 $(sv runId) $(printf 'c%.0s' {1..40}) $SIGNED_B"; do
+  echo ok | signed_up "$SIGNED_B" abandon "OKX_PROVEN_ORIGIN=$proof"
+  [ $? = 1 ] && grep -q 'was not moved here by an authorized installation transition' "$T/o" && ! last_authorization | grep -q upgrade || r=1
+done
+[ "$r" = 0 ] && signed_unchanged "$before" "$w" prepared &&
+  ok "AF-2 signed: abandonment refuses a run without the exact origin proof, before any approval or write" || ko "AF-2 signed origin"
+# The real origin proof, as upgrade.sh starts it (isolated Python, the engine's own tree): no transition, no abandonment.
+signed_prepared; before=$(shasum -a 256 < "$UD/state.json"); w=$(writes)
+cp "$R/lib/installation_transition.py" "$SIGNED_ROOT/lib/installation_transition.py"
+echo ok | signed_up "$SIGNED_B" abandon; rc=$?
+cp "$T/origin-stand-in.py" "$SIGNED_ROOT/lib/installation_transition.py"
+[ "$rc" = 1 ] && grep -q 'STOP: the workload has no recorded release transition' "$T/o" &&
+  grep -q 'was not moved here by an authorized installation transition' "$T/o" && ! grep -q 'ModuleNotFoundError' "$T/o" &&
+  ! last_authorization | grep -q upgrade && signed_unchanged "$before" "$w" prepared &&
+  ok "AF-2 signed: the real isolated origin proof refuses a run no installation transition moved" || ko "AF-2 signed real origin proof"
+# Between the adoption and the first abandonment: a changed host, a new grant or another fixture refuses before approval.
+for change in host grant fixture; do
+  signed_prepared; proof="OKX_PROVEN_ORIGIN=$OKLAB_WORKSPACE ha1 $(sv runId) $SIGNED_A $SIGNED_B"
+  case $change in
+  host) setk hosts.ha1-w-1.muid '"11111111-0000-4000-8000-0000000000ff"'; message='not the ones recorded' ;;
+  grant) edit 's["grants"].append({"name": "okx-grant-late", "labels": {}, "rv": "5", "data": {"clusterUID": s["cluster_uid"], "targetKind": "MachineDeployment", "targetName": "ha1-md-0", "targetUID": s["md"]["uid"], "fromVersion": "v1.36.6", "toVersion": "v1.36.7", "notAfter": "2099-01-01T00:00:00Z"}})'
+    message='appeared after the installation transition' ;;
+  fixture) setk netns '"66666666-0000-4000-8000-0000000000ff"'; message='netcheck namespace is not the fixture of this run' ;;
+  esac
+  before=$(shasum -a 256 < "$UD/state.json"); w=$(writes)
+  echo ok | signed_up "$SIGNED_B" abandon "$proof"; rc=$?
+  [ "$rc" = 1 ] && grep -q "$message" "$T/o" && ! last_authorization | grep -q upgrade && signed_unchanged "$before" "$w" prepared &&
+    ok "AF-2 signed: after the adoption, a $change change refuses the first abandonment before approval or write" || ko "AF-2 signed adopted $change"
+done
+# A checkpoint that changes while the operator approves is never cleaned up or sealed.
+signed_prepared; w=$(writes)
+echo ok | signed_up "$SIGNED_B" abandon "OKX_PROVEN_ORIGIN=$OKLAB_WORKSPACE ha1 $(sv runId) $SIGNED_A $SIGNED_B" "OKX_CHANGE_AFTER_APPROVAL=$UD/state.json"; rc=$?
+[ "$rc" = 1 ] && grep -q 'the upgrade checkpoint changed during approval; nothing was changed' "$T/o" && last_authorization | grep -q interactive &&
+  [ "$(sv changedDuringApproval)" = yes ] && signed_unchanged "$(shasum -a 256 < "$UD/state.json")" "$w" prepared &&
+  ok "AF-2 signed: a checkpoint changed during the approval stops before any cleanup or seal" || ko "AF-2 signed checkpoint"
+# A replaced Cluster: neither abandonment nor the archive path of another engine.
+signed_prepared; setk cluster_uid '"99999999-0000-4000-8000-0000000000aa"'; before=$(shasum -a 256 < "$UD/state.json"); w=$(writes)
+echo ok | signed_up "$SIGNED_A" abandon; a=$?; grep -q 'abandon closes only the recorded Cluster' "$T/o"; a=$a:$?
+echo ok | signed_up "$SIGNED_B" close; b=$?; grep -q 'only abandoned (ok upgrade abandon) or inspected' "$T/o"; b=$b:$?
+[ "$a:$b" = 1:0:1:0 ] && signed_unchanged "$before" "$w" prepared &&
+  ok "AF-2 signed: a replaced Cluster is neither abandoned nor archived by another engine" || ko "AF-2 signed replaced Cluster"
+# An interrupted abandonment resumes only with a fresh explicit approval and seals the same run once.
+signed_pending; a=$?; run=$(sv runId); w=$(writes); revoked=$(calls 'TOOL drainer-credential.sh revoke')
+[ "$a:$(sv stage):$(sv outcome)" = 3:closure-pending:abandoned-before-any-version-change ] && last_authorization | grep -q interactive &&
+  [ -z "$(st drainer)$(st sa)$(st netns)" ] || ko "AF-2 signed abandonment cleanup under engine B"
+expire; before=$(shasum -a 256 < "$UD/state.json"); proof="OKX_PROVEN_ORIGIN=$OKLAB_WORKSPACE ha1 $run $SIGNED_A $SIGNED_B"
+signed_up "$SIGNED_B" abandon "$proof" < /dev/null; n=$?; grep -q 'abandonment not authorized; nothing was changed' "$T/o"; n=$n:$?
+echo ok | signed_up "$SIGNED_B" close "$proof"; c=$?
+signed_unchanged "$before" "$w" closure-pending; u=$?
+echo ok | signed_up "$SIGNED_B" abandon "$proof"; b=$?
+[ "$n:$c:$u" = 1:0:1:0 ] && [ "$b:$(sv stage):$(sv outcome):$(sv runId)" = "0:closed:abandoned-before-any-version-change:$run" ] &&
+  [ "$(writes)" = "$w" ] && [ "$(calls 'TOOL drainer-credential.sh revoke')" = "$revoked" ] && last_authorization | grep -q interactive &&
+  (cd "$(sv runDir)" && shasum -a 256 -c SHA256SUMS > /dev/null 2>&1) &&
+  ok "AF-2 signed: an interrupted abandonment resumes only after a fresh approval and seals the same run once" || ko "AF-2 signed resume"
+# An abandonment interrupted after its outcome write (before any cleanup, and during the cleanup) resumes under the
+# engine's real checkpoint check only with a fresh approval, removes only the original fixtures left and seals once.
+for point in outcome partial; do
+  signed_prepared; run=$(sv runId); cp "$UD/state.json" "$T/adopted.json"
+  proof=("OKX_PROVEN_ORIGIN=$OKLAB_WORKSPACE ha1 $run $SIGNED_A $SIGNED_B" "OKX_ADOPTED_STATE=$T/adopted.json")
+  case $point in
+  outcome) setk knobs.fail_tool '["drainer-credential.sh revoke"]' ;;
+  partial) setk knobs.fail '["workload. delete -f [^ ]*netcheck/policy"]' ;;
+  esac
+  echo ok | signed_up "$SIGNED_B" abandon "${proof[@]}"; i=$?
+  setk knobs.fail_tool '[]'; setk knobs.fail '[]'
+  left=$(st drainer)/$(st sa)/$(st netns)
+  intermediate=$(python3 -c 'import json, sys
+a, b = (json.load(open(p)) for p in sys.argv[1:])
+print(",".join(sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))))' "$T/adopted.json" "$UD/state.json")
+  case $point in outcome) [ -n "$(st drainer)" ] && [ -n "$(st netns)" ] ;;
+    partial) [ -z "$(st drainer)$(st sa)" ] && [ -n "$(st netns)" ] ;; esac; l=$?
+  [ "$i:$l:$intermediate:$(sv stage):$(sv outcome)" = "1:0:outcome:prepared:abandoned-before-any-version-change" ] ||
+    { ko "AF-2 signed interruption ($point): $i:$l:$intermediate:$(sv stage):$(sv outcome) left=$left"; continue; }
+  before=$(shasum -a 256 < "$UD/state.json"); w=$(writes)
+  signed_up "$SIGNED_B" abandon "${proof[@]}" < /dev/null; n=$?; grep -q 'abandonment not authorized; nothing was changed' "$T/o"; n=$n:$?
+  cp "$UD/state.json" "$T/intermediate.json"
+  d=1:0:0   # no other gate reads these: an unrelated field, and JSON null (upgrade.sh reads it as the text "null")
+  for drift in unrelatedChange=yes 'closurePendingAt:=null' 'unrelatedChange:=null'; do
+    cp "$T/intermediate.json" "$UD/state.json"
+    python3 "$R/scripts/host-reuse/host_reuse_judge.py" state set "$UD/state.json" "$drift"
+    drifted=$(shasum -a 256 < "$UD/state.json")
+    echo ok | signed_up "$SIGNED_B" abandon "${proof[@]}"; r=$?; grep -q 'beyond its authorized abandonment' "$T/o"; r=$r:$?
+    [ "$(shasum -a 256 < "$UD/state.json")" = "$drifted" ] && [ "$(writes)" = "$w" ]; r=$r:$?
+    [ "$r" = 1:0:0 ] || d="$r ($drift)"
+  done
+  cp "$T/intermediate.json" "$UD/state.json"
+  [ "$(shasum -a 256 < "$UD/state.json")" = "$before" ] && [ "$(writes)" = "$w" ] && [ "$(sv stage)" = prepared ]; u=$?
+  echo ok | signed_up "$SIGNED_B" abandon "${proof[@]}"; b=$?
+  [ "$n:$d:$u" = 1:0:1:0:0:0 ] && [ "$b:$(sv stage):$(sv outcome):$(sv runId)" = "0:closed:abandoned-before-any-version-change:$run" ] &&
+    [ -z "$(st drainer)$(st sa)$(st netns)" ] && last_authorization | grep -q interactive &&
+    [ -f "$(sv runDir)/state-final.json" ] &&
+    (cd "$(sv runDir)" && shasum -a 256 -c SHA256SUMS > /dev/null 2>&1) &&
+    ok "AF-2 signed: an abandonment interrupted at the $point point resumes only after a fresh approval, refuses drift and seals once" ||
+    ko "AF-2 signed interrupted at $point ($n:$d:$u:$b)"
+done
 V=$DIRECT_V C=$DIRECT_C
 
 # ---- H1 tooling integrity -------------------------------------------------------------------------------------------------

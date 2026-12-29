@@ -841,6 +841,12 @@ def workspace_info(home=None, runtime=None):
 
 def management_pins(workspace, *, source_root=ROOT):
     """Existing-management pins for a workload, taken only from a completed standalone bootstrap receipt."""
+    home = management_home(workspace)
+    release_transition_ready(home)
+    return bootstrap_pins(home, source_root / "Makefile", source_root=source_root)
+
+
+def management_home(workspace):
     home = Path(workspace)
     if not home.is_absolute():
         raise Stop("MANAGEMENT must be an absolute management workspace path")
@@ -852,9 +858,15 @@ def management_pins(workspace, *, source_root=ROOT):
     if state.is_symlink() or not state.is_dir():
         raise Stop("the management receipt directory must be a real directory inside the management workspace")
     owner_only_dir(state)
-    release_transition_ready(home)
+    return home
+
+
+def bootstrap_pins(home, link, *, source_root=ROOT):
+    """The pins of the completed bootstrap receipt of a management workspace linked to exactly `link`. An installation
+    transition passes the Makefile of its verified phase; every other caller goes through management_pins."""
+    state = home / "mgmt"
     makefile = home / "Makefile"
-    if not makefile.is_symlink() or makefile.resolve() != source_root / "Makefile":
+    if not makefile.is_symlink() or makefile.resolve() != link:
         raise Stop("the management workspace does not link to this reviewed checkout")
     path = home / "day0.yaml"
     if not owner_controlled(path, stat.S_ISREG, mask=0o022):
@@ -2205,9 +2217,9 @@ class Deployment:
         state = {"management.json": (self.receipt, stat.S_ISREG), "kubeconfig": (Path(self.kubeconfig), stat.S_ISREG),
                  "admin": (self.home / "admin", stat.S_ISDIR),
                  "host-preparation": (self.directory / "host-preparation", stat.S_ISDIR)}
-        transition = self.directory / "release-transition"
-        if os.path.lexists(transition) or saved and transition.name in saved["files"]:
-            state[transition.name] = (transition, stat.S_ISDIR)
+        for transition in (self.directory / "release-transition", self.directory / "installation-transition"):
+            if os.path.lexists(transition) or saved and transition.name in saved["files"]:
+                state[transition.name] = (transition, stat.S_ISDIR)
 
         def identity(path, kind):
             if not os.path.lexists(path):
@@ -6693,6 +6705,11 @@ def workload_transition_ready(home, lab):
         from release_transition import receipts
         if receipts(directory)[-1][1]["phase"] != "complete":
             raise Stop("workload release transition is unresolved; continue the same signed transition")
+    config = doc(home / "day0.yaml", "deployment") if (home / "day0.yaml").exists() else None
+    management = ((config if isinstance(config, dict) else {}).get("management") or {}).get("workspace")
+    if management:   # AF-2: an open installation transition of its management fences the workload too
+        from release_transition import installation_pending
+        installation_pending(Path(management))
 
 
 @contextmanager
@@ -6819,6 +6836,12 @@ def main():
                 raise Stop("transition-release requires the digest of the original release")
             from release_transition import transition_release
             transition_release(sys.argv[2])
+            return 0
+        if sys.argv[1:2] == ["transition-installation"]:
+            if len(sys.argv) != 4:
+                raise Stop("transition-installation requires the original release digest and the workload name")
+            from installation_transition import transition_installation
+            transition_installation(sys.argv[2], sys.argv[3])
             return 0
         if not os.environ.get("OKLAB_WORKSPACE"):
             raise Stop("run Day-0 targets from a deployment workspace")
@@ -7215,6 +7238,6 @@ if __name__ == "__main__":
                      "check-destroy-resume-retirement", "check-up-step", "check-up-provision-fence"):
         sys.exit(main())
     if operation in ("recover", "reset-recover", "resume-destroy", "resume-management-bootstrap",
-                     "hosts-prepare-retired", "transition-release"):
+                     "hosts-prepare-retired", "transition-release", "transition-installation"):
         sys.exit(lifecycle_events.recovery_entry(operation, main))
     sys.exit(lifecycle_events.run_entry(operation, main))

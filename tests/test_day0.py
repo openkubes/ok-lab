@@ -937,6 +937,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
              ["upgrade", "", "run"], ["automatic", "", "v1.36.7"]),
             ("upgrade-close-recover", ["RUN_ID=original"],
              ["upgrade", "", "close-recover"], ["", "original", ""]),
+            ("upgrade-abandon", [], ["upgrade", "", "abandon"], ["", "", ""]),
         ):
             with self.subTest(target=target):
                 result = self.make(target, f"PYTHON={recorder}", *arguments)

@@ -74,6 +74,13 @@ transition-release: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
 transition-release:
 	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) transition-release "$$OKC_ORIGINAL_RELEASE"
 
+# AF-2: one management and its one active workload adopt a compatible signed release together (run in management).
+.PHONY: transition-installation
+transition-installation: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
+transition-installation: export OKC_TRANSITION_WORKLOAD = $(WORKLOAD)
+transition-installation:
+	@exec python3 -I $(OKC_PYTHON_FLAGS) $(call quote_path,$(makefile_dir)/lib/day0.py) transition-installation "$$OKC_ORIGINAL_RELEASE" "$$OKC_TRANSITION_WORKLOAD"
+
 # Keep the original management release binding. Only this authenticated recovery target spans releases.
 .PHONY: hosts-prepare-retired
 hosts-prepare-retired: export OKC_ORIGINAL_RELEASE = $(ORIGINAL_RELEASE)
@@ -136,7 +143,7 @@ help-recovery:
 	@echo '  provision-plan reservation-plan protected-scale-plan scale handoff-check install-reset-guard retire-enrollments'
 	@echo '  native-reset hard-reset verify-clean reset-recover'
 	@echo '  upgrade-check upgrade-prepare upgrade-run upgrade-host upgrade-status upgrade-monitor upgrade-verify'
-	@echo '  upgrade-close upgrade-close-recover'
+	@echo '  upgrade-close upgrade-close-recover upgrade-abandon'
 
 # Post-GA (OK-241 D2): no Day-0 code runs, nothing is read or written.
 .PHONY: scale-in
@@ -144,7 +151,7 @@ scale-in:
 	@echo 'STOP: scale-in is not available in this release (OK-241: post-GA)' >&2; exit 1
 
 day0_targets := kubeconfig network-check hosts-plan hosts-prepare commission authorize scale-out destroy recover up bootstrap enroll provision-plan protected-scale-plan demo-commission reservation-plan reserve provision scale register-guard protect lifecycle-status status reset native-reset hard-reset verify-clean reset-recover handoff-check retire-enrollments install-reset-guard pivot-plan
-day0_upgrades := upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover
+day0_upgrades := upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-monitor upgrade-verify upgrade-close upgrade-close-recover upgrade-abandon
 .PHONY: $(day0_targets) $(day0_upgrades)
 # Operator-facing settings that a management or workload workspace refuses (OK-241 WP-5): Day-0 learns which of them
 # the operator set on the command line or in the environment, never their values.
@@ -236,7 +243,7 @@ NETCHECK_CONCURRENCY ?= 1
 UPENV := K8S_VERSION='$(K8S_VERSION)' HOST='$(HOST)' CILIUM_PRERELEASE='$(CILIUM_PRERELEASE)' UPGRADE_WINDOW_HOURS='$(UPGRADE_WINDOW_HOURS)'
 
 .PHONY: help status shims hosts-install-hard-clean hosts-verify-hard-clean reset reset-recover cleanup verify reprovision-check reprovision protect provision-plan provision test
-.PHONY: upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-verify upgrade-close upgrade-monitor
+.PHONY: upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-verify upgrade-close upgrade-abandon upgrade-monitor
 .PHONY: scale handoff-check upgrade-run native-reset hard-reset verify-clean lifecycle-status
 .PHONY: install-reset-guard register-guard demo-commission reservation-plan reserve
 
@@ -327,7 +334,7 @@ provision scale handoff-check: export OKC_MGMT_CA_SHA256 = $(MGMT_CA_SHA256)
 provision scale handoff-check: export OKC_KNOWN_HOSTS = $(KNOWN_HOSTS)
 enroll provision scale handoff-check: export OKC_AGENT_DIR = $(AGENT_DIR)
 .PHONY: bootstrap enroll
-DAY0_LIFECYCLE := demo-commission reservation-plan reserve register-guard protect scale handoff-check lifecycle-status upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-verify upgrade-close upgrade-monitor upgrade-close-recover retire-enrollments
+DAY0_LIFECYCLE := demo-commission reservation-plan reserve register-guard protect scale handoff-check lifecycle-status upgrade-run upgrade-check upgrade-prepare upgrade upgrade-host upgrade-status upgrade-verify upgrade-close upgrade-monitor upgrade-close-recover upgrade-abandon retire-enrollments
 bootstrap enroll provision native-reset hard-reset verify-clean reset-recover install-reset-guard $(DAY0_LIFECYCLE): export OKC_DAY0_CONFIG = $(DAY0_CONFIG)
 $(filter-out scale handoff-check,$(DAY0_LIFECYCLE)): export OKC_INVENTORY = $(INVENTORY)
 $(filter-out scale handoff-check,$(DAY0_LIFECYCLE)): export OKC_PYTHON = $(PYTHON)
@@ -358,7 +365,7 @@ handoff-check:
 	@$(HR) handoff-check "$$OKX_EXPLICIT_LAB"
 
 upgrade-run native-reset hard-reset verify-clean lifecycle-status: export OKX_EXPLICIT_LAB = $(EXPLICIT_LAB)
-upgrade-check upgrade-prepare upgrade upgrade-host upgrade-verify upgrade-close upgrade-run: export OKX_NETCHECK_CONCURRENCY = $(NETCHECK_CONCURRENCY)
+upgrade-check upgrade-prepare upgrade upgrade-host upgrade-verify upgrade-close upgrade-abandon upgrade-run: export OKX_NETCHECK_CONCURRENCY = $(NETCHECK_CONCURRENCY)
 upgrade-run: export K8S_VERSION := $(K8S_VERSION)
 upgrade-run: export CILIUM_PRERELEASE := $(CILIUM_PRERELEASE)
 upgrade-run: export UPGRADE_WINDOW_HOURS := $(UPGRADE_WINDOW_HOURS)
@@ -404,6 +411,8 @@ upgrade-verify:
 	@$(UPENV) $(UP) $(LAB) verify
 upgrade-close:
 	@$(UPENV) $(UP) $(LAB) close
+upgrade-abandon:
+	@$(UPENV) $(UP) $(LAB) abandon
 upgrade-monitor:
 	@$(UPENV) $(UP) $(LAB) monitor
 
