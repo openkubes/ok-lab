@@ -425,16 +425,50 @@ def operation(name):
     lifecycle_events.installation_result(result, data["name"])
 
 
+PARTIAL_RESET = "management-partial-reset.json"
+
+
+def partial_reset_retired(home, runtime, archive):
+    """F-2: a verified audited partial reset retired a management bootstrap that never wrote its receipt."""
+    saved = record(home, archive / PARTIAL_RESET) or {}
+    plan, remote = saved.get("plan") or {}, saved.get("remote") or {}
+    binding = (saved.get("scope") or {}).get("binding") or {}
+    uid, token = archive.name, plan.get("token", "")
+    if (saved.get("phase") != "verified" or os.path.lexists(archive / "management-teardown.json")
+            or binding.get("releaseDigest") != runtime.digest or plan.get("managementUID") != uid
+            or not re.fullmatch(r"[a-f0-9]{64}", token) or remote.get("verified") is not True
+            or remote.get("token") != token or remote.get("archive") != f"/root/ok-lab/teardown/{uid}"
+            or not re.fullmatch(r"[a-f0-9]{64}", str(remote.get("auditManifestSHA256", "")))
+            or not tools.owner_controlled(home / "known_hosts", stat.S_ISREG, mask=0o022)
+            or not archived_kubeconfig(home, archive, saved)):
+        raise d.Stop("cannot verify the partial management reset receipt")
+    return True
+
+
+def archived_kubeconfig(home, archive, saved):
+    """The kubeconfig a reset bound to its approval stays archived, owner-only and unchanged; a receipt without one
+    (older releases) admits none. A kubeconfig back in the workspace is never part of a retired management."""
+    held, archived = saved.get("kubeconfigSHA256"), archive / "kubeconfig"
+    if os.path.lexists(home / "mgmt/kubeconfig"):
+        return False
+    if "kubeconfigSHA256" not in saved:
+        return not os.path.lexists(archived)
+    return (isinstance(held, str) and re.fullmatch(r"[a-f0-9]{64}", held) is not None
+            and tools.owner_controlled(archived, stat.S_ISREG) and d.digest(archived.read_bytes()) == held)
+
+
 def retired(home, state, runtime):
     archive = state / "teardown"
     if (not os.path.lexists(archive) or os.path.lexists(state / "management-teardown.json")
-            or os.path.lexists(state / "management.json")):
+            or os.path.lexists(state / "management.json") or os.path.lexists(state / PARTIAL_RESET)):
         return False
     tools.owner_only_dir(archive)
     archives = [candidate for candidate in archive.iterdir()
                 if re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", candidate.name)]
     if len(archives) != 1:
         raise d.Stop("expected one verified management teardown archive")
+    if os.path.lexists(archives[0] / PARTIAL_RESET):
+        return partial_reset_retired(home, runtime, archives[0])
     saved = record(home, archives[0] / "management-teardown.json") or {}
     plan = saved.get("plan", {})
     uid = archives[0].name

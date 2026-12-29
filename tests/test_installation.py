@@ -324,5 +324,101 @@ class InstallationTest(unittest.TestCase):
         self.assertEqual(known.read_text(), original)
 
 
+class PartialResetRetiredManagement(unittest.TestCase):
+    """F-2 (U4): only a verified, archived partial reset of the bound release retires the management."""
+
+    UID = "12345678-90ab-cdef-1234-567890abcdef"
+    ORIGINAL = "sha256:" + "1" * 64
+
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.state = self.home / "mgmt"
+        self.archive = self.state / "teardown" / self.UID
+        for directory in (self.state, self.state / "teardown", self.archive):
+            directory.mkdir(mode=0o700)
+        d.publish_file(self.home / "known_hosts", "pinned")
+        token = "c" * 64
+        self.saved = {"phase": "verified", "revision": "sha256:" + "2" * 64,
+                      "scope": {"binding": {"releaseDigest": self.ORIGINAL}},
+                      "plan": {"managementUID": self.UID, "token": token},
+                      "remote": {"verified": True, "token": token, "archive": f"/root/ok-lab/teardown/{self.UID}",
+                                 "auditManifestSHA256": "d" * 64}}
+        self.runtime = SimpleNamespace(digest=self.ORIGINAL)
+
+    def write(self, path, value):
+        if path.exists():
+            path.unlink()
+        d.save_record(path, value)
+
+    def test_verified_archive_reports_removed(self):
+        self.write(self.archive / installation.PARTIAL_RESET, self.saved)
+        self.assertTrue(installation.retired(self.home, self.state, self.runtime))
+
+    def test_unresolved_journal_keeps_the_bootstrapping_state(self):
+        self.write(self.archive / installation.PARTIAL_RESET, self.saved)
+        self.write(self.state / installation.PARTIAL_RESET, {**self.saved, "phase": "approved"})
+        self.assertFalse(installation.retired(self.home, self.state, self.runtime))
+
+    def bind_kubeconfig(self, text="apiVersion: v1\n"):
+        d.publish_file(self.archive / "kubeconfig", text)
+        self.write(self.archive / installation.PARTIAL_RESET,
+                   {**self.saved, "kubeconfigSHA256": d.digest((self.archive / "kubeconfig").read_bytes())})
+
+    def test_bound_kubeconfig_must_stay_archived_owner_only_and_unchanged(self):
+        self.bind_kubeconfig()
+        self.assertTrue(installation.retired(self.home, self.state, self.runtime))
+        kubeconfig = self.archive / "kubeconfig"
+        cases = {"missing": lambda: kubeconfig.unlink(),
+                 "modified": lambda: (kubeconfig.unlink(), d.publish_file(kubeconfig, "apiVersion: v2\n")),
+                 "group readable": lambda: kubeconfig.chmod(0o640),
+                 "symlink": lambda: (kubeconfig.rename(self.home / "elsewhere"),
+                                     kubeconfig.symlink_to(self.home / "elsewhere")),
+                 "duplicated in the workspace": lambda: d.publish_file(self.state / "kubeconfig", "apiVersion: v1\n")}
+        for label, mutate in cases.items():
+            with self.subTest(label=label):
+                mutate()
+                with self.assertRaisesRegex(d.Stop, "cannot verify the partial management reset receipt"):
+                    installation.retired(self.home, self.state, self.runtime)
+                for path in (kubeconfig, self.state / "kubeconfig", self.home / "elsewhere"):
+                    if os.path.lexists(path):
+                        path.unlink()
+                self.bind_kubeconfig()
+        self.write(self.archive / installation.PARTIAL_RESET, {**self.saved, "kubeconfigSHA256": "not-a-digest"})
+        with self.assertRaisesRegex(d.Stop, "cannot verify the partial management reset receipt"):
+            installation.retired(self.home, self.state, self.runtime)
+
+    def test_explicit_null_or_malformed_kubeconfig_digest_is_not_a_legacy_receipt(self):
+        for value in (None, "", 0, ["a" * 64], "A" * 64, "a" * 63):
+            with self.subTest(value=value):
+                self.write(self.archive / installation.PARTIAL_RESET, {**self.saved, "kubeconfigSHA256": value})
+                self.assertFalse(os.path.lexists(self.archive / "kubeconfig"))
+                self.assertFalse(os.path.lexists(self.state / "kubeconfig"))
+                with self.assertRaisesRegex(d.Stop, "cannot verify the partial management reset receipt"):
+                    installation.retired(self.home, self.state, self.runtime)
+
+    def test_receipt_without_kubeconfig_admits_none(self):
+        self.write(self.archive / installation.PARTIAL_RESET, self.saved)
+        self.assertTrue(installation.retired(self.home, self.state, self.runtime))
+        for path in (self.archive / "kubeconfig", self.state / "kubeconfig"):
+            with self.subTest(unexpected=str(path.relative_to(self.home))):
+                d.publish_file(path, "apiVersion: v1\n")
+                with self.assertRaisesRegex(d.Stop, "cannot verify the partial management reset receipt"):
+                    installation.retired(self.home, self.state, self.runtime)
+                path.unlink()
+
+    def test_unverified_foreign_or_altered_receipts_stop(self):
+        cases = {"approved": {**self.saved, "phase": "approved"},
+                 "other release": {**self.saved, "scope": {"binding": {"releaseDigest": "sha256:" + "3" * 64}}},
+                 "other uid": {**self.saved, "plan": {**self.saved["plan"], "managementUID": "0" * 8 + self.UID[8:]}},
+                 "remote token": {**self.saved, "remote": {**self.saved["remote"], "token": "e" * 64}},
+                 "remote unverified": {**self.saved, "remote": {**self.saved["remote"], "verified": False}},
+                 "remote archive": {**self.saved, "remote": {**self.saved["remote"], "archive": "/tmp/elsewhere"}}}
+        for label, value in cases.items():
+            with self.subTest(label=label):
+                self.write(self.archive / installation.PARTIAL_RESET, value)
+                with self.assertRaisesRegex(d.Stop, "cannot verify the partial management reset receipt"):
+                    installation.retired(self.home, self.state, self.runtime)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,6 @@
 """Reset an audited standalone provider bootstrap left incomplete before Guard installation."""
 
+import base64
 from contextlib import redirect_stdout
 import fcntl
 import io
@@ -12,10 +13,12 @@ import stat
 import subprocess
 import sys
 
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
 import byoh_enroll as enroll
-from day0 import (Deployment, artifact_selection, bootstrap_inputs, confirm, decode_record, digest,
+from day0 import (Deployment, UniqueKeyLoader, artifact_selection, bootstrap_inputs, confirm, decode_record, digest,
                   direct_management, doc, management_only, plan_digest, read_record, save_record)
 import inplace_bundle
 from management_teardown import sync_directory
@@ -23,6 +26,7 @@ from release_runtime import DIGEST, ROOT, Stop, verified_original_runtime, verif
 from workspace_tools import owner_controlled, owner_only_dir, reject_infrastructure_path
 
 JOURNAL = "management-partial-reset.json"
+KUBECONFIG = "kubeconfig"
 HEX = re.compile(r"[a-f0-9]{64}")
 
 
@@ -33,11 +37,52 @@ def owner_file(path, mask=0o077):
 
 
 def require_partial(home):
-    # This command addresses only a provider bootstrap with no local kubeconfig, Guard or commissioning handover.
-    for path in (home / "mgmt/kubeconfig", home / "mgmt/management.json", home / "mgmt/management-teardown.json",
+    # This command addresses only a provider bootstrap with no receipt, Guard or commissioning handover. A local
+    # kubeconfig fetched before the provider verification stopped is allowed; reset() binds it to the planned cluster.
+    for path in (home / "mgmt/management.json", home / "mgmt/management-teardown.json",
                  home / "mgmt/host-preparation", home / "admin"):
         if os.path.lexists(path):
             raise Stop(f"this workspace has {path.name}; partial reset requires a pre-Guard management bootstrap")
+
+
+def bootstrap_bundle(directory, base, target):
+    """Name the original bootstrap Guard bundle as remote.sh does: with the pinned standalone target, else classic."""
+    names = ([f"{base}-{target}"] if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", target or "") else []) + [base]
+    present = [name for name in names if os.path.lexists(directory / name)]
+    if len(present) > 1:
+        raise Stop("the original bootstrap Guard bundle is ambiguous")
+    return directory / (present[0] if present else names[0])
+
+
+def management_kubeconfig(path, plan):
+    """A kubeconfig left by the stopped bootstrap must name exactly the planned management API and CA."""
+    raw = owner_file(path).read_bytes()
+    try:
+        config = yaml.load(raw, Loader=UniqueKeyLoader)
+        clusters, contexts = config["clusters"], config["contexts"]
+        if (not isinstance(clusters, list) or not isinstance(contexts, list) or len(clusters) != 1 or len(contexts) != 1
+                or contexts[0]["context"]["cluster"] != clusters[0]["name"]
+                or config.get("current-context", contexts[0]["name"]) != contexts[0]["name"]):
+            raise Stop("the local management kubeconfig is ambiguous")
+        cluster = clusters[0]["cluster"]
+        ca = digest(base64.b64decode(cluster["certificate-authority-data"], validate=True))
+    except (yaml.YAMLError, KeyError, TypeError, ValueError) as error:
+        raise Stop("the local management kubeconfig is unreadable or ambiguous") from error
+    if set(cluster) != {"server", "certificate-authority-data"} or cluster["server"] != plan["api"] or ca != plan["caSHA256"]:
+        raise Stop("the local management kubeconfig belongs to a different cluster")
+    return digest(raw)
+
+
+def kubeconfig_binding(state, uid, plan, saved):
+    """Return the digest of the bound local kubeconfig, or None. An approved reset keeps exactly its first answer."""
+    local, archived = state / KUBECONFIG, state / "teardown" / uid / KUBECONFIG
+    if os.path.lexists(local) and os.path.lexists(archived):
+        raise Stop("the original kubeconfig exists in two locations")
+    present = local if os.path.lexists(local) else archived if saved and os.path.lexists(archived) else None
+    held = management_kubeconfig(present, plan) if present else None
+    if saved and held != saved.get("kubeconfigSHA256"):
+        raise Stop("the local management kubeconfig changed after approval")
+    return held
 
 
 def original_receipt(directory, original, host, api, binding, tools):
@@ -91,10 +136,12 @@ def original_scope(home, original, saved):
     suffix = guard_rev if guard_rev == extension_rev else f"{guard_rev}-{extension_rev}"
     artifacts = home / "mgmt/artifacts"
     owner_only_dir(artifacts)
-    bundle = artifacts / f"inplace-{suffix}-okx-inplace-system-bootstrap"
+    base, target = f"inplace-{suffix}-okx-inplace-system-bootstrap", tools.get("INPLACE_STANDALONE_TARGET", "")
+    bundle = bootstrap_bundle(artifacts, base, target)
     if saved and saved["phase"] == "verified" and not os.path.lexists(bundle):
-        bundle = home / "mgmt/teardown" / saved["plan"]["managementUID"] / bundle.name
-        owner_only_dir(bundle.parent)
+        archived = home / "mgmt/teardown" / saved["plan"]["managementUID"]
+        owner_only_dir(archived)
+        bundle = bootstrap_bundle(archived, base, target)
     owner_only_dir(bundle)
     provenance = owner_file(bundle / "PROVENANCE.txt").read_text().splitlines()
     if ([line for line in provenance if line.startswith("INSTALLER_RELEASE=")] != [f"INSTALLER_RELEASE={original.digest}"]
@@ -156,15 +203,19 @@ def reset(home, current, previous):
             or plan["api"] != scope["target"]["api"] or plan["kind"] != scope["kind"]
             or plan["bootstrap"] != scope["binding"] or plan["slot"] is not None):
         raise Stop("partial management reset plan does not match the approved scope")
+    held = kubeconfig_binding(state, uid, plan, saved)
     host = scope["target"]["host"]
     confirm(f"{'Continue' if saved else 'Perform'} partial management reset of {scope['kind']} on {host} "
             f"({plan['api']}), UID {uid}, container {container}.\n"
             f"Original release {previous.digest}, bootstrap plan {scope['binding']['planSHA256']}.\n"
-            "Verify the empty management API, archive and verify API audit logs, then remove the owned Kind runtime.")
-    if original_scope(home, previous, saved) != (scope, bundle_name):
+            "Verify the empty management API, archive and verify API audit logs, then remove the owned Kind runtime."
+            + (" Archive the local kubeconfig of this cluster." if held else ""))
+    if original_scope(home, previous, saved) != (scope, bundle_name) or kubeconfig_binding(state, uid, plan, saved) != held:
         raise Stop("original bootstrap inputs changed during confirmation")
     if not saved:
         saved = {"phase": "approved", "scope": scope, "revision": current.digest, "plan": plan}
+        if held:
+            saved["kubeconfigSHA256"] = held
         save_record(journal, saved, durable=True)
     if saved["phase"] == "approved":
         result = remote_reset(current, home, scope, "apply", plan)
@@ -191,6 +242,13 @@ def reset(home, current, previous):
                 owner_file(source, mask=0o022)
             source.rename(destination)
             sync_directory(artifacts)
+    if held and os.path.lexists(state / KUBECONFIG):
+        if os.path.lexists(archive / KUBECONFIG):
+            raise Stop("the original kubeconfig exists in two locations")
+        (state / KUBECONFIG).rename(archive / KUBECONFIG)
+        sync_directory(state)
+    if held and management_kubeconfig(archive / KUBECONFIG, plan) != held:
+        raise Stop("the archived management kubeconfig differs from the approved one")
     if os.path.lexists(archive / journal.name):
         raise Stop("the partial management reset receipt already exists in the archive")
     sync_directory(archive)
