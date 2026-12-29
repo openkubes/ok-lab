@@ -78,6 +78,25 @@ def verify_venv(home, venv=None, *, expected_base=None):
 """
 
 
+# F-4: the in-place tooling pins of the F-3/AF-2 runtimes and a stand-in successor's corrected Guard/Extension locks.
+F4_TOOLS = {"INPLACE_GUARD_LOCK": ["byoh-guard-ea9febd8821b.lock", "byoh-guard-0f4a0f4a0f4a.lock"],
+            "INPLACE_GUARD_LOCK_SHA256": ["46fa383124cc517dbd1a3640a539205fc0f3f607f49232596f31f0f9f6d68aea", "c" * 64],
+            "INPLACE_EXTENSION_LOCK": ["byoh-extension-ea9febd8821b.lock", "byoh-extension-0f4a0f4a0f4a.lock"],
+            "INPLACE_EXTENSION_LOCK_SHA256": ["f23d9d087ac1d8bfc7151b17e277775105d5d0101959e914e53dd6d5bdad4887",
+                                              "d" * 64]}
+
+
+def bundle(tools, side):
+    """The in-place byoh-bundle component record a runtime manifest carries for its pinned locks."""
+    name = Path(tools["INPLACE_GUARD_LOCK"][side]).stem
+    return {"kind": "byoh-bundle", "name": name, "path": "artifacts/byoh/" + name,
+            "lock": "oklab:scripts/mgmt/" + tools["INPLACE_GUARD_LOCK"][side],
+            "lockSha256": tools["INPLACE_GUARD_LOCK_SHA256"][side],
+            "extensionLock": "oklab:scripts/mgmt/" + tools["INPLACE_EXTENSION_LOCK"][side],
+            "extensionLockSha256": tools["INPLACE_EXTENSION_LOCK_SHA256"][side],
+            "verifiedBy": "oklab:lib/inplace_bundle.py verify-frozen"}
+
+
 class InstallationTransition(unittest.TestCase):
     def setUp(self):
         self.confirm = Mock(side_effect=self.authorize)
@@ -108,11 +127,14 @@ class InstallationTransition(unittest.TestCase):
         self.enterContext(patch.multiple(d, Deployment=Mock(return_value=self.engine), confirm=self.confirm,
                                          signed_management_recovery=recovery,
                                          commissioned_catalog=Mock(side_effect=self.catalog)))
+        def original(index, *args):
+            return self.earlier.get(index, self.old)   # an earlier release of a multi-hop history, by its digest
+
         self.enterContext(patch.multiple(rt, verify_venv=verify_venv, stage_venv=stage_venv,
                                          verified_runtime=Mock(side_effect=lambda *a: self.new),
-                                         verified_original_runtime=Mock(side_effect=lambda *a: self.old)))
+                                         verified_original_runtime=Mock(side_effect=original)))
         self.enterContext(patch.multiple(it, verified_runtime=Mock(side_effect=lambda *a: self.new),
-                                         verified_original_runtime=Mock(side_effect=lambda *a: self.old)))
+                                         verified_original_runtime=Mock(side_effect=original)))
         self.enterContext(patch.object(inplace_bundle, "upgrade_inputs",
                                        side_effect=lambda *a: {"toolingDigest": "t" * 64}))
         self.build()
@@ -129,6 +151,7 @@ class InstallationTransition(unittest.TestCase):
         for path in (self.install, self.mgmt, self.mgmt / "mgmt", self.mgmt / "admin", self.wl, self.work,
                      self.work / "day0", self.work / "upgrade"):
             path.mkdir(mode=0o700)
+        self.earlier = {}
         self.old, self.new = (self.runtime(root, name, digit) for name, digit in (("old", "1"), ("new", "5")))
         self.policy = {"format": it.POLICY_FORMAT,
                        "predecessors": [{"source": self.old.digest, "delta": "engine-only", "scope": "installation"}]}
@@ -300,12 +323,17 @@ class InstallationTransition(unittest.TestCase):
         (directory / "oklab/Makefile").touch()
         (directory / "oklab/scripts/mgmt").mkdir(parents=True)
         shutil.copy(d.ROOT / "scripts/mgmt/tools.env", directory / "oklab/scripts/mgmt/tools.env")
-        (directory / "ok-runtime.json").write_text(json.dumps({"oklabCommit": digit * 40, "platform": "linux"}))
+        (directory / "ok-runtime.json").write_text(json.dumps({"oklabCommit": digit * 40, "platform": "linux",
+                                                               "components": [bundle(F4_TOOLS, 0)]}))
         runtime = SimpleNamespace(directory=directory, digest="sha256:" + digit * 64,
                                   tree="sha256:" + str(int(digit) + 1) * 64, commit=digit * 40,
                                   manifest_sha256=str(int(digit) + 3) * 64, artifacts=directory / "artifacts",
-                                  development_session=None)
-        runtime.source = lambda path: json.dumps(self.policy).encode() if path == it.POLICY else b"same pins"
+                                  development_session=None, policy=None)
+        # As the authenticated runtime: its signed policy and its own pins; every other source is the same in both.
+        runtime.source = lambda path: (json.dumps(self.policy if runtime.policy is None else runtime.policy).encode()
+                                       if path == it.POLICY else
+                                       (directory / "oklab" / path).read_bytes() if path == "scripts/mgmt/tools.env"
+                                       else b"same pins")
         return runtime
 
     def get(self, resource, *args, missing=False):
@@ -317,12 +345,6 @@ class InstallationTransition(unittest.TestCase):
     def catalog(self, get, authority, management):
         self.assertEqual(management, uid(1))
         return {"metadata": {"uid": self.catalog_uid}}
-
-    def authorize(self, plan):
-        """The lifecycle run's authorization proof (lifecycle_events.Run.authorize)."""
-        private(self.run_dir / "authorization.json", json.dumps({
-            "schema_version": "1", "run_id": "run-1", "plan_id": it.display_id(plan), "role": plan["role"],
-            "method": "interactive", "approved_at": "2026-12-29T15:00:00Z", "expires_at": plan["expires_at"]}))
 
     def run_transition(self):
         it.transition_installation(self.old.digest, "example")
@@ -366,6 +388,55 @@ class InstallationTransition(unittest.TestCase):
                  "byohCommit": it.lock_source_commit(extension),
                  "drainerSecretUID": uid(21), "drainerSAUID": uid(22), "netnsUID": uid(23)}
         private(self.work / "upgrade/state.json", json.dumps({**state, **change}))
+
+    def next_hop(self, tooling=True, entry=None, successor_tools=None, successor_manifest=None, predecessor_tools=None):
+        """F-4: the installation completed F-3 -> AF-2; the same installation now moves AF-2 -> a third signed release.
+        AF-2 keeps its own signed policy (F-3, engine-only); the successor names AF-2 with the delta it authorizes."""
+        self.earlier[self.old.digest] = self.old
+        self.old, self.new = self.new, self.runtime(self.root, "third", "6")
+        self.old.policy = deepcopy(self.policy)
+        if predecessor_tools:
+            tools = self.old.directory / "oklab/scripts/mgmt/tools.env"
+            tools.write_text(predecessor_tools(tools.read_text()))
+        authorized = {"source": self.old.digest, "delta": "engine-only", "scope": "installation"}
+        if tooling:
+            authorized = {**authorized, "delta": "inplace-tooling", "tools": deepcopy(F4_TOOLS),
+                          "bundle": {"from": bundle(F4_TOOLS, 0), "to": bundle(F4_TOOLS, 1)}}
+            tools = self.new.directory / "oklab/scripts/mgmt/tools.env"
+            text = tools.read_text()
+            for key, (before, after) in F4_TOOLS.items():
+                self.assertEqual(text.count(f"\n{key}={before}\n"), 1)
+                text = text.replace(f"\n{key}={before}\n", f"\n{key}={after}\n")
+            tools.write_text(successor_tools(text) if successor_tools else text)
+            manifest = json.loads((self.new.directory / "ok-runtime.json").read_text())
+            manifest["components"] = [bundle(F4_TOOLS, 1)]
+            (self.new.directory / "ok-runtime.json").write_text(
+                json.dumps(successor_manifest(manifest) if successor_manifest else manifest))
+        self.new.policy = {"format": it.POLICY_FORMAT,
+                           "predecessors": entry(authorized) if entry else [authorized]}
+        # The second transition runs as its own lifecycle run; the first run's approval evidence stays retained.
+        self.run_dir = self.run_dir.parent / "run-2"
+        self.run_dir.mkdir(mode=0o700)
+        os.environ.update({"OKC_RUN_ID": "run-2", "OKC_RUN_DIR": str(self.run_dir)})
+
+    def authorize(self, plan):
+        """The lifecycle run's authorization proof (lifecycle_events.Run.authorize)."""
+        private(self.run_dir / "authorization.json", json.dumps({
+            "schema_version": "1", "run_id": os.environ["OKC_RUN_ID"], "plan_id": it.display_id(plan),
+            "role": plan["role"], "method": "interactive", "approved_at": "2026-12-29T15:00:00Z",
+            "expires_at": plan["expires_at"]}))
+
+    def edit_receipt(self, path):
+        """A self-consistent receipt rewrite that check_receipt does not cover (warnings, recomputed plan_id)."""
+        saved = d.read_record(path)
+        saved["plan"]["warnings"] = ["rewritten after approval"]
+        saved["plan_id"] = "sha256:" + d.plan_digest(saved["plan"])
+        d.save_record(path, saved)
+        return saved
+
+    def day0_records(self):
+        return {str(path.relative_to(self.work / "day0")): path.read_bytes()
+                for path in sorted((self.work / "day0").rglob("*")) if path.is_file()}
 
     # ---- behaviour -----------------------------------------------------------------------------------------------
     def test_one_approval_binds_then_completes_only_after_the_exact_profile_is_published(self):
@@ -643,6 +714,8 @@ class InstallationTransition(unittest.TestCase):
             for name in ("lib", "scripts"):
                 shutil.copytree(d.ROOT / name, release.directory / "oklab" / name, dirs_exist_ok=True,
                                 ignore=shutil.ignore_patterns("__pycache__"))
+        # The target's signed successor authorization (release-transitions.json), as a real release ships it.
+        (tree / it.POLICY).write_text(json.dumps(self.policy))
         with (tree / "lib/release_runtime.py").open("a") as source:
             source.write(RUNTIME_STAND_IN)
         with (tree / "lib/workspace_tools.py").open("a") as source:
@@ -995,6 +1068,315 @@ class InstallationTransition(unittest.TestCase):
                 with self.assertRaisesRegex(d.Stop, message):
                     self.run_transition()
                 self.fenced()
+
+    # ---- F-4: authenticated enrollment lineage and explicit successor authorization ---------------------------
+    def test_f4_the_original_enrollment_moves_through_two_authenticated_hops_in_every_topology_and_mode(self):
+        for tooling in (True, False):
+            for control_planes in (1, 3):
+                for protection in ("none", "guard"):
+                    for authorization in ("elapsed", "current"):
+                        with self.subTest(tooling=tooling, control_planes=control_planes, protection=protection,
+                                          authorization=authorization):
+                            self.build()
+                            self.enroll(control_planes, protection, authorization)
+                            origin = self.old.digest
+                            self.complete()                                    # F-3 -> AF-2
+                            records = self.day0_records()
+                            self.next_hop(tooling)
+                            self.complete()                                    # AF-2 -> successor
+                            self.assertEqual(self.confirm.call_count, 2)
+                            plan = self.confirm.call_args.args[0]
+                            self.assertEqual((plan["scope"]["source_release"], plan["scope"]["target_release"]),
+                                             (self.old.digest, self.new.digest))
+                            self.assertEqual("adopt-inplace-tooling-locks" in plan["changes"], tooling)
+                            self.assertEqual("explicitly-authorized-inplace-tooling-delta" in plan["prerequisites"],
+                                             tooling)
+                            self.assertEqual("engine-only-compatible-release" in plan["prerequisites"], not tooling)
+                            if tooling:
+                                self.assertIn("byoh-guard-ea9febd8821b.lock -> byoh-guard-0f4a0f4a0f4a.lock",
+                                              plan["warnings"][0])
+                                self.assertIn("The running Guard and Extension are not changed", plan["warnings"][2])
+                            for home in (self.mgmt, self.wl):
+                                self.assertEqual((home / "Makefile").resolve(), self.new.directory / "oklab/Makefile")
+                            # The enrollment receipts and the original authorization stay exactly as issued.
+                            self.assertEqual(self.day0_records(), records)
+                            enrollment = json.loads((self.work / "day0/cleanup-enrollment.json").read_text())
+                            self.assertEqual(enrollment["plan"]["release"], origin)
+                            history = rt.workload_history(self.wl, "example", self.new)
+                            self.assertEqual([saved["binding"]["target"]["index_digest"] for _, saved in history],
+                                             [self.old.digest, self.new.digest])
+                            mhistory = rt.receipts(self.mgmt / "mgmt/release-transition")
+                            self.assertEqual(rt.verify_history(self.mgmt, self.new, self.record, mhistory,
+                                                               known=(self.old,))[0].digest, origin)
+                            self.run_transition()                              # verified no-op
+                            self.assertEqual(self.confirm.call_count, 2)
+                            d.release_transition_ready(self.mgmt)
+                            d.workload_transition_ready(self.wl, "example")
+
+    def test_f4_the_issuing_release_is_the_direct_predecessor_or_the_authenticated_origin_only(self):
+        refused = d.Stop("refused")
+        origin, previous = SimpleNamespace(digest="sha256:" + "1" * 64), SimpleNamespace(digest="sha256:" + "5" * 64)
+        active = {"namespaceUID": uid(10), "clusterUID": uid(11), "receipts": "r" * 64}
+        hop = {"binding": {"active": active}}
+        lineage = (origin, [hop])
+        self.assertIs(it.enrollment_origin({"release": previous.digest}, previous, None, uid(10), uid(11), "x", refused),
+                      previous)   # direct predecessor: unchanged, needs no history
+        self.assertIs(it.enrollment_origin({"release": origin.digest}, previous, lineage, uid(10), uid(11), "r" * 64,
+                                           refused), origin)
+        for name, plan, lineage_, namespace, cluster, receipts in (
+                ("no history", {"release": origin.digest}, None, uid(10), uid(11), "r" * 64),
+                ("empty history", {"release": origin.digest}, (origin, []), uid(10), uid(11), "r" * 64),
+                ("wrong origin", {"release": "sha256:" + "9" * 64}, lineage, uid(10), uid(11), "r" * 64),
+                ("no release", {}, lineage, uid(10), uid(11), "r" * 64),
+                ("changed records", {"release": origin.digest}, lineage, uid(10), uid(11), "s" * 64),
+                ("other namespace", {"release": origin.digest}, lineage, uid(19), uid(11), "r" * 64),
+                ("other cluster", {"release": origin.digest}, lineage, uid(10), uid(19), "r" * 64),
+                ("hop without an active binding", {"release": origin.digest}, (origin, [{"binding": {}}]),
+                 uid(10), uid(11), "r" * 64),
+                ("one later hop changed the records", {"release": origin.digest},
+                 (origin, [hop, {"binding": {"active": {**active, "receipts": "s" * 64}}}]), uid(10), uid(11), "r" * 64)):
+            with self.subTest(name):
+                with self.assertRaisesRegex(d.Stop, "refused"):
+                    it.enrollment_origin(plan, previous, lineage_, namespace, cluster, receipts, refused)
+
+    def test_f4_missing_altered_or_inconsistent_lineage_is_refused_before_approval(self):
+        inconsistent = "completed enrollment its receipts record"
+
+        def without_first_journal():
+            (self.mgmt / "mgmt" / it.JOURNAL / "000001.json").unlink()
+            (self.mgmt / "mgmt" / it.JOURNAL).rmdir()
+
+        def first_evidence(change):
+            path = self.run_dir.parent / "run-1/authorization.json"
+            if change is None:
+                path.unlink()
+            else:
+                private(path, json.dumps({**json.loads(path.read_text()), **change}))
+
+        def first_journal_tampered():
+            path = self.mgmt / "mgmt" / it.JOURNAL / "000001.json"
+            saved = d.read_record(path)
+            saved["workload"]["binding"]["active"]["receipts"] = "0" * 64
+            d.save_record(path, saved)
+
+        def first_journal(change):
+            path = self.mgmt / "mgmt" / it.JOURNAL / "000001.json"
+            saved = d.read_record(path)
+            change(saved)
+            d.save_record(path, saved)
+
+        def first_subplan_rewritten():
+            # A self-consistent rewrite: the workload receipt and its journal copy agree and carry a recomputed plan_id
+            # (check_receipt does not cover the warnings); only the unchanged outer approval no longer binds it.
+            path = self.work / "release-transition/receipt.json"
+            saved = d.read_record(path)
+            saved["plan"]["warnings"] = ["rewritten after approval"]
+            saved["plan_id"] = "sha256:" + d.plan_digest(saved["plan"])
+            d.save_record(path, saved)
+            first_journal(lambda journal: journal.update(workload={**saved, "phase": "approved"}))
+
+        def reissued_under_the_successor_tools():
+            def edit(value):
+                value["plan"]["tools"] = d.digest((self.new.directory / "oklab/scripts/mgmt/tools.env").read_bytes())
+                value["digest"] = d.plan_digest(value["plan"])
+            self.edit_record("cleanup-enrollment.json", edit)
+
+        def reissued_from_another_origin():
+            def edit(value):
+                value["plan"]["release"] = "sha256:" + "9" * 64
+                value["digest"] = d.plan_digest(value["plan"])
+            self.edit_record("cleanup-enrollment.json", edit)
+
+        for name, change, message in (
+                ("the first transition's journal is gone", without_first_journal, inconsistent),
+                ("the first transition's approval evidence is gone", lambda: first_evidence(None),
+                 "evidence .* is missing"),
+                ("the first transition's approval evidence was replaced",
+                 lambda: first_evidence({"approved_at": "2026-12-29T15:01:00Z"}), "approval evidence does not prove"),
+                ("the first transition's journal no longer matches its receipt", first_journal_tampered, inconsistent),
+                ("the first transition's approved profile changed", lambda: first_journal(
+                    lambda journal: journal["profile"]["content"].update(protection="none")),
+                 "not the approved transaction"),
+                ("AF-2's signed policy is not the one the first transition approved", lambda: self.old.policy[
+                    "predecessors"].append({"source": "sha256:" + "8" * 64, "delta": "engine-only", "scope": "installation"}),
+                 "not the approved transaction"),
+                ("the first transition's recorded profile path changed", lambda: first_journal(
+                    lambda journal: journal["profile"].update(path=str(self.install / "elsewhere.json"))),
+                 "not the approved transaction"),
+                ("a self-consistent rewritten sub-plan under the unchanged approval", first_subplan_rewritten,
+                 "not the approved transaction"),
+                ("the first transition's management receipt was rewritten", lambda: self.edit_receipt(
+                    self.mgmt / "mgmt/release-transition/receipt.json"), inconsistent),
+                ("an enrollment record changed after the first hop",
+                 lambda: self.edit_record("host-w1.json", lambda value: value.update(sshFingerprint="SHA256:other")),
+                 "enrollment|receipts"),
+                ("an extra record appeared after the first hop",
+                 lambda: private(self.work / "day0/extra.json", "{}"), "enrollment|receipts"),
+                ("the authorization names the running tools, not its issuer's", reissued_under_the_successor_tools,
+                 "enrollment|receipts"),
+                ("the authorization names another origin", reissued_from_another_origin, "enrollment|receipts")):
+            with self.subTest(name):
+                self.build()
+                self.complete()
+                self.next_hop()
+                change()
+                self.confirm.reset_mock()
+                self.assert_refused(message)
+
+    def test_f4_only_an_authorization_of_an_earlier_release_depends_on_the_lineage(self):
+        for authorization in ("absent", "reissued by the direct predecessor"):
+            with self.subTest(authorization):
+                self.build()
+                if authorization == "absent":
+                    self.enroll(authorization="absent")
+                self.complete()
+                self.next_hop()
+                if authorization != "absent":
+                    def edit(value):
+                        value["plan"]["release"] = self.old.digest
+                        value["digest"] = d.plan_digest(value["plan"])
+                    self.edit_record("cleanup-enrollment.json", edit)
+                (self.run_dir.parent / "run-1/authorization.json").unlink()   # the earlier run evidence is not read
+                self.complete()
+                self.assertEqual((self.mgmt / "Makefile").resolve(), self.new.directory / "oklab/Makefile")
+
+    def test_f4_the_successor_must_authorize_exactly_the_tooling_delta_it_ships(self):
+        identical = "identical runtime components"
+        not_authorized = "does not authorize a transition from"
+
+        def extra_entry(authorized):
+            return [authorized, {**authorized, "delta": "engine-only", "scope": "installation", "tools": None}]
+
+        def change(**fields):
+            return lambda authorized: [{**authorized, **fields}]
+
+        def tools(**pairs):
+            return lambda authorized: [{**authorized, "tools": {**authorized["tools"], **pairs}}]
+
+        def without(key):
+            return lambda authorized: [{k: v for k, v in authorized.items() if k != key}]
+
+        moved_bundle = {**bundle(F4_TOOLS, 1), "path": "artifacts/byoh/elsewhere"}
+        cases = (
+            ("the successor authorizes engine-only only", dict(entry=lambda a: [
+                {"source": a["source"], "delta": "engine-only", "scope": "installation"}]), identical),
+            ("the successor names only the first release", dict(entry=lambda a: [
+                {**a, "source": "sha256:" + "1" * 64}]), not_authorized),
+            ("a second entry for the same predecessor", dict(entry=extra_entry), not_authorized),
+            ("an extra key", dict(entry=change(note="also anything")), not_authorized),
+            ("no tools", dict(entry=without("tools")), not_authorized),
+            ("another scope", dict(entry=change(scope="management")), not_authorized),
+            ("an unknown delta", dict(entry=change(delta="any")), not_authorized),
+            ("an additional authorized pin", dict(entry=tools(CAPI_VERSION=["v1.15.1", "v1.15.2"])), "malformed"),
+            ("a missing authorized pin", dict(entry=lambda a: [{**a, "tools": {
+                k: v for k, v in a["tools"].items() if k != "INPLACE_EXTENSION_LOCK_SHA256"}}]), "malformed"),
+            ("an unchanged authorized pin", dict(entry=tools(INPLACE_GUARD_LOCK_SHA256=[
+                F4_TOOLS["INPLACE_GUARD_LOCK_SHA256"][0]] * 2)), "malformed"),
+            ("a wrong predecessor value", dict(entry=tools(INPLACE_GUARD_LOCK_SHA256=["e" * 64, "c" * 64])),
+             "does not match its authorized lock pins"),
+            ("the predecessor pins another lock than its bundle record", dict(predecessor_tools=lambda text: text.replace(
+                F4_TOOLS["INPLACE_GUARD_LOCK_SHA256"][0], "e" * 64)), "predecessor pin INPLACE_GUARD_LOCK_SHA256 is not"),
+            ("a bundle record that names other locks", dict(entry=lambda a: [
+                {**a, "bundle": {"from": a["bundle"]["from"], "to": moved_bundle}}]), "does not match its authorized"),
+            ("a bundle the predecessor does not ship", dict(entry=lambda a: [{**a, "bundle": {
+                "from": {**a["bundle"]["from"], "lockSha256": "e" * 64}, "to": a["bundle"]["to"]}}]),
+             "does not match its authorized"),
+            ("the successor changes another pin", dict(successor_tools=lambda text: text.replace(
+                "INPLACE_STANDALONE_TARGET=v1.36.7", "INPLACE_STANDALONE_TARGET=v1.36.8")), identical),
+            ("the successor ships a different bundle record", dict(successor_manifest=lambda manifest: {
+                **manifest, "components": [moved_bundle]}), identical),
+            ("the successor ships another component", dict(successor_manifest=lambda manifest: {
+                **manifest, "components": [*manifest["components"], {"kind": "image", "name": "extra"}]}), identical),
+            ("the successor changes the platform", dict(successor_manifest=lambda manifest: {
+                **manifest, "platform": "darwin"}), identical))
+        for name, arguments, message in cases:
+            with self.subTest(name):
+                self.build()
+                self.complete()
+                self.next_hop(**arguments)
+                self.confirm.reset_mock()
+                self.assert_refused(message)
+
+    def test_f4_history_keeps_each_hops_own_authorization_verifiable(self):
+        self.complete()
+        self.next_hop()
+        self.complete()
+        rt.workload_history(self.wl, "example", self.new)
+        mhistory = rt.receipts(self.mgmt / "mgmt/release-transition")
+        for name, change, message in (
+                ("the successor no longer authorizes the tooling delta",
+                 lambda: self.new.policy.update(predecessors=[
+                     {"source": self.old.digest, "delta": "engine-only", "scope": "installation"}]),
+                 "identical runtime components"),
+                ("AF-2 no longer authorizes the first hop",
+                 lambda: self.old.policy.update(predecessors=[]), "does not authorize a transition from")):
+            with self.subTest(name):
+                saved = (deepcopy(self.old.policy), deepcopy(self.new.policy))
+                change()
+                with self.assertRaisesRegex(d.Stop, message):
+                    rt.workload_history(self.wl, "example", self.new)
+                with self.assertRaisesRegex(d.Stop, message):
+                    rt.verify_history(self.mgmt, self.new, self.record, mhistory, known=(self.old,))
+                self.old.policy, self.new.policy = saved
+
+    def test_f4_a_prepared_upgrade_run_never_moves_across_a_tooling_delta(self):
+        self.complete()
+        self.next_hop()
+        self.prepared()
+        self.confirm.reset_mock()
+        self.assert_refused("moves only across an engine-only release transition: abandon it first")
+
+    def test_f4_every_interruption_of_the_tooling_hop_resumes_only_the_recorded_transaction(self):
+        moves = []
+        real_move = rt.move
+
+        def first_hop():
+            self.build()
+            self.complete()
+            self.next_hop()
+            self.confirm.reset_mock()
+
+        def record(source, target):
+            moves.append(target)
+            real_move(source, target)
+
+        first_hop()
+        with patch.object(rt, "move", side_effect=record):
+            self.complete()
+        labels = [str(target.relative_to(self.root)) for target in moves]
+        self.assertGreater(len(labels), 8)
+        recorded = next(i for i, label in enumerate(labels) if f"{it.JOURNAL}/000002.json" in label)
+        for stop_at, label in enumerate(labels):
+            with self.subTest(stop_at=stop_at, target=label):
+                first_hop()
+                calls = []
+
+                def interrupted(source, target):
+                    calls.append(target)
+                    real_move(source, target)
+                    if len(calls) == stop_at + 1:
+                        raise OSError("interrupted")
+
+                with patch.object(rt, "move", side_effect=interrupted):
+                    with self.assertRaisesRegex(OSError, "interrupted"):
+                        self.complete()
+                open_receipts = [saved["phase"] for root in (self.mgmt / "mgmt/release-transition",
+                                                             self.work / "release-transition")
+                                 for _, saved in rt.receipts(root)[-1:]]
+                if "approved" in open_receipts:
+                    self.fenced()
+                profile = json.loads((self.install / "profile.json").read_text())
+                if profile["release"] == self.old.digest:
+                    self.run_transition()
+                    self.publish()
+                self.run_transition()
+                self.run_transition()
+                self.assertEqual(self.confirm.call_count, 2 if stop_at < recorded else 1)
+                self.assertEqual(len(it.journal_entries(self.mgmt / "mgmt" / it.JOURNAL)), 2)
+                self.assertEqual(rt.workload_history(self.wl, "example", self.new)[-1][1]["binding"]["target"][
+                                     "index_digest"], self.new.digest)
+                d.release_transition_ready(self.mgmt)
+                d.workload_transition_ready(self.wl, "example")
 
 
 if __name__ == "__main__":

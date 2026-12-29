@@ -40,8 +40,8 @@ from workspace_tools import owner_controlled, owner_only_dir
 
 OPERATION = "transition-installation"
 JOURNAL = rt.INSTALLATION_JOURNAL
-POLICY = "release-transitions.json"
-POLICY_FORMAT = "ok-release-transition-policy/v1"
+POLICY = rt.POLICY
+POLICY_FORMAT = rt.POLICY_FORMAT
 JOURNAL_KEYS = {"phase", "plan", "plan_id", "management", "workload", "profile", "authorization"}
 DEFER_UPGRADE = "topology.cluster.x-k8s.io/defer-upgrade"
 PAUSED = "cluster.x-k8s.io/paused"
@@ -70,17 +70,8 @@ def journal_entries(root):
 
 
 def transition_policy(previous, current):
-    """The signed target names the exact original as an approved predecessor for this engine-only hop."""
-    try:
-        raw = current.source(POLICY)
-        policy = json.loads(raw)
-    except (OSError, KeyError, ValueError, TypeError) as error:
-        raise day0.Stop(f"the signed target release has no release transition policy: {error}") from error
-    allowed = {"source": previous.digest, "delta": "engine-only", "scope": "installation"}
-    if (not isinstance(policy, dict) or policy.get("format") != POLICY_FORMAT
-            or not isinstance(policy.get("predecessors"), list) or allowed not in policy["predecessors"]):
-        raise day0.Stop(f"the signed target release does not authorize a transition from {previous.digest}")
-    return day0.digest(raw)
+    """The signed target names the exact original as an approved predecessor, with the one delta it authorizes."""
+    return rt.successor_authorization(previous, current)[0]
 
 
 def read_profile(install, lab, previous, current):
@@ -341,7 +332,48 @@ def instants(authenticated, denied, expires):
                for value in times) and 0 < authenticated <= denied < expires
 
 
-def completed_enrollment(deployment, lab, work, management_uid, namespace, cluster, slot, protected, previous):
+def enrollment_lineage(entries, wprefix, mprefix, runtimes, current, uid, lab):
+    """F-4 WP01: the completed installation transitions that carried this workload from its first release, as
+    (first release, workload receipts). Every earlier workload hop must be the receipt of exactly one complete installation
+    journal entry that check_journal still proves for that hop's authenticated releases and their signed policy
+    (outer plan, both sub-plans, profile and approval evidence), with the management receipt of the same transaction
+    complete. Anything else (no history, another kind of hop) leaves only the direct predecessor."""
+    def authenticated(identity):
+        index = identity["index_digest"]
+        if index not in runtimes:
+            runtimes[index] = verified_original_runtime(index, current)
+        return runtimes[index]
+
+    hops = []
+    for _, saved in wprefix:
+        matches = [journal for _, journal in entries
+                   if journal["phase"] == "complete" and journal["workload"] == {**saved, "phase": "approved"}]
+        if (saved["phase"] != "complete" or saved["plan"].get("prerequisites") != [rt.INSTALLATION_PREREQUISITE]
+                or len(matches) != 1 or sum(1 for _, management in mprefix if management["phase"] == "complete"
+                                            and {**management, "phase": "approved"} == matches[0]["management"]) != 1):
+            return None
+        source, target = authenticated(saved["binding"]["source"]), authenticated(saved["binding"]["target"])
+        check_journal(matches[0], source, target, uid, lab, rt.successor_authorization(source, target)[0])
+        hops.append(saved)
+    return (authenticated(wprefix[0][1]["binding"]["source"]), hops) if hops else None
+
+
+def enrollment_origin(plan, previous, lineage, namespace, cluster, receipts, refused):
+    """The release that issued the enrollment authorization: the direct predecessor, as before, or only the first release
+    of the authenticated installation history that carried this workload to it with every record unchanged."""
+    if plan.get("release") == previous.digest:
+        return previous
+    origin, hops = (lineage() if callable(lineage) else lineage) or (None, [])
+    if origin is None or plan.get("release") != origin.digest or not hops or any(
+            not isinstance(saved["binding"].get("active"), dict)
+            or (saved["binding"]["active"].get("namespaceUID"), saved["binding"]["active"].get("clusterUID"),
+                saved["binding"]["active"].get("receipts")) != (namespace, cluster, receipts) for saved in hops):
+        raise refused
+    return origin
+
+
+def completed_enrollment(deployment, lab, work, management_uid, namespace, cluster, slot, protected, previous,
+                         lineage=None):
     """A signed guided Up keeps cleanup-enrollment.json, the pinned cleanup-helper authorization of its enrollment, after
     success (workload_up.py, Deployment.enroll_fleet). It is neither a cleanup marker nor completion proof. The workload
     moves only with the done enrollment that authorization belongs to (Deployment.demo_operation) and the persistent,
@@ -438,16 +470,22 @@ def completed_enrollment(deployment, lab, work, management_uid, namespace, clust
         raise day0.Stop("the enrollment plan differs from the original scope, intent, reservation or trust")
     if authorization is not None:
         plan = authorization.get("plan")
-        tools = day0.digest(rt.controlled_bytes(day0.ROOT / "scripts/mgmt/tools.env", mask=0o022))
-        if (not isinstance(plan, dict) or not day0.sealed_enrollment_authorization(authorization, plan)
+        if not isinstance(plan, dict):
+            raise refused
+        # The authorization binds the release that issued it and that release's own tools (WP01): the direct
+        # predecessor, or the authenticated origin of an unchanged multi-hop installation history.
+        origin = enrollment_origin(plan, previous, lineage, namespace, cluster,
+                                   day0.plan_digest(private_digests(state)), refused)
+        tools = day0.digest(origin.source("scripts/mgmt/tools.env"))
+        if (not day0.sealed_enrollment_authorization(authorization, plan)
                 or set(plan) != {"lab", "scope", "trust", "tools", "agent", "transition", "release", "slot"}
-                or plan["transition"] != day0.CLEANUP_TRANSITION or plan["release"] != previous.digest
+                or plan["transition"] != day0.CLEANUP_TRANSITION or plan["release"] != origin.digest
                 or plan["lab"] != lab or plan["scope"] != scope or plan["trust"] not in trust or plan["tools"] != tools
                 or plan["slot"] != {"phase": "active", "uid": claim["uid"], "data": data}):
             raise refused
 
 
-def observe(deployment, lab, work, management_uid, previous, pins, protection):
+def observe(deployment, lab, work, management_uid, previous, pins, protection, delta=None, lineage=None):
     """The live and recorded identity of the active workload. Any difference after approval stops before a write."""
     get = deployment.get
     namespace = get(f"namespace/{lab}")
@@ -497,7 +535,7 @@ def observe(deployment, lab, work, management_uid, previous, pins, protection):
     if os.path.lexists(state / "destroy.json"):
         raise day0.Stop("installation transition refuses a teardown in progress")
     completed_enrollment(deployment, lab, work, management_uid, meta["uid"], cluster["metadata"]["uid"], slot, protected,
-                         previous)
+                         previous, lineage)
     for path, done in ((work / "host-reuse/reset-state.json", None), (state / "protected-scale.json", "DONE")):
         record = day0.read_record(path) if os.path.lexists(path) else None
         if record is not None and (done is None or record.get("phase") != done):
@@ -510,6 +548,8 @@ def observe(deployment, lab, work, management_uid, previous, pins, protection):
         stage = upgrade.get("stage")
         if stage not in ("closed", "prepared"):
             raise day0.Stop(f"installation transition refuses upgrade stage {stage}: finish it with its original engine")
+        if stage == "prepared" and (delta or {}).get("delta", "engine-only") != "engine-only":
+            raise day0.Stop("a prepared upgrade run moves only across an engine-only release transition: abandon it first")
         if stage == "prepared":
             if upgrade.get("clusterUID") != cluster["metadata"]["uid"] or upgrade.get("from") != versions[0] or (
                     upgrade.get("kcpUID"), upgrade.get("mdUID")) != (kcp["metadata"]["uid"], md["metadata"]["uid"]):
@@ -545,7 +585,7 @@ def transition_installation(original_index, lab):
     lab = day0.dns_label(lab, "lab")
     with day0.signed_management_recovery(original_index, OPERATION, check_venv=False) as (home, previous):
         current = verified_runtime()
-        rt.compatible(previous, current)
+        rt.compatible(previous, current, delta=rt.successor_authorization(previous, current)[1])
         install = home.parent
         workload_home = install / lab
         owner_only_dir(workload_home)
@@ -565,7 +605,7 @@ def _transition(home, install, workload_home, work, lab, previous, current, orig
     record = day0.read_record(home / "mgmt/management.json")
     if not record or record.get("ready") is not True:
         raise day0.Stop("installation transition requires completed management bootstrap")
-    policy = transition_policy(previous, current)
+    policy, delta = rt.successor_authorization(previous, current)
     profile_path, profile, profile_raw = read_profile(install, lab, previous, current)
     journal_root = home / "mgmt" / JOURNAL
     entries = journal_entries(journal_root)
@@ -591,8 +631,8 @@ def _transition(home, install, workload_home, work, lab, previous, current, orig
     # Workload: the existing receipt chain with an active binding.
     wroot = work / "release-transition"
     _, wprefix, wdir, wsaved = chain(wroot, current)
-    _, _, wtip, wadopted, wseen = rt.verify_history(workload_home, current, None, wprefix, known=(previous,),
-                                                     workload=lab)
+    wfirst, _, wtip, wadopted, wseen = rt.verify_history(workload_home, current, None, wprefix, known=(previous,),
+                                                          workload=lab)
     woriginal = (wsaved["original_config"] if wsaved and journal
                  else rt.controlled_bytes(workload_home / "day0.yaml", mask=0o022).decode())
     if wtip is not None and (wtip != previous or wadopted != woriginal) or current.digest in wseen:
@@ -644,9 +684,15 @@ def _transition(home, install, workload_home, work, lab, previous, current, orig
     if pphase == "published" and (mphase, wphase) != ("bound", "bound"):
         raise day0.Stop("the installation profile was published before both workspaces were bound")
 
+    # Evaluated only when an enrollment authorization names an earlier release than the direct predecessor.
+    def lineage():
+        known = {runtime.digest: runtime for runtime in (previous, current, wfirst) if runtime is not None}
+        return enrollment_lineage([entry for entry in entries if entry[0] != entry_path], wprefix, mprefix, known,
+                                  current, uid, lab)
+
     def observed():
         live = observe(deployment, lab, work, uid, previous, transaction_pins(home, record, previous, current),
-                       profile.get("protection", "none"))
+                       profile.get("protection", "none"), delta, lineage)
         files = {name: day0.digest(rt.controlled_bytes(workload_home / name, mask=0o022))
                  for name in ("cluster.yaml", "inventory.yaml")}
         for name, path in (("management_known_hosts", home / "known_hosts"),
@@ -673,6 +719,7 @@ def _transition(home, install, workload_home, work, lab, previous, current, orig
                                        or saved["plan"].get("prerequisites") != [rt.INSTALLATION_PREREQUISITE])
                 for saved in (msaved, wsaved)):
             raise day0.Stop("workspace bindings have no authorized installation transition")
+        tooling = delta["tools"] if delta["delta"] == "inplace-tooling" else None
         expires = (day0.datetime.now(day0.timezone.utc) + day0.timedelta(minutes=5)).isoformat(
             timespec="seconds").replace("+00:00", "Z")
         mplan = sub_plan("management", home, "management", "management-administrator", minputs, state,
@@ -694,17 +741,26 @@ def _transition(home, install, workload_home, work, lab, previous, current, orig
                 "inputs_digest": outer_inputs((mreceipt, wreceipt, approved_profile, policy)),
                 "state_digest": "sha256:" + day0.plan_digest(state),
                 "changes": ["update-management-release-binding", "update-workload-release-binding",
-                            "prepare-target-operator-environments", "then-publish-installation-profile"],
+                            "prepare-target-operator-environments",
+                            *(["adopt-inplace-tooling-locks"] if tooling else []), "then-publish-installation-profile"],
                 "warnings": [f"Adopt {current.digest} for management and workload {lab} (Cluster UID "
-                             f"{live['clusterUID']}). Only OKLab engine source differs from {previous.digest}.",
+                             f"{live['clusterUID']}). " + (
+                                 f"OKLab engine source and the in-place upgrade tooling differ from {previous.digest}: "
+                                 f"Guard lock {tooling['INPLACE_GUARD_LOCK'][0]} -> {tooling['INPLACE_GUARD_LOCK'][1]}, "
+                                 f"Extension lock {tooling['INPLACE_EXTENSION_LOCK'][0]} -> "
+                                 f"{tooling['INPLACE_EXTENSION_LOCK'][1]}." if tooling else
+                                 f"Only OKLab engine source differs from {previous.digest}."),
                              "No cluster object, host, grant or upgrade step is changed. "
                              + ("The prepared upgrade run can afterwards only be abandoned."
                                 if live["upgrade"] and live["upgrade"]["stage"] == "prepared" else
-                                f"Kubernetes {live['version']} stays unchanged.")],
+                                f"Kubernetes {live['version']} stays unchanged."),
+                             *([f"The running Guard and Extension are not changed: an upgrade under {current.digest} "
+                                "waits until they run the images of the adopted locks."] if tooling else [])],
                 "protections": ["preserve-management-identity", "preserve-workload-identities", "preserve-networking",
                                 "preserve-reservations", "preserve-enrollments", "preserve-guard-protection",
                                 "preserve-audit-archives", "preserve-original-release-and-receipts"],
                 "prerequisites": ["verified-signed-source-and-target", "signed-predecessor-policy",
+                                  "explicitly-authorized-inplace-tooling-delta" if tooling else
                                   "engine-only-compatible-release", "verified-management-bootstrap-and-audit-policy",
                                   "verified-administrator-and-reservation-authority", "idle-lifecycle-slot",
                                   "no-unresolved-workload-operation", "one-workload-installation"],
