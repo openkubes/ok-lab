@@ -6753,6 +6753,13 @@ def resume_management_bootstrap(original_index):
         deployment.install_audit_collector(resume=(previous, plan, verify))
 
 
+def upgrade_verified_message(lab, version, protection):
+    """The closing upgrade report names the workload's protection mode (F-3)."""
+    if protection == "none":
+        return f"{lab}: upgrade to {version} verified (protection: none)."
+    return f"{lab}: protected upgrade to {version} verified."
+
+
 def main():
     os.umask(0o077)
     try:
@@ -7147,7 +7154,7 @@ def main():
                         if state.get("outcome") == "completed" and state.get("stage") == "closed":
                             version = state["target"]
                             event.emit("OK", "WORKLOAD_UPGRADE_VERIFIED",
-                                       f"{deployment.lab}: protected upgrade to {version} verified.",
+                                       upgrade_verified_message(deployment.lab, version, deployment.protection()),
                                        step="verification", details={"version": version})
                 elif operation == "protected-scale-plan":
                     lab = resolved_lab(sys.argv[2], deployment.lab)
