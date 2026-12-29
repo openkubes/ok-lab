@@ -9,10 +9,11 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-from uuid import UUID
+from uuid import UUID, uuid4
 import base64
 import subprocess
 import shutil
+import time
 
 import yaml
 
@@ -29,12 +30,19 @@ def uid(n):
     return str(UUID(int=n))
 
 
+def _dig(value, path):
+    for key in path:
+        value = value[key]
+    return value
+
+
 def private(path, content):
     path.write_text(content)
     path.chmod(0o600)
 
 
 AUTHORITY = "a" * 64
+PRODUCER = d.Deployment   # the real class: setUp replaces day0.Deployment with the management API fixture
 # Stand-ins appended to a copied tree for the isolated subprocess test: the signed index verification and the provenance
 # of installed interpreters cannot exist offline. Everything else runs as shipped.
 RUNTIME_STAND_IN = """
@@ -140,8 +148,9 @@ class InstallationTransition(unittest.TestCase):
             {"kind": "workload", "lab": "example", "management": {"workspace": str(self.mgmt)},
              "administrator": {"sha256": d.plan_digest(self.admin)}, "reservation": {"sha256": AUTHORITY},
              "artifacts": {"release": release}}) + "\n")
-        for name in ("cluster.yaml", "inventory.yaml"):
-            private(self.wl / name, name + "\n")
+        private(self.wl / "inventory.yaml", "inventory.yaml\n")
+        # The Cluster intent workspace_tools init writes (docs/examples/day0-cluster.yaml): the enroll plan binds it.
+        private(self.wl / "cluster.yaml", (d.ROOT / "docs/examples/day0-cluster.yaml").read_text())
         # The real bootstrap pins: the receipt scope and the kubeconfig carrying exactly its API and CA.
         ca_data = base64.b64encode(b"management CA").decode()
         self.pins = {"api": "https://192.0.2.10:6443", "caSHA256": d.digest(b"management CA"), "managementUID": uid(1),
@@ -151,7 +160,6 @@ class InstallationTransition(unittest.TestCase):
                                  "apiAuditSHA256": api_audit.policy_digest(self.mconfig)}}
         private(self.mgmt / "mgmt/management.json", json.dumps(self.record))
         self.write_kubeconfig(ca_data)
-        private(self.work / "day0/protect.json", "{}\n")
         private(self.work / "day0/operator.lock", "")
         self.profile = {"format": "ok-installation/v1", "name": "example", "release": self.old.digest,
                         "protection": "guard", "management": {"ssh_host": "192.0.2.10"}}
@@ -185,7 +193,98 @@ class InstallationTransition(unittest.TestCase):
         self.run_dir.mkdir(parents=True, mode=0o700)
         self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(state), "OKC_RUN_ID": "run-1",
                                                   "OKC_RUN_DIR": str(self.run_dir)}))
+        self.enroll()
         self.confirm.reset_mock()
+
+    def enroll(self, control_planes=1, protection="guard", authorization="elapsed"):
+        """The records a signed guided Up leaves in the workload state after success, derived from their producers:
+        save_record serialization, time() floats in tokenProof (observe_bootstrap/observe_revocation), asset-/endpoint-
+        reservation names (provision_inputs.reservation_keys, as in the f2n2 release receipt), the reservation plan and
+        UID map of reservation-operation.json (Deployment.reservation_plan), the enroll plan digest computed by
+        Deployment.demo_plan_digest itself, and the cleanup authorization of authorize_fleet. The live cohort and the
+        reservations match; the lifecycle slot has moved on to a later idle epoch."""
+        state = self.work / "day0"
+        for path in state.glob("*.json"):
+            path.unlink()
+        names = [f"cp{n}" for n in range(1, control_planes + 1)] + ["w1"]
+        hosts = {name: {"address": f"192.0.2.{20 + n}", "machineID": f"{n:032x}", "assetID": f"asset-{name}",
+                        "roles": ["control-plane"] if name.startswith("cp") else ["worker"]}
+                 for n, name in enumerate(names, 1)}
+        self.host_uids = {name: uid(60 + n) for n, name in enumerate(names)}
+        self.enrollment_scope = {"managementUID": uid(1), "namespaceUID": uid(10), "api": self.pins["api"],
+                                 "caSHA256": self.pins["caSHA256"], "pool": "example-pool", "hosts": hosts,
+                                 "apiAuditSHA256": "b" * 64}
+        d.save_record(state / "management.json", {"ready": True, "scope": self.enrollment_scope})
+        owner = {"namespaceUID": uid(10), "authoritySHA256": AUTHORITY, "authorityUID": uid(6), "managementUID": uid(1)}
+        keys = [*(f"asset-{d.digest(name.encode())}" for name in names), f"endpoint-{d.digest(b'api')}"]
+        self.reservation_uids = {key: uid(120 + n) for n, key in enumerate(sorted(keys))}
+        intent = d.doc(self.wl / "cluster.yaml", "Cluster")
+        reservation_plan = d.plan_digest({"owner": owner, "keys": sorted(self.reservation_uids), "intent": intent})
+        d.save_record(state / "reservation-operation.json", {
+            "phase": "done", "plan": reservation_plan, "reservationUIDs": self.reservation_uids,
+            "before": {"metadata": {"uid": uid(3)}, "data": {"managementUID": uid(1), "epoch": "0", "phase": "idle"}},
+            "active": {"managementUID": uid(1), "epoch": "1", "phase": "active", "runID": uuid4().hex,
+                       "planSHA256": reservation_plan, "operation": "reserve"}})
+        for key, reserved in self.reservation_uids.items():
+            self.objects[f"configmap/{key}"] = {"metadata": {"namespace": "okx-lifecycle-system", "name": key,
+                                                             "uid": reserved}, "data": owner, "immutable": True}
+        reservation = (reservation_plan, self.reservation_uids)
+        with patch.dict(os.environ, {"OKC_CLUSTER": str(self.wl / "cluster.yaml")}):
+            plan_sha = PRODUCER.demo_plan_digest(SimpleNamespace(known=str(self.wl / "known_hosts")),
+                                                     "enroll", self.enrollment_scope, reservation)
+
+        def claim(operation, epoch, digest, evidence):
+            return {"phase": "done", "uid": uid(3), "data": {
+                "managementUID": uid(1), "epoch": str(epoch), "phase": "active", "runID": uuid4().hex,
+                "operation": operation, "planSHA256": digest},
+                "evidence": {"reservations": self.reservation_uids, **evidence}}
+
+        self.claim = claim("enroll", 2, plan_sha, {"hosts": self.host_uids})
+        d.save_record(state / "demo-enroll.json", self.claim)
+        d.save_record(state / "demo-provision.json", claim("provision", 3, "3" * 64, {"clusterUID": uid(11)}))
+        if protection == "guard":
+            d.save_record(state / "demo-protect.json", claim("protect", 4, "4" * 64, {"clusterUID": uid(11)}))
+        for n, name in enumerate(names):
+            checked = time.time()
+            expires = checked + 3599.371   # check_token's remaining lifetime
+            authenticated = time.time()
+            d.save_record(state / f"host-{name}.json", {
+                "nonce": uuid4().hex, "identity": hosts[name], "sshFingerprint": f"SHA256:fixture-{name}",
+                "requestUID": uid(70 + n), "hostUID": self.host_uids[name], "certSHA256": d.digest(name.encode()),
+                "approval": {"uid": uid(80 + n), "spec": "e" * 64}, "certificateAuthenticatedAt": time.time(),
+                "tokenProof": {"requestUID": uid(70 + n), "expires": expires, "authenticatedAt": authenticated,
+                               "deniedAt": time.time(), "file": {"device": 2049, "inode": 131090 + n,
+                                                                 "digest": d.digest(name.encode())}},
+                "agentPersistent": True, "complete": True})
+        if authorization != "absent":   # issued only when hosts were pending (enroll_fleet); it survives success
+            plan = {"lab": "example", "scope": self.enrollment_scope,
+                    "trust": d.digest((self.wl / "known_hosts").read_bytes()),
+                    "tools": d.digest((d.ROOT / "scripts/mgmt/tools.env").read_bytes()), "agent": ["a" * 64, "b" * 64],
+                    "transition": d.CLEANUP_TRANSITION, "release": self.old.digest,
+                    "slot": {"phase": "active", "uid": uid(3), "data": self.claim["data"]}}
+            issued = 1767000000 if authorization == "elapsed" else int(time.time()) - 60
+            d.save_record(state / "cleanup-enrollment.json", {
+                "plan": plan, "digest": d.plan_digest(plan), "issued": issued, "expires": issued + d.ENROLLMENT_VALIDITY})
+        private(state / "operator.lock", "")
+        self.objects["byohosts.infrastructure.cluster.x-k8s.io"] = [
+            {"metadata": {"name": name, "uid": self.host_uids[name]}} for name in names]
+        self.objects["machines.cluster.x-k8s.io"] = [
+            {"metadata": {"name": f"m-{name}", "uid": uid(90 + n)}, "spec": {"providerID": f"byoh://{name}"},
+             "status": {"nodeRef": {"name": name, "uid": uid(100 + n)}}} for n, name in enumerate(names)]
+        self.objects["byomachines.infrastructure.cluster.x-k8s.io"] = [
+            {"metadata": {"name": f"b-{name}", "uid": uid(110 + n)}} for n, name in enumerate(names)]
+        self.objects["kubeadmcontrolplanes.controlplane.cluster.x-k8s.io"][0]["spec"]["replicas"] = control_planes
+        self.objects[d.BKC] = []
+        labels = {"safety.openkubes.org/in-place-only": "true"} if protection == "guard" else {}
+        self.objects["namespace/example"]["metadata"]["labels"] = labels
+        self.profile["protection"] = protection
+        private(self.install / "profile.json", json.dumps(self.profile))
+
+    def edit_record(self, name, change):
+        path = self.work / "day0" / name
+        value = json.loads(path.read_text())
+        change(value)
+        private(path, json.dumps(value))
 
     def write_kubeconfig(self, ca_data, server="https://192.0.2.10:6443"):
         private(self.mgmt / "mgmt/kubeconfig", yaml.safe_dump({
@@ -397,7 +496,7 @@ class InstallationTransition(unittest.TestCase):
                 {**self.admin, "slotUID": uid(9)})), "administrator handoff"),
             ("changed catalog", lambda: setattr(self, "catalog_uid", uid(9)), "reservation authority"),
             ("other lifecycle slot", objects(lambda o: o["configmap/lifecycle-operation"]["metadata"].update(uid=uid(9))),
-             "slot is not the one"),
+             "slot is not the one|completed enrollment its receipts record"),
             ("other management", lambda: self.engine.identity.configure_mock(return_value=uid(9)), "management identity"),
             ("no predecessor policy", lambda: setattr(self, "policy", {"format": it.POLICY_FORMAT, "predecessors": []}),
              "does not authorize a transition"),
@@ -603,6 +702,7 @@ class InstallationTransition(unittest.TestCase):
 
     def test_drift_after_the_journal_is_fenced_and_resumes_only_unchanged(self):
         machine = self.objects["machines.cluster.x-k8s.io"][0]["metadata"]
+        original = machine["uid"]
         real_move = rt.move
 
         def replace_machine_after_journal(source, target):
@@ -618,7 +718,7 @@ class InstallationTransition(unittest.TestCase):
         self.fenced()
         with self.assertRaisesRegex(d.Stop, "receipt or its inputs changed"):
             self.run_transition()
-        machine.update(uid=uid(14))
+        machine.update(uid=original)
         self.complete()
         self.confirm.assert_called_once()
 
@@ -648,6 +748,249 @@ class InstallationTransition(unittest.TestCase):
                 self.build()
                 self.run_transition()
                 tamper()
+                self.publish()
+                with self.assertRaisesRegex(d.Stop, message):
+                    self.run_transition()
+                self.fenced()
+
+    # ---- the enrollment receipts of a signed guided Up (Stage 1 finding) ----------------------------------------------
+    def test_a_completed_guided_enrollment_moves_in_every_topology_and_protection_mode(self):
+        for control_planes in (1, 3):
+            for protection in ("none", "guard"):
+                for authorization in ("elapsed", "current", "absent"):
+                    with self.subTest(control_planes=control_planes, protection=protection, authorization=authorization):
+                        self.build()
+                        self.enroll(control_planes, protection, authorization)
+                        receipts = {path.name: path.read_bytes() for path in (self.work / "day0").glob("*.json")}
+                        self.complete()
+                        self.confirm.assert_called_once()
+                        for home in (self.mgmt, self.wl):
+                            self.assertEqual((home / "Makefile").resolve(), self.new.directory / "oklab/Makefile")
+                        self.assertEqual({path.name: path.read_bytes() for path in (self.work / "day0").glob("*.json")},
+                                         receipts)   # never deleted, renewed or rewritten
+                        self.run_transition()           # verified no-op
+                        self.confirm.assert_called_once()
+        with self.subTest("no guided lifecycle records at all (legacy path)"):
+            self.build()
+            for path in (self.work / "day0").glob("demo-*.json"):
+                path.unlink()
+            (self.work / "day0/cleanup-enrollment.json").unlink()
+            self.complete()
+        with self.subTest("the producer's fractional time() values"):
+            self.build()
+            proof = json.loads((self.work / "day0/host-w1.json").read_text())["tokenProof"]
+            self.assertTrue(all(type(proof[key]) is float for key in ("authenticatedAt", "deniedAt", "expires")))
+            self.complete()
+
+    def test_unfinished_inconsistent_or_tampered_enrollment_is_refused_before_approval(self):
+        unfinished, inconsistent = "unfinished or missing enrollment", "completed enrollment its receipts record"
+        cohort, malformed = "differs from the completed cohort", "malformed enrollment record"
+        plan_refused, reserved = "enrollment plan differs from the original", "original UID-bound reservations"
+        duplicate = "duplicate record fields"
+
+        def duplicated(name, field):
+            def apply():
+                path = self.work / "day0" / name
+                text = path.read_text().rstrip()
+                self.assertTrue(text.endswith("}"))
+                private(path, text[:-1] + f', "{field}": ' + json.dumps(json.loads(text)[field]) + "}\n")
+            return apply
+
+        def proof(**change):
+            return record("host-w1.json", lambda v: v["tokenProof"].update(change))
+
+        def other_plan(also_authorization):
+            def apply():
+                self.edit_record("demo-enroll.json", lambda v: v["data"].update(planSHA256="f" * 64))
+                if also_authorization:   # copied into a resealed authorization: still not the producer digest
+                    self.edit_record("cleanup-enrollment.json", lambda v: (
+                        v["plan"]["slot"]["data"].update(planSHA256="f" * 64),
+                        v.update(digest=d.plan_digest(v["plan"]))))
+                else:
+                    (self.work / "day0/cleanup-enrollment.json").unlink()
+            return apply
+
+        def reservation_uid(name, value):
+            def apply():
+                key = sorted(self.reservation_uids)[0]
+                for record_name, path in (("demo-enroll.json", ("evidence", "reservations")),
+                                          ("demo-provision.json", ("evidence", "reservations")),
+                                          ("demo-protect.json", ("evidence", "reservations")),
+                                          ("reservation-operation.json", ("reservationUIDs",))):
+                    if name == "everywhere" or record_name == name:
+                        self.edit_record(record_name, lambda v, path=path: _dig(v, path).update({key: value}))
+            return apply
+
+        def record(name, change):
+            return lambda: self.edit_record(name, change)
+
+        def objects(edit):
+            return lambda: edit(self.objects)
+
+        def plan(change):
+            return record("cleanup-enrollment.json", lambda value: change(value["plan"]))
+
+        def resealed(change):
+            def apply(value):
+                change(value["plan"])
+                value["digest"] = d.plan_digest(value["plan"])
+            return record("cleanup-enrollment.json", apply)
+
+        cases = [
+            *((f"enrollment {phase}", record("demo-enroll.json", lambda v, p=phase: v.update(phase=p)), unfinished)
+              for phase in ("acquiring", "active", "verified")),
+            ("authorization without its enrollment", lambda: (self.work / "day0/demo-enroll.json").unlink(), unfinished),
+            ("enrollment without evidence", record("demo-enroll.json", lambda v: v.pop("evidence")), unfinished),
+            ("enrollment not JSON", lambda: private(self.work / "day0/demo-enroll.json", "{"), malformed),
+            ("enrollment a list", lambda: private(self.work / "day0/demo-enroll.json", "[]"), malformed),
+            ("enrollment writable by others", lambda: (self.work / "day0/demo-enroll.json").chmod(0o644), "unsafe"),
+            ("claim of another slot", record("demo-enroll.json", lambda v: v.update(uid=uid(9))), inconsistent),
+            ("claim of another management", record("demo-enroll.json", lambda v: v["data"].update(managementUID=uid(9))),
+             inconsistent),
+            ("claim of another operation", record("demo-enroll.json", lambda v: v["data"].update(operation="provision")),
+             inconsistent),
+            ("claim released (historical phase idle)", record("demo-enroll.json", lambda v: v["data"].update(phase="idle")),
+             inconsistent),
+            ("claim epoch after the live slot", record("demo-enroll.json", lambda v: v["data"].update(epoch="9")),
+             inconsistent),
+            ("claim with an extra field", record("demo-enroll.json", lambda v: v["data"].update(extra="x")), inconsistent),
+            ("bootstrap receipt not ready", record("management.json", lambda v: v.update(ready=False)), inconsistent),
+            ("bootstrap receipt of another namespace", record("management.json", lambda v: v["scope"].update(
+                namespaceUID=uid(9))), inconsistent),
+            ("enrolled cohort missing a host", record("demo-enroll.json", lambda v: v["evidence"]["hosts"].pop("w1")),
+             inconsistent),
+            ("enrolled host with another UID", record("demo-enroll.json", lambda v: v["evidence"]["hosts"].update(
+                w1=uid(9))), inconsistent),
+            ("provision not done", record("demo-provision.json", lambda v: v.update(phase="verified")), inconsistent),
+            ("provision of other reservations", record("demo-provision.json", lambda v: v["evidence"].update(
+                reservations=["asset-other"])), inconsistent),
+            ("provision of another Cluster", record("demo-provision.json", lambda v: v["evidence"].update(
+                clusterUID=uid(9))), inconsistent),
+            ("provision missing", lambda: (self.work / "day0/demo-provision.json").unlink(), inconsistent),
+            ("Guard without its protect receipt", lambda: (self.work / "day0/demo-protect.json").unlink(), inconsistent),
+            ("host record incomplete", record("host-w1.json", lambda v: v.update(complete=False)), inconsistent),
+            ("host agent not persistent", record("host-w1.json", lambda v: v.pop("agentPersistent")), inconsistent),
+            ("host identity changed", record("host-w1.json", lambda v: v["identity"].update(address="192.0.2.99")),
+             inconsistent),
+            ("host record of another ByoHost", record("host-w1.json", lambda v: v.update(hostUID=uid(9))), inconsistent),
+            ("bootstrap credential denied after it expired", record("host-w1.json", lambda v: v["tokenProof"].update(
+                deniedAt=1767009999)), inconsistent),
+            ("revocation proof of another request", record("host-w1.json", lambda v: v["tokenProof"].update(
+                requestUID=uid(9))), inconsistent),
+            ("revocation proof without times", record("host-w1.json", lambda v: v["tokenProof"].pop("deniedAt")),
+             inconsistent),
+            ("certificate digest missing", record("host-w1.json", lambda v: v.pop("certSHA256")), inconsistent),
+            ("live ByoHost replaced", objects(lambda o: o["byohosts.infrastructure.cluster.x-k8s.io"][0]["metadata"].update(
+                uid=uid(9))), cohort),
+            ("live ByoHost deleting", objects(lambda o: o["byohosts.infrastructure.cluster.x-k8s.io"][0]["metadata"].update(
+                deletionTimestamp="2026-12-29T00:00:00Z")), cohort),
+            ("foreign live ByoHost", objects(lambda o: o["byohosts.infrastructure.cluster.x-k8s.io"].append(
+                {"metadata": {"name": "intruder", "uid": uid(9)}})), cohort),
+            ("bootstrap credential remains", objects(lambda o: o[d.BKC].append({"metadata": {"name": "w1"}})), cohort),
+            ("authorization of another slot claim", resealed(lambda p: p["slot"]["data"].update(epoch="1")), inconsistent),
+            ("authorization of an idle slot", resealed(lambda p: p["slot"].update(phase="idle")), inconsistent),
+            ("authorization of another release", resealed(lambda p: p.update(release="sha256:" + "9" * 64)), inconsistent),
+            ("authorization of another helper pair", resealed(lambda p: p.update(transition="a->b")), inconsistent),
+            ("authorization of another lab", resealed(lambda p: p.update(lab="other")), inconsistent),
+            ("authorization of another scope", resealed(lambda p: p["scope"].update(pool="other")), inconsistent),
+            ("authorization of other tools", resealed(lambda p: p.update(tools="0" * 64)), inconsistent),
+            ("authorization of other trust", lambda: private(self.wl / "known_hosts", "other pins\n"), plan_refused),
+            ("authorization with an extra field", resealed(lambda p: p.update(extra=1)), inconsistent),
+            ("authorization digest broken", plan(lambda p: p.update(lab="example ")), inconsistent),
+            ("authorization lifetime stretched", record("cleanup-enrollment.json", lambda v: v.update(
+                expires=v["expires"] + 1)), inconsistent),
+            ("authorization not JSON", lambda: private(self.work / "day0/cleanup-enrollment.json", "x"), malformed),
+            # tokenProof times: finite positive JSON numbers in order, as observe_bootstrap/observe_revocation write them
+            ("authentication time a boolean", proof(authenticatedAt=True), inconsistent),
+            ("denial time a string", proof(deniedAt="1767000010"), inconsistent),
+            ("expiry null", proof(expires=None), inconsistent),
+            ("authentication time zero", proof(authenticatedAt=0), inconsistent),
+            ("negative times", proof(authenticatedAt=-3.5, deniedAt=-2.5, expires=-1.5), inconsistent),
+            ("infinite expiry", proof(expires=float("inf")), inconsistent),
+            ("NaN denial", proof(deniedAt=float("nan")), inconsistent),
+            ("denial before authentication", record("host-w1.json", lambda v: v["tokenProof"].update(
+                deniedAt=v["tokenProof"]["authenticatedAt"] - 0.25)), inconsistent),
+            ("denial at expiry", record("host-w1.json", lambda v: v["tokenProof"].update(
+                deniedAt=v["tokenProof"]["expires"])), inconsistent),
+            # the original enroll plan digest and the UID-bound reservation
+            ("other plan digest, resealed into the authorization", other_plan(True), plan_refused),
+            ("other plan digest, no authorization", other_plan(False), plan_refused),
+            ("changed Cluster intent", lambda: private(self.wl / "cluster.yaml", (self.wl / "cluster.yaml").read_text()
+                                                       .replace("v1.36", "v1.35", 1)), plan_refused),
+            ("enrollment of other reservation UIDs", reservation_uid("demo-enroll.json", uid(9)), inconsistent),
+            ("reservation record of other UIDs", reservation_uid("reservation-operation.json", uid(9)), inconsistent),
+            ("live reservation replaced", reservation_uid("everywhere", uid(9)), reserved),
+            ("live reservation missing", lambda: self.objects.pop(f"configmap/{sorted(self.reservation_uids)[0]}"),
+             reserved),
+            ("live reservation mutable", lambda: self.objects[f"configmap/{sorted(self.reservation_uids)[0]}"].update(
+                immutable=False), reserved),
+            ("live reservation of another owner", lambda: self.objects[f"configmap/{sorted(self.reservation_uids)[0]}"]
+             .update(data={"namespaceUID": uid(9)}), plan_refused),
+            ("reservation unfinished", record("reservation-operation.json", lambda v: v.update(phase="closing")),
+             inconsistent),
+            ("reservation record missing", lambda: (self.work / "day0/reservation-operation.json").unlink(), inconsistent),
+            ("reservation plan of another intent", record("reservation-operation.json", lambda v: v.update(
+                plan="f" * 64)), plan_refused),
+            # strict records and guided completion
+            ("duplicate field in the enrollment", duplicated("demo-enroll.json", "phase"), duplicate),
+            ("duplicate field in the authorization", duplicated("cleanup-enrollment.json", "issued"), duplicate),
+            ("duplicate field in a host record", duplicated("host-w1.json", "hostUID"), duplicate),
+            ("duplicate field in the bootstrap receipt", duplicated("management.json", "ready"), duplicate),
+            ("duplicate field in the reservation record", duplicated("reservation-operation.json", "plan"), duplicate),
+            ("bootstrap receipt ready as text", record("management.json", lambda v: v.update(ready="true")), inconsistent),
+            ("bootstrap receipt ready as 1", record("management.json", lambda v: v.update(ready=1)), inconsistent),
+            ("guided records without the enrollment", lambda: [(self.work / "day0" / name).unlink() for name in (
+                "demo-enroll.json", "cleanup-enrollment.json")], unfinished),
+        ]
+        for name, apply, message in cases:
+            with self.subTest(name):
+                self.build()
+                apply()
+                self.assert_refused(message)
+        with self.subTest("protect receipt without the Guard"):
+            self.build()
+            self.enroll(protection="none")
+            private(self.work / "day0/demo-protect.json", (self.work / "day0/demo-provision.json").read_text())
+            self.assert_refused(inconsistent)
+        with self.subTest("three control planes, one enrolled host missing live"):
+            self.build()
+            self.enroll(control_planes=3)
+            self.objects["byohosts.infrastructure.cluster.x-k8s.io"].pop()
+            self.assert_refused(cohort)
+
+    def test_the_enrollment_records_stay_bound_through_approval_and_recovery(self):
+        def drift(change):
+            def apply(source, target):
+                real_move(source, target)
+                if target.parent.name == it.JOURNAL:
+                    change()
+            return apply
+
+        real_move = rt.move
+        for name, change, message in (
+                ("enrollment evidence", lambda: self.edit_record("demo-enroll.json", lambda v: v["evidence"].update(
+                    reservations=["asset-other"])), "completed enrollment|changed"),
+                ("cleanup authorization", lambda: self.edit_record("cleanup-enrollment.json", lambda v: v.update(
+                    issued=v["issued"] - 1, expires=v["expires"] - 1)), "changed")):
+            with self.subTest(f"{name} drifts after the journal"):
+                self.build()
+                before = (self.work / "day0" / ("demo-enroll.json" if name.startswith("enrollment")
+                                                 else "cleanup-enrollment.json")).read_bytes()
+                with patch.object(rt, "move", side_effect=drift(change)):
+                    with self.assertRaises(d.Stop):
+                        self.run_transition()
+                self.fenced()
+                with self.assertRaisesRegex(d.Stop, message):
+                    self.run_transition()
+                self.fenced()
+                path = self.work / "day0" / ("demo-enroll.json" if name.startswith("enrollment") else "cleanup-enrollment.json")
+                private(path, before.decode())
+                self.complete()
+                self.confirm.assert_called_once()
+            with self.subTest(f"{name} drifts while BOUND, before the profile is published"):
+                self.build()
+                self.run_transition()
+                change()
                 self.publish()
                 with self.assertRaisesRegex(d.Stop, message):
                     self.run_transition()

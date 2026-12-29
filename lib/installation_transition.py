@@ -19,6 +19,7 @@ import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -333,6 +334,119 @@ def prepared_run(upgrade, previous, pins, upgrade_dir):
         raise day0.Stop("the prepared upgrade run's tooling or locks differ from the target engine's")
 
 
+def instants(authenticated, denied, expires):
+    """The tokenProof times enroll writes from time(): finite JSON numbers, 0 < authenticated <= denied < expires."""
+    times = (authenticated, denied, expires)
+    return all(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+               for value in times) and 0 < authenticated <= denied < expires
+
+
+def completed_enrollment(deployment, lab, work, management_uid, namespace, cluster, slot, protected, previous):
+    """A signed guided Up keeps cleanup-enrollment.json, the pinned cleanup-helper authorization of its enrollment, after
+    success (workload_up.py, Deployment.enroll_fleet). It is neither a cleanup marker nor completion proof. The workload
+    moves only with the done enrollment that authorization belongs to (Deployment.demo_operation) and the persistent,
+    revoked-credential cohort it enrolled (workload_completion.verify_enrollment): read-only, management API only."""
+    state = work / "day0"
+
+    def record(name):
+        path = state / name
+        if not os.path.lexists(path):
+            return None
+        try:
+            value = day0.decode_record(rt.controlled_bytes(path).decode(), name)   # duplicate fields stop here
+        except ValueError:
+            value = None
+        if not isinstance(value, dict):
+            raise day0.Stop(f"installation transition refuses the malformed enrollment record {name}")
+        return value
+
+    claim, authorization = record("demo-enroll.json"), record("cleanup-enrollment.json")
+    if claim is None and authorization is None:
+        if record("demo-provision.json") is not None or record("demo-protect.json") is not None:
+            raise day0.Stop("installation transition refuses an unfinished or missing enrollment")
+        return   # no guided lifecycle: the legacy and development paths keep their own gates
+    if claim is None or claim.get("phase") != "done" or set(claim) != {"phase", "uid", "data", "evidence"}:
+        raise day0.Stop("installation transition refuses an unfinished or missing enrollment")
+    refused = day0.Stop("installation transition requires the completed enrollment its receipts record")
+    receipt = record("management.json") or {}
+    scope, data, evidence = receipt.get("scope") or {}, claim["data"], claim["evidence"]
+    hosts = evidence.get("hosts") if isinstance(evidence, dict) else None
+    number = day0.re.compile(r"[1-9][0-9]{0,15}")
+    epoch = (slot.get("data") or {}).get("epoch")
+    text = lambda value, pattern: isinstance(value, str) and day0.re.fullmatch(pattern, value)
+    if (receipt.get("ready") is not True or scope.get("managementUID") != management_uid or scope.get("namespaceUID") != namespace
+            or not isinstance(data, dict) or data != {
+                "managementUID": management_uid, "phase": "active", "operation": "enroll", "epoch": data.get("epoch"),
+                "runID": data.get("runID"), "planSHA256": data.get("planSHA256")}
+            or not text(data["epoch"], number.pattern) or not text(data["runID"], r"[a-f0-9]{32}")
+            or not text(data["planSHA256"], r"[a-f0-9]{64}")
+            or claim["uid"] != slot["metadata"].get("uid") or not text(epoch, number.pattern) or int(epoch) < int(data["epoch"])
+            or not isinstance(hosts, dict) or set(hosts) != set(scope.get("hosts") or {}) or "reservations" not in evidence):
+        raise refused
+    # The later operations of the same reserved cohort: provision always, protect exactly with the Guard.
+    for operation, expected in (("provision", True), ("protect", protected)):
+        later = record(f"demo-{operation}.json")
+        if (later is None) == expected or later is not None and (
+                later.get("phase") != "done" or (later.get("evidence") or {}).get("reservations") != evidence["reservations"]
+                or (later.get("evidence") or {}).get("clusterUID") != cluster):
+            raise refused
+    cohort = dict(hosts)
+    scale = record("protected-scale.json") or {}
+    if scale.get("phase") == "DONE":   # the supported protected scale-out adds one separately enrolled host
+        added = (scale.get("plan") or {}).get("host")
+        cohort[added] = (record(f"host-{added}.json") or {}).get("hostUID")
+    for name, uid in cohort.items():
+        host = record(f"host-{name}.json") or {}
+        proof = host.get("tokenProof") or {}
+        if (host.get("complete") is not True or host.get("agentPersistent") is not True or host.get("hostUID") != uid
+                or not uid or name in hosts and host.get("identity") != scope["hosts"][name]
+                or not host.get("requestUID") or proof.get("requestUID") != host["requestUID"]
+                or not text(host.get("certSHA256"), r"[a-f0-9]{64}")
+                or not instants(proof.get("authenticatedAt"), proof.get("deniedAt"), proof.get("expires"))):
+            raise refused
+    live = {item["metadata"]["name"]: item["metadata"]["uid"] for item in deployment.get(day0.BYOHOST, "-n", lab)["items"]
+            if not item["metadata"].get("deletionTimestamp")}
+    if live != cohort or deployment.get(day0.BKC, "-n", lab)["items"]:
+        raise day0.Stop("enrollment, host UID or revoked bootstrap evidence differs from the completed cohort")
+    # The original enrollment plan (Deployment.demo_plan_digest, workload_completion.completed_claim): the bootstrap
+    # scope, the unchanged Cluster intent, the completed UID-bound reservation (Deployment.reservation_plan) and the
+    # accepted SSH trust, the full pins or their verified collector-pin prefix.
+    known = work.parent / "known_hosts"
+    pins = rt.controlled_bytes(known, mask=0o022)
+    prefix = day0.collector_pin_prefix(known, pins, deployment.audit_collector())
+    trust = {day0.digest(pins)} | ({day0.digest(prefix)} if prefix is not None else set())
+    reservation = record("reservation-operation.json") or {}
+    uids = reservation.get("reservationUIDs")
+    if (reservation.get("phase") != "done" or not text(reservation.get("plan"), r"[a-f0-9]{64}")
+            or not isinstance(uids, dict) or not uids or evidence["reservations"] != uids):
+        raise refused
+    owners = []
+    for name, reserved in sorted(uids.items()):
+        held = deployment.get(f"configmap/{name}", "-n", "okx-lifecycle-system", missing=True) or {"metadata": {}}
+        if (held["metadata"].get("uid") != reserved or held["metadata"].get("deletionTimestamp")
+                or held.get("immutable") is not True):
+            raise day0.Stop("installation transition requires the original UID-bound reservations of the enrollment")
+        owners.append(held.get("data"))
+    intent = day0.doc(work.parent / "cluster.yaml", "Cluster")
+    owner = owners[0]
+    if (any(other != owner for other in owners) or not isinstance(owner, dict)
+            or (owner.get("namespaceUID"), owner.get("managementUID")) != (namespace, management_uid)
+            or day0.plan_digest({"owner": owner, "keys": sorted(uids), "intent": intent}) != reservation["plan"]
+            or data["planSHA256"] not in {day0.plan_digest({"operation": "enroll", "scope": scope, "intent": intent,
+                                                            "reservation": [reservation["plan"], uids], "trust": pin})
+                                          for pin in trust}):
+        raise day0.Stop("the enrollment plan differs from the original scope, intent, reservation or trust")
+    if authorization is not None:
+        plan = authorization.get("plan")
+        tools = day0.digest(rt.controlled_bytes(day0.ROOT / "scripts/mgmt/tools.env", mask=0o022))
+        if (not isinstance(plan, dict) or not day0.sealed_enrollment_authorization(authorization, plan)
+                or set(plan) != {"lab", "scope", "trust", "tools", "agent", "transition", "release", "slot"}
+                or plan["transition"] != day0.CLEANUP_TRANSITION or plan["release"] != previous.digest
+                or plan["lab"] != lab or plan["scope"] != scope or plan["trust"] not in trust or plan["tools"] != tools
+                or plan["slot"] != {"phase": "active", "uid": claim["uid"], "data": data}):
+            raise refused
+
+
 def observe(deployment, lab, work, management_uid, previous, pins, protection):
     """The live and recorded identity of the active workload. Any difference after approval stops before a write."""
     get = deployment.get
@@ -380,9 +494,10 @@ def observe(deployment, lab, work, management_uid, previous, pins, protection):
             or not day0.re.fullmatch(r"0|[1-9][0-9]{0,15}", data.get("epoch") or "")):
         raise day0.Stop("installation transition requires the idle management-wide lifecycle slot")
     state = work / "day0"
-    for name, refused in (("destroy.json", "a teardown"), ("cleanup-enrollment.json", "an enrollment cleanup")):
-        if os.path.lexists(state / name):
-            raise day0.Stop(f"installation transition refuses {refused} in progress")
+    if os.path.lexists(state / "destroy.json"):
+        raise day0.Stop("installation transition refuses a teardown in progress")
+    completed_enrollment(deployment, lab, work, management_uid, meta["uid"], cluster["metadata"]["uid"], slot, protected,
+                         previous)
     for path, done in ((work / "host-reuse/reset-state.json", None), (state / "protected-scale.json", "DONE")):
         record = day0.read_record(path) if os.path.lexists(path) else None
         if record is not None and (done is None or record.get("phase") != done):
