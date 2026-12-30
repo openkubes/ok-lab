@@ -80,12 +80,14 @@ def verify_venv(home, venv=None, *, expected_base=None):
 """
 
 
-# F-4: the in-place tooling pins of the F-3/AF-2 runtimes and a stand-in successor's corrected Guard/Extension locks.
-F4_TOOLS = {"INPLACE_GUARD_LOCK": ["byoh-guard-ea9febd8821b.lock", "byoh-guard-0f4a0f4a0f4a.lock"],
-            "INPLACE_GUARD_LOCK_SHA256": ["46fa383124cc517dbd1a3640a539205fc0f3f607f49232596f31f0f9f6d68aea", "c" * 64],
-            "INPLACE_EXTENSION_LOCK": ["byoh-extension-ea9febd8821b.lock", "byoh-extension-0f4a0f4a0f4a.lock"],
-            "INPLACE_EXTENSION_LOCK_SHA256": ["f23d9d087ac1d8bfc7151b17e277775105d5d0101959e914e53dd6d5bdad4887",
-                                              "d" * 64]}
+# F-4: the fixture releases carry this tree's own in-place tooling pins (the predecessor side, read from tools.env, so
+# a later lock delta in the tree does not change the tests) and a stand-in successor's corrected Guard/Extension locks.
+TREE_PINS = dict(line.split("=", 1) for line in (d.ROOT / "scripts/mgmt/tools.env").read_text().splitlines()
+                 if "=" in line and not line.startswith("#"))
+F4_TOOLS = {"INPLACE_GUARD_LOCK": [TREE_PINS["INPLACE_GUARD_LOCK"], "byoh-guard-0f4a0f4a0f4a.lock"],
+            "INPLACE_GUARD_LOCK_SHA256": [TREE_PINS["INPLACE_GUARD_LOCK_SHA256"], "c" * 64],
+            "INPLACE_EXTENSION_LOCK": [TREE_PINS["INPLACE_EXTENSION_LOCK"], "byoh-extension-0f4a0f4a0f4a.lock"],
+            "INPLACE_EXTENSION_LOCK_SHA256": [TREE_PINS["INPLACE_EXTENSION_LOCK_SHA256"], "d" * 64]}
 
 
 def bundle(tools, side):
@@ -380,7 +382,7 @@ class InstallationTransition(unittest.TestCase):
 
     def prepared(self, **change):
         guard, extension = (d.ROOT / "scripts/mgmt" / name for name in (
-            "byoh-guard-ea9febd8821b.lock", "byoh-extension-ea9febd8821b.lock"))
+            F4_TOOLS["INPLACE_GUARD_LOCK"][0], F4_TOOLS["INPLACE_EXTENSION_LOCK"][0]))
         run = self.work / "upgrade/run-20261229T133027Z-v1.36.7"
         run.mkdir(mode=0o700, exist_ok=True)
         state = {"stage": "prepared", "runId": "20261229T133027Z-v1.36.7", "runDir": str(run), "clusterUID": uid(11),
@@ -1128,7 +1130,7 @@ class InstallationTransition(unittest.TestCase):
                                              tooling)
                             self.assertEqual("engine-only-compatible-release" in plan["prerequisites"], not tooling)
                             if tooling:
-                                self.assertIn("byoh-guard-ea9febd8821b.lock -> byoh-guard-0f4a0f4a0f4a.lock",
+                                self.assertIn(F4_TOOLS["INPLACE_GUARD_LOCK"][0] + " -> byoh-guard-0f4a0f4a0f4a.lock",
                                               plan["warnings"][0])
                                 self.assertIn("The running Guard and Extension are not changed", plan["warnings"][2])
                             for home in (self.mgmt, self.wl):

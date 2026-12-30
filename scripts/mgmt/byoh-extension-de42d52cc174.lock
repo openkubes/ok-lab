@@ -1,0 +1,11 @@
+# BYOH v1.3.0 extension from protected main de42d52c (PR #72); adopted alone, paired with the retained ea9febd8 Guard (D1).
+meta source_repo openkubes/ok-baremetal-byoh
+meta source_commit de42d52cc174162e022761e9015b3a1106c5d7ee
+meta source_tree 1f8769b418e8751ef50df9ef58bc969e2ed9ffdb
+meta build_provenance REPRODUCED
+
+base golang docker.io/library/golang:1.26.12 sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3
+base distroless gcr.io/distroless/static:nonroot sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+
+image ghcr.io/openkubes/inplace-extension:git-de42d52cc174 sha256:4a1e9469d9f9cf069810f5c457b8b8bc8f5100437c6dedea673ea21ff243c904 sha256:09b7187452943552c8b6419b272ae898270f707d10a8d887af8951ad2f571087 sha256:a3d1a56d1a187a3abc00bfa4bd1acf04144144031909de5aa45c0a681b57c861 reproduced
+binary /inplace-extension 4db4ca4dffe12b79a017c618064c7f4eb9798406f39fe358d93b6b3a745d47c2
