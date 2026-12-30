@@ -70,6 +70,8 @@ def compatible(previous, current, *, destroy_cleanup_update=False, delta=None):
     before, expected = manifest(previous), pins(previous)
     if delta is not None and delta.get("delta") == "inplace-tooling":
         before, expected = inplace_tooling(before, expected, delta)
+        exact_tooling_bytes(previous.source("scripts/mgmt/tools.env"), current.source("scripts/mgmt/tools.env"),
+                            delta["tools"])
     elif delta is not None and delta.get("delta") != "engine-only":
         raise day0.Stop("release transition knows no such authorized delta")
     if (before != manifest(current) or expected != pins(current)
@@ -113,6 +115,19 @@ def inplace_tooling(manifest, pins, delta):
     if sorted(replaced) != sorted(INPLACE_TOOLING_PINS):
         raise day0.Stop("the predecessor does not pin each authorized in-place tooling value exactly once")
     return manifest, result
+
+
+def exact_tooling_bytes(previous, current, tools):
+    """Byte equality of tools.env outside exactly the authorized replacements, line endings and the final newline
+    included (the line comparison above ignores them; kind-up.sh and inplace-up.sh would read a CR into a value)."""
+    lines = previous.split(b"\n")
+    for key, (before, after) in tools.items():
+        found = [index for index, line in enumerate(lines) if line == f"{key}={before}".encode()]
+        if len(found) != 1:
+            raise day0.Stop("the predecessor does not pin each authorized in-place tooling value exactly once")
+        lines[found[0]] = f"{key}={after}".encode()
+    if b"\n".join(lines) != current:
+        raise day0.Stop("release transition requires identical runtime components, host discovery and security pins")
 
 
 def successor_authorization(previous, current):

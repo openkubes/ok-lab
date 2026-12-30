@@ -1,5 +1,6 @@
 """AF-2: one guided installation (management + one active workload) adopts a compatible signed release."""
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
+import io
 from copy import deepcopy
 import json
 import os
@@ -43,6 +44,7 @@ def private(path, content):
 
 AUTHORITY = "a" * 64
 PRODUCER = d.Deployment   # the real class: setUp replaces day0.Deployment with the management API fixture
+RECOVERY = d.signed_management_recovery   # the real pin gate: setUp substitutes it, the F-4 pin-gate tests restore it
 # Stand-ins appended to a copied tree for the isolated subprocess test: the signed index verification and the provenance
 # of installed interpreters cannot exist offline. Everything else runs as shipped.
 RUNTIME_STAND_IN = """
@@ -108,9 +110,10 @@ class InstallationTransition(unittest.TestCase):
         self.engine.reservation_authority.side_effect = lambda checksum: ({}, checksum)
 
         @contextmanager
-        def recovery(index, operation, check_venv=True):
+        def recovery(index, operation, check_venv=True, tooling_transition=False):
             self.assertEqual(index, self.old.digest)
             self.assertFalse(check_venv)
+            self.assertEqual(tooling_transition, operation == it.OPERATION)
             yield self.mgmt, self.old
 
         def verify_venv(home, directory=None, *, expected_base):
@@ -480,6 +483,38 @@ class InstallationTransition(unittest.TestCase):
         # A finalized transition stays verifiable after the cluster moves on (no live snapshot is required).
         self.objects["machines.cluster.x-k8s.io"][0]["metadata"]["uid"] = uid(99)
         self.run_transition()
+
+    def test_the_extension_rollout_gate_reads_only_a_completed_transition(self):
+        import extension_rollout as er
+
+        def gate():
+            er.completed_installation(self.mgmt, "example", self.old, self.new, self.record)
+        with self.assertRaisesRegex(er.Stop, "completed installation transition"):
+            gate()                                    # no transition yet
+        self.run_transition()
+        with self.assertRaisesRegex(er.Stop, "completed installation transition"):
+            gate()                                    # bound, profile not published: still approved
+        self.publish()
+        before = self.snapshot()
+        with self.assertRaisesRegex(er.Stop, "completed installation transition"):
+            gate()                                    # published but not yet completed: the gate never completes it
+        self.assertEqual(self.snapshot(), before)
+        self.run_transition()
+        before = self.snapshot()
+        gate()
+        self.assertEqual(self.snapshot(), before)     # read-only
+        with self.assertRaisesRegex(er.Stop, "completed installation transition"):
+            er.completed_installation(self.mgmt, "other", self.old, self.new, self.record)
+        self.publish(protection="none")
+        with self.assertRaisesRegex(d.Stop, "neither the approved one"):
+            gate()
+        self.publish()
+        receipt = rt.receipts(self.mgmt / "mgmt/release-transition")[-1][0] / "receipt.json"
+        saved = receipt.read_bytes()
+        receipt.chmod(0o600)
+        receipt.write_text(json.dumps({**json.loads(saved), "phase": "approved"}))
+        with self.assertRaisesRegex(er.Stop, "not complete as approved"):
+            gate()
 
     def test_every_interruption_stays_fenced_and_resumes_only_the_recorded_transaction(self):
         moves = []
@@ -1318,6 +1353,135 @@ class InstallationTransition(unittest.TestCase):
                 with self.assertRaisesRegex(d.Stop, message):
                     rt.verify_history(self.mgmt, self.new, self.record, mhistory, known=(self.old,))
                 self.old.policy, self.new.policy = saved
+
+    # ---- F-4 pin gate: the production entry and the real day0.signed_management_recovery, unmocked ------------------
+    def real_gate(self):
+        """Restore the production pin gate. Only the signed-index authentication of both runtimes and the presence of
+        the workspace's pinned tool binaries are stood in; every pin, policy and compatibility check runs as shipped."""
+        def original(index, *args):
+            if index == self.old.digest:
+                return self.old
+            if index in self.earlier:
+                return self.earlier[index]
+            raise d.Stop("unknown original release")
+
+        self.enterContext(patch.multiple(d, signed_management_recovery=RECOVERY,
+                                         verified_runtime=Mock(side_effect=lambda *a: self.new),
+                                         verified_original_runtime=Mock(side_effect=original)))
+        self.enterContext(patch.object(d.workspace_tools, "verify_tools",
+                                       return_value={"kubectl": Path("/usr/bin/true"), "kustomize": Path("/usr/bin/true")}))
+        self.enterContext(patch.dict(os.environ))   # the gate clears OKC_/OKX_/OK_LAB_ settings of this process
+        cwd = os.getcwd()
+        os.chdir(self.mgmt)
+        self.addCleanup(os.chdir, cwd)
+
+    def entry(self, *args):
+        """day0.py as the guided CLI starts it: (exit code, stderr)."""
+        error = io.StringIO()
+        with patch.object(sys, "argv", ["day0.py", *args]), redirect_stderr(error):
+            code = d.main()
+        return code, error.getvalue()
+
+    def gate_refuses(self, message, *args):
+        args = args or ("transition-installation", self.old.digest, "example")
+        before = self.snapshot()
+        code, error = self.entry(*args)
+        self.assertEqual(code, 1, error)
+        self.assertRegex(error, message)
+        self.confirm.assert_not_called()
+        self.assertEqual(self.snapshot(), before)   # nothing written, not even the operator lock
+
+    def test_f4_pin_gate_the_real_entry_adopts_exactly_the_authorized_tooling_pins(self):
+        self.real_gate()
+        for hop in ("engine-only", "inplace-tooling"):   # strict equality for the first hop, the exception for the second
+            with self.subTest(hop=hop):
+                if hop == "inplace-tooling":
+                    self.next_hop()
+                self.assertEqual(self.entry("transition-installation", self.old.digest, "example"), (0, ""))
+                self.publish()
+                self.assertEqual(self.entry("transition-installation", self.old.digest, "example"), (0, ""))
+                journal = it.journal_entries(self.mgmt / "mgmt" / rt.INSTALLATION_JOURNAL)[-1][1]
+                self.assertEqual((journal["phase"], journal["plan"]["scope"]["target_release"]),
+                                 ("complete", self.new.digest))
+        self.assertNotEqual(self.old.source("scripts/mgmt/tools.env"), self.new.source("scripts/mgmt/tools.env"))
+
+    def test_f4_pin_gate_a_missing_or_wrong_policy_refuses_before_any_write(self):
+        self.real_gate()   # from the first hop on: the control on the signed gate shows its own STOP
+        engine_only = lambda a: [{"source": a["source"], "delta": "engine-only", "scope": "installation"}]   # noqa: E731
+        self.complete()
+        self.next_hop(entry=engine_only)
+        self.confirm.reset_mock()
+        self.gate_refuses("identical pins: scripts/mgmt/tools.env")   # engine-only keeps strict equality
+        for entry, message in ((lambda a: [], "does not authorize a transition from"),
+                               (lambda a: [{**a, "source": "sha256:" + "1" * 64}], "does not authorize a transition from"),
+                               (lambda a: [{**a, "scope": "management"}], "does not authorize a transition from")):
+            with self.subTest(message=message):
+                self.new.policy = {"format": it.POLICY_FORMAT, "predecessors": entry(
+                    {"source": self.old.digest, "delta": "inplace-tooling", "scope": "installation",
+                     "tools": deepcopy(F4_TOOLS), "bundle": {"from": bundle(F4_TOOLS, 0), "to": bundle(F4_TOOLS, 1)}})}
+                self.gate_refuses(message)
+        self.new.source = lambda path, source=self.new.source: (b"not json" if path == it.POLICY else source(path))
+        self.gate_refuses("no release transition policy|does not authorize")
+
+    def test_f4_pin_gate_unrelated_tool_drift_refuses_before_any_write(self):
+        self.real_gate()   # from the first hop on: the control on the signed gate shows its own STOP
+        self.complete()
+        self.next_hop(successor_tools=lambda text: text.replace("\nKUBECTL_VERSION=v1.36.4\n", "\nKUBECTL_VERSION=v1.36.5\n"))
+        self.confirm.reset_mock()
+        self.gate_refuses("identical runtime components, host discovery and security pins")
+
+    def test_f4_pin_gate_line_endings_and_the_final_newline_are_pinned_bytes(self):
+        authorized = "\nINPLACE_GUARD_LOCK=byoh-guard-0f4a0f4a0f4a.lock\n"
+        for name, edit in (
+                ("CRLF on an unrelated pin", lambda text: text.replace("\nKUBECTL_VERSION=v1.36.4\n",
+                                                                      "\nKUBECTL_VERSION=v1.36.4\r\n")),
+                ("CRLF on an authorized pin", lambda text: text.replace(authorized, authorized[:-1] + "\r\n")),
+                ("an added final newline", lambda text: text + "\n"),
+                ("a removed final newline", lambda text: text.rstrip("\n"))):
+            with self.subTest(name):
+                self.build()   # a fresh installation per case
+                self.real_gate()
+                self.complete()
+                self.next_hop(successor_tools=edit)
+                self.confirm.reset_mock()
+                self.gate_refuses("identical runtime components, host discovery and security pins")
+
+    def test_f4_pin_gate_altered_security_inputs_refuse_before_any_write(self):
+        self.real_gate()   # from the first hop on: the control on the signed gate shows its own STOP
+        self.complete()
+        self.next_hop()
+        self.confirm.reset_mock()
+        source = self.new.source
+        for path in ("scripts/mgmt/api-audit-policy.yaml", "lib/requirements.lock", "scripts/mgmt/kind-up.sh"):
+            with self.subTest(path=path):
+                self.new.source = lambda p, path=path: b"altered" if p == path else source(p)
+                self.gate_refuses("identical runtime components, host discovery and security pins")
+        self.new.source = source
+        manifest = json.loads((self.new.directory / "ok-runtime.json").read_text())
+        (self.new.directory / "ok-runtime.json").write_text(json.dumps({**manifest, "platform": "darwin"}))
+        self.gate_refuses("identical runtime components, host discovery and security pins")
+
+    def test_f4_pin_gate_other_recovery_callers_keep_strict_pins(self):
+        self.real_gate()   # from the first hop on: the control on the signed gate shows its own STOP
+        self.complete()
+        self.next_hop()
+        self.confirm.reset_mock()
+        before = self.snapshot()
+        for operation in ("transition-release", "hosts-prepare-retired", "resume-management-bootstrap"):
+            with self.subTest(operation=operation):
+                with self.assertRaisesRegex(d.Stop, "identical pins: scripts/mgmt/tools.env"):
+                    with d.signed_management_recovery(self.old.digest, operation, check_venv=False):
+                        self.fail("the gate opened")
+                with self.assertRaisesRegex(d.Stop, "only the installation transition"):
+                    with d.signed_management_recovery(self.old.digest, operation, check_venv=False,
+                                                      tooling_transition=True):
+                        self.fail("the gate opened")
+        for caller in (d.prepare_retired_hosts, d.resume_management_bootstrap):
+            with self.subTest(caller=caller.__name__):
+                with self.assertRaisesRegex(d.Stop, "identical pins: scripts/mgmt/tools.env"):
+                    caller(self.old.digest)
+        self.assertEqual(self.snapshot(), before)
+        self.gate_refuses("identical pins: scripts/mgmt/tools.env", "transition-release", self.old.digest)
 
     def test_f4_a_prepared_upgrade_run_never_moves_across_a_tooling_delta(self):
         self.complete()

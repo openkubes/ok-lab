@@ -583,7 +583,8 @@ def observe(deployment, lab, work, management_uid, previous, pins, protection, d
 
 def transition_installation(original_index, lab):
     lab = day0.dns_label(lab, "lab")
-    with day0.signed_management_recovery(original_index, OPERATION, check_venv=False) as (home, previous):
+    with day0.signed_management_recovery(original_index, OPERATION, check_venv=False, tooling_transition=True) as (
+            home, previous):
         current = verified_runtime()
         rt.compatible(previous, current, delta=rt.successor_authorization(previous, current)[1])
         install = home.parent

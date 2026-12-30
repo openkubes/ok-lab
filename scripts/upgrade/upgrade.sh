@@ -1068,8 +1068,16 @@ record_fixtures() {
 		sset "$key=$val"
 	done
 }
+extension_rollout_released() {   # F-4 D2: an Extension rollout holds the management lifecycle slot until its verified release
+	local held
+	held=$(k -n okx-lifecycle-system get configmap lifecycle-operation -o 'jsonpath={.data.phase}/{.data.operation}' 2> /dev/null) ||
+		{ echo "cannot read the management lifecycle slot"; return 1; }
+	[ "$held" != active/extension-rollout ] ||
+		{ echo "an in-place Extension rollout holds the lifecycle slot: upgrades wait for its verified release"; return 1; }
+}
 day0_inplace_prerequisites() {
 	[ -n "${OKC_DAY0_SCOPE:-}" ] || return 0
+	extension_rollout_released || return 1
 	if [ -n "$UNPROTECTED" ]; then
 		k get namespace "$LAB" -o json | jq -e '.metadata.labels["safety.openkubes.org/in-place-only"] == null' > /dev/null ||
 			{ echo "a protection: none workload requires its unlabelled namespace"; return 1; }

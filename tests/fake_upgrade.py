@@ -467,6 +467,8 @@ def kubectl(args):
         return emit_list(objs)
     if "get networkpolicies,ciliumnetworkpolicies,ciliumclusterwidenetworkpolicies" in a:
         return emit_list([])
+    if a == "-n okx-lifecycle-system get configmap lifecycle-operation -o jsonpath={.data.phase}/{.data.operation}":
+        return print(s["knobs"].get("lifecycle_slot", "idle/"), end="")   # F-4 D2: idle unless a test holds it
     if "-n kube-system get configmap cilium-config" in a:
         return print(json.dumps({"metadata": {"uid": "cfg"}, "data": {"mode": s["knobs"].get("cilium_config", "v4")}}))
     if "-n kube-system get service kube-dns" in a:

@@ -86,10 +86,12 @@ def make_repo(root):
     return commit, git(root, "rev-parse", "HEAD^{tree}")
 
 
-def image_fixture(files, component, commit, binary, head=None):
+def image_fixture(files, component, commit, binary, head=None, created=None):
     repo, name = IMAGES[component]
     lay = layer(name, binary)
-    cfg = json.dumps({"os": "linux", "architecture": "amd64", "component": component}).encode()
+    # A rebuild of an unchanged binary still publishes another image (its configuration records the build).
+    config = {"os": "linux", "architecture": "amd64", "component": component, **({"created": created} if created else {})}
+    cfg = json.dumps(config).encode()
     man = json.dumps({"mediaType": "application/vnd.oci.image.manifest.v1+json", "config": {"digest": d(cfg)},
                       "layers": [{"digest": d(lay)}]}).encode()
     st = json.dumps({"subject": [{"digest": {"sha256": d(man)[7:]}}], "predicate": {"buildDefinition": {
@@ -449,6 +451,162 @@ for step, data in files.items():
                 "freeze keeps the independently locked retained Extension source", result.stderr + verified.stderr)
         finally:
             Server.files = files
+
+        # F-4 (D1, D2): the reverse mixed pair. The Guard keeps its existing lock and source. Only the Extension lock
+        # moves, to a newer source whose sole change is operator tooling; its rebuilt image has the same binary but
+        # another digest. The package takes the tooling from the Extension source and keeps the Guard source and pins,
+        # and every rendered step equals the retained rendering except the one Extension image.
+        tooling_repo = os.path.join(t, "tooling-source")
+        base, base_tree = make_repo(tooling_repo)
+        negative = os.path.join(tooling_repo, "hack/inplace/negative-tests.sh")
+        with open(negative, "ab") as fh:
+            fh.write(b"# corrected operator tooling\n")
+        git(tooling_repo, "add", "hack/inplace/negative-tests.sh")
+        git(tooling_repo, "commit", "-qm", "Operator tooling only")
+        moved = git(tooling_repo, "rev-parse", "HEAD")
+        moved_tree = git(tooling_repo, "rev-parse", "HEAD^{tree}")
+        git(tooling_repo, "update-ref", "refs/remotes/origin/main", moved)
+        images = dict(files)
+        base_guard = lock_text("guard", base, base_tree, image_fixture(images, "guard", base, binaries["guard"]),
+                               binaries["guard"])
+        base_extension = lock_text("extension", base, base_tree,
+                                   image_fixture(images, "extension", base, binaries["extension"]), binaries["extension"])
+        moved_extension = lock_text("extension", moved, moved_tree,
+                                    image_fixture(images, "extension", moved, binaries["extension"], created="rebuilt"),
+                                    binaries["extension"])
+        tl = {name: os.path.join(t, f"tooling-{name}.lock") for name in ("guard", "extension", "compat", "moved")}
+        wr(tl["guard"], base_guard)
+        wr(tl["extension"], base_extension)
+        wr(tl["compat"], base_guard + "meta compatible_extension_sha256 "
+           + hashlib.sha256(moved_extension.encode()).hexdigest() + "\n")
+        wr(tl["moved"], moved_extension)
+        retained, adopted = os.path.join(t, "frozen-retained"), os.path.join(t, "frozen-adopted")
+        Server.files = images
+        try:
+            frozen = [run("freeze", tl["guard"], tl["extension"], retained, env={"OK_LAB_BYOH_REPO": tooling_repo}),
+                      run("freeze", tl["compat"], tl["moved"], adopted, env={"OK_LAB_BYOH_REPO": tooling_repo})]
+            frozen.append(run("verify-frozen", tl["compat"], tl["moved"], adopted))
+        finally:
+            Server.files = files
+        (ok if all(r.returncode == 0 for r in frozen) else ko)(
+            "freeze accepts the retained Guard lock with an Extension lock of newer tooling",
+            "".join(r.stderr for r in frozen))
+        if all(r.returncode == 0 for r in frozen):
+            def show(commit, path):
+                return subprocess.check_output(["git", "-C", tooling_repo, "show", f"{commit}:{path}"])
+
+            def blob(path):
+                with open(path, "rb") as fh:
+                    return fh.read()
+
+            tooling = os.path.join(adopted, "extension/hack/inplace")
+            guard_tooling = os.path.join(adopted, "guard/hack/inplace")
+            (ok if blob(os.path.join(tooling, "negative-tests.sh")) == show(moved, "hack/inplace/negative-tests.sh")
+             != show(base, "hack/inplace/negative-tests.sh")
+             and blob(os.path.join(tooling, "host-step.sh")) == show(moved, "hack/inplace/host-step.sh")
+             and not os.path.exists(os.path.join(tooling, "test"))
+             and blob(os.path.join(guard_tooling, "netcheck.sh")) == show(base, "hack/inplace/netcheck.sh")
+             and sorted(os.listdir(guard_tooling)) == ["netcheck", "netcheck.sh"]
+             and blob(os.path.join(adopted, "extension/config/inplace/base/extension.yaml"))
+             == show(moved, "config/inplace/base/extension.yaml")
+             and blob(os.path.join(adopted, "guard/config/inplace/base/guard.yaml"))
+             == show(base, "config/inplace/base/guard.yaml") else ko)(
+                "the adopted package takes the operator tooling from the Extension source and the Guard inputs from "
+                "the retained Guard source")
+            records = [json.loads(rd(os.path.join(p, "frozen-inplace.json"))) for p in (retained, adopted)]
+            (ok if records[0]["images"]["guard"] == records[1]["images"]["guard"]
+             and records[0]["sources"]["guard"] == records[1]["sources"]["guard"]
+             == {"source_commit": base, "source_tree": base_tree}
+             and records[1]["sources"]["extension"] == {"source_commit": moved, "source_tree": moved_tree}
+             and records[0]["images"]["extension"] != records[1]["images"]["extension"]
+             and [line for line in rd(tl["compat"]).splitlines() if not line.startswith("meta compatible_extension_sha256 ")]
+             == rd(tl["guard"]).splitlines() else ko)(
+                "the adopted package preserves the exact Guard source and image pin and changes only the Extension pin")
+            adopted_inputs = """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import inplace_bundle
+guard, extension, package = map(Path, sys.argv[2:])
+runtime = SimpleNamespace(bundle=lambda name: package, directory=package.parent, commit="a" * 40)
+with patch("release_runtime.verified_runtime", return_value=runtime), \\
+        patch("workspace_tools.verify_tools", return_value={"kubectl": Path("/verified/bin/kubectl")}), \\
+        patch("upgrade_runtime_tools.verify_tools", return_value=[{"name": "jq"}]):
+    assert inplace_bundle.upgrade_inputs(guard, extension)["directory"] == str(package / "extension")
+"""
+            selected = subprocess.run([sys.executable, "-I", "-B", "-c", adopted_inputs, os.path.join(R, "lib"),
+                                       tl["compat"], tl["moved"], adopted], capture_output=True, text=True,
+                                      env={"PATH": "", "OKLAB_WORKSPACE": t})
+            (ok if selected.returncode == 0 else ko)(
+                "upgrade inputs of the adopted package select the Extension source tooling", selected.stderr)
+            render_steps = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import inplace_bundle as bundle
+guard, extension, package, lab, registry, kustomize, bootstrap = sys.argv[2:]
+files = bundle.render_frozen(guard, extension, package, lab, registry.encode(), kustomize, "v1.36.7",
+                             bootstrap=bootstrap == "1")
+print(json.dumps({step: data.decode() for step, data in files.items()}))
+"""
+            old_image = records[0]["images"]["extension"]
+            new_image = records[1]["images"]["extension"]
+            for name, reg, bootstrap in (("okx-inplace-system", '{"registrations": []}', "1"), ("ha1", registry(), "0")):
+                renders = [subprocess.run([sys.executable, "-I", "-B", "-X", "pycache_prefix=/dev/null", "-c",
+                                           render_steps, os.path.join(R, "lib"), guard, extension, package, name, reg,
+                                           KUSTOMIZE, bootstrap], capture_output=True, text=True, env={"PATH": ""})
+                           for guard, extension, package in ((tl["guard"], tl["extension"], retained),
+                                                             (tl["compat"], tl["moved"], adopted))]
+                if any(r.returncode for r in renders):
+                    ko(f"{name}: retained and adopted packages render", "".join(r.stderr for r in renders))
+                    continue
+                before, after = (json.loads(r.stdout) for r in renders)
+                changed = sorted(step for step in before if before[step] != after.get(step))
+                lines = [(a, b) for a, b in zip(before["manifest/60-extension.yaml"].splitlines(),
+                                                after["manifest/60-extension.yaml"].splitlines()) if a != b]
+                (ok if before.keys() == after.keys() and changed == ["manifest/60-extension.yaml"]
+                 and len(before["manifest/60-extension.yaml"].splitlines())
+                 == len(after["manifest/60-extension.yaml"].splitlines())
+                 and len(lines) == 1 and lines[0][0].replace(old_image, new_image) == lines[0][1]
+                 and lines[0][0].strip() == f"image: {old_image}" else ko)(
+                    f"{name}: the adopted rendering differs from the retained one only in the Extension image",
+                    json.dumps({"changed": changed, "lines": lines}))
+            # F-4 D2: the production render of lib/extension_rollout.py through authenticated runtime layouts.
+            for label, guard_lock, extension_lock, package in (("retained", tl["guard"], tl["extension"], retained),
+                                                               ("adopted", tl["compat"], tl["moved"], adopted)):
+                root = os.path.join(t, f"runtime-{label}")
+                mgmt = os.path.join(root, "oklab/scripts/mgmt")
+                os.makedirs(mgmt)
+                names = {}
+                for key, lock in (("INPLACE_GUARD_LOCK", guard_lock), ("INPLACE_EXTENSION_LOCK", extension_lock)):
+                    names[key] = f"{label}-{os.path.basename(lock)}"
+                    shutil.copyfile(lock, os.path.join(mgmt, names[key]))
+                wr(os.path.join(mgmt, "tools.env"), "".join(
+                    f"{key}={value}\n{key}_SHA256={hashlib.sha256(open(os.path.join(mgmt, value), 'rb').read()).hexdigest()}\n"
+                    for key, value in names.items()) + "INPLACE_STANDALONE_TARGET=v1.36.7\n")
+                shutil.copytree(package, os.path.join(root, "artifacts/byoh", names["INPLACE_GUARD_LOCK"][:-5]))
+            production = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import extension_rollout as er
+from release_runtime import Runtime
+old, new = (er.runtime_pair(Runtime(Path(root).resolve(), "sha256:" + c * 64, c * 40, c * 40, c * 64), sys.argv[4])
+            for root, c in ((sys.argv[2], "a"), (sys.argv[3], "b")))
+assert old["guard"] == new["guard"] and old["binary"] == new["binary"] and old["extension"] != new["extension"]
+forward = er.expected_objects(old["render"], new["render"], old["extension"], new["extension"])
+reverse = er.expected_objects(new["render"], old["render"], new["extension"], old["extension"])
+kinds = sorted((o["kind"], o["metadata"]["name"]) for o in forward)
+assert len(forward) == len(reverse) == 9 and ("Deployment", "inplace-extension") in kinds, kinds
+"""
+            produced = subprocess.run([sys.executable, "-I", "-B", "-X", "pycache_prefix=/dev/null", "-c", production,
+                                       os.path.join(R, "lib"), os.path.join(t, "runtime-retained"),
+                                       os.path.join(t, "runtime-adopted"), KUSTOMIZE],
+                                      capture_output=True, text=True, env={"PATH": ""})
+            (ok if produced.returncode == 0 else ko)(
+                "the Extension rollout renders both authenticated packages: same Guard pin and binary, nine objects "
+                "differing only in the Extension image, in both directions", produced.stderr)
 
         empty = os.path.join(t, "empty-registry.json")
         wr(empty, '{"registrations": []}\n')

@@ -424,6 +424,11 @@ h1_resolver_checks() {
   else
     ko "singleton protection: none check"
   fi
+  if extension_rollout_exclusion; then
+    ok "F-4 D2: while an Extension rollout holds the lifecycle slot, Day-0 check blocks and prepare and run stop before any write; another slot holder does not block"
+  else
+    ko "F-4 D2 Extension rollout upgrade exclusion"
+  fi
   if singleton_unprotected_run; then
     ok "singleton, protection: none (Day-0 scope), end to end: a run completes in place with the API outage, a resume with broken routing stops before the version change, an API that stays down holds the worker"
   else
@@ -571,6 +576,32 @@ unprotected_tree() {   # the singleton tooling with the direct endpoint and prot
   echo "$tree"
 }
 oks() { printf 'ok\n%.0s' $(seq 40); }   # the typed Day-0 confirmations (lib/day0_confirm.py reads "ok")
+# F-4 D2: upgrades wait for the verified release of a held Extension rollout slot. A subshell like the other scope fixtures.
+extension_rollout_exclusion() (
+  local tree rc=0 rc2=0 rc3=0 rc4=0
+  tree=$(unprotected_tree) || return 1
+  singleton; setk knobs.lifecycle_slot '"active/extension-rollout"'
+  V=v1.36.7 OKX_PROTECTION=none h1_day0_direct check "$tree" rollout-held || rc=$?
+  cp "$T/o" "$T/o.held-check"
+  oks | V=v1.36.7 OKX_PROTECTION=none h1_day0_direct prepare "$tree" rollout-held-prepare || rc2=$?
+  cp "$T/o" "$T/o.held-prepare"
+  oks | V=v1.36.7 OKX_PROTECTION=none h1_day0_direct run "$tree" rollout-held-run || rc3=$?
+  cp "$T/o" "$T/o.held-run"
+  local held_writes; held_writes=$(writes)
+  singleton; setk knobs.lifecycle_slot '"active/register-guard"'
+  V=v1.36.7 OKX_PROTECTION=none h1_day0_direct check "$tree" rollout-other || rc4=$?
+  if [ "$rc" = 2 ] && [ "$held_writes" = 0 ] && [ "$rc2" = 1 ] && [ "$rc3" = 1 ] && [ "$rc4" = 0 ] &&
+     [ "$(st kcp.version)" = v1.36.6 ] &&
+     grep -q '^BLOCKER Day-0 in-place prerequisites are incomplete' "$T/o.held-check" &&
+     grep -q 'an in-place Extension rollout holds the lifecycle slot' "$T/o.held-check" &&
+     grep -q 'STOP: Day-0 in-place prerequisites are incomplete' "$T/o.held-prepare" &&
+     grep -q 'STOP: Day-0 in-place prerequisites are incomplete' "$T/o.held-run" &&
+     ! grep -q '^BLOCKER ' "$T/o"; then
+    return 0
+  else
+    echo "rc=$rc rc2=$rc2 rc3=$rc3 rc4=$rc4 writes=$held_writes"; cat "$T/o.held-check" "$T/o.held-prepare" "$T/o.held-run" "$T/o"; return 1
+  fi
+)
 singleton_unprotected_run() (
   local tree rc=0 rc2=0 rc3=0
   tree=$(unprotected_tree) || return 1

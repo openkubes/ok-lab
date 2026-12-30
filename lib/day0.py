@@ -6713,13 +6713,25 @@ def workload_transition_ready(home, lab):
 
 
 @contextmanager
-def signed_management_recovery(original_index, operation, *, check_venv=True):
+def signed_management_recovery(original_index, operation, *, check_venv=True, tooling_transition=False):
     current = verified_runtime(ROOT)
     if (current is None or os.geteuid() == 0
             or Path(sys.executable).resolve() != (current.directory / "bin/python3").resolve(strict=True)):
         raise Stop(f"run {operation} as the workspace owner through the fixed installer release")
     previous = verified_original_runtime(original_index, current)
-    for path in ("scripts/mgmt/tools.env", "scripts/mgmt/api-audit-policy.yaml", "lib/requirements.lock"):
+    identical = ["scripts/mgmt/tools.env", "scripts/mgmt/api-audit-policy.yaml", "lib/requirements.lock"]
+    if tooling_transition:
+        # F-4: only the installation transition, and only for the one explicit inplace-tooling hop that the signed target
+        # authorizes from exactly this predecessor. tools.env may then differ in exactly the authorized pins:
+        # release_transition.compatible verifies them with the manifest, audit policy, kind-up and dependency pins.
+        if operation != "transition-installation":
+            raise Stop("only the installation transition may adopt authorized in-place tooling pins")
+        import release_transition as rt
+        _, delta = rt.successor_authorization(previous, current)
+        if delta.get("delta") == "inplace-tooling":
+            rt.compatible(previous, current, delta=delta)
+            identical.remove("scripts/mgmt/tools.env")
+    for path in identical:
         if previous.source(path) != current.source(path):
             raise Stop(f"cross-release management recovery requires identical pins: {path}")
     home = reject_infrastructure_path(Path.cwd().resolve())
@@ -6842,6 +6854,16 @@ def main():
                 raise Stop("transition-installation requires the original release digest and the workload name")
             from installation_transition import transition_installation
             transition_installation(sys.argv[2], sys.argv[3])
+            return 0
+        if sys.argv[1:2] == ["extension-rollout"]:
+            if len(sys.argv) != 5:
+                raise Stop("extension-rollout requires the original release digest, the workload and "
+                           "forward, rollback or verify")
+            import extension_rollout
+            try:
+                extension_rollout.main(*sys.argv[2:])
+            except extension_rollout.Stop as error:
+                raise Stop(str(error)) from error
             return 0
         if not os.environ.get("OKLAB_WORKSPACE"):
             raise Stop("run Day-0 targets from a deployment workspace")
@@ -7238,6 +7260,6 @@ if __name__ == "__main__":
                      "check-destroy-resume-retirement", "check-up-step", "check-up-provision-fence"):
         sys.exit(main())
     if operation in ("recover", "reset-recover", "resume-destroy", "resume-management-bootstrap",
-                     "hosts-prepare-retired", "transition-release", "transition-installation"):
+                     "hosts-prepare-retired", "transition-release", "transition-installation", "extension-rollout"):
         sys.exit(lifecycle_events.recovery_entry(operation, main))
     sys.exit(lifecycle_events.run_entry(operation, main))
