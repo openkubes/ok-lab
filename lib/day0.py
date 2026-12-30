@@ -3562,8 +3562,7 @@ class Deployment:
                                                         original_config=original_config, allow_reservation=True)
 
         inputs = verify_inputs()
-        if self.prepare_guard_bundle(expected=bundle_sha) != bundle_sha:
-            raise Stop("rendered Guard bundle differs from the original bootstrap approval")
+        self.verify_approved_guard_bundle(runtime, root, inputs, bundle_sha)
         scope, plan = record["scope"], plan_digest(inputs)
         relative = "scripts/mgmt/kind-up.sh"
         script = runtime.source(relative) if runtime is not None else (root / relative).read_bytes()
@@ -5393,6 +5392,44 @@ class Deployment:
         if not result or not re.fullmatch(r"[a-f0-9]{64}", result[-1]):
             raise Stop("could not verify the rendered Guard bundle digest")
         return result[-1]
+
+    def verify_approved_guard_bundle(self, runtime, root, inputs, expected):
+        """Verify a completed bootstrap's approved Guard bundle with the in-place pins of the release that rendered
+        it (its approved tools.env, both locks and standalone target, from the authenticated tree), resolved as
+        remote.sh inplace names it, by the full bootstrap bundle check. A later release's pins (the F-4 mixed locks)
+        name another bundle. Read-only: no rebuild, copy, relabel or fallback."""
+        from inplace_bundle import Stop as BundleStop, verify
+
+        def source(relative):
+            return runtime.source(relative) if runtime is not None else (root / relative).read_bytes()
+
+        raw = source("scripts/mgmt/tools.env")
+        if inputs["files"].get(str(root / "scripts/mgmt/tools.env")) != digest(raw):
+            raise Stop("completed bootstrap receipt does not bind the in-place pins of its release")
+        tools = dict(line.split("=", 1) for line in raw.decode().splitlines()
+                     if line and not line.startswith("#") and "=" in line)
+        guard, extension = tools.get("INPLACE_GUARD_LOCK", ""), tools.get("INPLACE_EXTENSION_LOCK", "")
+        target = tools.get("INPLACE_STANDALONE_TARGET", "")
+        locked = re.fullmatch(r"byoh-guard-([0-9a-f]{7,40})(-compat-([0-9a-f]{7,40}))?\.lock", guard)
+        paired = re.fullmatch(r"byoh-extension-([0-9a-f]{7,40})\.lock", extension)
+        if (not locked or not paired or (locked[3] and locked[3] != paired[1])
+                or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", target)):
+            raise Stop("the bootstrap release does not pin its in-place Guard bundle")
+        for name, key in ((guard, "INPLACE_GUARD_LOCK_SHA256"), (extension, "INPLACE_EXTENSION_LOCK_SHA256")):
+            if digest(source(f"scripts/mgmt/{name}")) != tools.get(key):
+                raise Stop(f"{name} differs from the bootstrap release's tools.env")
+        rev = locked[1] if locked[1] == paired[1] else f"{locked[1]}-{paired[1]}"
+        bundle = self.home / "mgmt/artifacts" / f"inplace-{rev}-{SYSTEM_NS}-bootstrap"
+        # As remote.sh: completed older installs may still verify their original Guard-only bundle by digest.
+        if (bundle.parent / f"{bundle.name}-{target}").exists():
+            bundle = bundle.parent / f"{bundle.name}-{target}"
+        if not os.path.lexists(bundle):
+            raise Stop("the approved bootstrap Guard bundle is missing")
+        try:
+            verify(root / "scripts/mgmt" / guard, root / "scripts/mgmt" / extension, str(bundle), expected,
+                   bootstrap=True)
+        except BundleStop as error:
+            raise Stop(f"approved bootstrap Guard bundle: {error}") from error
 
     def bootstrap_guard_plan(self, lab):
         if self.mode != "fresh" or lab != (SYSTEM_NS if self.management_only else self.lab):
