@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -19,6 +20,7 @@ def approve_upgrade(workspace, scope_path, plan_path, checkpoint):
     scope = json.loads(scope_bytes)
     live = json.loads(Path(plan_path).read_bytes())
     target = scope["cluster"]
+    unprotected = os.environ.get("OKX_PROTECTION") == "none"   # protection: none (OK-272 B02)
     def digest(value):
         return "sha256:" + hashlib.sha256(lifecycle_events.encoded(value)).hexdigest()
 
@@ -39,8 +41,15 @@ def approve_upgrade(workspace, scope_path, plan_path, checkpoint):
                      f"Current control-plane and worker intent: {live['kcp']['version']} and {live['md']['version']}.",
                      f"Cluster UID {live['clusterUID']}. Control planes: {', '.join(live['controlPlanes'])}. "
                      f"Workers: {', '.join(live['workers'])}.",
-                     f"Grant window: {live['windowHours']} hours. Cilium prerelease: {live['cilium'] or 'none'}."],
-        "protections": ["no-replacement-guard", "tls-identity", "pdb-safe-drain", "verify-quorum-and-identities",
+                     f"Grant window: {live['windowHours']} hours. Cilium prerelease: {live['cilium'] or 'none'}.",
+                     *(["The workload API will be temporarily unavailable while the only control plane restarts."]
+                       if len(live["controlPlanes"]) == 1 else []),
+                     *(["Protection: none. The grant is an authorization record checked by this run, not enforced by "
+                        "the API server. Cluster API may replace Machines where the in-place extension declines. The "
+                        "single control plane is in place only while the extension stays routed to the namespace and "
+                        "the Machine stays eligible; this run checks both before each version change, and a "
+                        "replacement needs a spare host."] if unprotected else [])],
+        "protections": [*(() if unprotected else ("no-replacement-guard",)), "tls-identity", "pdb-safe-drain", "verify-quorum-and-identities",
                         "verify-secret-denial", "revoke-original-upgrade-grants"],
         "prerequisites": ["verified-management-and-workload-identity", "pinned-upgrade-tools", "per-host-native-gate"],
         "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(timespec="seconds")

@@ -86,9 +86,9 @@ class PreloadTests(unittest.TestCase):
         (self.bundle / "locks/tools.env").write_text(
             f"KIND_NODE_IMAGE=kindest/node:fixture@{self.root['digest']}\n"
             "CAPI_LOCK=component.lock\nBYOH_LOCK=byoh.lock\nINPLACE_GUARD_LOCK=guard.lock\n"
-            "INPLACE_EXTENSION_LOCK=extension.lock\n"
+            "INPLACE_EXTENSION_LOCK=extension.lock\nKCP_A1_LOCK=kcp.lock\n"
         )
-        for name in ("component.lock", "byoh.lock", "guard.lock", "extension.lock"):
+        for name in ("component.lock", "byoh.lock", "guard.lock", "extension.lock", "kcp.lock"):
             (self.bundle / "locks" / name).write_text("# fixture lock\n")
         self.approved = self.scratch / "approved.json"
         self.lock = {"format": "openkubes.airgap-images/v1", "kubernetes": ["fixture"],

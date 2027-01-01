@@ -389,6 +389,18 @@ capi_bundle_ready() {
     stop "CAPI bundle not ready: build it with 'python3 lib/capi_bundle.py build $CAPI_LOCK_PATH $CAPI_BUNDLE_DIR' (nothing was pushed)"
 }
 
+# A1 KCP bundle (K1, with the CAPI bundle): the lock named in tools.env KCP_A1_LOCK and its bundle built on this Mac by
+# lib/kcp_bundle.py under $OKLAB_WORKSPACE/mgmt/artifacts/<lock name>; sets KCP_LOCK_PATH and KCP_BUNDLE_DIR
+kcp_bundle_ready() {
+  local lock; lock=$(tools_value KCP_A1_LOCK)
+  [[ "$lock" =~ ^kcp-a1-[0-9a-f]{12}\.lock$ ]] || stop "tools.env KCP_A1_LOCK must name scripts/mgmt/kcp-a1-<commit12>.lock"
+  KCP_LOCK_PATH=$ROOT/scripts/mgmt/$lock
+  KCP_BUNDLE_DIR=$(release_bundle_path "${lock%.lock}") || stop "KCP package release verification failed"
+  [ "$(shasum -a 256 "$KCP_LOCK_PATH" | cut -d' ' -f1)" = "$(tools_value KCP_A1_LOCK_SHA256)" ] || stop "$lock does not match KCP_A1_LOCK_SHA256 of tools.env"
+  python3 -I "$ROOT/lib/kcp_bundle.py" verify "$KCP_LOCK_PATH" "$KCP_BUNDLE_DIR" ||
+    stop "KCP bundle not ready: build it with 'python3 lib/kcp_bundle.py build $KCP_LOCK_PATH $KCP_BUNDLE_DIR' (nothing was pushed)"
+}
+
 # BYOH bundle (--byoh): the lock named in tools.env BYOH_LOCK and its bundle built on this Mac by lib/byoh_bundle.py
 # under $OKLAB_WORKSPACE/mgmt/artifacts/<lock name>; sets BYOH_LOCK_PATH and BYOH_BUNDLE_DIR
 byoh_bundle_ready() {
@@ -436,7 +448,7 @@ day0_discover() {
 }
 
 cmd_bootstrap() {
-  local mode="" byoh=0 exc="" phrase src lockrel="" byohrel="" name day0="" live audit="" policy=""
+  local mode="" byoh=0 exc="" phrase src lockrel="" kcprel="" byohrel="" name day0="" live audit="" policy=""
   local host api direct=${OKC_DAY0_DIRECT_PLAN:-} receipt_host payload_sha="" locked_tools=$ROOT/scripts/mgmt/tools.env
   name=$(tools_value KIND_CLUSTER_NAME)
   [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || stop "invalid locked kind cluster name"
@@ -465,6 +477,7 @@ cmd_bootstrap() {
     if [ "$src" = bundle ]; then
       [ -z "$exc" ] || stop "tools.env uses the verified CAPI bundle: no clusterctl exception is needed (refusing $exc)"
       capi_bundle_ready; lockrel=scripts/mgmt/$(basename "$CAPI_LOCK_PATH")
+      kcp_bundle_ready; kcprel=scripts/mgmt/$(basename "$KCP_LOCK_PATH")
     fi
     [ -z "$exc" ] || { check_exception "$exc"; phrase="BOOTSTRAP $name EXCEPTION $exc${byohrel:+ BYOH}"; }
   fi
@@ -478,7 +491,7 @@ cmd_bootstrap() {
     [ "$(shasum -a 256 "$ROOT/$policy" | cut -d' ' -f1)" = "$audit" ] || stop "API audit policy digest differs"
   fi
   source_integrity scripts/mgmt/remote.sh scripts/mgmt/kind-up.sh scripts/mgmt/tools.env ${day0:+lib/day0_confirm.py lib/lifecycle_events.py} \
-    ${OKC_DAY0_BOOTSTRAP_INPUTS:+lib/day0.py} ${OKC_DAY0_MANAGEMENT_HOST:+lib/management_payload.py} ${lockrel:+"$lockrel"} ${byohrel:+"$byohrel"} ${policy:+"$policy"} ${audit:+lib/api_audit.py}
+    ${OKC_DAY0_BOOTSTRAP_INPUTS:+lib/day0.py} ${OKC_DAY0_MANAGEMENT_HOST:+lib/management_payload.py} ${lockrel:+"$lockrel"} ${kcprel:+"$kcprel"} ${byohrel:+"$byohrel"} ${policy:+"$policy"} ${audit:+lib/api_audit.py}
   host=$(management_host) || return 1
   if [ -z "${OKC_DAY0_MANAGEMENT_HOST:-}" ]; then
     receipt_host=GATEWAY=$host
@@ -496,18 +509,22 @@ cmd_bootstrap() {
     name=$(tools_value KIND_CLUSTER_NAME "$locked_tools")
     snapshot_mgmt_file "$lockrel" payload/capi.lock "$(tools_value CAPI_LOCK_SHA256 "$locked_tools")"
     snapshot_mgmt_file "$byohrel" payload/byoh.lock "$(tools_value BYOH_LOCK_SHA256 "$locked_tools")"
+    snapshot_mgmt_file "$kcprel" payload/kcp.lock "$(tools_value KCP_A1_LOCK_SHA256 "$locked_tools")"
     cp -R "$CAPI_BUNDLE_DIR" "$TMPD/payload/capi-bundle"
+    cp -R "$KCP_BUNDLE_DIR" "$TMPD/payload/kcp-bundle"
     cp -R "$BYOH_BUNDLE_DIR" "$TMPD/payload/byoh-bundle"
     python3 -I "$ROOT/lib/capi_bundle.py" verify "$TMPD/payload/capi.lock" "$TMPD/payload/capi-bundle"
     python3 -I "$ROOT/lib/byoh_bundle.py" verify "$TMPD/payload/byoh.lock" "$TMPD/payload/byoh-bundle"
+    python3 -I "$ROOT/lib/kcp_bundle.py" verify "$TMPD/payload/kcp.lock" "$TMPD/payload/kcp-bundle"
     if [ -n "$audit" ]; then snapshot_mgmt_file "$policy" payload/api-audit-policy.yaml; fi
     payload_sha=$(seal_management_payload) || stop "cannot seal the approved management archive"
-    CAPI_BUNDLE_DIR=$TMPD/payload/capi-bundle BYOH_BUNDLE_DIR=$TMPD/payload/byoh-bundle
+    CAPI_BUNDLE_DIR=$TMPD/payload/capi-bundle BYOH_BUNDLE_DIR=$TMPD/payload/byoh-bundle KCP_BUNDLE_DIR=$TMPD/payload/kcp-bundle
   fi
   if [ "$mode" = kind ]; then echo "== kind only on $host: no clusterctl, no CAPI, no BYOH"
   else echo "== kind + CAPI on $host${api:+ ($api)}; BYOH controller: ${byohrel:-not requested}${byohrel:+ ($BYOH_BUNDLE_DIR; build provenance REPRODUCED)}"
     echo "== clusterctl exception: ${exc:-none}${exc:+ (record sha256 $EXC_SHA, expires $EXC_EXPIRES; valid for this call only)}"
-    [ -z "$lockrel" ] || echo "== CAPI bundle: $CAPI_BUNDLE_DIR ($lockrel; build provenance ATTESTED)"; fi
+    [ -z "$lockrel" ] || echo "== CAPI bundle: $CAPI_BUNDLE_DIR ($lockrel; build provenance ATTESTED)"
+    [ -z "$kcprel" ] || echo "== A1 KCP bundle: $KCP_BUNDLE_DIR ($kcprel; build provenance REPRODUCED; replaces only the KCP image)"; fi
   if [ -n "$day0" ]; then
     local summary="Install or resume the pinned management cluster on $host${api:+ ($api)}."
     [ -z "$audit" ] || echo "Enable metadata-only API auditing from first boot and preserve logs on the management host."
@@ -541,7 +558,8 @@ cmd_bootstrap() {
     "BYOH_LOCK_SHA256=${byohrel:+$(tools_value BYOH_LOCK_SHA256 "$locked_tools")}" "BYOH_BUNDLE_SHA256SUMS=${byohrel:+$(shasum -a 256 "$BYOH_BUNDLE_DIR/SHA256SUMS" | cut -d' ' -f1)}" \
     "CLUSTERCTL_EXCEPTION=${exc:-none}" "CLUSTERCTL_EXCEPTION_RECORD_SHA256=${EXC_SHA:-none}" "CLUSTERCTL_EXCEPTION_EXPIRES=${EXC_EXPIRES:-none}" \
     "CAPI_LOCK=${lockrel:-none}" "CAPI_LOCK_SHA256=${lockrel:+$(tools_value CAPI_LOCK_SHA256 "$locked_tools")}" \
-    "CAPI_BUNDLE_SHA256SUMS=${lockrel:+$(shasum -a 256 "$CAPI_BUNDLE_DIR/SHA256SUMS" | cut -d' ' -f1)}"
+    "CAPI_BUNDLE_SHA256SUMS=${lockrel:+$(shasum -a 256 "$CAPI_BUNDLE_DIR/SHA256SUMS" | cut -d' ' -f1)}" \
+    "KCP_A1_LOCK=${kcprel:-none}" "KCP_A1_LOCK_SHA256=${kcprel:+$(tools_value KCP_A1_LOCK_SHA256 "$locked_tools")}"
   if [ -n "$payload_sha" ]; then
     send_management_payload "$payload_sha" install "$api" "$name" "$day0" "$(tools_value KUBECTL_SHA256 "$locked_tools")" \
       "$(tools_value CAPI_LOCK_SHA256 "$locked_tools")" "$(tools_value BYOH_LOCK_SHA256 "$locked_tools")" "${audit:-disabled}" "$direct"
@@ -557,6 +575,9 @@ cmd_bootstrap() {
     management_scp "$CAPI_LOCK_PATH" "root@$host:/root/ok-lab/capi.lock"
     management_ssh 'rm -rf /root/ok-lab/capi-bundle'
     management_scp -r "$CAPI_BUNDLE_DIR" "root@$host:/root/ok-lab/capi-bundle"
+    management_scp "$KCP_LOCK_PATH" "root@$host:/root/ok-lab/kcp.lock"
+    management_ssh 'rm -rf /root/ok-lab/kcp-bundle'
+    management_scp -r "$KCP_BUNDLE_DIR" "root@$host:/root/ok-lab/kcp-bundle"
   fi
   if [ -n "$byohrel" ]; then
     management_scp "$BYOH_LOCK_PATH" "root@$host:/root/ok-lab/byoh.lock"

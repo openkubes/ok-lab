@@ -63,7 +63,17 @@ case "$*" in
     [ "$uid" = "$(cat "$st/kcp_uid")" ] && [ "$rv" = "$(cat "$st/kcp_rv")" ] && [ ! -e "$st/kcp_conflict" ] || { echo "Operation cannot be fulfilled: the object has been modified" >&2; exit 1; }
     [ "$p" = "{\"metadata\":{\"uid\":\"$uid\",\"resourceVersion\":\"$rv\"},\"spec\":{\"rollout\":{\"strategy\":{\"rollingUpdate\":{\"maxSurge\":$v}}}}}" ] || { echo "unexpected patch" >&2; exit 1; }
     echo "$v" > "$st/kcp_surge"; echo $((rv + 1)) > "$st/kcp_rv" ;;
-  *"apply --server-side"*) f=${all##*/}; [ ! -e "$st/apply_fail.${f%.yaml}" ] || { echo "apply failed" >&2; exit 1; }; touch "$st/applied.${f%.yaml}" ;;
+  *"apply --server-side"*) f=${all##*/}; [ ! -e "$st/apply_fail.${f%.yaml}" ] || { echo "apply failed" >&2; exit 1; }; touch "$st/applied.${f%.yaml}"
+    if [ "$f" = 70-extensionconfig.yaml ]; then python3 "$FAKE_EXT" apply "${all##*-f }" "$st/extensionconfig.json"; fi ;;
+  *"get extensionconfig okx-inplace-extension --ignore-not-found -o name"*) [ ! -e "$st/ext_get_fail" ] || exit 1   # a failed read prints nothing
+    [ ! -e "$st/extensionconfig.json" ] || [ -e "$st/ext_appears" ] || echo extensionconfig/okx-inplace-extension ;;   # ext_appears: created after the lookup
+  *"create -f "*"/manifest/70-extensionconfig.yaml") [ ! -e "$st/extensionconfig.json" ] || { echo 'Error from server (AlreadyExists)' >&2; exit 1; }
+    touch "$st/applied.70-extensionconfig"; python3 "$FAKE_EXT" apply "${all##*-f }" "$st/extensionconfig.json" ;;
+  *"get extensionconfig okx-inplace-extension -o json") cat "$st/extensionconfig.json" ;;
+  *"get namespaces -l safety.openkubes.org/in-place-only=true"*) [ ! -e "$st/ns_fail" ] || exit 1; cat "$st/protected-namespaces" 2>/dev/null ;;
+  *"patch extensionconfig okx-inplace-extension --type=json -p "*)
+    [ ! -e "$st/ext_race" ] || python3 "$FAKE_EXT" touch - "$st/extensionconfig.json"   # another writer acts first
+    python3 "$FAKE_EXT" patch "${all##*-p }" "$st/extensionconfig.json" ;;
   *"rollout status"*) d=$(dep "$*")
     case "$d" in guard) [ -e "$st/applied.40-guard" ] && [ ! -e "$st/guard_down" ] || exit 1
                         if [ -e "$st/replace_during_wait" ]; then echo 99999999-0000-4000-8000-00000000000c > "$st/uid.40-guard"; fi ;;
@@ -132,6 +142,33 @@ case "$*" in
 esac
 exit 0
 EOF
+# The live ExtensionConfig of the fake API: apply (from a step manifest), a JSON patch with its tests (compare-and-swap),
+# and another writer's change (touch).
+cat > "$T/fake_ext.py" <<'PY'
+import json, re, sys
+op, arg, path = sys.argv[1:4]
+if op == "apply":
+    names = re.findall(r"(?m)^      - (\S+)$", open(arg).read())
+    selector = ({"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": "In", "values": names}]} if names
+                else {"matchLabels": {"safety.openkubes.org/in-place-only": "true"}})
+    json.dump({"metadata": {"name": "okx-inplace-extension", "resourceVersion": "1"}, "spec": {"clientConfig": {"service": {
+        "name": "inplace-extension-webhook-service", "namespace": "okx-inplace-system", "port": 443}},
+        "namespaceSelector": selector}}, open(path, "w"))
+    sys.exit()
+live = json.load(open(path))
+if op == "patch":
+    for step in json.loads(arg):
+        keys = step["path"].strip("/").split("/")
+        parent = live
+        for key in keys[:-1]:
+            parent = parent[key]
+        if step["op"] == "test" and parent.get(keys[-1]) != step["value"]:
+            sys.exit("the request is invalid: the test operation failed")
+        if step["op"] == "replace":
+            parent[keys[-1]] = step["value"]
+live["metadata"]["resourceVersion"] = str(int(live["metadata"]["resourceVersion"]) + 1)
+json.dump(live, open(path, "w"))
+PY
 chmod +x "$B"/*
 
 # ---- locks, bundle, tools.env -------------------------------------------------------------------------------------------
@@ -167,7 +204,7 @@ fresh() {   # a good work directory: locks, bundle, state of a cluster that kind
   echo 1236 > "$S/kcp_rv"; echo 1 > "$S/kcp_surge"; echo "3 3 3" > "$S/kcp_replicas"
   printf 'Available=True\nRollingOut=False\nScalingUp=False\nScalingDown=False\n' > "$S/kcp_conds"
 }
-run() { PATH="$B:$PATH" FAKE_LOG=$T/log FAKE_STATE=$S OK_LAB_WORK=$W OK_LAB_INPLACE_WAIT=0 bash "$R/scripts/mgmt/inplace-up.sh" "$@" > "$T/out" 2>&1; }
+run() { PATH="$B:$PATH" FAKE_EXT=$T/fake_ext.py FAKE_LOG=$T/log FAKE_STATE=$S OK_LAB_WORK=$W OK_LAB_INPLACE_WAIT=0 bash "$R/scripts/mgmt/inplace-up.sh" "$@" > "$T/out" 2>&1; }
 applied() { find "$S" -maxdepth 1 -name 'applied.*' | sed 's|.*/applied\.||' | sort | tr '\n' ' '; }
 writes() { local n; n=$(grep -cE 'kubectl .*(apply|label|patch|create) ' "$T/log" 2>/dev/null); echo "${n:-0}"; }
 edit() { sed "$1" "$2" > "$T/edit.tmp" && cat "$T/edit.tmp" > "$2"; }   # in place, without a backup file next to it
@@ -452,6 +489,61 @@ fresh; run apply "$T/tools.env" ha1 guard; run apply "$T/tools.env" ha1 extensio
 fresh; run apply "$T/tools.env" ha1 guard; : > "$T/log"; refused "gates: refused before the extension is available" "run the extension step first" apply "$T/tools.env" ha1 gates
 fresh; run apply "$T/tools.env" ha1 guard; run apply "$T/tools.env" ha1 extension; run apply "$T/tools.env" ha1 gates; printf 'CanUpdateMachine\n' > "$S/handlers"
 ! run apply "$T/tools.env" ha1 extensionconfig && grep -q "discovered the handlers" "$T/out" && ! grep -q '^STEP=extensionconfig' "$W/inplace.state" && ok "extensionconfig: fewer than the three handlers fail the step" || { ko "extensionconfig: handlers"; cat "$T/out"; }
+
+# ---- the route of an existing ExtensionConfig: every routed namespace stays routed (shared management) ----------------
+named() {   # named LAB: a bundle whose ExtensionConfig routes LAB by name (BYOH v1.3.0), as the renderer writes it
+  printf 'kind: ExtensionConfig\nspec:\n  namespaceSelector:\n    matchExpressions:\n    - key: kubernetes.io/metadata.name\n      operator: In\n      values:\n      - %s\n' "$1" > "$W/inplace-bundle/manifest/70-extensionconfig.yaml"
+  (cd "$W/inplace-bundle" && shasum -a 256 manifest/*.yaml) > "$W/inplace-bundle/SHA256SUMS"
+}
+routes() { python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["spec"]["namespaceSelector"]; print(",".join(s["matchExpressions"][0]["values"]) if "matchExpressions" in s else "guard-label")' "$S/extensionconfig.json"; }
+ext_steps() { grep -c '^STEP=extensionconfig|' "$W/inplace.state" 2>/dev/null || true; }
+ready_for_route() { fresh; run apply "$T/tools.env" ha1 guard; run apply "$T/tools.env" ha1 extension; run apply "$T/tools.env" ha1 gates; }
+ready_for_route; named ha1
+run apply "$T/tools.env" ha1 extensionconfig && [ "$(routes)" = ha1 ] && grep -q 'create -f .*70-extensionconfig.yaml' "$T/log" && ! grep -q 'apply --server-side.*70-extensionconfig' "$T/log" &&
+  ok "route: a confirmed absent ExtensionConfig is created (create only) and routes its lab by name" || { ko "route: first create"; cat "$T/out"; }
+named ha2; : > "$T/log"
+run apply "$T/tools.env" ha1 extensionconfig && [ "$(routes)" = ha1,ha2 ] && grep -q '"op": "test", "path": "/metadata/resourceVersion"' "$T/log" && ! grep -q 'apply --server-side' "$T/log" &&
+  ok "route: another workload's bundle adds its namespace by a compare-and-swap patch; the first workload stays routed" || { ko "route: addition"; cat "$T/out"; }
+: > "$T/log"
+run apply "$T/tools.env" ha1 extensionconfig && [ "$(routes)" = ha1,ha2 ] && [ "$(writes)" = 0 ] && grep -q 'already routes the bundle' "$T/out" &&
+  ok "route: a namespace that is routed already is not written again" || { ko "route: repeat"; cat "$T/out"; }
+ready_for_route; echo '# an older source' > "$W/inplace-bundle/manifest/70-extensionconfig.yaml"; (cd "$W/inplace-bundle" && shasum -a 256 manifest/*.yaml) > "$W/inplace-bundle/SHA256SUMS"
+run apply "$T/tools.env" ha1 extensionconfig; echo "ha1 ha3 " > "$S/protected-namespaces"; named ha2
+run apply "$T/tools.env" ha1 extensionconfig && [ "$(routes)" = ha1,ha2,ha3 ] &&
+  ok "route: an older Guard-label route becomes a name route of every protected namespace and the new one" || { ko "route: older route"; cat "$T/out"; }
+touch "$S/ns_fail"; named ha4; ready_for_route_keep=$(routes); : > "$T/log"
+! run apply "$T/tools.env" ha1 extensionconfig && [ "$(routes)" = "$ready_for_route_keep" ] && [ "$(writes)" = 0 ] &&
+  ok "route: a failed read of the protected namespaces changes nothing" || { ko "route: failed read"; cat "$T/out"; }
+ready_for_route; echo '# an older source' > "$W/inplace-bundle/manifest/70-extensionconfig.yaml"; (cd "$W/inplace-bundle" && shasum -a 256 manifest/*.yaml) > "$W/inplace-bundle/SHA256SUMS"
+run apply "$T/tools.env" ha1 extensionconfig; touch "$S/ns_fail"; named ha2; : > "$T/log"
+! run apply "$T/tools.env" ha1 extensionconfig && [ "$(routes)" = guard-label ] && [ "$(writes)" = 0 ] &&
+  ok "route: an older Guard-label route is kept when the protected namespaces cannot be read" || { ko "route: older route, failed read"; cat "$T/out"; }
+ready_for_route; named ha1; run apply "$T/tools.env" ha1 extensionconfig; named ha2; touch "$S/ext_race"; steps=$(ext_steps)
+! run apply "$T/tools.env" ha1 extensionconfig && [ "$(routes)" = ha1 ] && [ "$(ext_steps)" = "$steps" ] &&
+  ok "route: an ExtensionConfig that changed since it was read is not patched (the test fails); the step is not recorded" || { ko "route: race"; cat "$T/out"; }
+ready_for_route; named ha1; run apply "$T/tools.env" ha1 extensionconfig
+python3 -c 'import json,sys; p=sys.argv[1]; o=json.load(open(p)); o["spec"]["namespaceSelector"]={}; json.dump(o,open(p,"w"))' "$S/extensionconfig.json"; named ha2; : > "$T/log"
+! run apply "$T/tools.env" ha1 extensionconfig && grep -q 'neither by namespace name nor by the Guard label' "$T/out" && [ "$(writes)" = 0 ] &&
+  ok "route: a cluster-wide live route is refused, nothing is written" || { ko "route: cluster-wide"; cat "$T/out"; }
+
+# a failed first lookup, an ExtensionConfig created after the lookup, an older bundle over a live name route
+ready_for_route; named ha1; run apply "$T/tools.env" ha1 extensionconfig; named ha2; run apply "$T/tools.env" ha1 extensionconfig
+before=$(cat "$S/extensionconfig.json"); steps=$(ext_steps); touch "$S/ext_get_fail"; named ha3; : > "$T/log"
+! run apply "$T/tools.env" ha1 extensionconfig && grep -q 'cannot read the ExtensionConfig' "$T/out" && [ "$(writes)" = 0 ] &&
+  [ "$(cat "$S/extensionconfig.json")" = "$before" ] && [ "$(ext_steps)" = "$steps" ] &&
+  ok "route: a failed first lookup writes nothing; both routes stay; the step is not recorded" || { ko "route: failed first lookup"; cat "$T/out"; }
+rm -f "$S/ext_get_fail"; touch "$S/ext_appears"; : > "$T/log"
+! run apply "$T/tools.env" ha1 extensionconfig && grep -q 'cannot create the ExtensionConfig' "$T/out" && ! grep -qE 'apply --server-side.*70-|patch extensionconfig' "$T/log" &&
+  [ "$(cat "$S/extensionconfig.json")" = "$before" ] && [ "$(ext_steps)" = "$steps" ] &&
+  ok "route: an ExtensionConfig created after the lookup is not overwritten (create conflicts); the step is not recorded" || { ko "route: concurrent creation"; cat "$T/out"; }
+rm -f "$S/ext_appears"; echo '# an older source' > "$W/inplace-bundle/manifest/70-extensionconfig.yaml"; (cd "$W/inplace-bundle" && shasum -a 256 manifest/*.yaml) > "$W/inplace-bundle/SHA256SUMS"; : > "$T/log"
+! run apply "$T/tools.env" ha1 extensionconfig && grep -q 'older bundle routes by the Guard label' "$T/out" && [ "$(writes)" = 0 ] &&
+  [ "$(routes)" = ha1,ha2 ] && [ "$(ext_steps)" = "$steps" ] &&
+  ok "route: an older Guard-label bundle never replaces a live shared name route; nothing is written" || { ko "route: older bundle over name route"; cat "$T/out"; }
+ready_for_route; echo '# an older source' > "$W/inplace-bundle/manifest/70-extensionconfig.yaml"; (cd "$W/inplace-bundle" && shasum -a 256 manifest/*.yaml) > "$W/inplace-bundle/SHA256SUMS"
+run apply "$T/tools.env" ha1 extensionconfig; : > "$T/log"
+run apply "$T/tools.env" ha1 extensionconfig && [ "$(routes)" = guard-label ] && [ "$(writes)" = 0 ] &&
+  ok "route: an older bundle over its own Guard-label route writes nothing" || { ko "route: older bundle re-run"; cat "$T/out"; }
 
 # ---- kcp-surge-0 / kcp-surge-1: maxSurge of the KubeadmControlPlane for the upgrade window -------------------------
 kcp_patches() { local n; n=$(grep -c 'kubectl .*patch kubeadmcontrolplanes' "$T/log" 2>/dev/null); echo "${n:-0}"; }

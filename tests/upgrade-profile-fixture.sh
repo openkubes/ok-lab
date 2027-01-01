@@ -66,7 +66,7 @@ chmod +x "$B/curl" "$B/ssh"
 bmake() {
   local targets=(upgrade-run APPROVAL_MODE=automatic "VERIFICATION_PROFILE=$profile")
   if [ "$profile" = raw ]; then targets=(benchmark-upgrade CACHE_MODE=cold "CACHE_EVIDENCE=$OKLAB_WORKSPACE/cache.json"); fi
-  make -s -C "$ROOT" "${targets[@]}" LAB="$BENCH_LAB" RUN_AUTH="$OKLAB_WORKSPACE/auth.json" \
+  OK_LAB_BIN="${OK_LAB_BIN:-$ROOT/bin/lab}" make -s -C "$ROOT" "${targets[@]}" LAB="$BENCH_LAB" RUN_AUTH="$OKLAB_WORKSPACE/auth.json" \
     INVENTORY="$OKLAB_WORKSPACE/inventory.json" K8S_VERSION="$V" CILIUM_PRERELEASE=1.21.0-pre.4 UPGRADE_WINDOW_HOURS=1 \
     PYTHON="${OKX_TEST_YAML_PYTHON:-python3}" </dev/null > "$T/o" 2>&1
 }

@@ -4,6 +4,7 @@ import hashlib
 import io
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -100,7 +101,8 @@ class Profiles(unittest.TestCase):
         for command in ("provision", "scale", "upgrade"):
             with self.subTest(command=command):
                 result = subprocess.run(["make", "-s", f"benchmark-{command}", "LAB=ordinary",
-                                         "K8S_VERSION=v1.36.7"], cwd=ROOT, capture_output=True, text=True)
+                                         "K8S_VERSION=v1.36.7"], cwd=ROOT, capture_output=True, text=True,
+                                        env=dict(os.environ, OKLAB_WORKSPACE=str(self.home)))
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("explicit disposable LAB", result.stderr)
 

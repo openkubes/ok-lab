@@ -14,8 +14,14 @@ PASS=0 FAIL=0 LSN="" PLSN=""
 trap '[ -z "$LSN" ] || kill "$LSN" 2>/dev/null; [ -z "$PLSN" ] || kill "$PLSN" 2>/dev/null; rm -rf "$T"' EXIT
 ok() { PASS=$((PASS + 1)); echo "PASS | $*"; }
 ko() { FAIL=$((FAIL + 1)); echo "FAIL | $*"; }
-KP=46444 WP=46443   # test ports (the contract's API ports), probed on 127.0.0.1 as the "public IP"
-PP=47443            # local stand-in for <private IP>:<HAProxy port> reached over WireGuard
+# Three distinct free ports, so parallel runs do not collide:
+#   KP, WP  test ports (the contract's API ports), probed on 127.0.0.1 as the "public IP"
+#   PP      local stand-in for <private IP>:<HAProxy port> reached over WireGuard
+read -r KP WP PP < <(python3 -c 'import socket
+s = [socket.socket() for _ in range(3)]
+for x in s: x.bind(("127.0.0.1", 0))
+print(*(x.getsockname()[1] for x in s))')
+[ -n "${PP:-}" ] || { echo "no free test ports"; exit 1; }
 
 cat > "$B/lab" <<EOF
 #!/usr/bin/env bash

@@ -509,7 +509,18 @@ WORKSPACE_INPUTS = ("WP917_DEMO", "WP917_ADMIN_BINDING", "WP917_ADMIN_BINDING_SH
                     "OKX_CHECK_SCALE_CLOSURE", "OKX_RAW_AUTH", "OKX_VERIFICATION_PROFILE", "OKX_APPLICATION_URL",
                     "OKX_APPLICATION_BODY_SHA256", "OKC_AGENT_DIR", "OK_LAB_BYOH_REPO", "OK_LAB_MGMT_CONTRACT",
                     "OK_LAB_GW_VIA", "OKX_SCALE_TARGET_INVENTORY")
-WORKSPACE_KEYS = ("reservation", "administrator", "retirement", "reset", "upgrade", "networkCheck", "localPathStorage")
+WORKSPACE_KEYS = ("reservation", "administrator", "retirement", "reset", "upgrade", "networkCheck", "localPathStorage",
+                  "protection")
+# OK-272 B02: a workload is protected by the No-Replacement Guard only on request (protection: guard). The mode is
+# recorded at its first lifecycle step and that record wins. A workload of a release without the setting is protected.
+PROTECTION_RECORD = "protection.json"
+LIFECYCLE_RECORDS = ("management.json", "demo-namespace.json", "reservation-operation.json", "demo-enroll.json",
+                     "demo-provision.json", "guard-registration-plan.json", "demo-protect.json", "destroy.json",
+                     "reservation-release.json")
+# Guard-bound operations that a workload with protection: none does not run yet (step 1 of the opt-in).
+UNPROTECTED_REFUSED = ("native-reset", "hard-reset", "verify-clean", "reset-recover", "register-guard",
+                       "protect", "install-reset-guard", "protected-scale-plan", "scale", "scale-out", "handoff-check",
+                       "recover", "pivot-plan", "retire-enrollments")
 
 
 def flag(value, label):
@@ -530,6 +541,8 @@ def workspace_inputs(config, home, action=None, *, upgrade_target=""):
         if reservation:
             inputs.update(OKX_RESERVATION_AUTHORITY=str(management_reservation(home, config)),
                           OKX_RESERVATION_AUTHORITY_SHA256=reservation["sha256"])
+        if "protection" in config:
+            raise Stop("management protection opt-in is not supported yet; the management cluster runs the Guard")
         if set(WORKSPACE_KEYS[1:]) & config.keys():
             raise Stop("a management workspace configures reservation only; the other settings belong to workloads")
     else:
@@ -541,6 +554,8 @@ def workspace_inputs(config, home, action=None, *, upgrade_target=""):
         reset = object_at(config.get("reset", {}), "reset", "verifyBackup")
         upgrade = object_at(config.get("upgrade", {}), "upgrade", "kubernetesVersion", "ciliumPrerelease",
                             "windowHours", "networkCheckConcurrency", "approval")
+        if config.get("protection", "none") not in ("none", "guard"):
+            raise Stop("protection must be none or guard")
         inputs["WP917_DEMO"] = "1"   # the shared lifecycle slot is the default path of a workload
         if reservation:
             checksum = sha256_value(reservation.get("sha256"), "reservation.sha256")
@@ -826,6 +841,12 @@ def workspace_info(home=None, runtime=None):
 
 def management_pins(workspace, *, source_root=ROOT):
     """Existing-management pins for a workload, taken only from a completed standalone bootstrap receipt."""
+    home = management_home(workspace)
+    release_transition_ready(home)
+    return bootstrap_pins(home, source_root / "Makefile", source_root=source_root)
+
+
+def management_home(workspace):
     home = Path(workspace)
     if not home.is_absolute():
         raise Stop("MANAGEMENT must be an absolute management workspace path")
@@ -837,9 +858,15 @@ def management_pins(workspace, *, source_root=ROOT):
     if state.is_symlink() or not state.is_dir():
         raise Stop("the management receipt directory must be a real directory inside the management workspace")
     owner_only_dir(state)
-    release_transition_ready(home)
+    return home
+
+
+def bootstrap_pins(home, link, *, source_root=ROOT):
+    """The pins of the completed bootstrap receipt of a management workspace linked to exactly `link`. An installation
+    transition passes the Makefile of its verified phase; every other caller goes through management_pins."""
+    state = home / "mgmt"
     makefile = home / "Makefile"
-    if not makefile.is_symlink() or makefile.resolve() != source_root / "Makefile":
+    if not makefile.is_symlink() or makefile.resolve() != link:
         raise Stop("the management workspace does not link to this reviewed checkout")
     path = home / "day0.yaml"
     if not owner_controlled(path, stat.S_ISREG, mask=0o022):
@@ -984,8 +1011,8 @@ class Deployment:
         config = object_at(supplied, "deployment",
                            "kind", "lab", "hostPool", "management", "apiAudit", "artifacts", "audit", *WORKSPACE_KEYS)
         if config.get("kind") not in ("management", "workload") and set(WORKSPACE_KEYS) & config.keys():
-            raise Stop("reservation, administrator, retirement, reset, upgrade, networkCheck and localPathStorage "
-                       "settings belong to workspaces "
+            raise Stop("reservation, administrator, retirement, reset, upgrade, networkCheck, localPathStorage and "
+                       "protection settings belong to workspaces "
                        "created by make init")
         self.runtime = verified_runtime(ROOT)
         self.destroy_resume_release = destroy_resume_release
@@ -1004,6 +1031,9 @@ class Deployment:
             raise Stop("release execution requires a standalone management or workload workspace")
         self.network = config.get("networkCheck", {})
         self.kind = config.get("kind")
+        self.protection_setting = config.get("protection")
+        if self.protection_setting not in (None, "none", "guard") or ("protection" in config and self.kind != "workload"):
+            raise Stop("protection must be none or guard and belongs to the workload workspace")
         self.local_path_storage = config.get("localPathStorage", True)
         if type(self.local_path_storage) is not bool or ("localPathStorage" in config and self.kind != "workload"):
             raise Stop("localPathStorage must be true or false and belongs to the workload workspace")
@@ -1552,6 +1582,17 @@ class Deployment:
                     or running["image"] not in allowed or running["imageID"].split("@")[-1].split("://")[-1] not in ids):
                 raise Stop("BYOH controller differs from the pinned running image")
 
+    def kcp_a1_pin(self):
+        """K1: the KubeadmControlPlane controller runs only the A1 image of the KCP lock, never the upstream one"""
+        lock = self.lockfile("KCP_A1_LOCK").read_text().splitlines()
+        [(_, source, index, manifest, config, policy)] = [line.split() for line in lock if line.startswith("image ")]
+        meta = dict(line.split()[1:3] for line in lock if line.startswith("meta "))
+        if (policy != "reproduced" or meta.get("build_provenance") != "REPRODUCED"
+                or source != "ghcr.io/openkubes/kubeadm-control-plane-controller:git-" + meta.get("source_commit", "")[:12]):
+            raise Stop("the pinned KubeadmControlPlane controller lock is not a reproduced A1 lock")
+        repo = source.rsplit(":", 1)[0]
+        return source, {source, repo + "@" + index, repo + "@" + manifest}, (index, manifest, config), meta["capi_version"]
+
     def providers(self, *, require_gates, scale_actors=None):
         namespace, byoh_ref, _, _ = self.byoh_pin()
         snapshot = self.get("providers.clusterctl.cluster.x-k8s.io,deployments", "-A")["items"]
@@ -1573,11 +1614,13 @@ class Deployment:
             "capi-kubeadm-bootstrap-controller-manager": "kubeadm-bootstrap-controller",
             "capi-kubeadm-control-plane-controller-manager": "kubeadm-control-plane-controller",
         }
-        images = {}
+        images, capi_version = {}, "?"
         for line in self.lockfile("CAPI_LOCK").read_text().splitlines():
             if line.startswith("image "):
                 _, ref, index, manifest, config_digest, _ = line.split()
                 images[ref] = (index, manifest, config_digest)
+            elif line.startswith("meta capi_version "):
+                capi_version = line.split()[2]
         targets = [(obj["metadata"], expected[obj["metadata"]["name"]])
                    for obj in snapshot if obj["kind"] == "Deployment" and obj["metadata"]["name"] in expected]
         if sorted(name for _, name in targets) != sorted(expected.values()):
@@ -1598,6 +1641,10 @@ class Deployment:
             [tag] = [value for value in images if value.rsplit("/", 1)[1].startswith(component + ":")]
             allowed = {tag, *(tag.rsplit(":", 1)[0] + "@" + value for value in images[tag][:2])}
             ids = images[tag]
+            if component == "kubeadm-control-plane-controller":
+                tag, allowed, ids, kcp_version = self.kcp_a1_pin()
+                if kcp_version != capi_version:
+                    raise Stop(f"the A1 KubeadmControlPlane controller lock is for CAPI {kcp_version}, the CAPI lock for {capi_version}")
             [manager] = [container for container in dep["spec"]["template"]["spec"]["containers"]
                          if container["name"] == "manager"]
             actor_key = {"cluster-api-controller": "BYOH_SCALE_CAPI_USER",
@@ -1605,7 +1652,7 @@ class Deployment:
             if scale_actors is not None and actor_key:
                 sa = dep["spec"]["template"]["spec"].get("serviceAccountName")
                 if not sa or scale_actors[actor_key] != f'system:serviceaccount:{meta["namespace"]}:{sa}':
-                    raise Stop(f"Guard identity differs from the verified CAPI v1.14.4 {component} Deployment")
+                    raise Stop(f"Guard identity differs from the verified CAPI {capi_version} {component} Deployment")
                 replicas, status = dep["spec"].get("replicas", 1), dep["status"]
                 if (dep["metadata"].get("deletionTimestamp") or replicas < 1 or len(pods) != replicas
                         or status.get("observedGeneration") != dep["metadata"]["generation"]
@@ -1618,8 +1665,13 @@ class Deployment:
             for pod in ready:
                 [status] = [value for value in pod.get("status", {}).get("containerStatuses", [])
                             if value["name"] == "manager"]
-                if (not status.get("ready") or status["image"] not in allowed
-                        or status["imageID"].split("@")[-1].split("://")[-1] not in ids):
+                image_id = status["imageID"].split("://")[-1]
+                # containerd names an image pulled only by digest by its ID (the pinned config), as kind-up accepts:
+                # only together with imageID = the pinned repository and digest
+                untagged = (status["image"] == ids[2]
+                            and image_id in {tag.rsplit(":", 1)[0] + "@" + value for value in ids[:2]})
+                if (not status.get("ready") or (status["image"] not in allowed and not untagged)
+                        or image_id.split("@")[-1] not in ids):
                     raise Stop(f"{resource} differs from the pinned running image")
         return controllers
 
@@ -2165,9 +2217,9 @@ class Deployment:
         state = {"management.json": (self.receipt, stat.S_ISREG), "kubeconfig": (Path(self.kubeconfig), stat.S_ISREG),
                  "admin": (self.home / "admin", stat.S_ISDIR),
                  "host-preparation": (self.directory / "host-preparation", stat.S_ISDIR)}
-        transition = self.directory / "release-transition"
-        if os.path.lexists(transition) or saved and transition.name in saved["files"]:
-            state[transition.name] = (transition, stat.S_ISDIR)
+        for transition in (self.directory / "release-transition", self.directory / "installation-transition"):
+            if os.path.lexists(transition) or saved and transition.name in saved["files"]:
+                state[transition.name] = (transition, stat.S_ISDIR)
 
         def identity(path, kind):
             if not os.path.lexists(path):
@@ -2464,7 +2516,8 @@ class Deployment:
                                "cluster_uid": plan["clusterUID"], "asset_ids": sorted(plan["reservations"])},
                      "inputs_digest": "sha256:" + plan_digest(plan["inputs"]),
                      "state_digest": "sha256:" + plan_digest(prepared),
-                     "changes": ["withdraw-target-guard-registration", "reset-target-cluster", "verify-host-cleanup",
+                     "changes": [*(() if self.protection() == "none" else ("withdraw-target-guard-registration",)),
+                                 "reset-target-cluster", "verify-host-cleanup",
                                  "retire-target-enrollments", "remove-original-enrollment-csrs",
                                  "release-target-reservations"],
                      "warnings": ["Workload Kubernetes data will be removed.",
@@ -2586,9 +2639,11 @@ class Deployment:
             raise Stop("destroy target Cluster differs from the original topology")
         deployment, registry = self.guard_ready(deployment_snapshot=True, verify_serving=True)
         original = registry_entries(registry["data"]["registry.json"])
+        # protection: none (OK-272 B02): the target was never registered; the shared Guard and siblings stay bound.
+        unregistered = abort or self.protection() == "none"
         if (registry.get("immutable") is not True
                 or (self.lab in original or any(entry["clusterUID"] == cluster_uid for entry in original.values())
-                    if abort else original.get(self.lab) != {"namespace": self.lab, "clusterName": self.lab, "clusterUID": cluster_uid})):
+                    if unregistered else original.get(self.lab) != {"namespace": self.lab, "clusterName": self.lab, "clusterUID": cluster_uid})):
             raise Stop("the original immutable Guard registry and target registration are required")
         strategy = deployment["spec"].get("strategy", {})
         unavailable = strategy.get("rollingUpdate", {}).get("maxUnavailable")
@@ -3187,7 +3242,33 @@ class Deployment:
 
         self.check_demo_slot()
 
+    def protection(self, *, record=False, first=False):
+        """The workload's protection mode: none or guard (OK-272 B02). The recorded mode wins; a workload with
+        lifecycle records but no recorded mode comes from a release that protects every workload, so it is guard.
+        An absent setting never disables a protection, and neither direction changes through day0.yaml."""
+        path = self.directory / PROTECTION_RECORD
+        saved = read_record(path)
+        setting = getattr(self, "protection_setting", None)
+        started = any(os.path.lexists(self.directory / name) for name in LIFECYCLE_RECORDS)
+        if saved is not None:
+            if set(saved) != {"mode", "source"} or saved["mode"] not in ("none", "guard"):
+                raise Stop("the recorded workload protection is unreadable; preserve it")
+            mode = saved["mode"]
+        else:
+            mode = "guard" if started else setting or "none"
+        if setting == "none" and mode == "guard":
+            raise Stop("this workload is protected by the Guard and protection: none does not disable it; disable "
+                       "the Guard only through the documented decommission")
+        if setting == "guard" and mode == "none":
+            raise Stop("this workload runs with protection: none; enabling the Guard on it (ok protect) is not "
+                       "supported yet")
+        if record and saved is None and (started or first):
+            save_record(path, {"mode": mode, "source": "recorded" if started else "day0.yaml"}, durable=True)
+        return mode
+
     def bootstrap(self):
+        if not self.management_only:
+            self.protection(record=True, first=True)   # bound before the first lifecycle write
         if self.management_only:
             print("== Check standalone management bootstrap scope", flush=True)
         else:
@@ -3234,6 +3315,7 @@ class Deployment:
                 if fresh_intent is None and (discovered == "fresh" or audit_args):
                     fresh_intent = bootstrap_inputs()
                 self.bundle("capi_bundle", "CAPI_LOCK")
+                self.bundle("kcp_bundle", "KCP_A1_LOCK")
                 self.bundle("byoh_bundle", "BYOH_LOCK")
                 options = {}
                 if fresh_intent is not None:
@@ -3423,8 +3505,26 @@ class Deployment:
             if (live["metadata"].get("namespace") != self.lab or live["metadata"].get("deletionTimestamp")
                     or any(live.get(key) != obj[key] for key in fields)):
                 raise Stop(f"{resource} differs from the locked workload upgrade permissions")
+        self.route_upgrade_extension(scope, receipt)
         if self.scope() != scope:
             raise Stop("workload scope changed after applying its upgrade permissions")
+
+    def route_upgrade_extension(self, scope, receipt):
+        """Route the in-place extension to this workload namespace in both protection modes: the standalone bootstrap
+        routes no workload, so each workload adds its namespace and keeps every namespace already routed."""
+        from inplace_bundle import Stop as BundleStop, route_patch
+
+        management = Path(self.management["workspace"]) / "mgmt/management.json"
+        try:
+            patch = route_patch(self.get("extensionconfig/okx-inplace-extension"), self.lab)
+            if patch is not None:
+                if self.scope() != scope or read_record(management) != receipt:
+                    raise Stop("workload scope changed before routing the in-place extension")
+                run(*self.k, "patch", "extensionconfig/okx-inplace-extension", "--type=json", "-p", json.dumps(patch))
+                if route_patch(self.get("extensionconfig/okx-inplace-extension"), self.lab) is not None:
+                    raise Stop(f"the in-place extension is not routed to {self.lab}")
+        except BundleStop as error:
+            raise Stop(str(error)) from error
 
     def management_bootstrap_scope(self):
         uid = self.identity()
@@ -3462,8 +3562,7 @@ class Deployment:
                                                         original_config=original_config, allow_reservation=True)
 
         inputs = verify_inputs()
-        if self.prepare_guard_bundle(expected=bundle_sha) != bundle_sha:
-            raise Stop("rendered Guard bundle differs from the original bootstrap approval")
+        self.verify_approved_guard_bundle(runtime, root, inputs, bundle_sha)
         scope, plan = record["scope"], plan_digest(inputs)
         relative = "scripts/mgmt/kind-up.sh"
         script = runtime.source(relative) if runtime is not None else (root / relative).read_bytes()
@@ -5294,6 +5393,44 @@ class Deployment:
             raise Stop("could not verify the rendered Guard bundle digest")
         return result[-1]
 
+    def verify_approved_guard_bundle(self, runtime, root, inputs, expected):
+        """Verify a completed bootstrap's approved Guard bundle with the in-place pins of the release that rendered
+        it (its approved tools.env, both locks and standalone target, from the authenticated tree), resolved as
+        remote.sh inplace names it, by the full bootstrap bundle check. A later release's pins (the F-4 mixed locks)
+        name another bundle. Read-only: no rebuild, copy, relabel or fallback."""
+        from inplace_bundle import Stop as BundleStop, verify
+
+        def source(relative):
+            return runtime.source(relative) if runtime is not None else (root / relative).read_bytes()
+
+        raw = source("scripts/mgmt/tools.env")
+        if inputs["files"].get(str(root / "scripts/mgmt/tools.env")) != digest(raw):
+            raise Stop("completed bootstrap receipt does not bind the in-place pins of its release")
+        tools = dict(line.split("=", 1) for line in raw.decode().splitlines()
+                     if line and not line.startswith("#") and "=" in line)
+        guard, extension = tools.get("INPLACE_GUARD_LOCK", ""), tools.get("INPLACE_EXTENSION_LOCK", "")
+        target = tools.get("INPLACE_STANDALONE_TARGET", "")
+        locked = re.fullmatch(r"byoh-guard-([0-9a-f]{7,40})(-compat-([0-9a-f]{7,40}))?\.lock", guard)
+        paired = re.fullmatch(r"byoh-extension-([0-9a-f]{7,40})\.lock", extension)
+        if (not locked or not paired or (locked[3] and locked[3] != paired[1])
+                or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", target)):
+            raise Stop("the bootstrap release does not pin its in-place Guard bundle")
+        for name, key in ((guard, "INPLACE_GUARD_LOCK_SHA256"), (extension, "INPLACE_EXTENSION_LOCK_SHA256")):
+            if digest(source(f"scripts/mgmt/{name}")) != tools.get(key):
+                raise Stop(f"{name} differs from the bootstrap release's tools.env")
+        rev = locked[1] if locked[1] == paired[1] else f"{locked[1]}-{paired[1]}"
+        bundle = self.home / "mgmt/artifacts" / f"inplace-{rev}-{SYSTEM_NS}-bootstrap"
+        # As remote.sh: completed older installs may still verify their original Guard-only bundle by digest.
+        if (bundle.parent / f"{bundle.name}-{target}").exists():
+            bundle = bundle.parent / f"{bundle.name}-{target}"
+        if not os.path.lexists(bundle):
+            raise Stop("the approved bootstrap Guard bundle is missing")
+        try:
+            verify(root / "scripts/mgmt" / guard, root / "scripts/mgmt" / extension, str(bundle), expected,
+                   bootstrap=True)
+        except BundleStop as error:
+            raise Stop(f"approved bootstrap Guard bundle: {error}") from error
+
     def bootstrap_guard_plan(self, lab):
         if self.mode != "fresh" or lab != (SYSTEM_NS if self.management_only else self.lab):
             raise Stop("expected the matching Day-0 bootstrap-managed cluster")
@@ -6146,6 +6283,9 @@ class Deployment:
         env = {**os.environ, **inputs, "OKC_DAY0_SCOPE": str(contract),
                "OKC_DAY0_SCOPE_SHA256": digest(contract.read_bytes())}
         env.pop("OKC_INTERNAL_UP_FD", None)
+        env.pop("OKX_PROTECTION", None)   # protection: none (OK-272 B02): only from the recorded workload mode
+        if upgrade and self.kind == "workload" and self.protection() == "none":
+            env["OKX_PROTECTION"] = "none"
         if up is None:
             run(engine, *args, env=env)
         else:
@@ -6602,16 +6742,33 @@ def workload_transition_ready(home, lab):
         from release_transition import receipts
         if receipts(directory)[-1][1]["phase"] != "complete":
             raise Stop("workload release transition is unresolved; continue the same signed transition")
+    config = doc(home / "day0.yaml", "deployment") if (home / "day0.yaml").exists() else None
+    management = ((config if isinstance(config, dict) else {}).get("management") or {}).get("workspace")
+    if management:   # AF-2: an open installation transition of its management fences the workload too
+        from release_transition import installation_pending
+        installation_pending(Path(management))
 
 
 @contextmanager
-def signed_management_recovery(original_index, operation, *, check_venv=True):
+def signed_management_recovery(original_index, operation, *, check_venv=True, tooling_transition=False):
     current = verified_runtime(ROOT)
     if (current is None or os.geteuid() == 0
             or Path(sys.executable).resolve() != (current.directory / "bin/python3").resolve(strict=True)):
         raise Stop(f"run {operation} as the workspace owner through the fixed installer release")
     previous = verified_original_runtime(original_index, current)
-    for path in ("scripts/mgmt/tools.env", "scripts/mgmt/api-audit-policy.yaml", "lib/requirements.lock"):
+    identical = ["scripts/mgmt/tools.env", "scripts/mgmt/api-audit-policy.yaml", "lib/requirements.lock"]
+    if tooling_transition:
+        # F-4: only the installation transition, and only for the one explicit inplace-tooling hop that the signed target
+        # authorizes from exactly this predecessor. tools.env may then differ in exactly the authorized pins:
+        # release_transition.compatible verifies them with the manifest, audit policy, kind-up and dependency pins.
+        if operation != "transition-installation":
+            raise Stop("only the installation transition may adopt authorized in-place tooling pins")
+        import release_transition as rt
+        _, delta = rt.successor_authorization(previous, current)
+        if delta.get("delta") == "inplace-tooling":
+            rt.compatible(previous, current, delta=delta)
+            identical.remove("scripts/mgmt/tools.env")
+    for path in identical:
         if previous.source(path) != current.source(path):
             raise Stop(f"cross-release management recovery requires identical pins: {path}")
     home = reject_infrastructure_path(Path.cwd().resolve())
@@ -6660,6 +6817,13 @@ def resume_management_bootstrap(original_index):
             raise Stop("bootstrap resume requires the approved collector SSH pin")
         plan, verify = deployment.resume_completed_management(read_record(deployment.receipt), original_release=previous)
         deployment.install_audit_collector(resume=(previous, plan, verify))
+
+
+def upgrade_verified_message(lab, version, protection):
+    """The closing upgrade report names the workload's protection mode (F-3)."""
+    if protection == "none":
+        return f"{lab}: upgrade to {version} verified (protection: none)."
+    return f"{lab}: protected upgrade to {version} verified."
 
 
 def main():
@@ -6721,6 +6885,22 @@ def main():
                 raise Stop("transition-release requires the digest of the original release")
             from release_transition import transition_release
             transition_release(sys.argv[2])
+            return 0
+        if sys.argv[1:2] == ["transition-installation"]:
+            if len(sys.argv) != 4:
+                raise Stop("transition-installation requires the original release digest and the workload name")
+            from installation_transition import transition_installation
+            transition_installation(sys.argv[2], sys.argv[3])
+            return 0
+        if sys.argv[1:2] == ["extension-rollout"]:
+            if len(sys.argv) != 5:
+                raise Stop("extension-rollout requires the original release digest, the workload and "
+                           "forward, rollback or verify")
+            import extension_rollout
+            try:
+                extension_rollout.main(*sys.argv[2:])
+            except extension_rollout.Stop as error:
+                raise Stop(str(error)) from error
             return 0
         if not os.environ.get("OKLAB_WORKSPACE"):
             raise Stop("run Day-0 targets from a deployment workspace")
@@ -6967,6 +7147,10 @@ def main():
         with lockfile as lock:
             if lock is not None:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if deployment.kind == "workload" and deployment.protection(record=not observer) == "none" and (
+                    operation in UNPROTECTED_REFUSED
+                    or operation in ("reserve", "reservation-plan") and os.environ.get("OKX_SCALE_ADDITION")):
+                raise Stop(f"{operation} is not available yet for a workload with protection: none; nothing was changed")
             started = monotonic()
             try:
                 if operation in ("bootstrap", "reserve", "enroll", "provision", "register-guard", "protect") and (
@@ -7052,7 +7236,7 @@ def main():
                         if state.get("outcome") == "completed" and state.get("stage") == "closed":
                             version = state["target"]
                             event.emit("OK", "WORKLOAD_UPGRADE_VERIFIED",
-                                       f"{deployment.lab}: protected upgrade to {version} verified.",
+                                       upgrade_verified_message(deployment.lab, version, deployment.protection()),
                                        step="verification", details={"version": version})
                 elif operation == "protected-scale-plan":
                     lab = resolved_lab(sys.argv[2], deployment.lab)
@@ -7113,6 +7297,6 @@ if __name__ == "__main__":
                      "check-destroy-resume-retirement", "check-up-step", "check-up-provision-fence"):
         sys.exit(main())
     if operation in ("recover", "reset-recover", "resume-destroy", "resume-management-bootstrap",
-                     "hosts-prepare-retired", "transition-release"):
+                     "hosts-prepare-retired", "transition-release", "transition-installation", "extension-rollout"):
         sys.exit(lifecycle_events.recovery_entry(operation, main))
     sys.exit(lifecycle_events.run_entry(operation, main))

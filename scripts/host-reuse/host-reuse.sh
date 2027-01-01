@@ -482,9 +482,10 @@ field() { awk -v h="$1" -v n="$2" '$1 == h { print $n }' "$TMPD/hosts"; }
 ordered_hosts() { awk '$3 == "worker" {print $1}' "$TMPD/hosts"; awk '$3 == "control-plane" {print $1}' "$TMPD/hosts" | sort -r; }
 node() { local h=$1; shift; "$SSH" "${SSH_OPTS[@]}" "root@$(field "$h" 2)" "$@"; }
 HT=(okx-host-hard-clean-cli.sh okx-host-hard-clean.sh okx-shim-identify.sh okx-shim-shutdown.sh)
-# the same text as host_tools_facts_cmd / host_tools_expected of scripts/mgmt/remote.sh: type, mode, owner of the five
-# files, sha256 of the four scripts, the configuration
-facts_cmd() { echo "hostname; cat /etc/machine-id; cd /usr/local/lib/okx-host-hard-clean && stat -c '%F %a %U:%G %n' /usr/local/bin/okx-host-hard-clean ${HT[1]} ${HT[2]} ${HT[3]} /etc/okx-host-hard-clean.env && sha256sum /usr/local/bin/okx-host-hard-clean ${HT[1]} ${HT[2]} ${HT[3]} | cut -d' ' -f1 && sort /etc/okx-host-hard-clean.env"; }
+# the same text as host_tools_facts_cmd / host_tools_expected of scripts/mgmt/remote.sh (HR-1; tests compare the rendered
+# texts): no cleanup transition marker (also not a dangling link), a real helper directory, then type, mode, owner of the
+# five files, sha256 of the four scripts, the configuration
+facts_cmd() { echo "hostname; cat /etc/machine-id; test ! -L /etc/.okx-cleanup-transition && test ! -e /etc/.okx-cleanup-transition && test ! -L /usr/local/lib/okx-host-hard-clean && cd /usr/local/lib/okx-host-hard-clean && stat -c '%F %a %U:%G %n' /usr/local/bin/okx-host-hard-clean ${HT[1]} ${HT[2]} ${HT[3]} /etc/okx-host-hard-clean.env && sha256sum /usr/local/bin/okx-host-hard-clean ${HT[1]} ${HT[2]} ${HT[3]} | cut -d' ' -f1 && sort /etc/okx-host-hard-clean.env"; }
 facts_expected() {
 	local s
 	s=${INSTALLED_CLEAN_SHA:-$(tools_value HOST_CLEAN_SHA256)}
@@ -500,7 +501,7 @@ host_ready() {
 	[ "$got" = "$(facts_expected "$h" "$machine_id")" ] && return 0
 	case "$got" in
 	"$h"$'\n'"$machine_id"*) stop "$h does not carry the complete, pinned okx-host-hard-clean (files, modes, owner, sha256, configuration): run 'make hosts-install-hard-clean LAB=$LAB'" ;;
-	UNREADABLE) stop "$h is not reachable over SSH, or carries no okx-host-hard-clean: run 'make hosts-install-hard-clean LAB=$LAB'" ;;
+	UNREADABLE) stop "$h is not reachable over SSH, carries no okx-host-hard-clean, or has a pending cleanup transition or a linked helper directory: check with 'make hosts-verify-hard-clean LAB=$LAB HOST=$h'; install with 'make hosts-install-hard-clean LAB=$LAB' only when no transition is pending" ;;
 	*) stop "the host at $(field "$h" 2) is not $h with the machine-id of the inventory" ;;
 	esac
 }
@@ -824,6 +825,7 @@ interrupted_host_check() {
 		  elif .[0].node == null then "partial" elif .[0].node == $h then "joined"
 		  else error("foreign node") end' "$DAY0_RESET_SCOPE") || stop "cannot classify $h"
 	# SSH uses -n. Pass only the fixed classification above to the pinned host.
+	# shellcheck disable=SC2016   # the script runs on the host: its $ expressions expand there, not here
 	node "$h" "allocation=$allocation;"'
 		set -eu
 		units=$(systemctl list-units --no-legend --plain --state=active,activating,deactivating "okx-inplace-*")
@@ -1388,6 +1390,7 @@ handoff_clean() {
 	destroy_guard_check withdrawn
 	destroy_confirmation cleanup ""
 	say "$h: signed $action, SHA256 $digest, destroy claim $claim"
+	# shellcheck disable=SC2016   # the script runs on the host: its $ expressions expand there, not here
 	remote='set -euo pipefail
 	umask 077
 	export OKX_CONFIRM=$6 OKX_EXPECT_HOSTNAME=$1 OKX_EXPECT_MACHINE_ID=$2 OKX_RUN_ID=host-reuse

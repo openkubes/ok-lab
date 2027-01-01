@@ -774,7 +774,16 @@ def ssh(argv):
     if "stat -c '%F %a %U:%G %n'" in cmd:
         if not flag("facts"):
             sys.exit(1)
-        return print(open(f"{D}/facts.{host}").read(), end="")
+        facts = open(f"{D}/facts.{host}").read()
+        # The host-side tests of the command, as a shell runs them: a cleanup transition marker (a file: test -e; a
+        # dangling link: test -L) or a linked helper directory ends the command after hostname and machine-id, failed.
+        for name, test in (("marker", "test ! -e /etc/.okx-cleanup-transition"),
+                           ("markerlink", "test ! -L /etc/.okx-cleanup-transition"),
+                           ("dirlink", "test ! -L /usr/local/lib/okx-host-hard-clean")):
+            if flag(name) and test in cmd:
+                print("".join(facts.splitlines(True)[:2]), end="")
+                sys.exit(1)
+        return print(facts, end="")
     if "okx-shim-identify.sh | grep -c" in cmd:
         return print("1\n0\nplan-ok" if flag("upgradeunit") else ("0\n1\nplan-ok" if flag("shim") else "0\n0\nplan-ok"))
     if "is-active okx-hard-clean.service" in cmd:

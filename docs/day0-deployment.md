@@ -19,7 +19,9 @@ working DNS, time synchronization, package/image egress and noninteractive root
 SSH. The pinned agent and installer select the BYOH host identities and
 network interface. Verify the actual hostnames, machine IDs and keys through a
 trusted channel. Management API access from the hosts and a preconfigured
-workload API TCP frontend for all three control planes are prerequisites.
+workload API TCP frontend for every control plane are prerequisites: three or
+more for HA, or the one control plane of a single-control-plane workload, whose
+workload endpoint is on TCP 6443.
 Use a single disjoint IPv4 pod CIDR and Service CIDR. Reserve hosts in the
 inventory to exclude them from enrollment and placement.
 
@@ -937,9 +939,13 @@ before any change with `GA blocker S-1` until the release that closes it.
 ### Reset an audited partial management bootstrap
 
 Use this recovery when the original signed release reached the recorded BYOH
-provider checkpoint and stopped before the workspace received a management
-kubeconfig or installed Guard. Keep the original management workspace, including
-`day0.yaml`, `known_hosts`, the bootstrap receipt and the prepared Guard bundle.
+provider checkpoint and stopped before it wrote the management receipt or
+installed Guard. A management kubeconfig that the bootstrap fetched before it
+stopped is allowed: the reset accepts it only if its single cluster names exactly
+the planned management API and CA, binds its digest to the approval, and moves it
+into the teardown archive. Any other kubeconfig stops the reset. Keep the
+original management workspace, including `day0.yaml`, `known_hosts`, the
+bootstrap receipt and the prepared Guard bundle.
 Keep both releases installed in the same installer cache and verifiable by the
 installed OK CLI.
 
@@ -968,6 +974,30 @@ archival and removal. If the identity or evidence differs, preserve the receipts
 and resolve the discrepancy before proceeding. After `PARTIAL MANAGEMENT RESET
 VERIFIED`, retain the local receipt and remote audit archive, then start a
 fresh management installation with the fixed release.
+
+#### Guided installations (`ok init` / `ok up`)
+
+A guided management bootstrap that stopped on a defect of its signed release
+stays `management bootstrapping`. `ok down` then reports "management bootstrap
+may still be open; run ok recover before teardown". `ok recover`, however,
+resumes the bootstrap with the same bound release and stops again on the same
+defect. A context also cannot be bound to another release. Install the fixed
+release next to the original one and run the audited reset above from the
+context's management workspace (`$XDG_STATE_HOME`, by default `~/.local/state`):
+
+```sh
+ok installer pull "<registry>/<repository>@$FIXED_RELEASE" --version <version>
+ok installer verify "$FIXED_RELEASE"
+cd "$XDG_STATE_HOME/ok/installations/<context>/management"
+ok installer run "$FIXED_RELEASE" make -f "$FIXED_RELEASE_DIR/oklab/Makefile" \
+  reset-partial-management ORIGINAL_RELEASE="$ORIGINAL_RELEASE"
+```
+
+With the OK CLI of the fixed release, `ok init --context <context>` then verifies
+the archived reset and reports that the installation has a verified teardown.
+`ok status` of that context still runs its original release and does not report
+the reset. Start the fresh installation in a new context with the same inputs,
+`ok init --context <new-context> ...`, followed by `ok up`.
 
 ## First-boot API audit logs
 

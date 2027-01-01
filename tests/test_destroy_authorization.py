@@ -418,6 +418,86 @@ class CompletedDirectUpgradeTeardown(unittest.TestCase):
         with self.assertRaisesRegex(d.Stop, "full seal"):
             self.flow.retirement_upgrade_history(self.cluster_uid, self.scope)
 
+    # F-3: completed provisioning is re-verified at the version of the verified closed upgrade only.
+    def f3_plan(self, version="v1.36.6"):
+        return {"runId": "provision-run", "containerd": "2.4.2",
+                "scope": {"name": self.flow.lab, "version": version, "controlPlaneReplicas": 1},
+                "topology": {"class": "openkubes-byoh", "version": version, "workers": {"machineDeployments": []}}}
+
+    def f3_objects(self, version):
+        return {"items": [{"kind": "Cluster", "metadata": {"uid": self.cluster_uid},
+                           "spec": {"topology": {"class": "openkubes-byoh", "version": version}}}]}
+
+    def f3_upgraded(self, plan, version):
+        import workload_completion as replay
+        return replay.upgraded_plan(self.flow, plan, self.scope, self.cluster_uid, self.f3_objects(version))
+
+    def test_f3_unchanged_version_keeps_the_provisioning_plan(self):
+        plan = self.f3_plan()
+        with patch.object(self.flow, "retirement_upgrade_history", side_effect=AssertionError("history read")):
+            self.assertIs(self.f3_upgraded(plan, "v1.36.6"), plan)
+
+    def test_f3_closed_upgrade_binds_only_the_live_version(self):
+        plan, before = self.f3_plan(), (self.upgrade / "state.json").read_bytes()
+        effective = self.f3_upgraded(plan, "v1.36.7")
+        self.assertEqual(plan, self.f3_plan())
+        self.assertEqual((effective["scope"]["version"], effective["topology"]["version"]), ("v1.36.7", "v1.36.7"))
+        effective["scope"]["version"] = effective["topology"]["version"] = "v1.36.6"
+        self.assertEqual(effective, plan)
+        self.assertEqual((self.upgrade / "state.json").read_bytes(), before)
+
+    def test_f3_refuses_unbound_foreign_open_or_tampered_version_changes(self):
+        original = copy.deepcopy(self.record)
+        cases = (
+            ("live-beyond-target", lambda: self.live["spec"]["topology"].update(version="v1.36.8"),
+             "v1.36.8", "live workload identity or version differs"),
+            ("foreign-cluster", lambda: self.record.update(clusterUID="10000000-0000-4000-8000-000000000009"),
+             "v1.36.7", "existing recovery gate"),
+            ("closure-pending", lambda: self.record.update(stage="closure-pending"), "v1.36.7", "existing recovery gate"),
+            ("abandoned", lambda: self.record.update(outcome="abandoned-before-any-version-change", verifiedAt="",
+                                                     kcpPatchIntent="", mdPatchIntent=""),
+             "v1.36.7", "not bound to a verified completed in-place upgrade"),
+        )
+        for name, change, live, reason in cases:
+            with self.subTest(case=name):
+                self.record = copy.deepcopy(original)
+                self.live["spec"]["topology"]["version"] = "v1.36.7"
+                change()
+                self.seal()
+                with self.assertRaisesRegex(d.Stop, reason):
+                    self.f3_upgraded(self.f3_plan(), live)
+        self.record = copy.deepcopy(original)
+        self.live["spec"]["topology"]["version"] = "v1.36.7"
+        self.seal()
+        with self.assertRaisesRegex(d.Stop, "does not continue from the provisioned version"):
+            self.f3_upgraded(self.f3_plan("v1.36.5"), "v1.36.7")
+        d.save_record(self.sealed / "uids-final.json", {"tampered": True})
+        with self.assertRaisesRegex(d.Stop, "full seal"):
+            self.f3_upgraded(self.f3_plan(), "v1.36.7")
+        import shutil
+        shutil.rmtree(self.upgrade)
+        with self.assertRaisesRegex(d.Stop, "not bound to a verified completed in-place upgrade"):
+            self.f3_upgraded(self.f3_plan(), "v1.36.7")
+
+    def test_f3_chained_upgrades_must_be_contiguous_and_end_with_the_current_run(self):
+        first = {**self.record, "runId": "first", "closedAt": "2026-01-01T00:00:30Z"}
+        earlier_generation = {**self.record, "runId": "old", "clusterUID": "10000000-0000-4000-8000-000000000009",
+                              "from": "v1.30.0", "target": "v1.30.1", "closedAt": "2025-01-01T00:00:00Z"}
+        for current, archived, live, reason in (
+                ({**self.record, "from": "v1.36.7", "target": "v1.36.8"}, first, "v1.36.8", None),
+                (self.record, earlier_generation, "v1.36.7", None),
+                ({**self.record, "from": "v1.36.8", "target": "v1.36.9"}, first, "v1.36.9", "does not continue"),
+                (first, {**self.record, "from": "v1.36.7", "target": "v1.36.8"}, "v1.36.8", "not bound")):
+            with self.subTest(current=current["target"], archived=archived["target"]):
+                d.save_record(self.upgrade / "state.json", current)
+                d.save_record(self.upgrade / "state-closed-1.json", archived)
+                with patch.object(self.flow, "retirement_upgrade_history", return_value="seal"):
+                    if reason is None:
+                        self.assertEqual(self.f3_upgraded(self.f3_plan(), live)["scope"]["version"], live)
+                    else:
+                        with self.assertRaisesRegex(d.Stop, reason):
+                            self.f3_upgraded(self.f3_plan(), live)
+
 
 
 

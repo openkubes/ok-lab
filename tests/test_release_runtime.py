@@ -138,7 +138,7 @@ class ReleaseRuntime(unittest.TestCase):
         shutil.copyfile(release.__file__, script)
         shutil.copyfile(release.ROOT / "lib/byoh_enroll.py", lib / "byoh_enroll.py")
         self.install_fixture_verifier(lib)
-        lock = release.ROOT / "scripts/mgmt/capi-v1.14.4.lock"
+        lock = release.ROOT / "scripts/mgmt/capi-v1.15.1.lock"
         bundle = self.bundle_directory / "artifacts" / "byoh" / lock.stem
         self.bundle_directory.chmod(0o700)
         bundle.mkdir(parents=True)

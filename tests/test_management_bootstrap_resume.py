@@ -21,6 +21,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import day0 as d
+import release_runtime as runtime
 import audit_observer_stop as observer
 import release_transition as transition
 
@@ -89,6 +90,7 @@ class CompletedManagementBootstrap(unittest.TestCase):
                                       "CAPI_LOCK_SHA256": "b" * 64, "BYOH_LOCK_SHA256": "c" * 64})
         self.flow.identity = Mock(return_value=UID)
         self.flow.prepare_guard_bundle = Mock(return_value=GUARD)
+        self.flow.verify_approved_guard_bundle = Mock()
         self.flow.lockfile = Mock()
         self.flow.verify_management_audit = Mock()
         self.flow.providers = Mock()
@@ -575,7 +577,8 @@ esac''')
         self.flow.guard_ready.assert_called_once_with(verify_serving=True)
         self.assertEqual(self.run.call_count, 2)
         self.assertIn("verify-management", self.run.call_args_list[0].args)
-        self.flow.prepare_guard_bundle.assert_called_once_with(expected=GUARD)
+        self.flow.prepare_guard_bundle.assert_not_called()
+        self.flow.verify_approved_guard_bundle.assert_called_once_with(self.previous, self.old / "oklab", self.approved, GUARD)
 
     def test_changed_ssh_inputs_stop_before_discovery_or_authorization(self):
         for pins in (self.management_pin + self.collector_pin + self.collector_pin,
@@ -730,6 +733,116 @@ esac''')
             self.invoke_cross_release()
         self.asked.assert_not_called()
         self.assertEqual(exporter.read_text(), "changed export")
+
+
+class HistoricalGuardBundleResolution(unittest.TestCase):
+    """A completed bootstrap's approved Guard bundle is resolved and verified with the in-place pins of the release
+    that rendered it (F-4 S1 regression). The real remote.sh, Deployment.verify_approved_guard_bundle, the
+    authenticated release source reader and the full inplace_bundle verifier run; only the bundle contents are
+    synthetic: invalid bundles the real verifier rejects by path (the genuine positive path is release evidence)."""
+    APPROVED = "c" * 64
+    ORIGINAL = "inplace-ea9febd8821b-okx-inplace-system-bootstrap"
+    MIXED = "inplace-ea9febd8821b-de42d52cc174-okx-inplace-system-bootstrap"
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.home = self.root / "workspace"
+        self.artifacts = self.home / "mgmt/artifacts"
+        self.artifacts.mkdir(mode=0o700, parents=True)
+        self.release = self.root / "bootstrap-release"
+        self.original = self.release / "oklab"
+        shutil.copytree(ROOT / "lib", self.original / "lib", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(ROOT / "scripts/mgmt", self.original / "scripts/mgmt")
+        pins = {"INPLACE_GUARD_LOCK": "byoh-guard-ea9febd8821b.lock",
+                "INPLACE_EXTENSION_LOCK": "byoh-extension-ea9febd8821b.lock"}
+        for key in tuple(pins):
+            pins[key + "_SHA256"] = d.digest((ROOT / "scripts/mgmt" / pins[key]).read_bytes())
+        self.edit_tools(lambda key, value: pins.get(key, value))
+        self.runtime = runtime.Runtime(self.release, "sha256:" + "1" * 64, "2" * 40, "sha256:" + "3" * 64, "4" * 64)
+        self.enterContext(patch.dict(os.environ, {
+            "OKLAB_WORKSPACE": str(self.home), "OKC_DAY0_MANAGEMENT_HOST": "192.0.2.10",
+            "PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin"}))
+        self.flow = object.__new__(d.Deployment)
+        vars(self.flow).update(home=self.home, management_only=True, remote=d.MGMT / "remote.sh")
+
+    def edit_tools(self, change):
+        tools = self.original / "scripts/mgmt/tools.env"
+        lines = [f"{line.split('=', 1)[0]}={change(*line.split('=', 1))}" if "=" in line and not line.startswith("#")
+                 else line for line in tools.read_text().splitlines()]
+        tools.write_text("\n".join(lines) + "\n")
+
+    def inputs(self, root=None):
+        tools = (root or self.original) / "scripts/mgmt/tools.env"
+        return {"files": {str(tools): d.digest(tools.read_bytes())}}
+
+    def verify(self, *, release=True):
+        if release:
+            return self.flow.verify_approved_guard_bundle(self.runtime, self.original, self.inputs(), self.APPROVED)
+        return self.flow.verify_approved_guard_bundle(None, d.ROOT, self.inputs(d.ROOT), self.APPROVED)
+
+    def refused(self, message, **kwargs):
+        with self.assertRaises(d.Stop) as stop:
+            self.verify(**kwargs)
+        self.assertIn(message, str(stop.exception))
+
+    def bundle(self, name, *, link=False):
+        path = self.artifacts / name
+        if link:
+            (self.root / "elsewhere").mkdir()
+            path.symlink_to(self.root / "elsewhere")
+        else:
+            path.mkdir(mode=0o700)
+            (path / "PROVENANCE.txt").write_text("INPLACE_BUILD_PROVENANCE=REPRODUCED\n")
+        return path
+
+    def test_current_remote_sh_cannot_find_the_original_bundle_as_in_s1(self):
+        self.bundle(self.ORIGINAL + "-v1.36.7")
+        with patch.object(d, "run", side_effect=lambda *args, capture=False, **kw: subprocess.run(
+                args, text=True, capture_output=True, timeout=60, check=True, **kw).stdout):
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                self.flow.prepare_guard_bundle(expected=self.APPROVED)
+        self.assertIn("STOP: the approved bootstrap Guard bundle is missing", error.exception.stderr)
+
+    def test_bootstrap_release_pins_resolve_and_fully_verify_the_original_bundle(self):
+        path = self.bundle(self.ORIGINAL + "-v1.36.7")
+        self.refused(f"bundle {path}: missing")
+
+    def test_bootstrap_release_pins_keep_the_legacy_guard_only_name(self):
+        path = self.bundle(self.ORIGINAL)
+        self.refused(f"bundle {path}: missing")
+
+    def test_missing_or_symlinked_original_bundle_is_refused(self):
+        self.bundle(self.MIXED + "-v1.36.7")
+        self.refused("the approved bootstrap Guard bundle is missing")
+        path = self.bundle(self.ORIGINAL + "-v1.36.7", link=True)
+        self.refused(f"bundle {path} is missing")
+
+    def test_current_mixed_bootstrap_resolves_its_own_bundle(self):
+        path = self.bundle(self.MIXED + "-v1.36.7")
+        self.refused(f"bundle {path}: missing", release=False)
+
+    def test_pins_outside_the_approved_receipt_or_release_are_refused(self):
+        self.bundle(self.ORIGINAL + "-v1.36.7")
+        approved = self.inputs()
+        self.edit_tools(lambda key, value: "v1.36.8" if key == "INPLACE_STANDALONE_TARGET" else value)
+        with self.assertRaisesRegex(d.Stop, "does not bind the in-place pins of its release"):
+            self.flow.verify_approved_guard_bundle(self.runtime, self.original, approved, self.APPROVED)
+        with self.assertRaisesRegex(d.Stop, "does not bind the in-place pins of its release"):
+            self.flow.verify_approved_guard_bundle(self.runtime, self.original, {"files": {}}, self.APPROVED)
+        self.edit_tools(lambda key, value: "byoh-guard-ea9febd8821b-compat-0000000.lock"
+                        if key == "INPLACE_GUARD_LOCK" else value)
+        self.refused("does not pin its in-place Guard bundle")
+
+    def test_changed_or_linked_original_lock_is_refused(self):
+        self.bundle(self.ORIGINAL + "-v1.36.7")
+        lock = self.original / "scripts/mgmt/byoh-extension-ea9febd8821b.lock"
+        original = lock.read_bytes()
+        lock.write_bytes(original + b"# changed\n")
+        self.refused("byoh-extension-ea9febd8821b.lock differs from the bootstrap release's tools.env")
+        lock.unlink()
+        (self.root / "outside.lock").write_bytes(original)
+        lock.symlink_to(self.root / "outside.lock")
+        self.refused("outside the authenticated OKLab tree")
 
 
 if __name__ == "__main__":

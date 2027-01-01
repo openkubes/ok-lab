@@ -19,7 +19,7 @@ manual Make targets below retain their own confirmation behavior.
 | Target | What it does | Phrase |
 |---|---|---|
 | `make upgrade-check K8S_VERSION=vX.Y.Z` | Read-only: every prerequisite, every blocker. | - |
-| `make upgrade-prepare K8S_VERSION=vX.Y.Z` | KCP `maxSurge` 0 (`remote.sh`, its own phrase), drainer identity (48 h token), netcheck workload. Idempotent, recorded. | `UPGRADE-PREPARE <lab> <version>` |
+| `make upgrade-prepare K8S_VERSION=vX.Y.Z` | KCP `maxSurge` 0 (`remote.sh`, its own phrase; a single control plane keeps 1), drainer identity (48 h token), netcheck workload. Idempotent, recorded. | `UPGRADE-PREPARE <lab> <version>` |
 | `make upgrade K8S_VERSION=vX.Y.Z` | Opens the window; all gates; control-plane grant and version patch. Again after the last control plane: all gates; worker grant and version patch. | `UPGRADE <lab> <version>`, later `UPGRADE-WORKERS <lab> <version>` |
 | `make upgrade-host K8S_VERSION=vX.Y.Z HOST=<name>` | The host Cluster API selected: per-host gate, the tooling's approval, wait, verify, connectivity. | `APPROVE <host> <version>` (asked by `host-step.sh` at the terminal) |
 | `make upgrade-status` | Read-only: recorded run, the Machine Cluster API selected, progress. | - |
@@ -107,10 +107,9 @@ Prerequisites after independent review and separate live authorization:
    make upgrade-close LAB="$LAB"
    ```
 
-The protected path requires a stable HA control plane and one topology worker
-group. Preparation sets `inPlaceControlPlane=true` on that Cluster. Fresh
-singleton provisioning retains surge one and its existing v1.36.6 installer
-qualification. The control-plane grant precedes the single native topology
+The protected path requires a stable control plane (one, or three and more) and one
+topology worker group. For HA, preparation sets `inPlaceControlPlane=true` on that
+Cluster. A single control plane keeps surge one (see below). The control-plane grant precedes the single native topology
 version write, which also places a run-bound hold on the worker topology.
 The worker grant precedes removal of that hold after all control planes pass
 verification. CAPI writes the generated KCP and MachineDeployment versions.
@@ -121,6 +120,74 @@ The existing guard, host approvals, backup, package, identity, RBAC, and
 network gates apply throughout. Close follows the existing grant expiration
 rules. Record the containerd versions and the etcd, CoreDNS and Cilium
 images before and after qualification and compare them to the baseline.
+
+## Extension routing (both protection modes)
+
+Cluster API asks the in-place extension only for Machines in a namespace that its ExtensionConfig selects. Elsewhere,
+or with `InPlaceUpdates` off, it replaces Machines without asking. Since BYOH v1.3.0 the ExtensionConfig names the
+workload namespaces (`kubernetes.io/metadata.name In [...]`), not the Guard label. A workload with `protection: none`
+is therefore routed exactly like a protected one, and no unnamed namespace is. The Guard stays optional.
+
+The route follows the lifecycle:
+- A standalone management bootstrap installs the ExtensionConfig with its own system namespace only. No workload is
+  routed yet.
+- Day-0 workload setup adds its namespace, in both protection modes. It keeps every namespace already routed (a
+  compare-and-swap patch), so a second workload on the same management does not unroute the first.
+- The OKLab rollout step does the same for its lab. A re-run writes nothing. A failed lookup writes nothing; a
+  confirmed absent ExtensionConfig is only created, never written over one that appeared meanwhile.
+- Workload teardown keeps the namespace and its route. A route to a namespace without Machines has no effect.
+- An older installation that routes by the Guard label keeps it at workload setup. The rollout of a v1.3.0 extension
+  converts it to a name route of every protected namespace plus its lab. An older bundle never replaces a live name
+  route.
+
+Readiness, and the gates before every version change (also on resume), require:
+- the ExtensionConfig routes by namespace name (or, older source, by the Guard label); a cluster-wide, NotIn or other
+  selector is refused;
+- the API server selects the workload namespace with that selector;
+- the ExtensionConfig is Discovered from the expected service with exactly the three in-place hooks;
+- no other registration serves those hooks;
+- `InPlaceUpdates` is on for both controllers, and `RuntimeSDK` on core.
+
+With an older Guard-label route, only protected namespaces are routed, so existing protected HA routing keeps
+working, also with several protected workloads. With `protection: none` it blocks.
+
+## Single control plane
+
+The same targets upgrade a cluster with one control plane. KubeadmControlPlane admission rejects `maxSurge` 0
+below three replicas, so a single control plane keeps `maxSurge` 1. It is updated in place, not replaced, when all
+of the following hold. Readiness checks each of them, preparation stops before it writes anything, and the gates
+check them again right before each version change, also on resume:
+
+- The extension is routed to the namespace (above).
+- The pinned BYOH tooling declares `# OKX_SINGLE_CONTROL_PLANE: v1`. That extension commit allows only an in-place
+  update for the only control-plane Machine. This also applies when it declines the change: Cluster API then blocks
+  the rollout visibly instead of replacing.
+- The management KubeadmControlPlane controller runs exactly the A1 image of `tools.env KCP_A1_LOCK`. A1 updates a
+  single replica in place when the extension allows no Replace.
+- `maxSurge` is 1 and no surge-zero intent is set.
+- The Machine is eligible for an in-place update. A1 replaces it without asking the extension when KubeadmControlPlane
+  `rollout.after` is set, when its certificates fall within `rollout.before` (plus one day for the run), or when it
+  carries a delete or remediate annotation.
+
+Preparation never writes surge zero for a single control plane.
+
+The workload API is unavailable while the only control plane restarts. The run reads the agent from
+management, then requires, in this order:
+
+1. the workload `/readyz`;
+2. VERIFY PASS and the static pods;
+3. the original kube-system UID, the same etcd members and etcd health.
+
+Only then does it release the workers. If the API does not return within the host wait, the run stops (exit 3) and
+no worker is approved. Two control planes are refused, because restarting one loses etcd quorum.
+
+The checks are the same with and without the Guard. The limits of `protection: none`:
+- Nothing on the API server enforces the conditions above between the checks. If someone changes the routing, the
+  gates, `rollout.after`/`rollout.before` or the annotations during a run, Cluster API may scale up a replacement.
+- A replacement needs a spare host. On isolated hosts (interim condition HR-1) it stays pending and the original
+  control plane keeps running. With the Guard, the deletion of the original is denied as well.
+- HA workers and HA control planes are replaced where the extension declines, as Cluster API does without the
+  Guard.
 
 ## What a run is bound to
 
@@ -292,6 +359,6 @@ rerun `make upgrade-close` to finish sealing and record the closed checkpoint.
   of request and status to the Machine UID is the primary proof.
 - A change of this repository's revision during a run is allowed and reported, not refused (the tooling commit and
   locks may not change).
-- `maxSurge` stays 0 afterwards (the guard denies raising it). The blueprint keeps its version: a later
+- `maxSurge` stays 0 afterwards (the guard denies raising it); a single control plane keeps 1. The blueprint keeps its version: a later
   `make reprovision` builds that version again.
 - One lab, one cluster, one operator. No multi-cluster support.

@@ -23,7 +23,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORM = "linux/amd64"
 REF_NAME = "org.opencontainers.image.ref.name"
-MANAGEMENT_LOCKS = ("CAPI_LOCK", "BYOH_LOCK", "INPLACE_GUARD_LOCK", "INPLACE_EXTENSION_LOCK")
+MANAGEMENT_LOCKS = ("CAPI_LOCK", "KCP_A1_LOCK", "BYOH_LOCK", "INPLACE_GUARD_LOCK", "INPLACE_EXTENSION_LOCK")
 
 
 @dataclass(frozen=True)

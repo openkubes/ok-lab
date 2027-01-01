@@ -137,6 +137,38 @@ def provisioning_objects(deployment, state):
     return objects, artifacts
 
 
+def upgraded_plan(deployment, plan, scope, uid, objects):
+    """The provisioning plan at the live Kubernetes version of a verified, closed in-place upgrade (F-3).
+
+    Only the version changes, and only when the live Cluster no longer runs the provisioned version: then the
+    sealed upgrade history of this Cluster must close with the current completed run at that version (live
+    Cluster, KCP and MachineDeployment checked, grants revoked) and chain contiguously from the provisioned
+    version. Every other identity, topology, host and add-on check stays with the unchanged judge."""
+    provisioned = plan["scope"]["version"]
+    clusters = [item for item in objects["items"] if item["kind"] == "Cluster"]
+    live = (clusters[0]["spec"].get("topology") or {}).get("version") if len(clusters) == 1 else None
+    if live == provisioned or plan["topology"].get("version") != provisioned:
+        return plan
+    directory = deployment.work / "upgrade"
+    if deployment.retirement_upgrade_history(uid, scope, live=True) is None:
+        raise d.Stop("the live Kubernetes version is not bound to a verified completed in-place upgrade")
+    current = d.read_record(directory / "state.json")
+    records = [current, *(d.read_record(path) for path in sorted(directory.glob("state-closed-*")))]
+    completed = sorted((record for record in records
+                        if record.get("clusterUID") == uid and record.get("outcome") == "completed"),
+                       key=lambda record: record["closedAt"])
+    version = provisioned
+    for record in completed:
+        if record.get("from") != version:
+            raise d.Stop("the verified upgrade history does not continue from the provisioned version")
+        version = record["target"]
+    if not completed or completed[-1] is not current or version != live:
+        raise d.Stop("the live Kubernetes version is not bound to a verified completed in-place upgrade")
+    effective = json.loads(json.dumps(plan))
+    effective["scope"]["version"] = effective["topology"]["version"] = live
+    return effective
+
+
 def verify_provisioning(deployment, receipt, scope):
     path = deployment.work / "host-reuse/topology-state.json"
     state = d.read_record(path) or {}
@@ -170,10 +202,12 @@ def verify_provisioning(deployment, receipt, scope):
         nodes = capture_file("nodes.json", json.loads(d.workload_access.capture((*kube, "get", "nodes", "-o", "json"))))
         addons = capture_file("addons.json", json.loads(d.workload_access.capture(
             (*kube, "get", "daemonsets,deployments", "-n", "kube-system", "-o", "json"))))
-        cmd_topology_provision_resume(log / "plan.json", log / "plan.json", log / "hostmap.json", observed, uid)
+        effective = upgraded_plan(deployment, plan, scope, uid, objects)
+        checked = log / "plan.json" if effective is plan else capture_file("plan.json", effective)
+        cmd_topology_provision_resume(checked, checked, log / "hostmap.json", observed, uid)
         cmd_topology_resume_records(path, observed, capture_file("artifacts.json", artifacts))
         try:
-            outcome = cmd_topology_ready(log / "plan.json", observed, log / "hostmap.json", uid,
+            outcome = cmd_topology_ready(checked, observed, log / "hostmap.json", uid,
                                          nodes, addons, path, read_only=True)
         except SystemExit as error:
             raise d.Stop("the original workload topology is not ready") from error

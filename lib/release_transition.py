@@ -16,6 +16,37 @@ from release_runtime import verified_original_runtime, verified_runtime
 from workspace_tools import owner_controlled, owner_only_dir, stage_venv, verify_venv
 
 OPERATION = "transition-release"
+INSTALLATION_JOURNAL = "installation-transition"
+INSTALLATION_PREREQUISITE = "approved-installation-transition"
+# The signed target's explicit successor authorization (F-4 WP02). "engine-only" changes OKLab engine source only.
+# "inplace-tooling" additionally replaces exactly the in-place Guard and Extension lock pins and the one in-place bundle
+# record they name, each from the exact predecessor value to the exact successor value the policy states.
+POLICY = "release-transitions.json"
+POLICY_FORMAT = "ok-release-transition-policy/v1"
+INPLACE_TOOLING_PINS = ("INPLACE_GUARD_LOCK", "INPLACE_GUARD_LOCK_SHA256",
+                        "INPLACE_EXTENSION_LOCK", "INPLACE_EXTENSION_LOCK_SHA256")
+INPLACE_BUNDLE_KEYS = {"kind", "name", "path", "lock", "lockSha256", "extensionLock", "extensionLockSha256", "verifiedBy"}
+
+
+def installation_pending(management_home, workload_home=None, lab=None):
+    """AF-2: while an installation transition is open (its journal or one of its receipts), only that transaction
+    may change either workspace."""
+    message = "an installation release transition is open: resume it with ok release-transition --cluster"
+    root = Path(management_home) / "mgmt" / INSTALLATION_JOURNAL
+    if os.path.lexists(root):
+        owner_only_dir(root)
+        names = sorted(path.name for path in root.iterdir())
+        last = day0.read_record(root / names[-1]) if names else None
+        if names and (not isinstance(last, dict) or last.get("phase") != "complete"):
+            raise day0.Stop(message)
+    directories = [Path(management_home) / "mgmt/release-transition"]
+    if workload_home is not None:
+        directories.append(Path(workload_home) / f"workload-{lab}/release-transition")
+    for directory in directories:
+        if os.path.lexists(directory):
+            saved = receipts(directory)[-1][1]
+            if saved["phase"] == "approved" and saved["plan"].get("prerequisites") == [INSTALLATION_PREREQUISITE]:
+                raise day0.Stop(message)
 
 
 def release_identity(runtime):
@@ -23,8 +54,9 @@ def release_identity(runtime):
             "manifest_sha256": runtime.manifest_sha256}
 
 
-def compatible(previous, current, *, destroy_cleanup_update=False):
-    """The transition changes engine source only. Keep the platform and all installed component pins."""
+def compatible(previous, current, *, destroy_cleanup_update=False, delta=None):
+    """The transition changes engine source only. Keep the platform and all installed component pins. With an explicit
+    inplace-tooling authorization (successor_authorization) exactly its pins and bundle record differ, nothing else."""
     def manifest(runtime):
         data = json.loads((runtime.directory / "ok-runtime.json").read_bytes())
         return {key: value for key, value in data.items() if key != "oklabCommit"}
@@ -35,10 +67,86 @@ def compatible(previous, current, *, destroy_cleanup_update=False):
             values = [line for line in values if not line.startswith(b"HOST_CLEAN_SHA256=")]
         return values
 
-    if (manifest(previous) != manifest(current) or pins(previous) != pins(current)
+    before, expected = manifest(previous), pins(previous)
+    if delta is not None and delta.get("delta") == "inplace-tooling":
+        before, expected = inplace_tooling(before, expected, delta)
+        exact_tooling_bytes(previous.source("scripts/mgmt/tools.env"), current.source("scripts/mgmt/tools.env"),
+                            delta["tools"])
+    elif delta is not None and delta.get("delta") != "engine-only":
+        raise day0.Stop("release transition knows no such authorized delta")
+    if (before != manifest(current) or expected != pins(current)
             or any(previous.source(path) != current.source(path) for path in (
                 "scripts/mgmt/api-audit-policy.yaml", "scripts/mgmt/kind-up.sh", "lib/requirements.lock"))):
         raise day0.Stop("release transition requires identical runtime components, host discovery and security pins")
+
+
+def inplace_tooling(manifest, pins, delta):
+    """The predecessor's manifest and pins with exactly the authorized in-place tooling replaced. Every stated
+    predecessor value must be the predecessor's own, once; the result must then equal the successor exactly."""
+    tools, bundle = delta["tools"], delta["bundle"]
+    if (not isinstance(tools, dict) or set(tools) != set(INPLACE_TOOLING_PINS) or not isinstance(bundle, dict)
+            or set(bundle) != {"from", "to"}
+            or not all(isinstance(pair, list) and len(pair) == 2 and all(isinstance(v, str) and v for v in pair)
+                       and pair[0] != pair[1] for pair in tools.values())):
+        raise day0.Stop("the in-place tooling authorization is malformed")
+    for side, record in ((0, bundle["from"]), (1, bundle["to"])):
+        if (not isinstance(record, dict) or set(record) != INPLACE_BUNDLE_KEYS or record["kind"] != "byoh-bundle"
+                or record["verifiedBy"] != "oklab:lib/inplace_bundle.py verify-frozen"
+                or (record["lock"], record["lockSha256"], record["extensionLock"], record["extensionLockSha256"]) != (
+                    "oklab:scripts/mgmt/" + tools["INPLACE_GUARD_LOCK"][side], tools["INPLACE_GUARD_LOCK_SHA256"][side],
+                    "oklab:scripts/mgmt/" + tools["INPLACE_EXTENSION_LOCK"][side],
+                    tools["INPLACE_EXTENSION_LOCK_SHA256"][side])
+                or (record["name"], record["path"]) != (
+                    Path(tools["INPLACE_GUARD_LOCK"][side]).stem, "artifacts/byoh/" + Path(tools["INPLACE_GUARD_LOCK"][side]).stem)):
+            raise day0.Stop("the authorized in-place bundle record does not match its authorized lock pins")
+    components = manifest.get("components")
+    if not isinstance(components, list) or components.count(bundle["from"]) != 1 or bundle["to"] in components:
+        raise day0.Stop("the predecessor does not ship exactly the in-place bundle the authorization replaces")
+    manifest = {**manifest, "components": [bundle["to"] if item == bundle["from"] else item for item in components]}
+    replaced, result = [], []
+    for line in pins:
+        key = line.split(b"=", 1)[0].decode(errors="replace") if b"=" in line and not line.startswith(b"#") else None
+        if key in tools:
+            if line != f"{key}={tools[key][0]}".encode():
+                raise day0.Stop(f"the predecessor pin {key} is not the one the authorization replaces")
+            replaced.append(key)
+            line = f"{key}={tools[key][1]}".encode()
+        result.append(line)
+    if sorted(replaced) != sorted(INPLACE_TOOLING_PINS):
+        raise day0.Stop("the predecessor does not pin each authorized in-place tooling value exactly once")
+    return manifest, result
+
+
+def exact_tooling_bytes(previous, current, tools):
+    """Byte equality of tools.env outside exactly the authorized replacements, line endings and the final newline
+    included (the line comparison above ignores them; kind-up.sh and inplace-up.sh would read a CR into a value)."""
+    lines = previous.split(b"\n")
+    for key, (before, after) in tools.items():
+        found = [index for index, line in enumerate(lines) if line == f"{key}={before}".encode()]
+        if len(found) != 1:
+            raise day0.Stop("the predecessor does not pin each authorized in-place tooling value exactly once")
+        lines[found[0]] = f"{key}={after}".encode()
+    if b"\n".join(lines) != current:
+        raise day0.Stop("release transition requires identical runtime components, host discovery and security pins")
+
+
+def successor_authorization(previous, current):
+    """The signed target's one explicit authorization for a hop from exactly this predecessor: (policy digest, entry).
+    No entry, a second entry or any other shape refuses; nothing is implied by compatibility alone."""
+    try:
+        raw = current.source(POLICY)
+        policy = json.loads(raw)
+    except (OSError, KeyError, ValueError, TypeError) as error:
+        raise day0.Stop(f"the signed target release has no release transition policy: {error}") from error
+    if not isinstance(policy, dict) or policy.get("format") != POLICY_FORMAT or not isinstance(policy.get("predecessors"), list):
+        raise day0.Stop(f"the signed target release does not authorize a transition from {previous.digest}")
+    entries = [entry for entry in policy["predecessors"] if isinstance(entry, dict) and entry.get("source") == previous.digest]
+    engine_only = {"source": previous.digest, "delta": "engine-only", "scope": "installation"}
+    if (len(entries) != 1 or entries[0] != engine_only and (
+            set(entries[0]) != {"source", "delta", "scope", "tools", "bundle"}
+            or (entries[0]["delta"], entries[0]["scope"]) != ("inplace-tooling", "installation"))):
+        raise day0.Stop(f"the signed target release does not authorize a transition from {previous.digest}")
+    return day0.digest(raw), entries[0]
 
 
 def updated_config(original, previous, current):
@@ -155,7 +263,9 @@ def verify_history(home, current, record, history, *, known=(), workload=None):
             seen.add(source.digest)
         if target.digest in seen or tip is not None and (source != tip or original != adopted):
             raise day0.Stop("release transition history is discontinuous or revisits a release")
-        compatible(source, target)
+        # An installation hop carries the explicit authorization its signed target names for exactly this source.
+        compatible(source, target, delta=successor_authorization(source, target)[1]
+                   if saved["plan"].get("prerequisites") == [INSTALLATION_PREREQUISITE] else None)
         adopted = updated_config(original, source, target)
         inputs = (binding(home, source, target, record, original, adopted, predecessor) if workload is None else
                   workload_binding(home, workload, source, target, original, adopted, saved["binding"], predecessor))
@@ -261,6 +371,7 @@ def transition_release(original_index):
 
 def transition_management(original_index):
     with day0.signed_management_recovery(original_index, OPERATION, check_venv=False) as (home, previous):
+        installation_pending(home)
         current = verified_runtime()
         compatible(previous, current)
         root = home / "mgmt/release-transition"
@@ -356,13 +467,19 @@ def transition_management(original_index):
 def workload_binding(home, lab, source, target, original, updated, observed, predecessor):
     scope = observed["scope"]
     generation = observed["previous_generation"]
+    active = observed.get("active")   # AF-2: an active workload moved together with its management
     if (set(scope) != {"lab", "managementUID", "namespaceUID"} or scope["lab"] != lab
-            or (generation is None) != (scope["namespaceUID"] is None)
+            or active is None and (generation is None) != (scope["namespaceUID"] is None)
+            or active is not None and (generation is not None or not isinstance(active, dict)
+                                       or scope["namespaceUID"] is None
+                                       or active.get("namespaceUID") != scope["namespaceUID"])
             or generation and generation["namespace_uid"] != scope["namespaceUID"]):
         raise day0.Stop("the workload release transition has a different scope")
     result = {"workspace": str(home), "source": release_identity(source), "target": release_identity(target),
               "scope": scope, "previous_generation": generation, "files": observed["files"],
               "previous_config_sha256": day0.digest(original.encode()), "target_config_sha256": day0.digest(updated.encode())}
+    if active is not None:
+        result["active"] = active
     if predecessor is not None:
         result["previous_receipt_sha256"] = day0.plan_digest(predecessor)
     return result
@@ -419,6 +536,9 @@ def transition_workload(home, original_index, locator=None):
     lab = day0.dns_label(settings["lab"], "lab")
     if len(lab) > 31 or lab.startswith("kube-") or lab in {*day0.grants.DENY_NS, "default"}:
         raise day0.Stop("release transition requires a dedicated workload namespace")
+    management = (settings.get("management") or {}).get("workspace")
+    if management:   # AF-2: never inside an open installation transition of its management
+        installation_pending(Path(management), home, lab)
     work = home / f"workload-{lab}"
     state = work / "day0"
     for path in (work, state):

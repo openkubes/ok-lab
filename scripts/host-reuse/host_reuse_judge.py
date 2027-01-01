@@ -1161,8 +1161,17 @@ def cmd_topology_management(snapshot, byoh_ns, byoh_image):
     topology_management(load(snapshot)["items"], byoh_ns, byoh_image)
 
 
+def pinned_capi_version():
+    """The CAPI provider version that scripts/mgmt/tools.env pins (CAPI_VERSION)."""
+    for line in (ROOT / "scripts" / "mgmt" / "tools.env").read_text().splitlines():
+        if line.startswith("CAPI_VERSION="):
+            return line.split("=", 1)[1].strip()
+    raise ValueError("scripts/mgmt/tools.env pins no CAPI_VERSION")
+
+
 def topology_management(objects, byoh_ns, byoh_image, *, require_gates=True):
     providers = [item for item in objects if item["kind"] == "Provider"]
+    capi_version = pinned_capi_version()
     managers = []
     for name, kind, deployment, gate in (
         ("cluster-api", "CoreProvider", "capi-controller-manager", True),
@@ -1170,8 +1179,8 @@ def topology_management(objects, byoh_ns, byoh_image, *, require_gates=True):
         ("kubeadm", "ControlPlaneProvider", "capi-kubeadm-control-plane-controller-manager", True),
     ):
         matches = [item for item in providers if item.get("providerName") == name and item.get("type") == kind]
-        if len(matches) != 1 or matches[0]["version"] != "v1.14.4":
-            raise ValueError(f"{kind} must be pinned to CAPI v1.14.4")
+        if len(matches) != 1 or matches[0]["version"] != capi_version:
+            raise ValueError(f"{kind} must be pinned to CAPI {capi_version}")
         managers.append((md(matches[0])["namespace"], deployment, gate))
     topology_controllers = []
     for ns, name, gate in [*managers, (byoh_ns, "byoh-controller-manager", False)]:

@@ -937,6 +937,7 @@ os.execv({real_ssh_keygen!r}, ['ssh-keygen', *sys.argv[1:]])
              ["upgrade", "", "run"], ["automatic", "", "v1.36.7"]),
             ("upgrade-close-recover", ["RUN_ID=original"],
              ["upgrade", "", "close-recover"], ["", "original", ""]),
+            ("upgrade-abandon", [], ["upgrade", "", "abandon"], ["", "", ""]),
         ):
             with self.subTest(target=target):
                 result = self.make(target, f"PYTHON={recorder}", *arguments)
@@ -1510,7 +1511,7 @@ class Day0(unittest.TestCase):
             d.Deployment.bootstrap(self.mock)
         self.confirm.assert_not_called()
         self.assertEqual([call.args for call in self.mock.bundle.call_args_list],
-                         [("capi_bundle", "CAPI_LOCK"), ("byoh_bundle", "BYOH_LOCK")])
+                         [("capi_bundle", "CAPI_LOCK"), ("kcp_bundle", "KCP_A1_LOCK"), ("byoh_bundle", "BYOH_LOCK")])
         self.assertEqual([call.args for call in self.run.call_args_list][:3],
                          [("fake-remote", "bootstrap-discover"), ("fake-remote", "bootstrap", "--byoh", "--day0-scope", "fresh"),
                           ("fake-remote", "kubeconfig")])
@@ -1780,7 +1781,8 @@ class Day0(unittest.TestCase):
         flow.k = ("fake-kubectl",)
         flow.mode = "existing"
         flow.lockfile = lambda name: d.MGMT / {
-            "CAPI_LOCK": "capi-v1.14.4.lock", "BYOH_LOCK": "byoh-7c8b292bde1e.lock",
+            "CAPI_LOCK": "capi-v1.15.1.lock", "BYOH_LOCK": "byoh-7c8b292bde1e.lock",
+            "KCP_A1_LOCK": "kcp-a1-eb914dd9cb47.lock",
         }[name]
         roles = [
             ("capi-controller-manager", "cluster-api", "CoreProvider", "cluster-api-controller", "cap-core"),
@@ -1793,14 +1795,19 @@ class Day0(unittest.TestCase):
                   if line.startswith("image ")]
         byoh = next(line.split() for line in flow.lockfile("BYOH_LOCK").read_text().splitlines()
                     if line.startswith("image "))
+        kcp_a1 = next(line.split() for line in flow.lockfile("KCP_A1_LOCK").read_text().splitlines()
+                      if line.startswith("image "))
         objects, pods = [], {}
         for name, provider, role, component, namespace in roles + [
                 ("byoh-controller-manager", None, None, None, "byoh-system")]:
             if role:
                 objects.append({"kind": "Provider", "metadata": {"namespace": namespace},
-                                "providerName": provider, "type": role, "version": "v1.14.4"})
+                                "providerName": provider, "type": role, "version": "v1.15.1"})
                 [entry] = [row for row in locked if row[1].rsplit("/", 1)[1].startswith(component + ":")]
                 image = entry[1]
+                if role == "ControlPlaneProvider":   # K1: the KCP runs the A1 image of the KCP lock
+                    upstream_kcp, entry = image, kcp_a1
+                    image = entry[1].rsplit(":", 1)[0] + "@" + entry[3]
             else:
                 entry = byoh
                 image = entry[1].rsplit(":", 1)[0] + "@" + entry[3]
@@ -1833,6 +1840,28 @@ class Day0(unittest.TestCase):
             return {"items": objects}
         flow.get = get
         self.assertEqual(len(flow.providers(require_gates=True)), 2)
+        kcp_dep = next(obj for obj in objects if obj["metadata"].get("name") == "capi-kubeadm-control-plane-controller-manager")
+        kcp_pod, kcp_manager = pods["cap-kcp"], kcp_dep["spec"]["template"]["spec"]["containers"][0]
+        a1_image = kcp_manager["image"]
+        kcp_manager["image"] = upstream_kcp
+        with self.assertRaisesRegex(d.Stop, "deployment template differs from the lock"):
+            flow.providers(require_gates=True)
+        kcp_manager["image"] = a1_image
+        kcp_pod["status"]["containerStatuses"][0]["imageID"] = "sha256:" + "0" * 64
+        with self.assertRaisesRegex(d.Stop, "differs from the pinned running image"):
+            flow.providers(require_gates=True)
+        kcp_pod["status"]["containerStatuses"][0]["imageID"] = kcp_a1[3]
+        # F2-N: containerd reports an image pulled only by digest by its ID (the pinned config)
+        kcp_status, a1_repo = kcp_pod["status"]["containerStatuses"][0], kcp_a1[1].rsplit(":", 1)[0]
+        kcp_status.update(image=kcp_a1[4], imageID=a1_repo + "@" + kcp_a1[3])
+        self.assertEqual(len(flow.providers(require_gates=True)), 2)
+        for image_id in ("registry.k8s.io/cluster-api/kubeadm-control-plane-controller@" + kcp_a1[3],
+                         a1_repo + "@sha256:" + "0" * 64):
+            with self.subTest(image_id=image_id):
+                kcp_status["imageID"] = image_id
+                with self.assertRaisesRegex(d.Stop, "differs from the pinned running image"):
+                    flow.providers(require_gates=True)
+        kcp_status.update(image=a1_image, imageID=kcp_a1[3])
         for mutate in ("stale pod", "manual mode", "unavailable replicas", "stale generation", "wrong digest"):
             with self.subTest(mutate=mutate):
                 dep, pod = copy.deepcopy(byoh_dep), copy.deepcopy(pods["byoh-system"])
@@ -2252,6 +2281,30 @@ day0_scope -
                 ("provision", "scale", "handoff-check", "protect", "lifecycle-status", "native-reset",
                  "hard-reset", "verify-clean")] + [("upgrade.sh", op) for op in
                 ("check", "automatic-run", "monitor", "close-recover")])
+
+    def test_upgrade_engine_receives_protection_none_only_from_the_recorded_mode(self):
+        # OK-272 B02: an inherited OKX_PROTECTION never reaches an engine; only a recorded none reaches upgrade.sh.
+        config = ROOT / "docs/examples/day0-existing.yaml"
+        with patch.dict(os.environ, {
+            "OKC_DAY0_CONFIG": str(config), "OKLAB_WORKSPACE": str(self.path),
+            "OKC_INVENTORY": str(ROOT / "docs/examples/day0-inventory.yaml"),
+            "OKC_CLUSTER": str(ROOT / "docs/examples/day0-cluster.yaml"),
+            "OKC_KNOWN_HOSTS": "", "OKX_PROTECTION": "none",
+        }):
+            flow = d.Deployment()
+            flow.kind = "workload"
+            Path(flow.known).write_text("fake pins only")
+            flow.checked_scope = Mock(return_value={"api": flow.api, "caSHA256": flow.ca, "managementUID": "mgmt-uid",
+                                                    "namespaceUID": "ns-uid"})
+            flow.enrolled_host_uids = Mock(return_value={name: name + "-uid" for name in flow.hosts})
+            seen = []
+            self.run.side_effect = lambda *args, env: seen.append((Path(args[0]).name, env.get("OKX_PROTECTION")))
+            for mode in ("guard", "none"):
+                flow.protection = Mock(return_value=mode)
+                flow.lifecycle("check", flow.lab, upgrade=True)
+                flow.lifecycle("lifecycle-status", flow.lab)
+            self.assertEqual(seen, [("upgrade.sh", None), ("host-reuse.sh", None),
+                                    ("upgrade.sh", "none"), ("host-reuse.sh", None)])
 
     def test_retirement_audits_original_enrollment_and_live_identities(self):
         flow = object.__new__(d.Deployment)

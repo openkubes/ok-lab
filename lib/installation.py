@@ -31,6 +31,8 @@ def profile(path, runtime):
         raise d.Stop("this fresh installation requires an explicit retirement choice for teardown without a backup")
     if type(data.get("local_path_storage", True)) is not bool:
         raise d.Stop("local_path_storage must be true or false")
+    if data.get("protection", "none") not in ("none", "guard"):
+        raise d.Stop("protection must be none or guard")
     return data
 
 
@@ -196,6 +198,8 @@ def workload_inputs(data, management, runtime):
               "retirement": {"withoutBackup": data["destroy_without_backup"]}}
     if data.get("local_path_storage") is False:
         config["localPathStorage"] = False
+    if "protection" in data:   # OK-272 B02: the guided choice reaches the workload before its first step
+        config["protection"] = data["protection"]
     cluster = default_workload_intent()
     cluster["metadata"] = {"name": name, "namespace": name}
     topology = cluster["spec"]["topology"]
@@ -388,10 +392,14 @@ def operation(name):
         binding = record(home, home / "admin" / f"{data['name']}.json")
         journal = record(workload, day0 / "destroy.json")
         provision = record(workload, day0 / "demo-protect.json")
+        unprotected = (record(workload, day0 / d.PROTECTION_RECORD) or {}).get("mode") == "none"
+        provisioned = (record(workload, day0 / "demo-provision.json") or {}).get("phase") == "done"
         if journal:
             result["workload"] = "removed" if journal.get("phase") == "done" else "tearing-down"
         elif provision and provision.get("phase") == "done":
             result["workload"] = "protected"
+        elif unprotected and provisioned:
+            result["workload"] = "ready"   # protection: none (OK-272 B02): provisioned without the Guard
         elif record(workload, directory / "unified-up-run.json"):
             result["workload"] = "installing"
         elif binding and admin == {"sha256": d.plan_digest(binding)}:
@@ -401,14 +409,15 @@ def operation(name):
             slot_uid = binding["slotUID"]
         else:
             result["workload"] = "configured"
-        if result["workload"] in ("protected", "tearing-down"):
+        if result["workload"] in ("protected", "ready", "tearing-down"):
             original = record(workload, day0 / "demo-provision.json") or {}
             evidence = original.get("evidence", {})
             reservation = record(workload, day0 / "reservation-operation.json") or {}
             assets = (journal or {}).get("coordination", {}).get("plan", {}).get("reservations")
             result.update(workload_uid=evidence.get("clusterUID"),
                           workload_assets=sorted(assets if assets is not None else reservation.get("reservationUIDs", {})),
-                          management_container=(binding or {}).get("container"))
+                          management_container=(binding or {}).get("container"),
+                          protection="none" if unprotected else "guard")   # OK-272 B02: the recorded mode
     if management_uid:
         result["management_uid"] = management_uid
     if slot_uid:
@@ -416,16 +425,50 @@ def operation(name):
     lifecycle_events.installation_result(result, data["name"])
 
 
+PARTIAL_RESET = "management-partial-reset.json"
+
+
+def partial_reset_retired(home, runtime, archive):
+    """F-2: a verified audited partial reset retired a management bootstrap that never wrote its receipt."""
+    saved = record(home, archive / PARTIAL_RESET) or {}
+    plan, remote = saved.get("plan") or {}, saved.get("remote") or {}
+    binding = (saved.get("scope") or {}).get("binding") or {}
+    uid, token = archive.name, plan.get("token", "")
+    if (saved.get("phase") != "verified" or os.path.lexists(archive / "management-teardown.json")
+            or binding.get("releaseDigest") != runtime.digest or plan.get("managementUID") != uid
+            or not re.fullmatch(r"[a-f0-9]{64}", token) or remote.get("verified") is not True
+            or remote.get("token") != token or remote.get("archive") != f"/root/ok-lab/teardown/{uid}"
+            or not re.fullmatch(r"[a-f0-9]{64}", str(remote.get("auditManifestSHA256", "")))
+            or not tools.owner_controlled(home / "known_hosts", stat.S_ISREG, mask=0o022)
+            or not archived_kubeconfig(home, archive, saved)):
+        raise d.Stop("cannot verify the partial management reset receipt")
+    return True
+
+
+def archived_kubeconfig(home, archive, saved):
+    """The kubeconfig a reset bound to its approval stays archived, owner-only and unchanged; a receipt without one
+    (older releases) admits none. A kubeconfig back in the workspace is never part of a retired management."""
+    held, archived = saved.get("kubeconfigSHA256"), archive / "kubeconfig"
+    if os.path.lexists(home / "mgmt/kubeconfig"):
+        return False
+    if "kubeconfigSHA256" not in saved:
+        return not os.path.lexists(archived)
+    return (isinstance(held, str) and re.fullmatch(r"[a-f0-9]{64}", held) is not None
+            and tools.owner_controlled(archived, stat.S_ISREG) and d.digest(archived.read_bytes()) == held)
+
+
 def retired(home, state, runtime):
     archive = state / "teardown"
     if (not os.path.lexists(archive) or os.path.lexists(state / "management-teardown.json")
-            or os.path.lexists(state / "management.json")):
+            or os.path.lexists(state / "management.json") or os.path.lexists(state / PARTIAL_RESET)):
         return False
     tools.owner_only_dir(archive)
     archives = [candidate for candidate in archive.iterdir()
                 if re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", candidate.name)]
     if len(archives) != 1:
         raise d.Stop("expected one verified management teardown archive")
+    if os.path.lexists(archives[0] / PARTIAL_RESET):
+        return partial_reset_retired(home, runtime, archives[0])
     saved = record(home, archives[0] / "management-teardown.json") or {}
     plan = saved.get("plan", {})
     uid = archives[0].name
@@ -463,9 +506,14 @@ def verify_status(deployment):
         namespace = deployment.get(f"namespace/{deployment.lab}")["metadata"]
         registration = d.read_record(deployment.directory / "guard-registration-plan.json") or {}
         topology = d.read_record(deployment.work / "host-reuse/topology-state.json") or {}
-        if (not completed.protection_state(deployment, namespace) or not topology.get("clusterUID")
-                or not completed.verify_completed(deployment, "provision", include_audit=False)):
-            raise d.Stop("the original workload is no longer ready with Guard protection")
-        completed.verify_guard_registration(deployment, registration, scope, topology["clusterUID"])
+        if deployment.protection() == "none":
+            if (completed.protection_state(deployment, namespace) or not topology.get("clusterUID")
+                    or not completed.verify_completed(deployment, "provision", include_audit=False)):
+                raise d.Stop("the original workload is no longer ready without Guard protection")
+        else:
+            if (not completed.protection_state(deployment, namespace) or not topology.get("clusterUID")
+                    or not completed.verify_completed(deployment, "provision", include_audit=False)):
+                raise d.Stop("the original workload is no longer ready with Guard protection")
+            completed.verify_guard_registration(deployment, registration, scope, topology["clusterUID"])
     if deployment.audit_collector() is not None and not deployment.install_audit_collector(check_only=True):
         raise d.Stop("the audit collector join is not verified")

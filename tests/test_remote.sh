@@ -76,17 +76,17 @@ g() { git -C "$G" -c user.name=test -c user.email=test@example.invalid -c commit
 # CAPI bundle mode (Gate B7.2): a small fake lock in the scratch repository and its bundle under $OKLAB_WORKSPACE
 mkdir -p "$G/lib"; cp "$R/lib/capi_bundle.py" "$R/lib/workspace_tools.py" "$R/lib/byoh_enroll.py" "$R/lib/release_runtime.py" "$G/lib/"
 install -d -m 700 "$OKLAB_WORKSPACE/mgmt"
-CB=$OKLAB_WORKSPACE/mgmt/artifacts/capi-v1.14.4; mkdir -p "$CB/bin" "$CB/repo/cluster-api/v1.14.4"
-echo fake-clusterctl > "$CB/bin/clusterctl"; echo "# core" > "$CB/repo/cluster-api/v1.14.4/core-components.yaml"
+CB=$OKLAB_WORKSPACE/mgmt/artifacts/capi-v1.15.1; mkdir -p "$CB/bin" "$CB/repo/cluster-api/v1.15.1"
+echo fake-clusterctl > "$CB/bin/clusterctl"; echo "# core" > "$CB/repo/cluster-api/v1.15.1/core-components.yaml"
 sh256() { shasum -a 256 "$1" | cut -d' ' -f1; }
 Z=sha256:$(printf z | shasum -a 256 | cut -d' ' -f1)
-{ printf 'meta capi_version v1.14.4\nmeta source_commit 4356c154f4a76b8939748ef7ebc2d0793ffe47e8\nmeta cert_manager_version v1.21.3\nmeta build_provenance ATTESTED\n'
-  echo "binary bin/clusterctl $(sh256 "$CB/bin/clusterctl") registry.k8s.io/cluster-api/clusterctl:v1.14.4 $Z $Z /clusterctl k8s-releng"
-  echo "file repo/cluster-api/v1.14.4/core-components.yaml $(sh256 "$CB/repo/cluster-api/v1.14.4/core-components.yaml") https://example.invalid/core.yaml"
-  echo "image registry.k8s.io/cluster-api/cluster-api-controller:v1.14.4 $Z $Z $Z k8s-releng"; } > "$G/scripts/mgmt/capi-v1.14.4.lock"
-printf 'LOCK_SHA256=%s\nCLUSTERCTL_BUILD_PROVENANCE=ATTESTED\n' "$(sh256 "$G/scripts/mgmt/capi-v1.14.4.lock")" > "$CB/PROVENANCE.txt"
-(cd "$CB" && shasum -a 256 bin/clusterctl repo/cluster-api/v1.14.4/core-components.yaml) > "$CB/SHA256SUMS"
-sed -i.o "s/^CAPI_LOCK_SHA256=.*/CAPI_LOCK_SHA256=$(sh256 "$G/scripts/mgmt/capi-v1.14.4.lock")/" "$G/scripts/mgmt/tools.env"; rm -f "$G/scripts/mgmt/tools.env.o"
+{ printf 'meta capi_version v1.15.1\nmeta source_commit b56eefae9e83115018d55dcd0e449a9322545f92\nmeta cert_manager_version v1.21.3\nmeta build_provenance ATTESTED\n'
+  echo "binary bin/clusterctl $(sh256 "$CB/bin/clusterctl") registry.k8s.io/cluster-api/clusterctl:v1.15.1 $Z $Z /clusterctl k8s-releng"
+  echo "file repo/cluster-api/v1.15.1/core-components.yaml $(sh256 "$CB/repo/cluster-api/v1.15.1/core-components.yaml") https://example.invalid/core.yaml"
+  echo "image registry.k8s.io/cluster-api/cluster-api-controller:v1.15.1 $Z $Z $Z k8s-releng"; } > "$G/scripts/mgmt/capi-v1.15.1.lock"
+printf 'LOCK_SHA256=%s\nCLUSTERCTL_BUILD_PROVENANCE=ATTESTED\n' "$(sh256 "$G/scripts/mgmt/capi-v1.15.1.lock")" > "$CB/PROVENANCE.txt"
+(cd "$CB" && shasum -a 256 bin/clusterctl repo/cluster-api/v1.15.1/core-components.yaml) > "$CB/SHA256SUMS"
+sed -i.o "s/^CAPI_LOCK_SHA256=.*/CAPI_LOCK_SHA256=$(sh256 "$G/scripts/mgmt/capi-v1.15.1.lock")/" "$G/scripts/mgmt/tools.env"; rm -f "$G/scripts/mgmt/tools.env.o"
 # BYOH bundle (--byoh, Gate B9.2): a small fake lock in the scratch repository and its bundle under $OKLAB_WORKSPACE
 cp "$R/lib/byoh_bundle.py" "$G/lib/"
 BYB=$OKLAB_WORKSPACE/mgmt/artifacts/byoh-15b668d; BC=15b668d4ced7fae2ee78b9175f23cf23c031f90a BA=sha256:$(printf ba | shasum -a 256 | cut -d' ' -f1)
@@ -98,6 +98,12 @@ printf 'kind: Deployment\nmetadata:\n  name: byoh-controller-manager\n  namespac
   echo "file manifest/byoh-components.yaml $(sh256 "$BYB/manifest/byoh-components.yaml")"; } > "$G/scripts/mgmt/byoh-15b668d.lock"
 printf 'LOCK_SHA256=%s\nBYOH_BUILD_PROVENANCE=REPRODUCED\n' "$(sh256 "$G/scripts/mgmt/byoh-15b668d.lock")" > "$BYB/PROVENANCE.txt"
 (cd "$BYB" && shasum -a 256 manifest/byoh-components.yaml) > "$BYB/SHA256SUMS"
+# A1 KCP bundle (K1): the committed lock of the scratch repository and a bundle naming exactly its image
+cp "$R/lib/kcp_bundle.py" "$G/lib/"
+KLOCK=$(sed -n 's/^KCP_A1_LOCK=//p' "$G/scripts/mgmt/tools.env"); KCB=$OKLAB_WORKSPACE/mgmt/artifacts/${KLOCK%.lock}; mkdir -p "$KCB"
+awk '$1 == "image" { split($2, r, ":"); print r[1] ":" r[2] "@" $4 }' "$G/scripts/mgmt/$KLOCK" | sed 's/:git-[0-9a-f]*@/@/' > "$KCB/IMAGE"
+printf 'LOCK_SHA256=%s\nKCP_BUILD_PROVENANCE=REPRODUCED\n' "$(sh256 "$G/scripts/mgmt/$KLOCK")" > "$KCB/PROVENANCE.txt"
+(cd "$KCB" && shasum -a 256 IMAGE) > "$KCB/SHA256SUMS"
 # the scratch tools.env pins the fake lock, whatever controller revision the repository pins
 sed -i.o -e "s/^BYOH_LOCK=.*/BYOH_LOCK=byoh-15b668d.lock/" -e "s/^BYOH_LOCK_SHA256=.*/BYOH_LOCK_SHA256=$(sh256 "$G/scripts/mgmt/byoh-15b668d.lock")/" "$G/scripts/mgmt/tools.env"; rm -f "$G/scripts/mgmt/tools.env.o"
 g init -q && g add -A && g commit -qm scratch || { echo "FAIL | scratch repository"; exit 1; }
@@ -141,15 +147,25 @@ grep -q "gateway is not ready; bootstrap refused" "$T/o" && ! grep -q "kind-up.s
 echo "BOOTSTRAP ok-lab-mgmt" | remote bootstrap > "$T/o" 2>&1
 grep -q "bash /root/ok-lab/kind-up.sh up /root/ok-lab/tools.env" "$FAKE_LOG" && ok "M8 bootstrap on a ready gateway runs the resumable 'kind-up.sh up'" || { ko "bootstrap"; cat "$T/o"; }
 EVB=""; for f in "$OKLAB_WORKSPACE/mgmt/commissioning/"*-remote-bootstrap-up.txt; do EVB=$f; done   # UTC-named: the last is the newest
-grep -q "SCP .*scripts/mgmt/capi-v1.14.4.lock root@192.168.99.1:/root/ok-lab/capi.lock" "$FAKE_LOG" && grep -q "SSH .*rm -rf /root/ok-lab/capi-bundle" "$FAKE_LOG" &&
+grep -q "SCP .*scripts/mgmt/capi-v1.15.1.lock root@192.168.99.1:/root/ok-lab/capi.lock" "$FAKE_LOG" && grep -q "SSH .*rm -rf /root/ok-lab/capi-bundle" "$FAKE_LOG" &&
   grep -q "SCP .* -r $CB root@192.168.99.1:/root/ok-lab/capi-bundle" "$FAKE_LOG" && grep -q "== CAPI bundle: $CB" "$T/o" &&
   [ "$(grep -n 'capi-bundle$' "$FAKE_LOG" | tail -1 | cut -d: -f1)" -lt "$(grep -n 'kind-up.sh up' "$FAKE_LOG" | cut -d: -f1)" ] &&
-  grep -qx "CAPI_LOCK=scripts/mgmt/capi-v1.14.4.lock" "$EVB" && grep -qx "CAPI_LOCK_SHA256=$(sh256 "$G/scripts/mgmt/capi-v1.14.4.lock")" "$EVB" &&
+  grep -qx "CAPI_LOCK=scripts/mgmt/capi-v1.15.1.lock" "$EVB" && grep -qx "CAPI_LOCK_SHA256=$(sh256 "$G/scripts/mgmt/capi-v1.15.1.lock")" "$EVB" &&
   grep -qx "CAPI_BUNDLE_SHA256SUMS=$(sh256 "$CB/SHA256SUMS")" "$EVB" &&
   ok "bundle mode: the locally verified bundle and its committed lock are pushed before kind-up runs; evidence names lock and bundle" || { ko "bundle push"; cat "$T/o" "$FAKE_LOG" "$EVB"; }
+grep -q "SCP .*scripts/mgmt/$KLOCK root@192.168.99.1:/root/ok-lab/kcp.lock" "$FAKE_LOG" && grep -q "SSH .*rm -rf /root/ok-lab/kcp-bundle" "$FAKE_LOG" &&
+  grep -q "SCP .* -r $KCB root@192.168.99.1:/root/ok-lab/kcp-bundle" "$FAKE_LOG" && grep -q "== A1 KCP bundle: $KCB" "$T/o" &&
+  [ "$(grep -n 'kcp-bundle$' "$FAKE_LOG" | tail -1 | cut -d: -f1)" -lt "$(grep -n 'kind-up.sh up' "$FAKE_LOG" | cut -d: -f1)" ] &&
+  grep -qx "KCP_A1_LOCK=scripts/mgmt/$KLOCK" "$EVB" && grep -qx "KCP_A1_LOCK_SHA256=$(sh256 "$G/scripts/mgmt/$KLOCK")" "$EVB" &&
+  ok "K1: the verified A1 KCP bundle and its committed lock are pushed with the CAPI bundle before kind-up runs; evidence names the lock" || { ko "kcp push"; cat "$T/o" "$EVB"; }
+echo "# edit" >> "$KCB/IMAGE"
+: > "$FAKE_LOG"; echo "BOOTSTRAP ok-lab-mgmt" | remote bootstrap > "$T/o" 2>&1
+grep -q "KCP bundle not ready" "$T/o" && ! grep -qE "kind-up.sh|^SCP" "$FAKE_LOG" &&
+  ok "K1: a KCP bundle that does not name the locked image is refused before anything is pushed" || { ko "kcp tampered"; cat "$T/o"; }
+sed -i.o '$d' "$KCB/IMAGE"; rm -f "$KCB/IMAGE.o"
 : > "$FAKE_LOG"; echo "BOOTSTRAP ok-lab-mgmt EXCEPTION EXC-1" | remote bootstrap --clusterctl-exception EXC-1 > "$T/o" 2>&1
 grep -q "no clusterctl exception is needed" "$T/o" && ! grep -qE "kind-up.sh|^SCP" "$FAKE_LOG" && ok "bundle mode refuses a clusterctl exception before any copy" || { ko "bundle exc"; cat "$T/o"; }
-echo x >> "$CB/repo/cluster-api/v1.14.4/core-components.yaml"
+echo x >> "$CB/repo/cluster-api/v1.15.1/core-components.yaml"
 : > "$FAKE_LOG"; echo "BOOTSTRAP ok-lab-mgmt" | remote bootstrap > "$T/o" 2>&1
 grep -q "CAPI bundle not ready" "$T/o" && grep -q "locked sha256" "$T/o" && ! grep -qE "kind-up.sh|^SCP" "$FAKE_LOG" &&
   ok "a tampered local bundle is refused before anything is pushed" || { ko "tampered bundle"; cat "$T/o"; }
@@ -159,22 +175,22 @@ grep -q "CAPI bundle not ready" "$T/o" && grep -q "lib/capi_bundle.py build" "$T
   ok "a missing bundle is refused with the build command, nothing pushed" || { ko "missing bundle"; cat "$T/o"; }
 : > "$FAKE_LOG"; echo "BOOTSTRAP ok-lab-mgmt" | remote bootstrap --kind-only > "$T/o" 2>&1
 grep -q "kind-up.sh kind /root/ok-lab/tools.env" "$FAKE_LOG" && ! grep -q "capi" "$FAKE_LOG" && ok "kind only needs no CAPI bundle and pushes none" || { ko "kind-only bundle"; cat "$T/o"; }
-mv "$CB.away" "$CB"; sed -i.o '$d' "$CB/repo/cluster-api/v1.14.4/core-components.yaml"; rm -f "$CB/repo/cluster-api/v1.14.4/core-components.yaml.o"
-echo "# edit" >> "$G/scripts/mgmt/capi-v1.14.4.lock"
+mv "$CB.away" "$CB"; sed -i.o '$d' "$CB/repo/cluster-api/v1.15.1/core-components.yaml"; rm -f "$CB/repo/cluster-api/v1.15.1/core-components.yaml.o"
+echo "# edit" >> "$G/scripts/mgmt/capi-v1.15.1.lock"
 : > "$FAKE_LOG"; echo "BOOTSTRAP ok-lab-mgmt" | remote bootstrap > "$T/o" 2>&1
 grep -q "does not match CAPI_LOCK_SHA256" "$T/o" && ! grep -qE "kind-up.sh|^SCP" "$FAKE_LOG" && ok "a lock that differs from tools.env's pin is refused" || { ko "lock pin"; cat "$T/o"; }
-sed -i.o "s/^CAPI_LOCK_SHA256=.*/CAPI_LOCK_SHA256=$(sh256 "$G/scripts/mgmt/capi-v1.14.4.lock")/" "$G/scripts/mgmt/tools.env"; rm -f "$G/scripts/mgmt/tools.env.o"
+sed -i.o "s/^CAPI_LOCK_SHA256=.*/CAPI_LOCK_SHA256=$(sh256 "$G/scripts/mgmt/capi-v1.15.1.lock")/" "$G/scripts/mgmt/tools.env"; rm -f "$G/scripts/mgmt/tools.env.o"
 : > "$FAKE_LOG"; echo "BOOTSTRAP ok-lab-mgmt" | remote bootstrap > "$T/o" 2>&1
 grep -qE "differs from HEAD|CAPI bundle not ready" "$T/o" && ! grep -qE "kind-up.sh|^SCP" "$FAKE_LOG" &&
   ok "an uncommitted lock (even with a matching local pin) is never pushed" || { ko "uncommitted lock"; cat "$T/o"; }
-g checkout -q -- scripts/mgmt/capi-v1.14.4.lock scripts/mgmt/tools.env
+g checkout -q -- scripts/mgmt/capi-v1.15.1.lock scripts/mgmt/tools.env
 # ---- BYOH controller bundle (--byoh) ------------------------------------------------------------------------------------
 : > "$FAKE_LOG"; echo "BOOTSTRAP ok-lab-mgmt" | remote bootstrap --byoh > "$T/o" 2>&1
 grep -q "not confirmed" "$T/o" && ! grep -qE "kind-up.sh|^SCP" "$FAKE_LOG" && ok "--byoh needs its own confirmation phrase (BOOTSTRAP ok-lab-mgmt BYOH)" || { ko "byoh phrase"; cat "$T/o"; }
 : > "$FAKE_LOG"; echo "BOOTSTRAP ok-lab-mgmt BYOH" | remote bootstrap --byoh > "$T/o" 2>&1
 EVY=""; for f in "$OKLAB_WORKSPACE/mgmt/commissioning/"*-remote-bootstrap-up.txt; do EVY=$f; done
 grep -q "SCP .*scripts/mgmt/byoh-15b668d.lock root@192.168.99.1:/root/ok-lab/byoh.lock" "$FAKE_LOG" && grep -q "SSH .*rm -rf /root/ok-lab/byoh-bundle" "$FAKE_LOG" &&
-  grep -q "SCP .* -r $BYB root@192.168.99.1:/root/ok-lab/byoh-bundle" "$FAKE_LOG" && grep -q "SCP .*capi-v1.14.4.lock" "$FAKE_LOG" &&
+  grep -q "SCP .* -r $BYB root@192.168.99.1:/root/ok-lab/byoh-bundle" "$FAKE_LOG" && grep -q "SCP .*capi-v1.15.1.lock" "$FAKE_LOG" &&
   grep -q "bash /root/ok-lab/kind-up.sh up /root/ok-lab/tools.env --byoh$" "$FAKE_LOG" && grep -q "BYOH controller: scripts/mgmt/byoh-15b668d.lock" "$T/o" &&
   grep -qx "BYOH_LOCK=scripts/mgmt/byoh-15b668d.lock" "$EVY" && grep -qx "BYOH_LOCK_SHA256=$(sh256 "$G/scripts/mgmt/byoh-15b668d.lock")" "$EVY" &&
   grep -qx "BYOH_BUNDLE_SHA256SUMS=$(sh256 "$BYB/SHA256SUMS")" "$EVY" &&
@@ -750,7 +766,7 @@ if grep -nE 'certificate approve|/approval|subresource=approval' "$R/scripts/mgm
 else ok "no CSR approval anywhere in remote.sh or lib/byoh_enroll.py"; fi
 unset OK_LAB_KUBECTL
 # the exception-record tests below exercise the GitHub path (CLUSTERCTL_SOURCE=github, UNVERIFIED), committed in scratch
-sed -i.o -e 's/^CLUSTERCTL_SOURCE=bundle/CLUSTERCTL_SOURCE=github/' -e 's/^CLUSTERCTL_VERSION=v1.14.4/CLUSTERCTL_VERSION=v1.14.4\nCLUSTERCTL_SHA256=c7301a8515ed329562b06c958463051dd55d9649fac591393f5df54a868fa79b\nCLUSTERCTL_PROVENANCE=UNVERIFIED/' "$G/scripts/mgmt/tools.env"
+sed -i.o -e 's/^CLUSTERCTL_SOURCE=bundle/CLUSTERCTL_SOURCE=github/' -e 's/^\(CLUSTERCTL_VERSION=.*\)/\1\nCLUSTERCTL_SHA256=c7301a8515ed329562b06c958463051dd55d9649fac591393f5df54a868fa79b\nCLUSTERCTL_PROVENANCE=UNVERIFIED/' "$G/scripts/mgmt/tools.env"
 rm -f "$G/scripts/mgmt/tools.env.o"; g commit -qam "github mode for the exception tests"
 : > "$FAKE_LOG"; echo "BOOTSTRAP ok-lab-mgmt" | remote bootstrap --kind-only > "$T/o" 2>&1
 grep -q "bash /root/ok-lab/kind-up.sh kind /root/ok-lab/tools.env" "$FAKE_LOG" && ! grep -q "kind-up.sh up" "$FAKE_LOG" && grep -q "no clusterctl, no CAPI" "$T/o" &&
@@ -774,7 +790,7 @@ cat > "$T/rec.py" <<'EOF'
 import sys
 f, ref, pin, approved, expires, *over = sys.argv[1:]
 rec = {"REF": ref, "DECISION_REF": "GATE1-TEST", "REASON": "offline test", "APPROVER": "tester", "APPROVED": approved,
-       "EXPIRES": expires, "ARTIFACT": "clusterctl-linux-amd64 v1.14.4", "DIGEST": "sha256:" + pin}
+       "EXPIRES": expires, "ARTIFACT": "clusterctl-linux-amd64", "DIGEST": "sha256:" + pin}
 for o in over:
     k, _, v = o.partition("=")
     if v:

@@ -14,6 +14,7 @@
 #     the clusterctl test image and the real bundle are present, real clusterctl offline against the generated
 #     provider configuration (tests/test_clusterctl_real.sh; otherwise reported as skipped)
 # 3d. BYOH controller bundle: lib/byoh_bundle.py against a fake registry, git repository and rebuild (tests/test_byoh_bundle.py)
+# 3d1. A1 KCP bundle (K1): lib/kcp_bundle.py against a fake registry, fork repository and rebuild (tests/test_kcp_bundle.py)
 # 3b2. scripts/mgmt/inplace-up.sh with fake kubectl and docker (tests/test_inplace_up.sh)
 # 3d2. in-place bundle: lib/inplace_bundle.py, guard and extension, against a fake registry, the real config/inplace of the
 #      reviewed BYOH revision and its kustomize (tests/test_inplace_bundle.py; skipped without the BYOH repository)
@@ -28,6 +29,8 @@
 #     tests/fake_host_reuse.py); the guard field ownership also against a real API server when envtest binaries exist
 # 3l. in-place upgrade orchestration: scripts/upgrade against a model of the lab with the real Python helpers of the
 #     BYOH tooling (tests/test_upgrade.sh, tests/fake_upgrade.py; the flows are skipped without the BYOH repository)
+# 3m. lifecycle unit suites by unittest discovery: cleanup, host preparation, teardown, parallel enrollment, workload
+#     completion and resume, lifecycle events and profiles
 # Source secret check before suite-generated files, then ShellCheck and the secret-check negative test.
 set -uo pipefail
 R=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd -P) || exit 1
@@ -132,7 +135,7 @@ for suite in remote gw node kindup inplace_up verify; do
 done
 
 step "verified bundles, enrollment and blueprint"
-for suite in capi_bundle byoh_bundle inplace_bundle wp917_registry byoh_grants byoh_agent byoh_enroll workload_ha1 cilium_upgrade; do
+for suite in capi_bundle kcp_bundle byoh_bundle inplace_bundle wp917_registry byoh_grants byoh_agent byoh_enroll workload_ha1 cilium_upgrade; do
   run_test "$suite" python3 -W error::ResourceWarning "$R/tests/test_$suite.py"
 done
 run_test clusterctl_real bash "$R/tests/test_clusterctl_real.sh"
@@ -142,7 +145,13 @@ run_test host_reuse_lock python3 -W error::ResourceWarning "$R/tests/test_host_r
 run_test installation python3 -W error::ResourceWarning "$R/tests/test_installation.py"
 run_test local_path_storage python3 -W error::ResourceWarning "$R/tests/test_local_path_storage.py"
 run_test release_runtime python3 -W error::ResourceWarning "$R/tests/test_release_runtime.py"
+run_test release_transition_policy python3 -W error::ResourceWarning "$R/tests/test_release_transition_policy.py"
 run_test pivot_preflight python3 -W error::ResourceWarning "$R/tests/test_pivot.py"
+# unittest discovery: the first seven files have no unittest.main(); discovery fails when it finds no test (exit 5)
+for suite in cleanup_firewall cleanup_transition host_preparation management_teardown parallel_enrollment \
+    workload_completion workload_resume lifecycle_events lifecycle_profiles; do
+  run_test "$suite" python3 -W error::ResourceWarning -m unittest discover -s "$R/tests" -p "test_$suite.py"
+done
 for suite in host_reuse host_reuse_flow upgrade; do
   run_test "$suite" bash "$R/tests/test_$suite.sh"
 done

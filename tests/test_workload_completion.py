@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -163,3 +164,75 @@ class WorkloadCompletion(unittest.TestCase):
             with self.assertRaisesRegex(d.Stop, "original Machine"):
                 d.Deployment.verify_guard_denial(flow, "sample", "sample", expected_uids=["replaced"])
             request.assert_not_called()
+
+
+from host_reuse_judge import TOPOLOGY_RUN, topology_objects
+
+
+class CompletedProvisionAfterUpgrade(unittest.TestCase):
+    """F-3: status and the no-op ok up re-verify provisioning at the verified upgraded version only."""
+    UID = "10000000-0000-4000-8000-000000000001"
+
+    def plan(self, version="v1.36.6"):
+        return {"runId": "provision-run", "cni": "workload-cilium",
+                "scope": {"name": "sample", "namespace": "sample", "version": version},
+                "topology": {"classRef": {"name": "openkubes-byoh"}, "version": version}}
+
+    def cluster(self, live, **topology):
+        return {"kind": "Cluster", "metadata": {"uid": self.UID, "name": "sample",
+                                                "labels": {TOPOLOGY_RUN: "provision-run"}},
+                "spec": {"topology": {"classRef": {"name": "openkubes-byoh"}, "version": live, **topology}}}
+
+    def test_judge_still_binds_the_topology_and_accepts_only_the_substituted_version(self):
+        upgraded = self.plan("v1.36.7")
+        with self.assertRaisesRegex(ValueError, "provisioning scope changed"):
+            topology_objects(self.plan(), [self.cluster("v1.36.7")], self.UID)
+        self.assertEqual(topology_objects(upgraded, [self.cluster("v1.36.7")], self.UID)[0]["metadata"]["uid"], self.UID)
+        for drift in ({"version": "v1.36.8"}, {"classRef": {"name": "other"}}, {"variables": [{"name": "x"}]}):
+            with self.subTest(drift=drift), self.assertRaisesRegex(ValueError, "provisioning scope changed"):
+                topology_objects(upgraded, [self.cluster("v1.36.7", **drift)], self.UID)
+
+    def test_verify_provisioning_checks_the_effective_plan_and_nothing_else_changes(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        log = home / "log"
+        log.mkdir()
+        (home / "host-reuse").mkdir()
+        hosts = {"cp": "host-uid"}
+        d.save_record(home / "host-reuse/topology-state.json",
+                      {"phase": "done", "clusterUID": self.UID, "namespaceUID": "namespace-uid", "runId": "provision-run",
+                       "placementHostUIDs": hosts, "secretAccess": "", "artifacts": []})
+        d.save_record(log / "plan.json", self.plan())
+        d.save_record(log / "hostmap.json", {"cp": {"uid": "host-uid"}})
+        d.save_record(log / "outcome.json", {"clusterUID": self.UID})
+        flow = Mock(spec=d.Deployment)
+        flow.work, flow.directory, flow.known, flow.k = home, home, "known", ["kubectl"]
+        flow.enrolled_host_uids.return_value = hosts
+        receipt, scope = {"evidence": {"clusterUID": self.UID}}, {"namespaceUID": "namespace-uid"}
+        objects = {"items": [self.cluster("v1.36.7")]}
+        capture = lambda command: "ok" if command[-1] == "--raw=/readyz" else '{"items": []}'
+        for upgraded in (False, True):
+            seen = []
+            def record(name):
+                return lambda plan, *args, **kwargs: seen.append((name, Path(plan), json.loads(Path(plan).read_text()))) or (
+                    {"clusterUID": self.UID} if name == "ready" else None)
+            effective = self.plan("v1.36.7") if upgraded else None
+            with self.subTest(upgraded=upgraded), \
+                    patch.object(replay, "provisioning_evidence", return_value=log), \
+                    patch.object(replay, "provisioning_objects", return_value=(objects, {"items": []})), \
+                    patch.object(d.workload_access, "verified_credential", return_value=(b"raw", "ctx")), \
+                    patch.object(d.workload_access, "capture", side_effect=capture), \
+                    patch.object(replay, "upgraded_plan", side_effect=lambda dep, plan, *a: effective or plan) as chosen, \
+                    patch.object(replay, "cmd_topology_provision_resume", side_effect=record("resume")), \
+                    patch.object(replay, "cmd_topology_resume_records"), \
+                    patch.object(replay, "cmd_topology_ready", side_effect=record("ready")):
+                replay.verify_provisioning(flow, receipt, scope)
+                chosen.assert_called_once_with(flow, self.plan(), scope, self.UID, objects)
+                self.assertEqual([name for name, _, _ in seen], ["resume", "ready"])
+                for _, path, checked in seen:
+                    self.assertEqual(checked, effective or self.plan())
+                    self.assertEqual(path == log / "plan.json", not upgraded)
+            self.assertEqual(d.read_record(log / "plan.json"), self.plan())
+
+    def test_upgrade_report_names_the_protection_mode(self):
+        self.assertEqual(d.upgrade_verified_message("w", "v1.36.7", "none"), "w: upgrade to v1.36.7 verified (protection: none).")
+        self.assertEqual(d.upgrade_verified_message("w", "v1.36.7", "guard"), "w: protected upgrade to v1.36.7 verified.")

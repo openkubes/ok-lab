@@ -25,12 +25,13 @@ import byoh_agent
 import byoh_bundle
 import capi_bundle
 import inplace_bundle
+import kcp_bundle
 
 VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 FINGERPRINT = re.compile(r"[0-9A-F]{40}")
 REQUIRED_LOCKS = ("CAPI_LOCK", "BYOH_LOCK", "BYOH_AGENT_LOCK", "INPLACE_GUARD_LOCK",
-                  "INPLACE_EXTENSION_LOCK", "BYOH_INSTALLER_LOCK")
+                  "INPLACE_EXTENSION_LOCK", "BYOH_INSTALLER_LOCK", "KCP_A1_LOCK")
 
 
 def command(*args):
@@ -129,7 +130,7 @@ class Plan:
                                              str(self.locks["INPLACE_EXTENSION_LOCK"]))
         self.image_binaries = [(lock["image"]["amd64"], lock["binary"]) for lock in inplace]
         self.add_image(self.tools["KIND_NODE_IMAGE"], env.name)
-        for key in ("CAPI_LOCK", "BYOH_LOCK", "INPLACE_GUARD_LOCK", "INPLACE_EXTENSION_LOCK"):
+        for key in ("CAPI_LOCK", "KCP_A1_LOCK", "BYOH_LOCK", "INPLACE_GUARD_LOCK", "INPLACE_EXTENSION_LOCK"):
             path = self.locks[key]
             for row in records(path):
                 if row[0] == "image":
@@ -301,7 +302,7 @@ class Plan:
 
 
 def components(plan, target, source):
-    verifiers = {"CAPI_LOCK": capi_bundle, "BYOH_LOCK": byoh_bundle, "BYOH_AGENT_LOCK": byoh_agent}
+    verifiers = {"CAPI_LOCK": capi_bundle, "KCP_A1_LOCK": kcp_bundle, "BYOH_LOCK": byoh_bundle, "BYOH_AGENT_LOCK": byoh_agent}
     verified = []
     for key, module in verifiers.items():
         lock = plan.locks[key]

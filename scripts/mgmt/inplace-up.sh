@@ -28,7 +28,11 @@
 #                      where the controller already lists it, never added. Each Deployment is patched with a test of
 #                      its current value (compare-and-swap) and restarts; its rollout is awaited.
 #     extensionconfig  the ExtensionConfig, only with RuntimeSDK=true on the core controller; Discovered=True with the
-#                      three handlers is awaited
+#                      three handlers is awaited. A failed lookup stops with no write. A confirmed absent ExtensionConfig
+#                      is created (create only: one created meanwhile stops the step). An existing one is never applied
+#                      over: it keeps every namespace it routes, the bundle's namespace is added by a compare-and-swap
+#                      patch (a shared management cluster), and an older bundle that routes by the Guard label is
+#                      refused over a live name route
 #
 # Inputs, all re-checked here before anything is used: $WORK/inplace-guard.lock and $WORK/inplace-extension.lock with the
 # sha256 of TOOLS_ENV (INPLACE_GUARD_LOCK_SHA256, INPLACE_EXTENSION_LOCK_SHA256), both REPRODUCED and bound to the approved source pair; $WORK/inplace-bundle built by lib/inplace_bundle.py from exactly these locks for LAB (PROVENANCE.txt), holding
@@ -390,14 +394,72 @@ step_gates() {
   enable_gates capi-kubeadm-control-plane-system capi-kubeadm-control-plane-controller-manager "InPlaceUpdates" "RuntimeSDK"
 }
 
+route_plan() {   # keep | the JSON patch that adds the bundle's namespaces to the live route and keeps the others
+  # Read-only; every failed read fails the plan (it also runs as a condition, with errexit suppressed).
+  k get extensionconfig okx-inplace-extension -o json > "$WORK/inplace-extensionconfig.json" || return 1
+  k get namespaces -l "$LABEL=true" -o jsonpath='{range .items[*]}{.metadata.name}{" "}{end}' > "$WORK/inplace-protected.txt" || return 1
+  python3 - "$BUNDLE/manifest/70-extensionconfig.yaml" "$WORK/inplace-extensionconfig.json" "$WORK/inplace-protected.txt" <<'ROUTE'
+import json, re, sys
+manifest, live, protected = open(sys.argv[1]).read(), json.load(open(sys.argv[2])), open(sys.argv[3]).read().split()
+name = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+block = re.findall(r"(?m)^  namespaceSelector:\n    matchExpressions:\n    - key: kubernetes\.io/metadata\.name\n"
+                   r"      operator: In\n      values:\n((?:      - \S+\n)+)", manifest)
+spec = live.get("spec") or {}
+if spec.get("clientConfig", {}).get("service") != {"name": "inplace-extension-webhook-service", "namespace": "okx-inplace-system", "port": 443}:
+    sys.exit("the live ExtensionConfig okx-inplace-extension does not serve the in-place extension")
+selector = spec.get("namespaceSelector")
+guard = selector == {"matchLabels": {"safety.openkubes.org/in-place-only": "true"}}
+if not block:   # an older source routes by the Guard label
+    if guard:
+        print("keep")   # the live Guard-label route already routes every protected namespace
+        sys.exit()
+    sys.exit("an older bundle routes by the Guard label and would drop the live route: refused")
+want = re.findall(r"      - (\S+)\n", block[0])
+terms = (selector or {}).get("matchExpressions") or [{}]
+if guard:
+    have = protected   # an older Guard-label route: every protected namespace stays routed, now by its name
+elif (set(selector or {}) == {"matchExpressions"} and len(terms) == 1 and set(terms[0]) == {"key", "operator", "values"}
+      and terms[0]["key"] == "kubernetes.io/metadata.name" and terms[0]["operator"] == "In" and terms[0]["values"]):
+    have = terms[0]["values"]
+    if set(want) <= set(have):
+        print("keep")
+        sys.exit()
+else:
+    sys.exit("the live ExtensionConfig routes neither by namespace name nor by the Guard label: refused")
+if not all(name.fullmatch(n) for n in want + have):
+    sys.exit("the route names an invalid namespace")
+print(json.dumps([{"op": "test", "path": "/metadata/resourceVersion", "value": live["metadata"]["resourceVersion"]},
+                  {"op": "test", "path": "/spec/namespaceSelector", "value": selector},
+                  {"op": "replace", "path": "/spec/namespaceSelector", "value": {"matchExpressions": [
+                      {"key": "kubernetes.io/metadata.name", "operator": "In", "values": sorted({*want, *have})}]}}]))
+ROUTE
+}
+route_keep() {   # the live ExtensionConfig keeps every namespace it routes; the bundle's namespace is added
+  local plan
+  plan=$(route_plan) || stop "the ExtensionConfig route is not changed"
+  case "$plan" in
+    keep) log "ExtensionConfig okx-inplace-extension already routes the bundle's namespace" ;;
+    *) k patch extensionconfig okx-inplace-extension --type=json -p "$plan"
+       [ "$(route_plan)" = keep ] || stop "the ExtensionConfig does not route the bundle's namespace after the patch"
+       log "ExtensionConfig okx-inplace-extension routes the bundle's namespace; every namespace it routed stays routed" ;;
+  esac
+}
 step_extensionconfig() {
-  local handlers
+  local handlers found
   case ",$(gates_of capi-system capi-controller-manager | sed -n 's/^--feature-gates=//p')," in
     *",RuntimeSDK=true,"*) ;;
     *) stop "RuntimeSDK is not enabled on the core controller: run the gates step first" ;;
   esac
   k -n "$NS" rollout status deployment/inplace-extension --timeout=20s > /dev/null || stop "the extension is not available"
-  apply 70-extensionconfig
+  # A failed lookup is not an absence: nothing is written. Absent: create only, never over one created meanwhile.
+  found=$(k get extensionconfig okx-inplace-extension --ignore-not-found -o name) ||
+    stop "cannot read the ExtensionConfig okx-inplace-extension: nothing is changed"
+  if [ -n "$found" ]; then
+    route_keep
+  else
+    k create -f "$BUNDLE/manifest/70-extensionconfig.yaml" ||
+      stop "cannot create the ExtensionConfig okx-inplace-extension (another writer may have created it): nothing is overwritten; run the step again"
+  fi
   k -n "$NS" wait --for=condition=Discovered extensionconfig/okx-inplace-extension --timeout=180s
   handlers=$(k -n "$NS" get extensionconfig okx-inplace-extension -o jsonpath='{range .status.handlers[*]}{.requestHook.hook}{"\n"}{end}' | sort | tr '\n' ' ')
   [ "$handlers" = "CanUpdateMachine CanUpdateMachineSet UpdateMachine " ] || stop "the ExtensionConfig discovered the handlers '$handlers', not CanUpdateMachine, CanUpdateMachineSet and UpdateMachine"

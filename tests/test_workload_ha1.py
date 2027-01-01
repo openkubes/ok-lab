@@ -113,8 +113,8 @@ for n in ("ha1-control-plane", "ha1-md-0"):
 def crds():
     if not ART:
         return None
-    paths = [os.path.join(ART, "capi-v1.14.4", "repo", p) for p in ("cluster-api/v1.14.4/core-components.yaml",
-             "control-plane-kubeadm/v1.14.4/control-plane-components.yaml", "bootstrap-kubeadm/v1.14.4/bootstrap-components.yaml")]
+    paths = [os.path.join(ART, "capi-v1.15.1", "repo", p) for p in ("cluster-api/v1.15.1/core-components.yaml",
+             "control-plane-kubeadm/v1.15.1/control-plane-components.yaml", "bootstrap-kubeadm/v1.15.1/bootstrap-components.yaml")]
     paths.append(os.path.join(ART, tools["BYOH_LOCK"].removesuffix(".lock"), "manifest", "byoh-components.yaml"))
     if not all(os.path.exists(p) for p in paths):
         return None

@@ -458,3 +458,136 @@ class PartialWorkspaceReset(unittest.TestCase):
         self.assertTrue((archive / reset.JOURNAL).is_file())
         self.assertEqual((home / "day0.yaml").read_text(), "original")
         self.assertEqual((home / "known_hosts").read_text(), "original")
+
+
+class PartialResetAfterKubeconfig(unittest.TestCase):
+    """F-2: the audited partial reset also covers a bootstrap that fetched its kubeconfig before the provider check."""
+
+    CA_BYTES = b"fixture management CA"
+
+    def kubeconfig(self, *, server=API, ca=None, clusters=1, context_cluster="kind", current="kind-ctx", extra=None):
+        cluster = {"server": server, "certificate-authority-data": d.base64.b64encode(ca or self.CA_BYTES).decode(),
+                   **(extra or {})}
+        config = {"apiVersion": "v1", "kind": "Config", "current-context": current,
+                  "clusters": [{"name": "kind" if i == 0 else f"other{i}", "cluster": cluster} for i in range(clusters)],
+                  "contexts": [{"name": "kind-ctx", "context": {"cluster": context_cluster, "user": "admin"}}],
+                  "users": [{"name": "admin", "user": {"client-certificate-data": "Zml4dHVyZQ=="}}]}
+        return json.dumps(config, sort_keys=True)
+
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.state = self.home / "mgmt"
+        self.bundle = self.state / "artifacts/inplace-test-okx-inplace-system-bootstrap-v1.36.7"
+        self.bundle.mkdir(mode=0o700, parents=True)
+        for path in (self.home / "day0.yaml", self.home / "known_hosts", self.bundle / "PROVENANCE.txt"):
+            d.publish_file(path, "original")
+        d.publish_file(self.state / "kubeconfig", self.kubeconfig())
+        binding = {"planSHA256": NODE}
+        self.scope = {"binding": binding, "target": {"host": "management.example.test", "api": API}, "kind": NAME}
+        self.plan = {"managementUID": UID, "caSHA256": hashlib.sha256(self.CA_BYTES).hexdigest(), "api": API,
+                     "kind": NAME, "container": NODE, "bootstrap": binding, "slot": None}
+        self.plan["token"] = d.plan_digest(self.plan)
+        self.result = {"verified": True, "token": self.plan["token"], "archive": f"/root/ok-lab/teardown/{UID}",
+                       "auditManifestSHA256": CA}
+        self.previous, self.current = SimpleNamespace(digest=f"sha256:{NODE}"), SimpleNamespace(digest=f"sha256:{CA}")
+        self.journal, self.archive = self.state / reset.JOURNAL, self.state / "teardown" / UID
+
+    def run_reset(self, replies):
+        with (patch.object(reset, "original_scope", return_value=(self.scope, self.bundle.name)),
+              patch.object(reset, "remote_reset", side_effect=replies) as remote, patch.object(reset, "confirm")):
+            reset.reset(self.home, self.current, self.previous)
+        return [call.args[3] for call in remote.call_args_list]
+
+    def test_u1_kubeconfig_is_allowed_but_receipts_guard_handover_and_admin_still_refuse(self):
+        reset.require_partial(self.home)
+        for name in ("mgmt/management.json", "mgmt/management-teardown.json", "mgmt/host-preparation", "admin"):
+            with self.subTest(name=name):
+                path = self.home / name
+                d.publish_file(path, "{}")
+                with self.assertRaisesRegex(reset.Stop, "partial reset requires a pre-Guard management bootstrap"):
+                    reset.require_partial(self.home)
+                path.unlink()
+
+    def test_u1_kubeconfig_must_name_exactly_the_planned_api_and_ca(self):
+        self.assertEqual(reset.management_kubeconfig(self.state / "kubeconfig", self.plan),
+                         hashlib.sha256(self.kubeconfig().encode()).hexdigest())
+        wrong = {"other server": (self.kubeconfig(server="https://192.0.2.99:6443"), "different cluster"),
+                 "other CA": (self.kubeconfig(ca=b"another CA"), "different cluster"),
+                 "insecure": (self.kubeconfig(extra={"insecure-skip-tls-verify": True}), "different cluster"),
+                 "two clusters": (self.kubeconfig(clusters=2), "ambiguous"),
+                 "context elsewhere": (self.kubeconfig(context_cluster="other"), "ambiguous"),
+                 "other current context": (self.kubeconfig(current="other-ctx"), "ambiguous"),
+                 "duplicate key": ('{"clusters": [], "clusters": []}', "unreadable or ambiguous"),
+                 "not base64": (self.kubeconfig().replace(d.base64.b64encode(self.CA_BYTES).decode(), "@@"),
+                                "unreadable or ambiguous")}
+        for label, (text, message) in wrong.items():
+            with self.subTest(label=label):
+                (self.state / "kubeconfig").unlink()
+                d.publish_file(self.state / "kubeconfig", text)
+                with self.assertRaisesRegex(reset.Stop, message):
+                    reset.management_kubeconfig(self.state / "kubeconfig", self.plan)
+
+    def test_u1_foreign_kubeconfig_stops_before_confirmation_and_writes_nothing(self):
+        (self.state / "kubeconfig").unlink()
+        d.publish_file(self.state / "kubeconfig", self.kubeconfig(ca=b"another CA"))
+        with (patch.object(reset, "original_scope", return_value=(self.scope, self.bundle.name)),
+              patch.object(reset, "remote_reset", return_value=self.plan), patch.object(reset, "confirm") as confirm):
+            with self.assertRaisesRegex(reset.Stop, "different cluster"):
+                reset.reset(self.home, self.current, self.previous)
+        confirm.assert_not_called()
+        self.assertFalse(self.journal.exists())
+
+    def test_u2_bootstrap_bundle_follows_remote_naming_and_refuses_ambiguity(self):
+        artifacts, base = self.state / "artifacts", "inplace-test-okx-inplace-system-bootstrap"
+        self.assertEqual(reset.bootstrap_bundle(artifacts, base, "v1.36.7"), self.bundle)
+        self.assertEqual(reset.bootstrap_bundle(artifacts, base, "").name, base)
+        (artifacts / base).mkdir(mode=0o700)
+        with self.assertRaisesRegex(reset.Stop, "ambiguous"):
+            reset.bootstrap_bundle(artifacts, base, "v1.36.7")
+        self.bundle.rename(artifacts / "moved")
+        self.assertEqual(reset.bootstrap_bundle(artifacts, base, "v1.36.7").name, base)
+        (artifacts / base).rmdir()
+        self.assertEqual(reset.bootstrap_bundle(artifacts, base, "v1.36.7").name, base + "-v1.36.7")
+
+    def test_u3_interrupted_reset_resumes_and_archives_the_bound_kubeconfig_once(self):
+        with self.assertRaisesRegex(OSError, "connection lost"):
+            self.run_reset((self.plan, OSError("connection lost")))
+        saved = json.loads(self.journal.read_text())
+        self.assertEqual((saved["phase"], saved["kubeconfigSHA256"]),
+                         ("approved", hashlib.sha256(self.kubeconfig().encode()).hexdigest()))
+        self.assertEqual(self.run_reset((self.result,)), ["apply"])
+        self.assertFalse((self.state / "kubeconfig").exists())
+        self.assertEqual((self.archive / "kubeconfig").read_text(), self.kubeconfig())
+        self.assertTrue((self.archive / self.bundle.name / "PROVENANCE.txt").is_file())
+        self.assertTrue((self.archive / reset.JOURNAL).is_file())
+
+    def test_u3_resume_after_the_kubeconfig_moved_completes_without_duplicates(self):
+        held = hashlib.sha256(self.kubeconfig().encode()).hexdigest()
+        for directory in (self.archive.parent, self.archive):
+            directory.mkdir(mode=0o700)
+        (self.state / "kubeconfig").rename(self.archive / "kubeconfig")
+        d.save_record(self.journal, {"phase": "verified", "scope": self.scope, "revision": self.current.digest,
+                                     "plan": self.plan, "kubeconfigSHA256": held, "remote": self.result})
+        self.assertEqual(self.run_reset(()), [])
+        self.assertEqual(sorted(p.name for p in self.archive.iterdir()),
+                         sorted(["kubeconfig", self.bundle.name, reset.JOURNAL]))
+
+    def test_u3_changed_missing_or_duplicated_kubeconfig_after_approval_stops(self):
+        with self.assertRaisesRegex(OSError, "connection lost"):
+            self.run_reset((self.plan, OSError("connection lost")))
+        cases = {"changed": lambda: ((self.state / "kubeconfig").unlink(),
+                                     d.publish_file(self.state / "kubeconfig", self.kubeconfig(ca=b"another CA"))),
+                 "missing": lambda: (self.state / "kubeconfig").unlink(),
+                 "duplicated": lambda: ([p.mkdir(mode=0o700, exist_ok=True) for p in (self.archive.parent, self.archive)],
+                                        d.publish_file(self.archive / "kubeconfig", self.kubeconfig()))}
+        original = self.kubeconfig()
+        for label, mutate in cases.items():
+            with self.subTest(label=label):
+                mutate()
+                with self.assertRaisesRegex(reset.Stop, "different cluster|changed after approval|two locations"):
+                    self.run_reset(())
+                for path in (self.state / "kubeconfig", self.archive / "kubeconfig"):
+                    if path.exists():
+                        path.unlink()
+                d.publish_file(self.state / "kubeconfig", original)
+        self.assertEqual(json.loads(self.journal.read_text())["phase"], "approved")

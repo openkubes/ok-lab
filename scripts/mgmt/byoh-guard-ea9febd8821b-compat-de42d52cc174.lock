@@ -1,0 +1,12 @@
+# BYOH v1.3.0 No-Replacement Guard from protected main ea9febd8 (PR #71), retained unchanged; compatible with the de42d52c extension lock (D1).
+meta source_repo openkubes/ok-baremetal-byoh
+meta source_commit ea9febd8821ba141d5c6fcbc784e795b20fe5ac2
+meta source_tree 3360f99f08236967dbc3d2553e4082630c907455
+meta build_provenance REPRODUCED
+meta compatible_extension_sha256 22e8eda27fee3d4da5ca25a054eb1ed6a2090055e6ea80d51e3d7a991e7d1a34
+
+base golang docker.io/library/golang:1.26.12 sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3
+base distroless gcr.io/distroless/static:nonroot sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+
+image ghcr.io/openkubes/no-replacement-guard:git-ea9febd8821b sha256:ccdc22ae5a03ff57d7790fba2a2cbf5f9e01f3e6d145e5677b0689e1edc91529 sha256:e3db74471046c541650fe10e3e55d81651589c7f567f56424050b8c538527485 sha256:61889ff57a9b63aac43397843d57674cbcb89fc9aacbb7f0dd1c3e455d17d137 reproduced
+binary /no-replacement-guard 08361c569f37d312368da727c04dc1aca74a5e4efb543719fcbe7d9e83015023

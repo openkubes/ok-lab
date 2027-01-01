@@ -30,7 +30,7 @@ REVIEWED = {
     "scripts/mgmt/kind-up.sh": {
         "api_published_privately", "byoh_meta", "cluster_exists", "day0_discover", "day0_identity", "filter_broad",
         "gw_ready_ok", "installed_providers", "lock_meta", "lock_records", "state_get"},
-    "scripts/mgmt/inplace-up.sh": {"gates_of", "meta", "pinned", "prov", "state_value", "webhooks_ready"},
+    "scripts/mgmt/inplace-up.sh": {"gates_of", "meta", "pinned", "prov", "route_plan", "state_value", "webhooks_ready"},
     "scripts/mgmt/day0-remote-expiry.sh": set(),
     "scripts/host-reuse/host-reuse.sh": {
         "bound_destroy", "close_reprovision_grants", "coordinated_destroy", "day0_reset_scope", "day0_scope",

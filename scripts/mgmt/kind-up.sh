@@ -25,6 +25,12 @@
 #          At step byoh a lock other than the one of the last BYOH_PROVENANCE record (TOOLS_ENV pins a newer or, for
 #          recovery, the previous controller) runs the same verified install again and records it; the same lock
 #          changes nothing. A failed check leaves the old record: the same command resumes.
+#   kcp-a1 (K1; CLUSTERCTL_SOURCE=bundle) after the upstream CAPI rollout, only the manager image of the KCP Deployment is
+#          replaced by the A1 image of the pushed KCP lock ($WORK/kcp.lock = KCP_A1_LOCK_SHA256, bundle $WORK/kcp-bundle,
+#          build provenance REPRODUCED): pulled by its linux/amd64 digest (id = locked config), a JSON patch that tests
+#          the container name and the upstream image of the CAPI lock, then rollout and running image verified. The KCP
+#          namespace must run exactly the A1 image; every other CAPI container stays bound to the CAPI lock. A resumed
+#          run that finds the A1 image set only verifies it.
 # Preconditions checked before anything is downloaded: amd64, Docker running, inotify limits of 'ok-lab-gw setup'.
 # clusterctl release gate (TOOLS_ENV CLUSTERCTL_SOURCE):
 #   bundle  (H1 resolved, Gate B7.2) the offline bundle that remote.sh pushed ($WORK/capi-bundle) must hold exactly the
@@ -62,6 +68,10 @@ CC_HOME=$WORK/clusterctl
 BYOH_BUNDLE=${OK_LAB_BYOH_BUNDLE:-$WORK/byoh-bundle}
 BYOH_LOCK_FILE=${OK_LAB_BYOH_LOCK:-$WORK/byoh.lock}
 BYOH_MANIFEST=manifest/byoh-components.yaml
+KCP_BUNDLE=${OK_LAB_KCP_BUNDLE:-$WORK/kcp-bundle}
+KCP_LOCK_FILE=${OK_LAB_KCP_LOCK:-$WORK/kcp.lock}
+KCP_NS=capi-kubeadm-control-plane-system
+KCP_DEPLOY=capi-kubeadm-control-plane-controller-manager
 CAPI_NAMESPACES="capi-system capi-kubeadm-bootstrap-system capi-kubeadm-control-plane-system cert-manager"
 locked_direct_plan=""
 stop() { echo "STOP: $*" >&2; exit 1; }
@@ -305,6 +315,7 @@ pods_settled() {   # pods_settled NAMESPACE: no pod of the namespace is terminat
 runtime_images_ok() {   # every CAPI/cert-manager container runs a locked image with its verified digest
   local ns img id rec n=0
   for ns in $CAPI_NAMESPACES; do
+    if [ "$ns" = "$KCP_NS" ]; then kcp_runtime_ok; n=$((n + 1)); continue; fi   # K1: only the A1 image of the KCP lock
     pods_settled "$ns"
     kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$ns" get pods \
       -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.image}{" "}{.imageID}{"\n"}{end}{end}' > "$WORK/runtime-images.txt"
@@ -316,7 +327,76 @@ runtime_images_ok() {   # every CAPI/cert-manager container runs a locked image 
       n=$((n + 1))
     done < "$WORK/runtime-images.txt"
   done
-  log "runtime: all $n CAPI/cert-manager containers run the verified images"
+  log "runtime: all $n CAPI/cert-manager containers run the verified images (KCP: the A1 image of the KCP lock)"
+}
+
+# ---- A1 KubeadmControlPlane controller (K1; CLUSTERCTL_SOURCE=bundle) -------------------------------------------------
+kcp_meta() { records "$KCP_LOCK_FILE" meta | awk -v k="$1" '$1 == k { print $2 }'; }
+kcp_check() {   # the pushed KCP lock is the one TOOLS_ENV pins; REPRODUCED; the bundle names exactly its image
+  local commit ref amd64 provenance version
+  [[ "${KCP_A1_LOCK_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || stop "TOOLS_ENV must pin KCP_A1_LOCK_SHA256 (A1 KubeadmControlPlane controller)"
+  [ -f "$KCP_LOCK_FILE" ] && [ ! -L "$KCP_LOCK_FILE" ] || stop "KCP lock $KCP_LOCK_FILE missing: push it with remote.sh bootstrap"
+  [ "$(sha256sum "$KCP_LOCK_FILE" | cut -d' ' -f1)" = "$KCP_A1_LOCK_SHA256" ] || stop "KCP lock does not match KCP_A1_LOCK_SHA256 of TOOLS_ENV"
+  provenance=$(kcp_meta build_provenance)   # outside conditions: errexit stays active (L8 gate)
+  version=$(kcp_meta capi_version)
+  [ "$provenance" = REPRODUCED ] || stop "KCP lock: build provenance $provenance is not installable (REPRODUCED only)"
+  [ "$version" = "$CAPI_VERSION" ] || stop "KCP lock and CAPI_VERSION disagree"
+  commit=$(kcp_meta source_commit)
+  read -r ref _ amd64 _ < <(records "$KCP_LOCK_FILE" image)
+  [[ "$commit" =~ ^[0-9a-f]{40}$ && "$amd64" =~ ^sha256:[0-9a-f]{64}$ ]] &&
+    [ "$ref" = "ghcr.io/openkubes/kubeadm-control-plane-controller:git-${commit:0:12}" ] || stop "KCP lock: unexpected image source $ref"
+  [ -d "$KCP_BUNDLE" ] && [ ! -L "$KCP_BUNDLE" ] || stop "KCP bundle $KCP_BUNDLE missing: build it (lib/kcp_bundle.py) and push it with remote.sh bootstrap"
+  [ -z "$(find "$KCP_BUNDLE" -type l)" ] || stop "KCP bundle contains symlinks"
+  [ "$(cd "$KCP_BUNDLE" && find . -type f | sed 's|^\./||' | sort)" = "$(printf '%s\n' IMAGE PROVENANCE.txt SHA256SUMS | sort)" ] ||
+    stop "KCP bundle incomplete or with unexpected files"
+  [ "$(cat "$KCP_BUNDLE/IMAGE")" = "${ref%:*}@$amd64" ] || stop "KCP bundle does not name ${ref%:*}@$amd64"
+  { grep -qx "LOCK_SHA256=$KCP_A1_LOCK_SHA256" "$KCP_BUNDLE/PROVENANCE.txt" && grep -qx 'KCP_BUILD_PROVENANCE=REPRODUCED' "$KCP_BUNDLE/PROVENANCE.txt"; } ||
+    stop "KCP bundle provenance record does not name this lock with build provenance REPRODUCED"
+  log "KCP bundle matches lock $KCP_A1_LOCK_SHA256 (A1 source $commit, build provenance REPRODUCED)"
+}
+kcp_install() {   # replace only the manager image of the upstream KCP Deployment by the A1 image (test-guarded), roll out
+  local node=$KIND_CLUSTER_NAME-control-plane ref amd64 config pinned upstream current id
+  read -r ref _ amd64 config _ < <(records "$KCP_LOCK_FILE" image); pinned=${ref%:*}@$amd64
+  upstream=$(lock_records image | awk '$1 ~ /\/kubeadm-control-plane-controller:/ { print $1 }')
+  [[ "$upstream" =~ ^[^[:space:]]+/kubeadm-control-plane-controller:[^[:space:]]+$ ]] || stop "CAPI lock: no single upstream KCP image"
+  docker exec "$node" crictl pull "$pinned" > /dev/null
+  id=$(docker exec "$node" crictl inspecti -o go-template --template '{{.status.id}}' "$pinned")
+  [ "$id" = "$config" ] || stop "kind node image $pinned has id $id, not the verified config $config"
+  current=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$KCP_NS" get "deployment/$KCP_DEPLOY" \
+    -o jsonpath='{range .spec.template.spec.containers[*]}{.name}={.image}{" "}{end}')
+  if [ "$current" = "manager=$pinned " ]; then
+    log "KCP: the A1 image is already set (resumed run): verifying"
+  elif [ "$current" = "manager=$upstream " ]; then
+    kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$KCP_NS" patch "deployment/$KCP_DEPLOY" --type=json -p \
+      "[{\"op\":\"test\",\"path\":\"/spec/template/spec/containers/0/name\",\"value\":\"manager\"},{\"op\":\"test\",\"path\":\"/spec/template/spec/containers/0/image\",\"value\":\"$upstream\"},{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/image\",\"value\":\"$pinned\"}]" > /dev/null
+    log "KCP: manager image of the upstream install replaced by the A1 image $pinned"
+  else
+    stop "KCP Deployment runs neither the upstream image of the CAPI lock nor the A1 image (${current% }): nothing changed"
+  fi
+  kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$KCP_NS" rollout status "deployment/$KCP_DEPLOY" --timeout=180s
+}
+kcp_runtime_ok() {   # every KCP pod specifies the A1 image by digest and runs its verified digest
+  local ref amd64 config pinned img id n=0
+  read -r ref _ amd64 config _ < <(records "$KCP_LOCK_FILE" image); pinned=${ref%:*}@$amd64
+  pods_settled "$KCP_NS"
+  kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$KCP_NS" get pods \
+    -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.image}{"\n"}{end}{end}' > "$WORK/runtime-specs.txt"
+  if [ ! -s "$WORK/runtime-specs.txt" ] || grep -qvxF "$pinned" "$WORK/runtime-specs.txt"; then
+    stop "runtime image mismatch: a pod in $KCP_NS does not specify the A1 image $pinned"
+  fi
+  kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$KCP_NS" get pods \
+    -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.image}{" "}{.imageID}{"\n"}{end}{end}' > "$WORK/runtime-images.txt"
+  [ -s "$WORK/runtime-images.txt" ] || stop "runtime: no containers in namespace $KCP_NS"
+  while read -r img id; do
+    case "$id" in *@*) [ "${id%@*}" = "${ref%:*}" ] || stop "runtime image mismatch: $img in $KCP_NS runs $id, not from ${ref%:*}" ;; esac
+    if [ "$img" = "$pinned" ] || [ "$img" = "$ref" ]; then
+      case " $amd64 $config " in *" ${id##*@} "*) ;; *) stop "runtime image mismatch: $img in $KCP_NS runs $id, not the verified A1 digest" ;; esac
+    elif [ "$img" != "$config" ] || [ "$id" != "$pinned" ]; then
+      stop "runtime image mismatch: $KCP_NS runs $img ($id), not the A1 image of the KCP lock"
+    fi
+    n=$((n + 1))
+  done < "$WORK/runtime-images.txt"
+  log "runtime: the $n KCP container(s) run the A1 image $pinned"
 }
 
 # ---- BYOH controller bundle (--byoh) ----------------------------------------------------------------------------------
@@ -607,7 +687,7 @@ up() {   # MODE=up (kind + CAPI [+ BYOH]) or MODE=kind (kind only)
       stop "CLUSTERCTL_PROVENANCE=VERIFIED is never a TOOLS_ENV input: kind-up records it after the bundle and runtime image checks"
     case "${CLUSTERCTL_SOURCE:-}" in
       bundle) [ -z "$exc" ] || stop "clusterctl comes from the verified CAPI bundle: no exception is needed (refusing --clusterctl-exception)"
-        bundle_gate; bundle_check ;;
+        bundle_gate; bundle_check; kcp_check ;;
       github) [ "${CLUSTERCTL_PROVENANCE:-}" = UNVERIFIED ] || stop "CLUSTERCTL_SOURCE=github needs CLUSTERCTL_PROVENANCE=UNVERIFIED"
         [ -n "$exc" ] || stop "clusterctl provenance is UNVERIFIED (open release blocker): nothing installed." \
           "Use 'remote.sh bootstrap --kind-only', or a separately approved exception: remote.sh bootstrap --clusterctl-exception REF"
@@ -804,7 +884,9 @@ EOF
       kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$p" rollout status deployment --timeout=180s
     done
     if [ "$CLUSTERCTL_SOURCE" = bundle ]; then
+      kcp_install
       runtime_images_ok
+      state_set KCP_A1_PROVENANCE "VERIFIED|build=REPRODUCED|lock=$KCP_A1_LOCK_SHA256|source=$(kcp_meta source_commit)|utc=$(date -u +%Y%m%dT%H%M%SZ)"
       state_set CLUSTERCTL_PROVENANCE "VERIFIED|build=ATTESTED|lock=$CAPI_LOCK_SHA256|utc=$(date -u +%Y%m%dT%H%M%SZ)"
       log "clusterctl provenance VERIFIED (bundle, offline init, runtime images); build provenance ATTESTED, no SLSA build provenance claimed"
     fi
@@ -919,6 +1001,7 @@ direct_transaction() (
     install -m 600 "$stage/api-audit-policy.yaml" "$AUDIT_POLICY"
   fi
   CAPI_BUNDLE=$stage/capi-bundle CAPI_LOCK_FILE=$stage/capi.lock BYOH_BUNDLE=$stage/byoh-bundle BYOH_LOCK_FILE=$stage/byoh.lock \
+    KCP_BUNDLE=$stage/kcp-bundle KCP_LOCK_FILE=$stage/kcp.lock \
     MODE=up up "$stage/tools.env" --byoh --day0-scope "$scope" --direct-api "$api" "$locked_direct_plan" ${audit_args[@]+"${audit_args[@]}"}
   rm -rf -- "$stage"
 )
