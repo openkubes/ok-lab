@@ -700,7 +700,7 @@ singleton_unprotected_automatic() (
     { echo "-- automatic decline ($rc4)"; cat "$T/o"; return 1; }
 )
 # Each fixture initializes its scope in a separate subshell.
-# shellcheck disable=SC2031
+# shellcheck disable=SC2030,SC2031
 h1_day0_status() (
   local r=$T/root-day0 contract=$T/day0
   local OKC_DAY0_SCOPE OKC_DAY0_SCOPE_SHA256 OKC_MGMT_KUBECONFIG OKC_MGMT_CONTEXT OKC_KNOWN_HOSTS
@@ -1157,6 +1157,8 @@ sys.exit(lifecycle_events.recovery_entry("upgrade", action))
 PYFIXTURE
 "${GIT[@]}" -C "$SIGNED_ROOT" add -A && "${GIT[@]}" -C "$SIGNED_ROOT" commit -qm 'signed engine fixture'
 # ENGINE_REV COMMAND [ARGS...]: one signed lifecycle run of upgrade.sh under the sealed Day-0 scope; stdin is the operator.
+# Each run initializes its scope in a separate subshell.
+# shellcheck disable=SC2031
 signed_up() (
   local rev=$1 command=$2 contract=$T/signed-scope-$RANDOM$RANDOM; shift 2
   local OKC_DAY0_SCOPE OKC_DAY0_SCOPE_SHA256 OKC_MGMT_KUBECONFIG OKC_MGMT_CONTEXT OKC_KNOWN_HOSTS OKC_MGMT_API OKC_MGMT_CA_SHA256
@@ -1173,6 +1175,7 @@ signed_up() (
     "OKX_SIGNED_TOOLS=$SIGNED_TOOLS" "OKX_SIGNED_KUBECTL=$B/kubectl" "OKX_SIGNED_PATH=$T/signed-path" "$@" \
     python3 "$T/lifecycle-run.py" "$SIGNED_ROOT/lib" bash "$SIGNED_ROOT/scripts/upgrade/upgrade.sh" ha1 "$command" > "$T/o" 2>&1
 )
+# shellcheck disable=SC2012  # run IDs match [a-zA-Z0-9][a-zA-Z0-9_.-]* (lifecycle_events.py); ls -t gives the newest
 last_authorization() { local run; run=$(ls -t "$SIGNED_STATE/ok/runs" | head -1); cat "$SIGNED_STATE/ok/runs/$run/authorization.json" 2> /dev/null; }
 signed_prepared() { topology; setk knobs.namespace_protected true; echo ok | signed_up "$SIGNED_A" prepare "K8S_VERSION=$V"; [ "$(sv stage):$(sv sourceRev)" = "prepared:$SIGNED_A" ]; }
 signed_pending() {   # an abandoned run of engine A after its cleanup under engine B, its closure pending on a grant
@@ -1285,11 +1288,11 @@ print(",".join(sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))))'
     python3 "$R/scripts/host-reuse/host_reuse_judge.py" state set "$UD/state.json" "$drift"
     drifted=$(shasum -a 256 < "$UD/state.json")
     echo ok | signed_up "$SIGNED_B" abandon "${proof[@]}"; r=$?; grep -q 'beyond its authorized abandonment' "$T/o"; r=$r:$?
-    [ "$(shasum -a 256 < "$UD/state.json")" = "$drifted" ] && [ "$(writes)" = "$w" ]; r=$r:$?
+    if [ "$(shasum -a 256 < "$UD/state.json")" = "$drifted" ] && [ "$(writes)" = "$w" ]; then r=$r:0; else r=$r:1; fi
     [ "$r" = 1:0:0 ] || d="$r ($drift)"
   done
   cp "$T/intermediate.json" "$UD/state.json"
-  [ "$(shasum -a 256 < "$UD/state.json")" = "$before" ] && [ "$(writes)" = "$w" ] && [ "$(sv stage)" = prepared ]; u=$?
+  if [ "$(shasum -a 256 < "$UD/state.json")" = "$before" ] && [ "$(writes)" = "$w" ] && [ "$(sv stage)" = prepared ]; then u=0; else u=1; fi
   echo ok | signed_up "$SIGNED_B" abandon "${proof[@]}"; b=$?
   [ "$n:$d:$u" = 1:0:1:0:0:0 ] && [ "$b:$(sv stage):$(sv outcome):$(sv runId)" = "0:closed:abandoned-before-any-version-change:$run" ] &&
     [ -z "$(st drainer)$(st sa)$(st netns)" ] && last_authorization | grep -q interactive &&

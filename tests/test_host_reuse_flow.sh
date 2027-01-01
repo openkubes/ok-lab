@@ -832,14 +832,48 @@ tool 'sed -i.bak "s|regular file 600 root:root /etc/okx-host-hard-clean.env|regu
   tool 'sed -i.bak "s|$(tv HOST_SHIM_SHUTDOWN_SHA256)|0000000000000000000000000000000000000000000000000000000000000000|" "$FAKE_DIR/facts.ha1-w-2"' &&
   tool 'sed -i.bak "s|regular file 644 root:root okx-shim-identify.sh|regular file 644 nobody:root okx-shim-identify.sh|" "$FAKE_DIR/facts.ha1-w-2"' &&
   ok "host tools at the point of use: wrong mode of the configuration, a symlinked entry point, a changed shim script or a foreign owner stop the run" || { ko "host tool facts"; cat "$T/o"; }
+# HR-1: what remote.sh host-tools verify refuses is refused at the point of use too, before any write and before any other
+# command on the host (only the facts probe ran)
+hr1() {   # SETUP EXPECTED-MESSAGE
+  recl; eval "$1"; cl ha1-w-2; rc=$?
+  [ $rc != 0 ] && grep -q "$2" "$T/o" && [ "$(calls 'SSH .*hard-clean clean')" = 0 ] && [ "$(writes)" = 0 ] &&
+    [ "$(calls '^SSH ha1-w-2 ')" -ge 1 ] &&
+    [ "$(calls '^SSH ha1-w-2 ')" = "$(calls '^SSH ha1-w-2 hostname; cat /etc/machine-id; test ! -L /etc/\.okx-cleanup-transition && test ! -e ')" ] ||
+    { echo "HR-1 case: $1"; cat "$T/o"; return 1; }
+}
+HR1_GATE="has a pending cleanup transition or a linked helper directory"
+HR1_FACTS="does not carry the complete, pinned okx-host-hard-clean"
+hr1 ': > "$FAKE_DIR/marker.ha1-w-2"' "$HR1_GATE" &&
+  ok "HR-1 point of use: a pending cleanup transition (marker, otherwise pinned tools) stops the run before any write or cleanup" || ko "HR-1 pending transition"
+hr1 ': > "$FAKE_DIR/marker.ha1-w-2"; sed -i.bak "s|^OKX_SCRIPT_SHA256=.*|OKX_SCRIPT_SHA256=$(printf %064d 1)|" "$FAKE_DIR/facts.ha1-w-2"' "$HR1_GATE" &&
+  ok "HR-1 point of use: an interrupted cleanup transition (marker, old configuration) stops the run before any write or cleanup" || ko "HR-1 interrupted transition"
+hr1 ': > "$FAKE_DIR/markerlink.ha1-w-2"' "$HR1_GATE" &&
+  ok "HR-1 point of use: a dangling-link transition marker stops the run before any write or cleanup" || ko "HR-1 dangling marker"
+hr1 ': > "$FAKE_DIR/dirlink.ha1-w-2"' "$HR1_GATE" &&
+  ok "HR-1 point of use: a linked helper directory stops the run before any write or cleanup" || ko "HR-1 linked helper directory"
+hr1 'sed -i.bak "s|regular file 644 root:root okx-host-hard-clean.sh|symbolic link 777 root:root okx-host-hard-clean.sh|" "$FAKE_DIR/facts.ha1-w-2"' "$HR1_FACTS" &&
+  hr1 'sed -i.bak "s|regular file 600 root:root /etc/okx-host-hard-clean.env|symbolic link 777 root:root /etc/okx-host-hard-clean.env|" "$FAKE_DIR/facts.ha1-w-2"' "$HR1_FACTS" &&
+  ok "HR-1 point of use: a linked helper script or a linked configuration stops the run before any write or cleanup" || ko "HR-1 linked files"
+hr1 'echo OKX_EXTRA=1 >> "$FAKE_DIR/facts.ha1-w-2"' "$HR1_FACTS" &&
+  hr1 'sed -i.bak "s|^OKX_EXPECT_HOSTNAME=.*|OKX_EXPECT_HOSTNAME=ha1-w-1|" "$FAKE_DIR/facts.ha1-w-2"' "$HR1_FACTS" &&
+  ok "HR-1 point of use: configuration drift (an added line, a changed value) stops the run before any write or cleanup" || ko "HR-1 configuration drift"
 recl; rm "$FAKE_DIR/facts.ha1-cp-1"; hr status; rc=$?
 [ $rc != 0 ] && grep -q "NOT READY: ha1-cp-1" "$T/o" && grep -q "ha1-w-1: okx-host-hard-clean complete and pinned" "$T/o" && ok "status: a host that cannot be probed makes status fail (not just a line)" || { ko "status propagation"; cat "$T/o"; }
 recl; echo 'SSH ha1-cp-2 if systemctl is-active containerd' > "$FAKE_DIR/fail"; hr shims; rc=$?
 [ $rc != 0 ] && grep -q "ha1-cp-2: the identification FAILED" "$T/o" && ok "shims: a failed identification on one host makes the command fail" || { ko "shims propagation"; cat "$T/o"; }
 i=$(grep -n 'if \[ "$action" = stage \]; then host_tools_install' "$R/scripts/mgmt/remote.sh" | cut -d: -f1); j=$(grep -n 'python3 -I "$ROOT/lib/byoh_enroll.py" "$action" "${args\[@\]}"$' "$R/scripts/mgmt/remote.sh" | tail -1 | cut -d: -f1)
 [ -n "$i" ] && [ -n "$j" ] && [ "$i" -lt "$j" ] && ok "byoh-enroll stage installs and verifies the host tools BEFORE the agent and the bootstrap credential" || ko "stage order ($i, $j)"
-diff <(sed -n '/^facts_cmd()/p' "$HRS" | sed 's/\${HT\[/${X[/g') <(sed -n '/^  echo "hostname; cat \/etc\/machine-id; cd/p' "$R/scripts/mgmt/remote.sh" | sed 's/^  /facts_cmd() { /; s/$/; }/; s/\${HOST_TOOLS\[/${X[/g') > /dev/null &&
-  ok "remote.sh host-tools verify and host-reuse.sh check the same facts on a host (one command text)" || ko "the two host-tool checks differ"
+# HR-1 parity on the real texts: render both commands and both expected texts from the two scripts (tools.env stand-ins
+# for the pins) and compare them byte for byte
+{ sed -n '/^HT=(/p; /^facts_cmd()/p; /^facts_expected() {$/,/^}$/p' "$HRS"
+  echo 'tools_value() { echo "pin-$1"; }; INSTALLED_CLEAN_SHA=; facts_cmd; facts_expected h1 m1'; } > "$T/hr-facts.sh"
+{ sed -n '/^HOST_TOOLS=(/p; /^HOST_TOOLS_KEYS=(/p; /^host_tools_facts_cmd() {$/,/^}$/p; /^host_tools_expected() {/,/^}$/p' "$R/scripts/mgmt/remote.sh"
+  echo 'HOST_TOOLS_SUMS=(); for k in "${HOST_TOOLS_KEYS[@]}"; do HOST_TOOLS_SUMS+=("pin-$k"); done; host_tools_facts_cmd; host_tools_expected h1 m1'; } > "$T/rs-facts.sh"
+hr_facts=$(bash "$T/hr-facts.sh" 2>&1); rs_facts=$(bash "$T/rs-facts.sh" 2>&1)
+[ "$(printf '%s\n' "$hr_facts" | grep -c .)" = 15 ] && [ "$hr_facts" = "$rs_facts" ] &&
+  printf '%s\n' "$hr_facts" | head -1 | grep -Fq 'test ! -L /etc/.okx-cleanup-transition && test ! -e /etc/.okx-cleanup-transition && test ! -L /usr/local/lib/okx-host-hard-clean && cd /usr/local/lib/okx-host-hard-clean && stat ' &&
+  ok "remote.sh host-tools verify and host-reuse.sh send the same command and expect the same text (rendered, compared byte for byte)" ||
+  { ko "the two host-tool checks differ"; diff <(printf '%s\n' "$hr_facts") <(printf '%s\n' "$rs_facts"); }
 
 # ---- H5 reprovision: stated topology, resume without re-apply, a real success gate; H4 Secret access ---------------------
 rep_ready() {   # the lab after reset + cleanup
@@ -987,15 +1021,19 @@ grep -Eq '^KUBECTL proxy --unix-socket /tmp/oklab-secret-[^ /]+/api\.sock --acce
   grep -Eq '^SECRET_REVIEW byoh:host:ha1:[^ ]+ byoh:hosts system:authenticated get ha1-kubeconfig$' "$rep_calls" &&
   ! grep -Eq '^KUBECTL (.* )?get (secrets?(\.v1)?( -|$)|--raw /api/v1(/namespaces/[^ /]+)?/secrets([?/ ]|$))' "$rep_calls" &&
   ok "Secret check: the access audit lists metadata only and reviews permissions for both Secret names" || ko "Secret audit did not use metadata only"
-# This line passes the executable to the Python verifier. It does not invoke kubectl.
+# These lines pass the executable to the Python helpers. They do not invoke kubectl; each helper bounds its own calls.
 cilium_verifier_call='python_source "$ROOT/lib/cilium_secret_access.py" "$KUBECTL" "$WK" ||'
-grep -Fq "$cilium_verifier_call" "$HRS" &&
+local_path_call='python_source "$ROOT/lib/local_path_storage.py" "$KUBECTL" "$WK" "$CL_UID" "$local_path" > "$TMPD/local-path.json" ||'
+grep -Fq "$cilium_verifier_call" "$HRS" && grep -Fq "$local_path_call" "$HRS" &&
   ! grep '"\$KUBECTL" ' "$HRS" | sed 's/^[[:space:]]*//' |
-    grep -vFx "$cilium_verifier_call" | grep -v -q -- '--request-timeout=30s' &&
+    grep -vFx -e "$cilium_verifier_call" -e "$local_path_call" | grep -v -q -- '--request-timeout=30s' &&
   grep -q '"--request-timeout=30s"\]' "$R/lib/byoh_grants.py" &&
   grep -Fq '"--request-timeout=30s"' "$R/lib/cilium_secret_access.py" &&
   grep -Fq 'timeout=35,' "$R/lib/cilium_secret_access.py" &&
-  ok "shell kubectl calls, grant checks and Cilium API and subprocess requests are bounded" ||
+  [ "$(grep -Ec 'subprocess\.(run|Popen|call|check_call|check_output)\(|os\.(system|popen|exec)' "$R/lib/local_path_storage.py")" = 1 ] &&
+  grep -Fq '"--request-timeout=20s", *args),' "$R/lib/local_path_storage.py" &&
+  grep -Fq 'timeout=25, check=True)' "$R/lib/local_path_storage.py" &&
+  ok "shell kubectl calls, grant checks, Cilium and local-path API and subprocess requests are bounded" ||
   ko "a kubectl call has no timeout"
 # the review's remaining case: a 'kubectl apply' of the watch that is slow and outlives the watch must not land after the
 # revocation and its verification

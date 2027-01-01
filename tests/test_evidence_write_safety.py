@@ -100,10 +100,17 @@ echo MUTATED > {tmp}/mutation
 
     def test_failing_logger_stops_before_any_mutation(self):
         # tee itself fails (for example a full or vanished file system): the header never reaches the log.
-        override = 'tee() { cat > /dev/null; return 1; }'
+        # start_log starts the logger with 'exec tee', which bypasses shell functions: the failing tee is an
+        # executable on PATH, and it leaves a mark, so the test proves that the fault was injected.
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "root").mkdir()
-            result = self.run_start_log(tmp, override)
+            Path(tmp, "bin").mkdir()
+            tee = Path(tmp, "bin", "tee")
+            tee.write_text(f'#!/bin/sh\n: > "{tmp}/tee-ran"\ncat > /dev/null\nexit 1\n')
+            tee.chmod(0o755)
+            result = self.run_start_log(tmp, f'PATH="{tmp}/bin:$PATH"')
+            self.assertTrue(Path(tmp, "tee-ran").exists(), result.stderr)
+            self.assertNotEqual(result.returncode, 0)
             self.assertFalse(Path(tmp, "mutation").exists())
 
 

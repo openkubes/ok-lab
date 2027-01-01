@@ -1782,7 +1782,7 @@ class Day0(unittest.TestCase):
         flow.mode = "existing"
         flow.lockfile = lambda name: d.MGMT / {
             "CAPI_LOCK": "capi-v1.15.1.lock", "BYOH_LOCK": "byoh-7c8b292bde1e.lock",
-            "KCP_A1_LOCK": "kcp-a1-f3e2cc065a87.lock",
+            "KCP_A1_LOCK": "kcp-a1-eb914dd9cb47.lock",
         }[name]
         roles = [
             ("capi-controller-manager", "cluster-api", "CoreProvider", "cluster-api-controller", "cap-core"),

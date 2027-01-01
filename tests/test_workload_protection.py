@@ -286,6 +286,7 @@ LAB=example; label=${LABEL:-}
 k() {
     echo "k $*" >> "$WORK/calls"
     case "$*" in
+    "-n okx-lifecycle-system get configmap lifecycle-operation -o jsonpath={.data.phase}/{.data.operation}") printf %s "${SLOT:-}" ;;
     "get namespace example -o json") jq -n --arg l "$label" '{metadata: {labels: (if $l == "" then {} else {"safety.openkubes.org/in-place-only": $l} end)}}' ;;
     *"get extensionconfig"*) jq -n '{status: {conditions: [{type: "Discovered", status: "True"}],
         handlers: [{requestHook: {hook: "CanUpdateMachine"}}, {requestHook: {hook: "CanUpdateMachineSet"}}, {requestHook: {hook: "UpdateMachine"}}]}}' ;;
@@ -312,10 +313,11 @@ sset() { echo "sset $*" >> "$WORK/calls"; }
         self.assertIn("requires the Day-0 scope", self.mode("none").stderr)
         self.assertIn("must be empty or none", self.mode("off", "/scope.json").stderr)
 
-    def prerequisites(self, unprotected, label):
-        return self.bash(shell_functions("day0_inplace_prerequisites") + "\nday0_inplace_prerequisites",
+    def prerequisites(self, unprotected, label, slot=""):
+        return self.bash(shell_functions("extension_rollout_released", "day0_inplace_prerequisites") +
+                         "\nday0_inplace_prerequisites",
                          env={"UNPROTECTED": unprotected, "LABEL": label, "OKC_DAY0_SCOPE": "/scope.json",
-                              "GUARD_NS": "okx-inplace-system"})
+                              "GUARD_NS": "okx-inplace-system", "SLOT": slot})
 
     def test_none_requires_the_unlabelled_namespace_instead_of_the_protected_one(self):
         self.assertEqual(self.prerequisites("1", "").returncode, 0)
@@ -323,6 +325,13 @@ sset() { echo "sset $*" >> "$WORK/calls"; }
         self.assertIn("make protect", self.prerequisites("", "").stdout)
         self.assertEqual(self.prerequisites("", "true").returncode, 0)
         self.assertIn("routing > /dev/null || { cat \"$TMPD/jerr\"; return 1; }", shell_functions("day0_inplace_prerequisites"))
+
+    def test_an_active_extension_rollout_refuses_before_the_namespace_check_in_both_modes(self):
+        for unprotected, label in (("1", ""), ("", "true")):
+            result = self.prerequisites(unprotected, label, "active/extension-rollout")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("an in-place Extension rollout holds the lifecycle slot", result.stdout)
+        self.assertNotIn("get namespace", (self.work / "calls").read_text())
 
     def test_the_denial_proofs_are_replaced_by_the_unlabelled_namespace(self):
         result = self.bash(shell_functions("unprotected") + "\nunprotected", env={"LABEL": ""})

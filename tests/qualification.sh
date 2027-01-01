@@ -92,7 +92,7 @@ release_dependencies() {
     echo "REQUIRED: OK_LAB_DOCKER_CONTEXT with an isolated local Docker engine" >&2; missing=1
   else
     for image in golang:1.26.10 registry.k8s.io/etcd:3.7.0-0 \
-      registry.k8s.io/cluster-api/clusterctl@sha256:74c0d650b036103ab99dd35d023a7c56db8e601bd9e16ffa40d07b0922cbb89c; do
+      registry.k8s.io/cluster-api/clusterctl@sha256:3c779674f33b1d60e7fbce560936579930113777b10d8a2a5aa09addee5e79e4; do
       docker --context "$context" image inspect "$image" >/dev/null 2>&1 ||
         { echo "REQUIRED: Docker image $image" >&2; missing=1; }
     done

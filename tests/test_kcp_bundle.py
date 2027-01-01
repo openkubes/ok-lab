@@ -242,10 +242,10 @@ def main():
         lk = kcp_bundle.parse_lock(os.path.join(R, "scripts/mgmt", tools["KCP_A1_LOCK"]))
         capi = rd(os.path.join(R, "scripts/mgmt", tools["CAPI_LOCK"]))
         (ok if lk["meta"]["capi_version"] in capi.split() and f"meta capi_version {lk['meta']['capi_version']}" in capi
-            and lk["meta"]["source_commit"] == "f3e2cc065a87aab34958abb56599c62f9379944c"
-            and lk["image"]["amd64"] == "sha256:f26c67298fca6c46508d2d46aa788699c220ae6730a84c65d64e3a53a184e0d5"
-            and lk["binary"]["sha256"] == "sha256:a97c6b561c3c4c9ca6199ecd85ddccfcb4ce0f116054e4b762581df837e62726" else ko)(
-            "committed lock: A1 f3e2cc06 on CAPI v1.15.1, image f26c6729… (linux/amd64), manager a97c6b56…, REPRODUCED")
+            and lk["meta"]["source_commit"] == "eb914dd9cb47f60339e40dab9ab0038f1c0db055"
+            and lk["image"]["amd64"] == "sha256:4acdc6ba81e47ba7738ddb6997be31c027244239a7139f3eb74bb5c92b80989c"
+            and lk["binary"]["sha256"] == "sha256:2e99a7be46a65dbeff4cb0e9e0fb9d6c27333d771c138bd4f1e8596e83ae3c5d" else ko)(
+            "committed lock: A1 eb914dd9 on CAPI v1.15.1, image 4acdc6ba… (linux/amd64), manager 2e99a7be…, REPRODUCED")
     finally:
         srv.shutdown()
         srv.server_close()
